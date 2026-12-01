@@ -1,0 +1,260 @@
+"""SQLAlchemy-based universal SQL relational connector."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from typing import Any, Literal
+
+import pyarrow as pa
+import sqlalchemy as sa
+from sqlalchemy import MetaData, Table, create_engine, inspect, text
+
+from gtadx.connectors.base import WriteOperationResult
+from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.ir import (
+    EntitySchema,
+    FieldSchema,
+    FieldType,
+    ForeignKeyEdge,
+    SchemaCatalog,
+    SideEffectDescriptor,
+)
+
+
+def _sa_type_to_field_type(col_type: Any) -> FieldType:
+    if isinstance(col_type, (sa.Integer, sa.BigInteger, sa.SmallInteger)):
+        return FieldType.INT64
+    if isinstance(col_type, (sa.Float, sa.Numeric)):
+        return FieldType.FLOAT64
+    if isinstance(col_type, sa.Boolean):
+        return FieldType.BOOLEAN
+    if isinstance(col_type, sa.DateTime):
+        return FieldType.TIMESTAMP_UTC
+    if isinstance(col_type, sa.Date):
+        return FieldType.DATE
+    if isinstance(col_type, (sa.LargeBinary,)):
+        return FieldType.BINARY
+    if isinstance(col_type, sa.JSON):
+        return FieldType.JSON
+    return FieldType.STRING
+
+
+class SQLConnector:
+    """Universal SQL connector using SQLAlchemy reflection and Arrow streaming."""
+
+    def __init__(self, db_uri: str, *, system_name: str = "sql_db") -> None:
+        self.db_uri = db_uri
+        self.system_name = system_name
+        self._engine = create_engine(db_uri, future=True)
+        self._catalog: SchemaCatalog | None = None
+
+    async def discover_schema(self) -> SchemaCatalog:
+        """Reflect tables, columns, primary keys, foreign keys, and auto-increment fields."""
+        insp = inspect(self._engine)
+        entities: dict[str, EntitySchema] = {}
+
+        for table_name in sorted(insp.get_table_names()):
+            pk_info = insp.get_pk_constraint(table_name)
+            pk_cols = pk_info.get("constrained_columns") or []
+            primary_key = pk_cols[0] if pk_cols else "id"
+
+            fk_edges: list[ForeignKeyEdge] = []
+            col_nullability: dict[str, bool] = {}
+            fields: list[FieldSchema] = []
+
+            for col in insp.get_columns(table_name):
+                col_name = col["name"]
+                nullable = bool(col.get("nullable", True))
+                col_nullability[col_name] = nullable
+                is_pk = col_name in pk_cols
+                auto_inc = col.get("autoincrement", False)
+                is_auto = bool(auto_inc is True or (is_pk and auto_inc == "auto"))
+                seq_name: str | None = None
+                if isinstance(col.get("identity"), dict):
+                    is_auto = True
+                    seq_name = f"{table_name}_{col_name}_seq"
+                elif is_auto:
+                    seq_name = f"{table_name}_{col_name}_seq"
+
+                fields.append(
+                    FieldSchema(
+                        name=col_name,
+                        field_type=_sa_type_to_field_type(col["type"]),
+                        nullable=nullable,
+                        is_primary_key=is_pk,
+                        is_auto_number=is_auto,
+                        sequence_name=seq_name,
+                        read_only=is_auto,
+                        semantic_hint=_infer_semantic_hint(col_name),
+                    )
+                )
+
+            for fk in insp.get_foreign_keys(table_name):
+                constrained = fk.get("constrained_columns") or []
+                referred = fk.get("referred_columns") or []
+                referred_table = fk.get("referred_table")
+                if referred_table and constrained and referred:
+                    fk_edges.append(
+                        ForeignKeyEdge(
+                            source_entity=table_name,
+                            source_field=constrained[0],
+                            target_entity=referred_table,
+                            target_field=referred[0],
+                            nullable=col_nullability.get(constrained[0], True),
+                        )
+                    )
+
+            entities[table_name] = EntitySchema(
+                name=table_name,
+                primary_key=primary_key,
+                fields=fields,
+                foreign_keys=fk_edges,
+            )
+
+        side_effects = await self.inspect_side_effects()
+        for effect in side_effects:
+            if effect.entity in entities:
+                entities[effect.entity].side_effects.append(effect)
+
+        self._catalog = SchemaCatalog(
+            system_name=self.system_name,
+            protocol="sql",
+            entities=entities,
+        )
+        return self._catalog
+
+    async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
+        """Inspect database triggers that may fire during writes."""
+        effects: list[SideEffectDescriptor] = []
+        if self._engine.dialect.name == "sqlite":
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    text("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'")
+                ).fetchall()
+                for trig_name, tbl_name in rows:
+                    effects.append(
+                        SideEffectDescriptor(
+                            kind="trigger",
+                            name=str(trig_name),
+                            entity=str(tbl_name),
+                            blocking=False,
+                            severity="medium",
+                            description="SQLite trigger detected on target table",
+                        )
+                    )
+        return effects
+
+    async def read_batches(
+        self, entity: str, *, batch_size: int = 1000
+    ) -> AsyncIterator[pa.Table]:
+        """Stream rows from a SQL table as pyarrow.Table batches."""
+        catalog = self._catalog or await self.discover_schema()
+        entity_schema = catalog.entities[entity]
+        arrow_schema = entity_to_arrow_schema(entity_schema)
+
+        metadata = MetaData()
+        table = Table(entity, metadata, autoload_with=self._engine)
+        with self._engine.connect() as conn:
+            result = conn.execute(sa.select(table))
+            while True:
+                chunk = result.mappings().fetchmany(batch_size)
+                if not chunk:
+                    break
+                rows = [dict(r) for r in chunk]
+                yield pa.Table.from_pylist(rows, schema=arrow_schema)
+
+    async def write_batch(
+        self,
+        entity: str,
+        batch: pa.Table,
+        *,
+        mode: Literal["insert", "patch"],
+        id_field: str = "id",
+        source_id_field: str = "__source_id",
+    ) -> list[WriteOperationResult]:
+        """Insert or patch rows into a SQL table."""
+        metadata = MetaData()
+        table = Table(entity, metadata, autoload_with=self._engine)
+        results: list[WriteOperationResult] = []
+        rows = batch.to_pylist()
+        with self._engine.begin() as conn:
+            for row in rows:
+                src_id = str(row.pop(source_id_field, row.get(id_field, "")))
+                try:
+                    if mode == "insert":
+                        res = conn.execute(table.insert().values(**row))
+                        inserted_pk = (
+                            str(res.inserted_primary_key[0])
+                            if res.inserted_primary_key
+                            else str(row.get(id_field, ""))
+                        )
+                        results.append(
+                            WriteOperationResult(
+                                source_id=src_id,
+                                target_id=inserted_pk,
+                                status="SUCCEEDED",
+                                created_payload=row,
+                            )
+                        )
+                    else:
+                        target_id = row.pop(id_field)
+                        conn.execute(
+                            table.update()
+                            .where(table.c[id_field] == target_id)
+                            .values(**row)
+                        )
+                        results.append(
+                            WriteOperationResult(
+                                source_id=src_id,
+                                target_id=str(target_id),
+                                status="SUCCEEDED",
+                                created_payload=row,
+                            )
+                        )
+                except Exception as exc:
+                    results.append(
+                        WriteOperationResult(
+                            source_id=src_id,
+                            status="REJECTED",
+                            error=str(exc),
+                        )
+                    )
+        return results
+
+    async def compensate(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_id: str,
+        patch_fields: dict[str, Any] | None = None,
+    ) -> None:
+        """Delete inserted SQL row or null out cyclic FK columns."""
+        metadata = MetaData()
+        table = Table(entity, metadata, autoload_with=self._engine)
+        pk_cols = [c.name for c in table.primary_key.columns]
+        pk_col = pk_cols[0] if pk_cols else "id"
+        with self._engine.begin() as conn:
+            if action == "patch_null" and patch_fields:
+                null_updates = dict.fromkeys(patch_fields, None)
+                conn.execute(
+                    table.update().where(table.c[pk_col] == target_id).values(**null_updates)
+                )
+            elif action == "delete":
+                conn.execute(table.delete().where(table.c[pk_col] == target_id))
+
+    def close(self) -> None:
+        self._engine.dispose()
+
+
+def _infer_semantic_hint(col_name: str) -> str | None:
+    lowered = col_name.lower()
+    if "phone" in lowered or "mobile" in lowered or "tel" in lowered:
+        return "phone"
+    if "country" in lowered:
+        return "country"
+    if "email" in lowered or "e_mail" in lowered or lowered.endswith("_mail") or lowered == "mail":
+        return "email"
+    if lowered.endswith("_at") or "timestamp" in lowered or "created" in lowered:
+        return "timestamp"
+    return None

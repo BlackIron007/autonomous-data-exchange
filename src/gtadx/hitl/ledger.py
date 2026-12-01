@@ -1,0 +1,239 @@
+"""SQLite-backed HITL audit ledger for gate decisions and reconciliation reports."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from typing import Any
+
+from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision
+
+
+class HITLLedger:
+    """Persists HITL gate approvals, artifact hashes, policy overrides, and audit reports."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._init_tables()
+
+    def _init_tables(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS hitl_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                gate TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                approver TEXT NOT NULL,
+                decided_at_utc TEXT NOT NULL,
+                artifact_hash TEXT NOT NULL,
+                policy_overrides_json TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS hitl_gate_artifacts (
+                run_id TEXT NOT NULL,
+                gate TEXT NOT NULL,
+                artifact_hash TEXT NOT NULL,
+                artifact_json TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                PRIMARY KEY (run_id, gate)
+            );
+
+            CREATE TABLE IF NOT EXISTS reconciliation_reports (
+                run_id TEXT PRIMARY KEY,
+                passed INTEGER NOT NULL,
+                report_json TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            );
+            """
+        )
+        self._conn.commit()
+
+    def save_gate_artifact(
+        self,
+        *,
+        run_id: str,
+        gate: GateName,
+        artifact_hash: str,
+        artifact_payload: dict[str, Any],
+    ) -> None:
+        """Persist the latest gate artifact snapshot awaiting or receiving approval."""
+        now = datetime.now(UTC).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO hitl_gate_artifacts
+                (run_id, gate, artifact_hash, artifact_json, updated_at_utc)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, gate) DO UPDATE SET
+                artifact_hash = excluded.artifact_hash,
+                artifact_json = excluded.artifact_json,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (run_id, gate.value, artifact_hash, json.dumps(artifact_payload, default=str), now),
+        )
+        self._conn.commit()
+
+    def get_gate_artifact(self, run_id: str, gate: GateName) -> dict[str, Any] | None:
+        """Fetch persisted artifact snapshot for operator inspection."""
+        row = self._conn.execute(
+            "SELECT artifact_hash, artifact_json FROM hitl_gate_artifacts "
+            "WHERE run_id = ? AND gate = ?",
+            (run_id, gate.value),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "artifact_hash": row[0],
+            "payload": json.loads(row[1]),
+        }
+
+    def record_decision(
+        self,
+        *,
+        run_id: str,
+        gate: GateName,
+        decision: GateDecisionType,
+        approver: str,
+        artifact_hash: str,
+        policy_overrides: dict[str, Any] | None = None,
+        notes: str = "",
+    ) -> HITLDecision:
+        """Append an immutable HITL decision record to the audit ledger."""
+        now = datetime.now(UTC).isoformat()
+        overrides = policy_overrides or {}
+        self._conn.execute(
+            """
+            INSERT INTO hitl_decisions
+                (run_id, gate, decision, approver, decided_at_utc,
+                 artifact_hash, policy_overrides_json, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                gate.value,
+                decision.value,
+                approver,
+                now,
+                artifact_hash,
+                json.dumps(overrides, sort_keys=True),
+                notes,
+            ),
+        )
+        self._conn.commit()
+        return HITLDecision(
+            run_id=run_id,
+            gate=gate,
+            decision=decision,
+            approver=approver,
+            decided_at_utc=now,
+            artifact_hash=artifact_hash,
+            policy_overrides=overrides,
+            notes=notes,
+        )
+
+    def get_latest_decision(
+        self,
+        run_id: str,
+        gate: GateName,
+    ) -> HITLDecision | None:
+        """Return the most recent decision for (run_id, gate), if any."""
+        row = self._conn.execute(
+            """
+            SELECT run_id, gate, decision, approver, decided_at_utc,
+                   artifact_hash, policy_overrides_json, notes
+            FROM hitl_decisions
+            WHERE run_id = ? AND gate = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (run_id, gate.value),
+        ).fetchone()
+        if row is None:
+            return None
+        return HITLDecision(
+            run_id=row[0],
+            gate=GateName(row[1]),
+            decision=GateDecisionType(row[2]),
+            approver=row[3],
+            decided_at_utc=row[4],
+            artifact_hash=row[5],
+            policy_overrides=json.loads(row[6]),
+            notes=row[7],
+        )
+
+    def list_decisions(self, run_id: str) -> list[HITLDecision]:
+        """Return all recorded HITL decisions for a run in chronological order."""
+        rows = self._conn.execute(
+            """
+            SELECT run_id, gate, decision, approver, decided_at_utc,
+                   artifact_hash, policy_overrides_json, notes
+            FROM hitl_decisions
+            WHERE run_id = ?
+            ORDER BY id ASC
+            """,
+            (run_id,),
+        ).fetchall()
+        return [
+            HITLDecision(
+                run_id=r[0],
+                gate=GateName(r[1]),
+                decision=GateDecisionType(r[2]),
+                approver=r[3],
+                decided_at_utc=r[4],
+                artifact_hash=r[5],
+                policy_overrides=json.loads(r[6]),
+                notes=r[7],
+            )
+            for r in rows
+        ]
+
+    def has_valid_approval(
+        self,
+        *,
+        run_id: str,
+        gate: GateName,
+        expected_hash: str,
+    ) -> HITLDecision | None:
+        """Return the approval if it matches expected_hash and was not rejected."""
+        decision = self.get_latest_decision(run_id, gate)
+        if decision is None:
+            return None
+        if decision.decision == GateDecisionType.REJECTED:
+            return None
+        if decision.artifact_hash != expected_hash:
+            return None
+        return decision
+
+    def save_reconciliation_report(
+        self,
+        *,
+        run_id: str,
+        passed: bool,
+        report_payload: dict[str, Any],
+    ) -> None:
+        """Persist a ReconciliationReport in the SQLite audit ledger."""
+        now = datetime.now(UTC).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO reconciliation_reports (run_id, passed, report_json, created_at_utc)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                passed = excluded.passed,
+                report_json = excluded.report_json,
+                created_at_utc = excluded.created_at_utc
+            """,
+            (run_id, 1 if passed else 0, json.dumps(report_payload, default=str), now),
+        )
+        self._conn.commit()
+
+    def get_reconciliation_report(self, run_id: str) -> dict[str, Any] | None:
+        """Fetch a persisted ReconciliationReport payload by run_id."""
+        row = self._conn.execute(
+            "SELECT report_json FROM reconciliation_reports WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return dict(json.loads(row[0]))

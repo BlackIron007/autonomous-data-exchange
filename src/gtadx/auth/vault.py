@@ -1,0 +1,174 @@
+"""Pluggable credential storage backends for GT-ADX."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import os
+from enum import StrEnum
+from pathlib import Path
+from typing import Protocol
+
+import keyring
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from pydantic import BaseModel, Field
+
+
+class AuthType(StrEnum):
+    """Supported authentication credential modalities."""
+
+    API_KEY = "api_key"
+    BEARER = "bearer"
+    DB_URI = "db_uri"
+    OAUTH2 = "oauth2"
+    JWT_BEARER = "jwt_bearer"
+
+
+class CredentialRecord(BaseModel):
+    """Stored credential profile (never serialized into git-tracked manifests)."""
+
+    profile_name: str
+    auth_type: AuthType
+    access_token: str | None = None
+    refresh_token: str | None = None
+    expires_at_epoch: float | None = None
+    api_key: str | None = None
+    header_name: str = "Authorization"
+    header_prefix: str = "Bearer"
+    db_uri: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
+    token_url: str | None = None
+    auth_url: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    subject_token: str | None = None
+    extra: dict[str, str] = Field(default_factory=dict)
+
+
+class SecretVault(Protocol):
+    """Backend protocol for reading and writing credential records."""
+
+    def get(self, profile_name: str) -> CredentialRecord | None:
+        """Fetch a credential profile by name."""
+
+    def set(self, record: CredentialRecord) -> None:
+        """Persist or update a credential profile."""
+
+    def delete(self, profile_name: str) -> None:
+        """Remove a credential profile."""
+
+    def list_profiles(self) -> list[str]:
+        """List stored profile names."""
+
+
+class KeyringVault:
+    """OS Keyring-backed SecretVault for local developer environments."""
+
+    _INDEX_KEY = "__gtadx_profile_index__"
+
+    def __init__(self, service_name: str = "gtadx") -> None:
+        self.service_name = service_name
+
+    def get(self, profile_name: str) -> CredentialRecord | None:
+        raw = keyring.get_password(self.service_name, profile_name)
+        if not raw:
+            return None
+        return CredentialRecord.model_validate_json(raw)
+
+    def set(self, record: CredentialRecord) -> None:
+        keyring.set_password(
+            self.service_name,
+            record.profile_name,
+            record.model_dump_json(),
+        )
+        profiles = set(self.list_profiles())
+        profiles.add(record.profile_name)
+        keyring.set_password(
+            self.service_name,
+            self._INDEX_KEY,
+            json.dumps(sorted(profiles)),
+        )
+
+    def delete(self, profile_name: str) -> None:
+        with contextlib.suppress(keyring.errors.PasswordDeleteError):
+            keyring.delete_password(self.service_name, profile_name)
+        profiles = [p for p in self.list_profiles() if p != profile_name]
+        keyring.set_password(self.service_name, self._INDEX_KEY, json.dumps(profiles))
+
+    def list_profiles(self) -> list[str]:
+        raw = keyring.get_password(self.service_name, self._INDEX_KEY)
+        if not raw:
+            return []
+        return list(json.loads(raw))
+
+
+class EncryptedEnvelopeVault:
+    """AES-256-GCM + PBKDF2-SHA256 encrypted file vault for headless/server deployments."""
+
+    def __init__(self, vault_path: Path, master_key: str) -> None:
+        if not master_key:
+            raise ValueError("EncryptedEnvelopeVault requires a non-empty master_key")
+        self.vault_path = vault_path
+        self._master_key = master_key.encode("utf-8")
+
+    @staticmethod
+    def _derive_key(master_key: bytes, salt: bytes) -> bytes:
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=200_000,
+        )
+        return kdf.derive(master_key)
+
+    def _load_all(self) -> dict[str, dict[str, object]]:
+        if not self.vault_path.exists():
+            return {}
+        envelope = json.loads(self.vault_path.read_text(encoding="utf-8"))
+        salt = base64.b64decode(envelope["salt"])
+        nonce = base64.b64decode(envelope["nonce"])
+        ciphertext = base64.b64decode(envelope["ciphertext"])
+        key = self._derive_key(self._master_key, salt)
+        plaintext = AESGCM(key).decrypt(nonce, ciphertext, b"gtadx-vault-v1")
+        return dict(json.loads(plaintext.decode("utf-8")))
+
+    def _save_all(self, data: dict[str, dict[str, object]]) -> None:
+        self.vault_path.parent.mkdir(parents=True, exist_ok=True)
+        salt = os.urandom(16)
+        nonce = os.urandom(12)
+        key = self._derive_key(self._master_key, salt)
+        plaintext = json.dumps(data, sort_keys=True).encode("utf-8")
+        ciphertext = AESGCM(key).encrypt(nonce, plaintext, b"gtadx-vault-v1")
+        envelope = {
+            "version": 1,
+            "kdf": "pbkdf2-sha256",
+            "cipher": "aes-256-gcm",
+            "salt": base64.b64encode(salt).decode("ascii"),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+        }
+        self.vault_path.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+
+    def get(self, profile_name: str) -> CredentialRecord | None:
+        data = self._load_all()
+        entry = data.get(profile_name)
+        if entry is None:
+            return None
+        return CredentialRecord.model_validate(entry)
+
+    def set(self, record: CredentialRecord) -> None:
+        data = self._load_all()
+        data[record.profile_name] = record.model_dump(mode="json")
+        self._save_all(data)
+
+    def delete(self, profile_name: str) -> None:
+        data = self._load_all()
+        if profile_name in data:
+            del data[profile_name]
+            self._save_all(data)
+
+    def list_profiles(self) -> list[str]:
+        return sorted(self._load_all().keys())

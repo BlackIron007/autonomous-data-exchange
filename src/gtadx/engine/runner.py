@@ -1,0 +1,658 @@
+"""Resumable MigrationRunner orchestrating HITL gates, hygiene, cycle-breaking, and WAL."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pyarrow as pa
+from pydantic import BaseModel, Field
+
+from gtadx.connectors.base import ProtocolConnector
+from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
+from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
+from gtadx.engine.state import RecordStatus, StateStore, WALAction
+from gtadx.engine.transform import DuckDBTransformer
+from gtadx.hitl.gates import (
+    GateDecisionType,
+    GateName,
+    RunState,
+    compute_artifact_hash,
+)
+from gtadx.hitl.ledger import HITLLedger
+from gtadx.hygiene.dedup import GoldenRecordDeduplicator, HygieneOutput, MergeProposal
+from gtadx.hygiene.normalize import cleanse_table
+from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
+from gtadx.preflight.sequence_guard import SequenceGuard
+from gtadx.schema.ir import MappingSpec
+
+
+class MigrationResult(BaseModel):
+    """Structured outcome returned by MigrationRunner.run() or rollback()."""
+
+    run_id: str
+    state: RunState
+    paused_gate: GateName | None = None
+    paused_artifact_hash: str | None = None
+    plan: MigrationPlan | None = None
+    merge_proposals: list[MergeProposal] = Field(default_factory=list)
+    blast_radius: BlastRadiusReport | None = None
+    reconciliation: ReconciliationReport | None = None
+    quarantined_count: int = 0
+    blocked_count: int = 0
+    succeeded_count: int = 0
+    compensated_count: int = 0
+    sequence_gap_warnings: list[str] = Field(default_factory=list)
+
+
+async def _read_all_batches(connector: ProtocolConnector, entity: str) -> pa.Table | None:
+    batches: list[pa.Table] = []
+    async for batch in connector.read_batches(entity, batch_size=2000):
+        if batch.num_rows > 0:
+            batches.append(batch)
+    if not batches:
+        return None
+    return pa.concat_tables(batches)
+
+
+class MigrationRunner:
+    """Orchestrates end-to-end relational migrations with resumable HITL gates and WAL."""
+
+    def __init__(self, state_store: StateStore) -> None:
+        self.state = state_store
+        self.ledger = HITLLedger(state_store.conn)
+        self.planner = CycleBreakingPlanner()
+        self.deduplicator = GoldenRecordDeduplicator()
+        self.transformer = DuckDBTransformer()
+        self.blast_analyzer = BlastRadiusAnalyzer()
+        self.reconciler = ParityReconciler()
+
+    def approve_gate(
+        self,
+        *,
+        run_id: str,
+        gate: GateName,
+        approver: str,
+        policy_overrides: dict[str, Any] | None = None,
+        notes: str = "",
+    ) -> None:
+        """Record an explicit operator approval bound to the latest paused artifact hash."""
+        artifact = self.ledger.get_gate_artifact(run_id, gate)
+        if artifact is None:
+            raise KeyError(f"No pending artifact found for run={run_id!r}, gate={gate.value!r}")
+        self.ledger.record_decision(
+            run_id=run_id,
+            gate=gate,
+            decision=(
+                GateDecisionType.APPROVED_WITH_OVERRIDES
+                if policy_overrides
+                else GateDecisionType.APPROVED
+            ),
+            approver=approver,
+            artifact_hash=artifact["artifact_hash"],
+            policy_overrides=policy_overrides,
+            notes=notes,
+        )
+
+    def _check_or_auto_approve(
+        self,
+        *,
+        run_id: str,
+        gate: GateName,
+        paused_state: RunState,
+        artifact_payload: dict[str, Any],
+        auto_approve: bool,
+    ) -> MigrationResult | None:
+        """Return a paused MigrationResult if gate lacks valid approval; else None."""
+        artifact_hash = compute_artifact_hash(artifact_payload)
+        self.ledger.save_gate_artifact(
+            run_id=run_id,
+            gate=gate,
+            artifact_hash=artifact_hash,
+            artifact_payload=artifact_payload,
+        )
+        existing = self.ledger.has_valid_approval(
+            run_id=run_id,
+            gate=gate,
+            expected_hash=artifact_hash,
+        )
+        if existing is not None:
+            return None
+
+        if auto_approve:
+            self.ledger.record_decision(
+                run_id=run_id,
+                gate=gate,
+                decision=GateDecisionType.APPROVED,
+                approver="auto-approve-policy",
+                artifact_hash=artifact_hash,
+                notes="Approved automatically via --auto-approve flag",
+            )
+            return None
+
+        self.state.upsert_run(
+            run_id=run_id,
+            state=paused_state,
+            source_name="source",
+            target_name="target",
+        )
+        return MigrationResult(
+            run_id=run_id,
+            state=paused_state,
+            paused_gate=gate,
+            paused_artifact_hash=artifact_hash,
+        )
+
+    async def run(
+        self,
+        *,
+        source: ProtocolConnector,
+        target: ProtocolConnector,
+        mapping: MappingSpec,
+        run_id: str | None = None,
+        auto_approve: bool = False,
+    ) -> MigrationResult:
+        """Execute or resume a migration pipeline through all HITL gates and parity checks."""
+        active_run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
+
+        # --- Stage 1: DISCOVERING -> Gate 1 (SCHEMA_APPROVAL) ---
+        self.state.upsert_run(
+            run_id=active_run_id,
+            state=RunState.DISCOVERING,
+            source_name="source",
+            target_name="target",
+        )
+        source_catalog = await source.discover_schema()
+        target_catalog = await target.discover_schema()
+        side_effects = await target.inspect_side_effects()
+        target_entities = [em.target_entity for em in mapping.entities]
+        plan = self.planner.build_plan(target_catalog, target_entities)
+
+        schema_artifact = {
+            "source_catalog": source_catalog.model_dump(mode="json"),
+            "target_catalog": target_catalog.model_dump(mode="json"),
+            "mapping": mapping.model_dump(mode="json"),
+            "plan": plan.model_dump(mode="json"),
+        }
+        paused = self._check_or_auto_approve(
+            run_id=active_run_id,
+            gate=GateName.SCHEMA_APPROVAL,
+            paused_state=RunState.AWAITING_SCHEMA_APPROVAL,
+            artifact_payload=schema_artifact,
+            auto_approve=auto_approve,
+        )
+        if paused is not None:
+            paused.plan = plan
+            return paused
+
+        # --- Stage 2: PROFILING (Normalize & Golden-Record Dedup) -> Gate 2 ---
+        self.state.upsert_run(
+            run_id=active_run_id,
+            state=RunState.PROFILING,
+            source_name=source_catalog.system_name,
+            target_name=target_catalog.system_name,
+        )
+        hygiene_by_source: dict[str, HygieneOutput] = {}
+        raw_source_counts: dict[str, int] = {}
+        merged_duplicate_counts: dict[str, int] = {}
+        all_proposals: list[MergeProposal] = []
+
+        for entity_map in mapping.entities:
+            src_name = entity_map.source_entity
+            src_schema = source_catalog.entities[src_name]
+            raw_tbl = await _read_all_batches(source, src_name)
+            if raw_tbl is None:
+                raw_source_counts[src_name] = 0
+                merged_duplicate_counts[src_name] = 0
+                continue
+
+            raw_source_counts[src_name] = raw_tbl.num_rows
+            target_to_source = {
+                fm.target_field: fm.source_field for fm in entity_map.field_mappings
+            }
+            resolved_fuzzy_fields = [
+                target_to_source.get(f, f) for f in entity_map.fuzzy_match_fields
+            ]
+            resolved_blocking = (
+                target_to_source.get(entity_map.fuzzy_blocking_key, entity_map.fuzzy_blocking_key)
+                if entity_map.fuzzy_blocking_key
+                else None
+            )
+            hints = {
+                f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
+            }
+            cleansed = cleanse_table(
+                raw_tbl,
+                semantic_hints=hints,
+                match_columns=resolved_fuzzy_fields or None,
+            )
+            dedup_out = self.deduplicator.deduplicate(
+                entity=src_name,
+                table=cleansed,
+                primary_key=src_schema.primary_key,
+                fuzzy_fields=resolved_fuzzy_fields,
+                blocking_field=resolved_blocking,
+                threshold=entity_map.fuzzy_threshold,
+            )
+            hygiene_by_source[src_name] = dedup_out
+            merged_duplicate_counts[src_name] = (
+                dedup_out.input_row_count - dedup_out.output_row_count
+            )
+            all_proposals.extend(dedup_out.proposals)
+            self.state.record_hygiene_lineage(
+                run_id=active_run_id,
+                entity=src_name,
+                golden_to_merged=dedup_out.golden_to_merged,
+            )
+
+        hygiene_artifact = {
+            "raw_counts": raw_source_counts,
+            "merged_duplicates": merged_duplicate_counts,
+            "proposals": [p.model_dump(mode="json") for p in all_proposals],
+        }
+        paused = self._check_or_auto_approve(
+            run_id=active_run_id,
+            gate=GateName.HYGIENE_APPROVAL,
+            paused_state=RunState.AWAITING_HYGIENE_APPROVAL,
+            artifact_payload=hygiene_artifact,
+            auto_approve=auto_approve,
+        )
+        if paused is not None:
+            paused.plan = plan
+            paused.merge_proposals = all_proposals
+            return paused
+
+        # --- Stage 3: SIMULATING (Pre-Flight Blast Radius & Sequence Guard) -> Gate 3 ---
+        self.state.upsert_run(
+            run_id=active_run_id,
+            state=RunState.SIMULATING,
+            source_name=source_catalog.system_name,
+            target_name=target_catalog.system_name,
+        )
+        estimated_counts = {
+            src_name: h.output_row_count for src_name, h in hygiene_by_source.items()
+        }
+        blast_report = self.blast_analyzer.analyze(
+            target_catalog=target_catalog,
+            mapping=mapping,
+            estimated_row_counts=estimated_counts,
+            extra_side_effects=side_effects,
+        )
+
+        # Prepare transformed Arrow batches sorted by parent ID to avoid lock contention.
+        prepared_batches: dict[str, pa.Table] = {}
+        for entity_map in mapping.entities:
+            src_name = entity_map.source_entity
+            tgt_name = entity_map.target_entity
+            h_out = hygiene_by_source.get(src_name)
+            if h_out is None or h_out.cleaned_table.num_rows == 0:
+                continue
+            src_schema = source_catalog.entities[src_name]
+            tgt_schema = target_catalog.entities[tgt_name]
+            parent_fk_field = (
+                tgt_schema.foreign_keys[0].source_field if tgt_schema.foreign_keys else None
+            )
+            prepared_batches[tgt_name] = self.transformer.transform_and_dedup(
+                source_table=h_out.cleaned_table,
+                source_pk=src_schema.primary_key,
+                mapping=entity_map,
+                target_schema=tgt_schema,
+                parent_sort_field=parent_fk_field,
+            )
+
+        paused = self._check_or_auto_approve(
+            run_id=active_run_id,
+            gate=GateName.EXECUTION_APPROVAL,
+            paused_state=RunState.AWAITING_EXECUTION_APPROVAL,
+            artifact_payload=blast_report.model_dump(mode="json"),
+            auto_approve=auto_approve,
+        )
+        if paused is not None:
+            paused.plan = plan
+            paused.merge_proposals = all_proposals
+            paused.blast_radius = blast_report
+            return paused
+
+        # --- Stage 4: EXECUTING (Cycle-Broken Two-Phase Load + Quarantine Cascade) ---
+        self.state.upsert_run(
+            run_id=active_run_id,
+            state=RunState.EXECUTING,
+            source_name=source_catalog.system_name,
+            target_name=target_catalog.system_name,
+        )
+
+        # Cache Phase 1 source rows keyed by (target_entity, golden_source_id) for Phase 2 PATCH.
+        cached_rows_by_target: dict[str, dict[str, dict[str, Any]]] = {}
+        quarantined_or_blocked_counts: dict[str, int] = {
+            em.source_entity: 0 for em in mapping.entities
+        }
+        expected_written_for_reconcile: dict[str, pa.Table] = {}
+
+        for phase in plan.phases:
+            entity_map = mapping.by_target(phase.entity)
+            if entity_map is None:
+                continue
+            tgt_schema = target_catalog.entities[phase.entity]
+            src_name = entity_map.source_entity
+            h_out = hygiene_by_source.get(src_name)
+
+            if phase.mode == "insert":
+                batch = prepared_batches.get(phase.entity)
+                if batch is None or batch.num_rows == 0:
+                    continue
+
+                rows = batch.to_pylist()
+                cached_rows_by_target[phase.entity] = {str(r["__source_id"]): dict(r) for r in rows}
+
+                sendable_rows: list[dict[str, Any]] = []
+                deferred_set = set(phase.deferred_fk_fields)
+
+                for row in rows:
+                    golden_sid = str(row["__source_id"])
+                    # Check non-deferred FK edges for parent quarantine/block before calling target!
+                    blocked_reason: str | None = None
+                    for fk in tgt_schema.foreign_keys:
+                        if fk.source_field in deferred_set:
+                            continue
+                        raw_parent_ref = row.get(fk.source_field)
+                        if raw_parent_ref is None:
+                            continue
+                        parent_map = mapping.by_target(fk.target_entity)
+                        if parent_map is None:
+                            continue
+                        parent_src_entity = parent_map.source_entity
+                        resolved_parent_golden = self.state.resolve_golden_source_id(
+                            active_run_id, parent_src_entity, str(raw_parent_ref)
+                        )
+                        parent_status = self.state.get_record_status(
+                            active_run_id, parent_src_entity, resolved_parent_golden
+                        )
+                        if parent_status in {
+                            RecordStatus.QUARANTINED,
+                            RecordStatus.BLOCKED_ON_PARENT,
+                            RecordStatus.REJECTED,
+                        }:
+                            blocked_reason = (
+                                f"Blocked on parent {fk.target_entity} "
+                                f"(source_id={resolved_parent_golden}, "
+                                f"status={parent_status.value})"
+                            )
+                            break
+
+                        # Translate source FK ID -> minted target surrogate ID via key_map.
+                        target_parent_id = self.state.lookup_target_id(
+                            active_run_id, parent_src_entity, str(raw_parent_ref)
+                        )
+                        if target_parent_id is not None:
+                            row[fk.source_field] = _coerce_fk_value(
+                                target_parent_id, tgt_schema, fk.source_field
+                            )
+
+                    if blocked_reason is not None:
+                        self.state.set_record_state(
+                            run_id=active_run_id,
+                            entity=src_name,
+                            source_id=golden_sid,
+                            status=RecordStatus.BLOCKED_ON_PARENT,
+                            error_message=blocked_reason,
+                        )
+                        quarantined_or_blocked_counts[src_name] += 1
+                        continue
+
+                    # Null out deferred cyclic FK fields for Phase 1 insert.
+                    for df in phase.deferred_fk_fields:
+                        if df in row:
+                            row[df] = None
+                    sendable_rows.append(row)
+
+                if sendable_rows:
+                    send_table = pa.Table.from_pylist(sendable_rows)
+                    results = await target.write_batch(
+                        phase.entity,
+                        send_table,
+                        mode="insert",
+                        id_field=tgt_schema.primary_key,
+                    )
+                    succeeded_rows: list[dict[str, Any]] = []
+                    row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
+                    for res in results:
+                        merged_ids = (
+                            h_out.golden_to_merged.get(res.source_id, [res.source_id])
+                            if h_out is not None
+                            else [res.source_id]
+                        )
+                        if res.status == "SUCCEEDED" and res.target_id is not None:
+                            self.state.put_key_mapping(
+                                run_id=active_run_id,
+                                source_entity=src_name,
+                                source_ids=merged_ids,
+                                golden_source_id=res.source_id,
+                                target_entity=phase.entity,
+                                target_id=res.target_id,
+                            )
+                            self.state.set_record_state(
+                                run_id=active_run_id,
+                                entity=src_name,
+                                source_id=res.source_id,
+                                status=RecordStatus.SUCCEEDED,
+                                target_id=res.target_id,
+                            )
+                            self.state.append_wal(
+                                run_id=active_run_id,
+                                action=WALAction.INSERT,
+                                target_entity=phase.entity,
+                                target_id=res.target_id,
+                                source_id=res.source_id,
+                            )
+                            succeeded_rows.append(row_lookup[res.source_id])
+                        else:
+                            self.state.set_record_state(
+                                run_id=active_run_id,
+                                entity=src_name,
+                                source_id=res.source_id,
+                                status=RecordStatus.QUARANTINED,
+                                error_message=res.error,
+                            )
+                            quarantined_or_blocked_counts[src_name] += 1
+
+                    if succeeded_rows:
+                        expected_written_for_reconcile[src_name] = pa.Table.from_pylist(
+                            succeeded_rows
+                        )
+
+            else:
+                # Phase 2: PATCH deferred cyclic FK fields once all Phase 1 IDs are minted.
+                orig_rows = cached_rows_by_target.get(phase.entity, {})
+                patch_rows: list[dict[str, Any]] = []
+                for golden_sid, orig_row in orig_rows.items():
+                    if (
+                        self.state.get_record_status(active_run_id, src_name, golden_sid)
+                        != RecordStatus.SUCCEEDED
+                    ):
+                        continue
+                    target_id = self.state.lookup_target_id(active_run_id, src_name, golden_sid)
+                    if target_id is None:
+                        continue
+                    patch_payload: dict[str, Any] = {
+                        "__source_id": golden_sid,
+                        tgt_schema.primary_key: _coerce_fk_value(
+                            target_id, tgt_schema, tgt_schema.primary_key
+                        ),
+                    }
+                    has_any_patch = False
+                    for df in phase.deferred_fk_fields:
+                        raw_ref = orig_row.get(df)
+                        if raw_ref is None:
+                            continue
+                        fk_edge = next(
+                            (fk for fk in tgt_schema.foreign_keys if fk.source_field == df),
+                            None,
+                        )
+                        if fk_edge is None:
+                            continue
+                        ref_map = mapping.by_target(fk_edge.target_entity)
+                        if ref_map is None:
+                            continue
+                        resolved_target_id = self.state.lookup_target_id(
+                            active_run_id, ref_map.source_entity, str(raw_ref)
+                        )
+                        if resolved_target_id is not None:
+                            patch_payload[df] = _coerce_fk_value(
+                                resolved_target_id, tgt_schema, df
+                            )
+                            has_any_patch = True
+                    if has_any_patch:
+                        patch_rows.append(patch_payload)
+
+                if patch_rows:
+                    patch_table = pa.Table.from_pylist(patch_rows)
+                    patch_results = await target.write_batch(
+                        phase.entity,
+                        patch_table,
+                        mode="patch",
+                        id_field=tgt_schema.primary_key,
+                    )
+                    patch_lookup = {str(r["__source_id"]): r for r in patch_rows}
+                    for res in patch_results:
+                        if res.status == "SUCCEEDED" and res.target_id is not None:
+                            patched_cols = {
+                                k: v
+                                for k, v in patch_lookup[res.source_id].items()
+                                if k not in {"__source_id", tgt_schema.primary_key}
+                            }
+                            self.state.append_wal(
+                                run_id=active_run_id,
+                                action=WALAction.PATCH_CYCLE_FK,
+                                target_entity=phase.entity,
+                                target_id=res.target_id,
+                                source_id=res.source_id,
+                                patch_fields=patched_cols,
+                            )
+
+        # --- Stage 5: Post-Migration Parity Reconciliation & Final State ---
+        reconcile_report = await self.reconciler.reconcile(
+            run_id=active_run_id,
+            mapping=mapping,
+            target_catalog=target_catalog,
+            target_connector=target,
+            expected_source_tables=expected_written_for_reconcile,
+            raw_source_counts=raw_source_counts,
+            merged_duplicate_counts=merged_duplicate_counts,
+            quarantined_or_blocked_counts=quarantined_or_blocked_counts,
+            ledger=self.ledger,
+        )
+
+        counts = self.state.count_record_statuses(active_run_id)
+        quarantined_cnt = counts.get(RecordStatus.QUARANTINED.value, 0)
+        blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
+        succeeded_cnt = counts.get(RecordStatus.SUCCEEDED.value, 0)
+
+        if quarantined_cnt > 0 or blocked_cnt > 0:
+            final_state = RunState.QUARANTINE_REVIEW
+        elif reconcile_report.passed:
+            final_state = RunState.COMPLETED
+        else:
+            final_state = RunState.FAILED
+
+        self.state.upsert_run(
+            run_id=active_run_id,
+            state=final_state,
+            source_name=source_catalog.system_name,
+            target_name=target_catalog.system_name,
+        )
+
+        return MigrationResult(
+            run_id=active_run_id,
+            state=final_state,
+            plan=plan,
+            merge_proposals=all_proposals,
+            blast_radius=blast_report,
+            reconciliation=reconcile_report,
+            quarantined_count=quarantined_cnt,
+            blocked_count=blocked_cnt,
+            succeeded_count=succeeded_cnt,
+            sequence_gap_warnings=SequenceGuard.rollback_sequence_warnings(
+                blast_report.sequence_findings
+            ),
+        )
+
+    async def rollback(
+        self,
+        *,
+        run_id: str,
+        target: ProtocolConnector,
+        mapping: MappingSpec,
+        confirm_sequence_gaps: bool = True,
+    ) -> MigrationResult:
+        """Execute reverse-dependency WAL compensation and emit sequence-gap warnings."""
+        blast_artifact = self.ledger.get_gate_artifact(run_id, GateName.EXECUTION_APPROVAL)
+        seq_warnings: list[str] = []
+        if blast_artifact is not None:
+            blast_report = BlastRadiusReport.model_validate(blast_artifact["payload"])
+            seq_warnings = SequenceGuard.rollback_sequence_warnings(
+                blast_report.sequence_findings
+            )
+
+        if seq_warnings and not confirm_sequence_gaps:
+            return MigrationResult(
+                run_id=run_id,
+                state=self.state.get_run_state(run_id) or RunState.COMPLETED,
+                sequence_gap_warnings=seq_warnings,
+            )
+
+        self.state.upsert_run(
+            run_id=run_id,
+            state=RunState.ROLLING_BACK,
+            source_name="source",
+            target_name="target",
+        )
+        entries = self.state.get_applied_wal_reverse(run_id)
+        compensated = 0
+        for entry in entries:
+            if entry.action == WALAction.PATCH_CYCLE_FK:
+                await target.compensate(
+                    entry.target_entity,
+                    action="patch_null",
+                    target_id=entry.target_id,
+                    patch_fields=entry.patch_fields,
+                )
+            else:
+                await target.compensate(
+                    entry.target_entity,
+                    action="delete",
+                    target_id=entry.target_id,
+                )
+                entity_map = mapping.by_target(entry.target_entity)
+                if entity_map is not None:
+                    self.state.set_record_state(
+                        run_id=run_id,
+                        entity=entity_map.source_entity,
+                        source_id=entry.source_id,
+                        status=RecordStatus.COMPENSATED,
+                        target_id=entry.target_id,
+                    )
+            self.state.mark_wal_compensated(entry.id)
+            compensated += 1
+
+        self.state.upsert_run(
+            run_id=run_id,
+            state=RunState.ROLLED_BACK,
+            source_name="source",
+            target_name="target",
+        )
+        return MigrationResult(
+            run_id=run_id,
+            state=RunState.ROLLED_BACK,
+            compensated_count=compensated,
+            sequence_gap_warnings=seq_warnings,
+        )
+
+
+def _coerce_fk_value(raw_val: str, schema: Any, field_name: str) -> Any:
+    fld = schema.get_field(field_name)
+    if fld is not None and fld.field_type.value == "int64":
+        try:
+            return int(raw_val)
+        except ValueError:
+            return raw_val
+    return raw_val
