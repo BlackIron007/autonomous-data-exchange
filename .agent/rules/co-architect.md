@@ -31,3 +31,10 @@ You are acting as Principal Systems Architect and Autonomous Engineering Co-Pilo
 
 ## 5. Proactive Architectural Challenge
 - Never treat initial assumptions as rigid constraints. If a cleaner library, faster data structure, simpler protocol abstraction, or safer UX flow exists, propose it concisely with trade-offs **before** writing code.
+
+## 6. Living FRD Versioning
+- Maintain `docs/FRD.md` as the single source of truth for functional, non-functional, and roadmap requirements.
+- Whenever a milestone completes or architecture changes, **first** archive the prior `docs/FRD.md` into `docs/frd_history/FRD_vX.Y.md` before updating `docs/FRD.md` with an explicit version changelog.
+
+## 7. Mandatory Pre-Code Stress-Test
+- Before scaffolding any milestone or major feature, first output a **Phase 0 Architectural Stress-Test** identifying **5+ brutal production edge cases** that could break the feature in enterprises like Google, Salesforce, or Microsoft, and propose any superior design/algorithm refinements before writing code.
