@@ -1,0 +1,742 @@
+"""OData V2/V4 protocol driver: lxml CSDL XML parser, SAP x-csrf-token, and $batch builder."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+import httpx
+import pyarrow as pa
+from lxml import etree
+
+from gtadx.auth.broker import ConnectionBroker
+from gtadx.connectors.base import (
+    BatchAtomicFailureError,
+    BatchRetryableError,
+    WriteOperationResult,
+)
+from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.ir import (
+    EntitySchema,
+    FieldSchema,
+    FieldType,
+    ForeignKeyEdge,
+    SchemaCatalog,
+    SideEffectDescriptor,
+)
+from gtadx.security.ssrf import create_guarded_async_client
+
+_ODATA_DATE_RE = re.compile(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$")
+
+_EDM_TYPE_MAP: dict[str, FieldType] = {
+    "Edm.String": FieldType.STRING,
+    "Edm.Guid": FieldType.STRING,
+    "Edm.Int16": FieldType.INT64,
+    "Edm.Int32": FieldType.INT64,
+    "Edm.Int64": FieldType.INT64,
+    "Edm.Byte": FieldType.INT64,
+    "Edm.SByte": FieldType.INT64,
+    "Edm.Decimal": FieldType.FLOAT64,
+    "Edm.Double": FieldType.FLOAT64,
+    "Edm.Single": FieldType.FLOAT64,
+    "Edm.Boolean": FieldType.BOOLEAN,
+    "Edm.DateTimeOffset": FieldType.TIMESTAMP_UTC,
+    "Edm.DateTime": FieldType.TIMESTAMP_UTC,
+    "Edm.Date": FieldType.DATE,
+    "Edm.Binary": FieldType.BINARY,
+}
+
+ReferenceLoader = Callable[[str], Awaitable[bytes]]
+
+
+def normalize_odata_value(value: Any, field_type: FieldType) -> Any:
+    """Convert OData V2 /Date(ms)/ literals and numeric strings into canonical Python values."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        m = _ODATA_DATE_RE.match(value.strip())
+        if m:
+            ms = int(m.group(1))
+            return datetime.fromtimestamp(ms / 1000.0, tz=UTC).isoformat()
+    if field_type == FieldType.INT64 and isinstance(value, str):
+        return int(value)
+    if field_type == FieldType.FLOAT64 and isinstance(value, str):
+        return float(value)
+    return value
+
+
+def _localname(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _strip_ns(name: str) -> str:
+    return name.rsplit(".", 1)[-1] if "." in name else name
+
+
+def parse_csdl_metadata(
+    xml_bytes: bytes,
+    *,
+    system_name: str = "odata_service",
+    extra_schemas: list[bytes] | None = None,
+) -> SchemaCatalog:
+    """Parse OData V2 or V4 CSDL $metadata XML into Canonical Schema IR using lxml."""
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+    roots = [etree.fromstring(xml_bytes, parser=parser)]
+    for ref_bytes in extra_schemas or []:
+        roots.append(etree.fromstring(ref_bytes, parser=parser))
+
+    entity_types: dict[str, dict[str, Any]] = {}
+    associations: dict[str, dict[str, Any]] = {}
+    entity_sets: list[dict[str, Any]] = []
+    association_sets: list[dict[str, Any]] = []
+
+    for root in roots:
+        for elem in root.iter():
+            lname = _localname(elem.tag)
+            if lname != "Schema":
+                continue
+            namespace = elem.attrib.get("Namespace", "")
+            for child in elem:
+                clname = _localname(child.tag)
+                if clname == "EntityType":
+                    et_name = child.attrib["Name"]
+                    full_name = f"{namespace}.{et_name}" if namespace else et_name
+                    parsed_et = _parse_entity_type(child)
+                    entity_types[et_name] = parsed_et
+                    entity_types[full_name] = parsed_et
+                elif clname == "Association":
+                    assoc_name = child.attrib["Name"]
+                    full_assoc = f"{namespace}.{assoc_name}" if namespace else assoc_name
+                    parsed_assoc = _parse_v2_association(child)
+                    associations[assoc_name] = parsed_assoc
+                    associations[full_assoc] = parsed_assoc
+                elif clname == "EntityContainer":
+                    for ec_child in child:
+                        ec_name = _localname(ec_child.tag)
+                        if ec_name == "EntitySet":
+                            nav_bindings: dict[str, str] = {}
+                            for sub in ec_child:
+                                if _localname(sub.tag) == "NavigationPropertyBinding":
+                                    nav_bindings[sub.attrib["Path"]] = sub.attrib["Target"]
+                            entity_sets.append(
+                                {
+                                    "name": ec_child.attrib["Name"],
+                                    "entity_type": ec_child.attrib["EntityType"],
+                                    "nav_bindings": nav_bindings,
+                                }
+                            )
+                        elif ec_name == "AssociationSet":
+                            ends: dict[str, str] = {}
+                            for sub in ec_child:
+                                if _localname(sub.tag) == "End":
+                                    ends[sub.attrib["Role"]] = sub.attrib["EntitySet"]
+                            association_sets.append(
+                                {
+                                    "association": ec_child.attrib["Association"],
+                                    "ends": ends,
+                                }
+                            )
+
+    type_to_set: dict[str, str] = {}
+    for es in entity_sets:
+        type_to_set[es["entity_type"]] = es["name"]
+        type_to_set[_strip_ns(es["entity_type"])] = es["name"]
+
+    entities: dict[str, EntitySchema] = {}
+    for es in entity_sets:
+        set_name = es["name"]
+        et = entity_types.get(es["entity_type"]) or entity_types.get(_strip_ns(es["entity_type"]))
+        if et is None:
+            continue
+        key_fields: list[str] = list(et["keys"])
+        primary_key = key_fields[0] if key_fields else "id"
+        fields = [
+            FieldSchema(
+                name=p["name"],
+                field_type=_EDM_TYPE_MAP.get(p["type"], FieldType.STRING),
+                nullable=p["nullable"],
+                is_primary_key=(p["name"] in key_fields),
+                is_auto_number=p["is_auto_number"],
+                read_only=p["is_auto_number"],
+            )
+            for p in et["properties"]
+        ]
+        fk_edges: list[ForeignKeyEdge] = []
+        null_by_field = {f.name: f.nullable for f in fields}
+
+        # V4 NavigationProperty ReferentialConstraints
+        for nav in et["nav_props"]:
+            target_set = es["nav_bindings"].get(nav["name"]) or type_to_set.get(
+                _strip_ns(nav["target_type"])
+            )
+            if not target_set:
+                continue
+            for rc in nav["constraints"]:
+                fk_edges.append(
+                    ForeignKeyEdge(
+                        source_entity=set_name,
+                        source_field=rc["property"],
+                        target_entity=target_set,
+                        target_field=rc["referenced_property"],
+                        nullable=null_by_field.get(rc["property"], True),
+                    )
+                )
+
+        # V2 AssociationSet ReferentialConstraints
+        for nav in et["nav_props"]:
+            rel = nav.get("relationship")
+            if not rel:
+                continue
+            assoc = associations.get(rel) or associations.get(_strip_ns(rel))
+            if assoc is None or assoc.get("dependent_role") != nav.get("from_role"):
+                continue
+            aset = next(
+                (
+                    a
+                    for a in association_sets
+                    if a["association"] == rel or _strip_ns(a["association"]) == _strip_ns(rel)
+                ),
+                None,
+            )
+            if aset is None:
+                continue
+            target_set = aset["ends"].get(assoc["principal_role"], "")
+            if not target_set:
+                continue
+            for dep_prop, prin_prop in zip(
+                assoc["dependent_props"], assoc["principal_props"], strict=True
+            ):
+                fk_edges.append(
+                    ForeignKeyEdge(
+                        source_entity=set_name,
+                        source_field=dep_prop,
+                        target_entity=target_set,
+                        target_field=prin_prop,
+                        nullable=null_by_field.get(dep_prop, True),
+                    )
+                )
+
+        entities[set_name] = EntitySchema(
+            name=set_name,
+            primary_key=primary_key,
+            key_fields=key_fields,
+            fields=fields,
+            foreign_keys=fk_edges,
+            supports_patch=True,
+            supports_delete=True,
+        )
+
+    return SchemaCatalog(system_name=system_name, protocol="odata", entities=entities)
+
+
+def _parse_entity_type(et_elem: etree._Element) -> dict[str, Any]:
+    keys: list[str] = []
+    properties: list[dict[str, Any]] = []
+    nav_props: list[dict[str, Any]] = []
+
+    for child in et_elem:
+        lname = _localname(child.tag)
+        if lname == "Key":
+            for pref in child:
+                if _localname(pref.tag) == "PropertyRef":
+                    keys.append(pref.attrib["Name"])
+        elif lname == "Property":
+            computed = False
+            for ann in child:
+                if _localname(ann.tag) == "Annotation" and "Computed" in ann.attrib.get("Term", ""):
+                    computed = ann.attrib.get("Bool", "false").lower() == "true"
+            properties.append(
+                {
+                    "name": child.attrib["Name"],
+                    "type": child.attrib.get("Type", "Edm.String"),
+                    "nullable": child.attrib.get("Nullable", "true").lower() != "false",
+                    "is_auto_number": computed,
+                }
+            )
+        elif lname == "NavigationProperty":
+            constraints: list[dict[str, str]] = []
+            for sub in child:
+                if _localname(sub.tag) == "ReferentialConstraint":
+                    constraints.append(
+                        {
+                            "property": sub.attrib["Property"],
+                            "referenced_property": sub.attrib["ReferencedProperty"],
+                        }
+                    )
+            nav_props.append(
+                {
+                    "name": child.attrib["Name"],
+                    "target_type": child.attrib.get("Type", ""),
+                    "relationship": child.attrib.get("Relationship"),
+                    "from_role": child.attrib.get("FromRole"),
+                    "to_role": child.attrib.get("ToRole"),
+                    "constraints": constraints,
+                }
+            )
+    return {"keys": keys, "properties": properties, "nav_props": nav_props}
+
+
+def _parse_v2_association(assoc_elem: etree._Element) -> dict[str, Any]:
+    principal_role = ""
+    dependent_role = ""
+    principal_props: list[str] = []
+    dependent_props: list[str] = []
+    for child in assoc_elem:
+        if _localname(child.tag) == "ReferentialConstraint":
+            for sub in child:
+                slname = _localname(sub.tag)
+                if slname == "Principal":
+                    principal_role = sub.attrib["Role"]
+                    principal_props = [
+                        p.attrib["Name"] for p in sub if _localname(p.tag) == "PropertyRef"
+                    ]
+                elif slname == "Dependent":
+                    dependent_role = sub.attrib["Role"]
+                    dependent_props = [
+                        p.attrib["Name"] for p in sub if _localname(p.tag) == "PropertyRef"
+                    ]
+    return {
+        "principal_role": principal_role,
+        "dependent_role": dependent_role,
+        "principal_props": principal_props,
+        "dependent_props": dependent_props,
+    }
+
+
+def extract_edmx_references(xml_bytes: bytes) -> list[str]:
+    """Return external URIs declared in <edmx:Reference Uri='...'>."""
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+    root = etree.fromstring(xml_bytes, parser=parser)
+    uris: list[str] = []
+    for elem in root.iter():
+        if _localname(elem.tag) == "Reference" and "Uri" in elem.attrib:
+            uris.append(elem.attrib["Uri"])
+    return uris
+
+
+def build_multipart_batch(
+    operations: list[dict[str, Any]],
+    *,
+    batch_boundary: str | None = None,
+    changeset_boundary: str | None = None,
+) -> tuple[str, bytes]:
+    """Serialize OData $batch multipart/mixed payload using strict CRLF and Content-IDs."""
+    b_bound = batch_boundary or f"batch_{secrets.token_hex(8)}"
+    c_bound = changeset_boundary or f"changeset_{secrets.token_hex(8)}"
+
+    lines: list[str] = [
+        f"--{b_bound}",
+        f"Content-Type: multipart/mixed; boundary={c_bound}",
+        "",
+    ]
+
+    for idx, op in enumerate(operations, start=1):
+        content_id = op.get("content_id", idx)
+        method = op["method"].upper()
+        url = op["url"]
+        body_json = json.dumps(op["body"], separators=(",", ":")) if op.get("body") else ""
+
+        lines.append(f"--{c_bound}")
+        lines.append("Content-Type: application/http")
+        lines.append("Content-Transfer-Encoding: binary")
+        lines.append(f"Content-ID: {content_id}")
+        lines.append("")
+        lines.append(f"{method} {url} HTTP/1.1")
+        lines.append("Accept: application/json")
+        if body_json:
+            lines.append("Content-Type: application/json")
+            lines.append("")
+            lines.append(body_json)
+        else:
+            lines.append("")
+
+    lines.append(f"--{c_bound}--")
+    lines.append(f"--{b_bound}--")
+    lines.append("")
+    payload = "\r\n".join(lines).encode("utf-8")
+    return f"multipart/mixed; boundary={b_bound}", payload
+
+
+def parse_multipart_batch_response(
+    content_type: str,
+    raw_body: bytes,
+) -> list[dict[str, Any]]:
+    """Parse an OData multipart/mixed $batch response into per-item HTTP statuses and bodies."""
+    boundary = _extract_boundary(content_type)
+    if not boundary:
+        raise ValueError(f"Missing multipart boundary in Content-Type: {content_type!r}")
+
+    text = raw_body.decode("utf-8", errors="replace")
+    parts = [p for p in text.split(f"--{boundary}") if p.strip() and not p.strip().startswith("--")]
+    parsed_items: list[dict[str, Any]] = []
+
+    for part in parts:
+        # Unwrap nested changeset boundary if present.
+        nested_boundary = None
+        for line in part.splitlines():
+            if line.lower().startswith("content-type:") and "boundary=" in line.lower():
+                nested_boundary = _extract_boundary(line.split(":", 1)[1].strip())
+                break
+        if nested_boundary:
+            sub_parts = [
+                sp
+                for sp in part.split(f"--{nested_boundary}")
+                if sp.strip() and not sp.strip().startswith("--")
+            ]
+            for sp in sub_parts:
+                parsed_items.append(_parse_single_http_part(sp))
+        else:
+            parsed_items.append(_parse_single_http_part(part))
+    return parsed_items
+
+
+def _extract_boundary(header_val: str) -> str | None:
+    m = re.search(r'boundary="?([^";\s]+)"?', header_val, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def _parse_single_http_part(part_text: str) -> dict[str, Any]:
+    normalized = part_text.replace("\r\n", "\n").lstrip("\n")
+    sections = normalized.split("\n\n", 2)
+    # Part has outer MIME headers, then embedded HTTP status+headers, then optional JSON body.
+    http_block = (
+        sections[1] if len(sections) >= 2 and sections[1].startswith("HTTP/") else sections[0]
+    )
+    body_block = sections[2] if len(sections) >= 3 else (sections[1] if len(sections) == 2 else "")
+    if http_block == sections[0] and len(sections) >= 2:
+        body_block = sections[1]
+
+    outer_headers = sections[0].splitlines() if len(sections) >= 2 else []
+    content_id: str | None = None
+    for hl in outer_headers:
+        if hl.lower().startswith("content-id:"):
+            content_id = hl.split(":", 1)[1].strip()
+
+    http_lines = http_block.splitlines()
+    status_line = http_lines[0] if http_lines else "HTTP/1.1 500 Internal Server Error"
+    m = re.search(r"HTTP/\d(?:\.\d)?\s+(\d{3})", status_line)
+    status_code = int(m.group(1)) if m else 500
+
+    parsed_body: Any = None
+    body_str = body_block.strip()
+    if body_str:
+        try:
+            parsed_body = json.loads(body_str)
+        except json.JSONDecodeError:
+            parsed_body = {"raw": body_str}
+
+    return {"content_id": content_id, "status_code": status_code, "body": parsed_body}
+
+
+class ODataConnector:
+    """Universal OData V2/V4 connector with lxml CSDL parser, CSRF handshake, and $batch."""
+
+    def __init__(
+        self,
+        service_root: str,
+        *,
+        system_name: str = "odata_service",
+        allow_private_network: bool = False,
+        auth_profile: str | None = None,
+        broker: ConnectionBroker | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
+        batch_format: Literal["multipart", "json"] = "multipart",
+        enable_csrf_handshake: bool = True,
+        reference_loader: ReferenceLoader | None = None,
+    ) -> None:
+        self.service_root = service_root.rstrip("/")
+        self.system_name = system_name
+        self.auth_profile = auth_profile
+        self.broker = broker
+        self.batch_format = batch_format
+        self.enable_csrf_handshake = enable_csrf_handshake
+        self._reference_loader = reference_loader
+        self._client = create_guarded_async_client(
+            base_url=self.service_root,
+            allow_private_network=allow_private_network,
+            inner_transport=inner_transport,
+        )
+        self._catalog: SchemaCatalog | None = None
+        self._csrf_token: str | None = None
+        self.csrf_fetch_count: int = 0
+
+    async def _auth_headers(self) -> dict[str, str]:
+        if self.broker is not None and self.auth_profile is not None:
+            return await self.broker.get_auth_headers(self.auth_profile, self._client)
+        return {}
+
+    async def _ensure_csrf_token(self, *, force_refresh: bool = False) -> str | None:
+        if not self.enable_csrf_handshake:
+            return None
+        if self._csrf_token is not None and not force_refresh:
+            return self._csrf_token
+        headers = await self._auth_headers()
+        headers["x-csrf-token"] = "fetch"
+        resp = await self._client.get("/$metadata", headers=headers)
+        token = resp.headers.get("x-csrf-token")
+        self.csrf_fetch_count += 1
+        if token and token.lower() != "required":
+            self._csrf_token = token
+        return self._csrf_token
+
+    async def discover_schema(self) -> SchemaCatalog:
+        """Fetch /$metadata CSDL XML (plus edmx:Reference schemas) and build SchemaCatalog."""
+        headers = await self._auth_headers()
+        resp = await self._client.get("/$metadata", headers=headers)
+        resp.raise_for_status()
+        xml_bytes = resp.content
+
+        extra_schemas: list[bytes] = []
+        for ref_uri in extract_edmx_references(xml_bytes):
+            if self._reference_loader is not None:
+                extra_schemas.append(await self._reference_loader(ref_uri))
+            else:
+                ref_resp = await self._client.get(ref_uri, headers=headers)
+                ref_resp.raise_for_status()
+                extra_schemas.append(ref_resp.content)
+
+        self._catalog = parse_csdl_metadata(
+            xml_bytes,
+            system_name=self.system_name,
+            extra_schemas=extra_schemas,
+        )
+        return self._catalog
+
+    async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
+        return []
+
+    async def read_batches(
+        self, entity: str, *, batch_size: int = 1000
+    ) -> AsyncIterator[pa.Table]:
+        """Stream OData EntitySet records following @odata.nextLink / V2 d.__next."""
+        catalog = self._catalog or await self.discover_schema()
+        ent_schema = catalog.entities[entity]
+        arrow_schema = entity_to_arrow_schema(ent_schema)
+        field_types = {f.name: f.field_type for f in ent_schema.fields}
+
+        next_url: str | None = f"/{entity}"
+        while next_url:
+            headers = await self._auth_headers()
+            resp = await self._client.get(next_url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+
+            if "d" in data and isinstance(data["d"], dict):
+                rows = data["d"].get("results", [])
+                next_url = data["d"].get("__next")
+            else:
+                rows = data.get("value", [])
+                next_url = data.get("@odata.nextLink")
+
+            if rows:
+                normalized_rows = [
+                    {
+                        col: normalize_odata_value(r.get(col), field_types[col])
+                        for col in arrow_schema.names
+                    }
+                    for r in rows
+                ]
+                for i in range(0, len(normalized_rows), batch_size):
+                    yield pa.Table.from_pylist(
+                        normalized_rows[i : i + batch_size],
+                        schema=arrow_schema,
+                    )
+
+    async def write_batch(
+        self,
+        entity: str,
+        batch: pa.Table,
+        *,
+        mode: Literal["insert", "patch"],
+        id_field: str = "id",
+        source_id_field: str = "__source_id",
+        idempotency_key: str | None = None,
+    ) -> list[WriteOperationResult]:
+        """Execute OData $batch (multipart/mixed or JSON) with SAP CSRF handshake."""
+        catalog = self._catalog or await self.discover_schema()
+        ent_schema = catalog.entities[entity]
+        key_fields = ent_schema.effective_key_fields()
+        rows = batch.to_pylist()
+        if not rows:
+            return []
+
+        operations: list[dict[str, Any]] = []
+        source_ids: list[str] = []
+        for idx, row in enumerate(rows, start=1):
+            payload = dict(row)
+            src_id = str(payload.pop(source_id_field, ""))
+            source_ids.append(src_id)
+            if mode == "insert":
+                operations.append(
+                    {
+                        "content_id": idx,
+                        "method": "POST",
+                        "url": entity,
+                        "body": payload,
+                    }
+                )
+            else:
+                target_id = str(payload.pop(id_field))
+                key_path = _format_odata_key_segment(target_id, key_fields)
+                operations.append(
+                    {
+                        "content_id": idx,
+                        "method": "PATCH",
+                        "url": f"{entity}({key_path})",
+                        "body": payload,
+                    }
+                )
+
+        resp = await self._send_batch_request(operations, idempotency_key=idempotency_key)
+        if resp.status_code == 403 and self.enable_csrf_handshake:
+            await self._ensure_csrf_token(force_refresh=True)
+            resp = await self._send_batch_request(operations, idempotency_key=idempotency_key)
+
+        if resp.status_code in {429, 502, 503, 504}:
+            raise BatchRetryableError(
+                f"OData $batch transient HTTP {resp.status_code}",
+                status_code=resp.status_code,
+                retry_after=resp.headers.get("Retry-After"),
+            )
+
+        if resp.status_code >= 400:
+            raise BatchAtomicFailureError(
+                f"OData $batch HTTP {resp.status_code}: {resp.text}",
+                status_code=resp.status_code,
+            )
+
+        if self.batch_format == "json":
+            items = [
+                {
+                    "content_id": str(r.get("id", "")),
+                    "status_code": int(r.get("status", 500)),
+                    "body": r.get("body"),
+                }
+                for r in resp.json().get("responses", [])
+            ]
+        else:
+            items = parse_multipart_batch_response(
+                resp.headers.get("content-type", ""),
+                resp.content,
+            )
+
+        # If atomic changeset failed and multiple rows were in the batch, trigger binary bisection!
+        if len(rows) > 1 and any(item["status_code"] >= 400 for item in items):
+            err_msg = next(
+                (str(item["body"]) for item in items if item["status_code"] >= 400),
+                "OData changeset failed",
+            )
+            raise BatchAtomicFailureError(f"OData changeset rollback: {err_msg}", status_code=422)
+
+        results: list[WriteOperationResult] = []
+        for idx, src_id in enumerate(source_ids):
+            item = items[idx] if idx < len(items) else {"status_code": 500, "body": "Missing part"}
+            sc = item["status_code"]
+            body = item["body"]
+            if 200 <= sc < 300:
+                unwrapped = body.get("d", body) if isinstance(body, dict) else {}
+                minted_id = (
+                    EntitySchema.encode_key(unwrapped, key_fields)
+                    if isinstance(unwrapped, dict) and any(k in unwrapped for k in key_fields)
+                    else str(rows[idx].get(id_field, ""))
+                )
+                results.append(
+                    WriteOperationResult(
+                        source_id=src_id,
+                        target_id=minted_id,
+                        status="SUCCEEDED",
+                        status_code=sc,
+                        created_payload=unwrapped if isinstance(unwrapped, dict) else {},
+                    )
+                )
+            else:
+                results.append(
+                    WriteOperationResult(
+                        source_id=src_id,
+                        status="REJECTED",
+                        status_code=sc,
+                        error=json.dumps(body, default=str),
+                    )
+                )
+        return results
+
+    async def _send_batch_request(
+        self,
+        operations: list[dict[str, Any]],
+        *,
+        idempotency_key: str | None,
+    ) -> httpx.Response:
+        headers = await self._auth_headers()
+        csrf = await self._ensure_csrf_token()
+        if csrf:
+            headers["x-csrf-token"] = csrf
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
+        if self.batch_format == "json":
+            headers["Content-Type"] = "application/json"
+            payload_json = {
+                "requests": [
+                    {
+                        "id": str(op["content_id"]),
+                        "atomicityGroup": "cg-1",
+                        "method": op["method"],
+                        "url": op["url"],
+                        "headers": {"Content-Type": "application/json"},
+                        "body": op["body"],
+                    }
+                    for op in operations
+                ]
+            }
+            return await self._client.post("/$batch", json=payload_json, headers=headers)
+
+        content_type, raw_bytes = build_multipart_batch(operations)
+        headers["Content-Type"] = content_type
+        return await self._client.post("/$batch", content=raw_bytes, headers=headers)
+
+    async def compensate(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_id: str,
+        patch_fields: dict[str, Any] | None = None,
+    ) -> None:
+        catalog = self._catalog or await self.discover_schema()
+        key_fields = catalog.entities[entity].effective_key_fields()
+        key_path = _format_odata_key_segment(target_id, key_fields)
+        headers = await self._auth_headers()
+        csrf = await self._ensure_csrf_token()
+        if csrf:
+            headers["x-csrf-token"] = csrf
+
+        if action == "patch_null" and patch_fields:
+            resp = await self._client.patch(
+                f"/{entity}({key_path})",
+                json=dict.fromkeys(patch_fields, None),
+                headers=headers,
+            )
+            if resp.status_code not in {200, 204, 404}:
+                resp.raise_for_status()
+        elif action == "delete":
+            resp = await self._client.delete(f"/{entity}({key_path})", headers=headers)
+            if resp.status_code not in {200, 204, 404}:
+                resp.raise_for_status()
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
+def _format_odata_key_segment(encoded_id: str, key_fields: list[str]) -> str:
+    if len(key_fields) == 1:
+        return encoded_id if encoded_id.isdigit() else f"'{encoded_id}'"
+    parts: list[str] = []
+    for kv in encoded_id.split("|"):
+        k, v = kv.split("=", 1)
+        formatted_v = v if v.isdigit() else f"'{v}'"
+        parts.append(f"{k}={formatted_v}")
+    return ",".join(parts)

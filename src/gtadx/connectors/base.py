@@ -18,7 +18,33 @@ class WriteOperationResult(BaseModel):
     target_id: str | None = None
     status: Literal["SUCCEEDED", "REJECTED"]
     error: str | None = None
+    retryable: bool = False
+    status_code: int | None = None
+    retry_after: str | None = None
     created_payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class BatchRetryableError(RuntimeError):
+    """Raised when an entire batch encounters a transient 429/5xx error."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 429,
+        retry_after: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.retry_after = retry_after
+        super().__init__(message)
+
+
+class BatchAtomicFailureError(RuntimeError):
+    """Raised when an atomic batch/changeset fails and should be bisected to isolate rows."""
+
+    def __init__(self, message: str, *, status_code: int = 422) -> None:
+        self.status_code = status_code
+        super().__init__(message)
 
 
 class ProtocolConnector(Protocol):

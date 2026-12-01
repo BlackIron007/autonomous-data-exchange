@@ -9,6 +9,7 @@ import pyarrow as pa
 from pydantic import BaseModel, Field
 
 from gtadx.connectors.base import ProtocolConnector
+from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.state import RecordStatus, StateStore, WALAction
@@ -58,7 +59,12 @@ async def _read_all_batches(connector: ProtocolConnector, entity: str) -> pa.Tab
 class MigrationRunner:
     """Orchestrates end-to-end relational migrations with resumable HITL gates and WAL."""
 
-    def __init__(self, state_store: StateStore) -> None:
+    def __init__(
+        self,
+        state_store: StateStore,
+        *,
+        dispatcher: BulkDispatcher | None = None,
+    ) -> None:
         self.state = state_store
         self.ledger = HITLLedger(state_store.conn)
         self.planner = CycleBreakingPlanner()
@@ -66,6 +72,7 @@ class MigrationRunner:
         self.transformer = DuckDBTransformer()
         self.blast_analyzer = BlastRadiusAnalyzer()
         self.reconciler = ParityReconciler()
+        self.dispatcher = dispatcher or BulkDispatcher()
 
     def approve_gate(
         self,
@@ -407,11 +414,19 @@ class MigrationRunner:
 
                 if sendable_rows:
                     send_table = pa.Table.from_pylist(sendable_rows)
-                    results = await target.write_batch(
-                        phase.entity,
-                        send_table,
-                        mode="insert",
+                    write_mode = (
+                        "upsert"
+                        if tgt_schema.supports_upsert and tgt_schema.external_id_field
+                        else "insert"
+                    )
+                    results = await self.dispatcher.dispatch_batch(
+                        run_id=active_run_id,
+                        connector=target,
+                        entity=phase.entity,
+                        batch=send_table,
+                        mode=write_mode,
                         id_field=tgt_schema.primary_key,
+                        external_id_field=tgt_schema.external_id_field,
                     )
                     succeeded_rows: list[dict[str, Any]] = []
                     row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
@@ -506,9 +521,11 @@ class MigrationRunner:
 
                 if patch_rows:
                     patch_table = pa.Table.from_pylist(patch_rows)
-                    patch_results = await target.write_batch(
-                        phase.entity,
-                        patch_table,
+                    patch_results = await self.dispatcher.dispatch_batch(
+                        run_id=active_run_id,
+                        connector=target,
+                        entity=phase.entity,
+                        batch=patch_table,
                         mode="patch",
                         id_field=tgt_schema.primary_key,
                     )

@@ -1,0 +1,346 @@
+"""Compile-once, metadata-only AI Schema & YAML Adapter Mapper."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from difflib import SequenceMatcher
+from typing import Any, Protocol
+
+import httpx
+from pydantic import BaseModel, Field
+
+from gtadx.connectors.yaml_spec import YAMLConnectorSpec
+from gtadx.schema.ir import (
+    EntityMapping,
+    FieldMapping,
+    MappingSpec,
+    SchemaCatalog,
+)
+from gtadx.security.redactor import redact_dict
+
+_UNSAFE_SQL_RE = re.compile(
+    r"\b(select|insert|update|delete|drop|alter|create|attach|detach|copy|pragma|"
+    r"read_csv|read_csv_auto|read_parquet|read_json|httpfs|install|load)\b|;|--|/\*",
+    re.IGNORECASE,
+)
+
+
+class PicklistValueMapping(BaseModel):
+    """Proposed source-to-target picklist/enum value translation."""
+
+    source_value: str
+    target_value: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    rationale: str
+
+
+class FieldMappingProposal(BaseModel):
+    """AI/heuristic field mapping proposal with confidence and HITL review flag."""
+
+    source_field: str
+    target_field: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    rationale: str
+    needs_review: bool = False
+    transform_sql: str | None = None
+    picklist_maps: list[PicklistValueMapping] = Field(default_factory=list)
+
+
+class CompiledMappingProposal(BaseModel):
+    """Compile-once output validated against SchemaCatalogs (zero runtime LLM calls)."""
+
+    mapping_spec: MappingSpec
+    field_proposals: dict[str, list[FieldMappingProposal]] = Field(default_factory=dict)
+    yaml_connector_spec: YAMLConnectorSpec | None = None
+    requires_hitl_review: bool = False
+    llm_tokens_at_runtime: int = 0
+
+
+class MetadataLLMClient(Protocol):
+    """Narrow metadata-only LLM provider protocol (never receives bulk rows)."""
+
+    async def propose_mappings(
+        self,
+        *,
+        source_catalog: SchemaCatalog,
+        target_catalog: SchemaCatalog,
+        redacted_samples: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Return structured mapping proposals JSON from metadata + <=3 redacted samples."""
+
+
+def _tokenize_name(name: str) -> list[str]:
+    cleaned = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    return [tok for tok in re.split(r"[^a-z0-9]+", cleaned) if tok]
+
+
+_SYNONYMS: dict[str, set[str]] = {
+    "title": {"name", "label", "dept"},
+    "name": {"title", "full", "label"},
+    "mail": {"email"},
+    "email": {"mail"},
+    "tel": {"phone", "mobile"},
+    "phone": {"tel", "mobile"},
+    "mgr": {"manager"},
+    "manager": {"mgr"},
+    "dept": {"department"},
+    "department": {"dept"},
+    "rev": {"revenue"},
+    "revenue": {"rev"},
+    "pk": {"id"},
+    "id": {"pk"},
+}
+
+
+class DeterministicMetadataMapper:
+    """Zero-cost deterministic heuristic MetadataLLMClient for offline tests and airgapped runs."""
+
+    async def propose_mappings(
+        self,
+        *,
+        source_catalog: SchemaCatalog,
+        target_catalog: SchemaCatalog,
+        redacted_samples: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        entity_proposals: list[dict[str, Any]] = []
+        target_names = list(target_catalog.entities.keys())
+
+        for src_name, src_ent in source_catalog.entities.items():
+            best_tgt = max(
+                target_names,
+                key=lambda tn: SequenceMatcher(
+                    None,
+                    "_".join(_tokenize_name(src_name)),
+                    "_".join(_tokenize_name(tn)),
+                ).ratio(),
+            )
+            tgt_ent = target_catalog.entities[best_tgt]
+            proposals: list[dict[str, Any]] = []
+            used_targets: set[str] = set()
+
+            for sf in src_ent.fields:
+                if sf.is_primary_key:
+                    continue
+                s_tokens = set(_tokenize_name(sf.name))
+                best_score = 0.0
+                best_tf = None
+                for tf in tgt_ent.fields:
+                    if tf.read_only or tf.name in used_targets:
+                        continue
+                    t_tokens = set(_tokenize_name(tf.name))
+                    expanded_s = set(s_tokens)
+                    for tok in s_tokens:
+                        expanded_s |= _SYNONYMS.get(tok, set())
+                    target_cov = len(expanded_s & t_tokens) / max(1, len(t_tokens))
+                    seq_ratio = SequenceMatcher(None, sf.name.lower(), tf.name.lower()).ratio()
+                    score = round(min(0.99, 0.70 * target_cov + 0.30 * seq_ratio), 3)
+                    if sf.semantic_hint and sf.semantic_hint == tf.semantic_hint:
+                        score = round(min(0.99, score + 0.25), 3)
+                    if score > best_score:
+                        best_score = score
+                        best_tf = tf
+
+                if best_tf is not None and best_score >= 0.45:
+                    used_targets.add(best_tf.name)
+                    proposals.append(
+                        {
+                            "source_field": sf.name,
+                            "target_field": best_tf.name,
+                            "confidence": best_score,
+                            "rationale": (
+                                f"Token/semantic match between {sf.name!r} and {best_tf.name!r}"
+                            ),
+                        }
+                    )
+
+            entity_proposals.append(
+                {
+                    "source_entity": src_name,
+                    "target_entity": best_tgt,
+                    "fields": proposals,
+                }
+            )
+        return {"entities": entity_proposals}
+
+
+class GeminiMetadataLLMClient:
+    """Optional lightweight httpx Gemini REST client strictly bounded to metadata + <=3 samples."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model: str = "gemini-2.5-flash",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        self.model = model
+        self._http_client = http_client
+
+    async def propose_mappings(
+        self,
+        *,
+        source_catalog: SchemaCatalog,
+        target_catalog: SchemaCatalog,
+        redacted_samples: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        if not self.api_key:
+            raise ValueError("GEMINI_API_KEY must be set to invoke GeminiMetadataLLMClient")
+        prompt = json.dumps(
+            {
+                "instruction": (
+                    "Map source_catalog entities/fields to target_catalog with confidence (0-1) "
+                    "and concise rationales. Output JSON matching {'entities': [...]}."
+                ),
+                "source_catalog": source_catalog.model_dump(mode="json"),
+                "target_catalog": target_catalog.model_dump(mode="json"),
+                "redacted_samples": redacted_samples,
+            },
+            default=str,
+        )
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent"
+        )
+        body = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        if self._http_client is not None:
+            resp = await self._http_client.post(
+                url, params={"key": self.api_key}, json=body, timeout=30.0
+            )
+        else:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(url, params={"key": self.api_key}, json=body)
+        resp.raise_for_status()
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return dict(json.loads(text))
+
+
+def validate_safe_scalar_sql(expr: str) -> None:
+    """Ensure AI-generated transform_sql contains only safe scalar expressions (no I/O/DDL)."""
+    if _UNSAFE_SQL_RE.search(expr):
+        raise ValueError(f"Unsafe or non-scalar SQL expression rejected: {expr!r}")
+
+
+class AIMetadataCompiler:
+    """Compile-once metadata-only AI mapper enforcing <=3 redacted samples and safety checks."""
+
+    def __init__(
+        self,
+        llm_client: MetadataLLMClient | None = None,
+        *,
+        confidence_threshold: float = 0.85,
+    ) -> None:
+        self.llm = llm_client or DeterministicMetadataMapper()
+        self.confidence_threshold = confidence_threshold
+
+    async def compile_mapping(
+        self,
+        *,
+        source_catalog: SchemaCatalog,
+        target_catalog: SchemaCatalog,
+        sample_rows_by_entity: dict[str, list[dict[str, Any]]] | None = None,
+        yaml_connector_spec: YAMLConnectorSpec | None = None,
+    ) -> CompiledMappingProposal:
+        """Compile validated MappingSpec (+ optional YAML spec) from metadata & <=3 samples."""
+        redacted_samples: dict[str, list[dict[str, Any]]] = {}
+        for ent_name, rows in (sample_rows_by_entity or {}).items():
+            if len(rows) > 3:
+                raise ValueError(
+                    f"Metadata-only AI rule violated: {ent_name!r} supplied {len(rows)} samples "
+                    "(maximum 3 anonymized/redacted sample rows allowed)"
+                )
+            redacted_samples[ent_name] = [redact_dict(r) for r in rows]
+
+        raw = await self.llm.propose_mappings(
+            source_catalog=source_catalog,
+            target_catalog=target_catalog,
+            redacted_samples=redacted_samples,
+        )
+
+        entity_mappings: list[EntityMapping] = []
+        field_proposals_by_entity: dict[str, list[FieldMappingProposal]] = {}
+        any_review_needed = False
+
+        for ent_item in raw.get("entities", []):
+            src_name = str(ent_item["source_entity"])
+            tgt_name = str(ent_item["target_entity"])
+            src_ent = source_catalog.entities.get(src_name)
+            tgt_ent = target_catalog.entities.get(tgt_name)
+            if src_ent is None or tgt_ent is None:
+                raise ValueError(
+                    f"Hallucinated entity mapping rejected: {src_name!r} -> {tgt_name!r}"
+                )
+            src_fields = {f.name for f in src_ent.fields}
+            tgt_fields = {f.name for f in tgt_ent.fields}
+
+            fms: list[FieldMapping] = []
+            proposals: list[FieldMappingProposal] = []
+            for f_item in ent_item.get("fields", []):
+                sf_name = str(f_item["source_field"])
+                tf_name = str(f_item["target_field"])
+                if sf_name not in src_fields or tf_name not in tgt_fields:
+                    raise ValueError(
+                        f"Hallucinated field mapping rejected: "
+                        f"{src_name}.{sf_name} -> {tgt_name}.{tf_name}"
+                    )
+                t_sql = f_item.get("transform_sql")
+                if t_sql:
+                    validate_safe_scalar_sql(str(t_sql))
+
+                conf = float(f_item.get("confidence", 0.0))
+                needs_review = conf < self.confidence_threshold
+                if needs_review:
+                    any_review_needed = True
+
+                picklists = [
+                    PicklistValueMapping.model_validate(pm)
+                    for pm in f_item.get("picklist_maps", [])
+                ]
+                if any(pm.confidence < self.confidence_threshold for pm in picklists):
+                    needs_review = True
+                    any_review_needed = True
+
+                fms.append(
+                    FieldMapping(
+                        source_field=sf_name,
+                        target_field=tf_name,
+                        transform_sql=t_sql,
+                    )
+                )
+                proposals.append(
+                    FieldMappingProposal(
+                        source_field=sf_name,
+                        target_field=tf_name,
+                        confidence=conf,
+                        rationale=str(f_item.get("rationale", "")),
+                        needs_review=needs_review,
+                        transform_sql=t_sql,
+                        picklist_maps=picklists,
+                    )
+                )
+
+            entity_mappings.append(
+                EntityMapping(
+                    source_entity=src_name,
+                    target_entity=tgt_name,
+                    field_mappings=fms,
+                    match_keys=list(tgt_ent.natural_keys),
+                )
+            )
+            field_proposals_by_entity[src_name] = proposals
+
+        if yaml_connector_spec is not None:
+            yaml_connector_spec.compile_expressions()
+
+        return CompiledMappingProposal(
+            mapping_spec=MappingSpec(entities=entity_mappings),
+            field_proposals=field_proposals_by_entity,
+            yaml_connector_spec=yaml_connector_spec,
+            requires_hitl_review=any_review_needed,
+            llm_tokens_at_runtime=0,
+        )

@@ -81,12 +81,27 @@ class EntitySchema(BaseModel):
 
     name: str
     primary_key: str
+    key_fields: list[str] = Field(default_factory=list)
     natural_keys: list[str] = Field(default_factory=list)
+    external_id_field: str | None = None
+    soft_delete_field: str | None = None
     fields: list[FieldSchema]
     foreign_keys: list[ForeignKeyEdge] = Field(default_factory=list)
     side_effects: list[SideEffectDescriptor] = Field(default_factory=list)
     supports_patch: bool = True
     supports_delete: bool = True
+    supports_upsert: bool = False
+
+    def effective_key_fields(self) -> list[str]:
+        """Return ordered primary/composite key fields."""
+        return self.key_fields if self.key_fields else [self.primary_key]
+
+    @staticmethod
+    def encode_key(row: dict[str, Any], key_fields: list[str]) -> str:
+        """Encode single or composite primary key into a deterministic crosswalk string."""
+        if len(key_fields) == 1:
+            return str(row.get(key_fields[0], ""))
+        return "|".join(f"{k}={row.get(k, '')}" for k in key_fields)
 
     def get_field(self, name: str) -> FieldSchema | None:
         """Return field metadata by name if present."""

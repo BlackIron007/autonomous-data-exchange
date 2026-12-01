@@ -1,0 +1,593 @@
+"""Declarative YAML connector spec supporting REST CRUD, Arazzo chains, and Async Bulk Jobs."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, Literal
+
+import httpx
+import jmespath
+import pyarrow as pa
+import yaml
+from pydantic import BaseModel, Field
+
+from gtadx.auth.broker import ConnectionBroker
+from gtadx.connectors.base import BatchRetryableError, WriteOperationResult
+from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.ir import (
+    EntitySchema,
+    FieldSchema,
+    FieldType,
+    SchemaCatalog,
+    SideEffectDescriptor,
+)
+from gtadx.security.ssrf import create_guarded_async_client
+
+SleepFn = Callable[[float], Awaitable[None]]
+
+
+class EndpointOpSpec(BaseModel):
+    """Declarative HTTP endpoint template with JMESPath extraction."""
+
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "GET"
+    path: str
+    items_jmespath: str = "@"
+    next_cursor_jmespath: str | None = None
+    cursor_param: str = "cursor"
+    id_jmespath: str = "id"
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class AsyncBulkJobSpec(BaseModel):
+    """Declarative multi-step Async Bulk Job (Salesforce Bulk 2.0 / Workday / Snowflake)."""
+
+    create_job_path: str
+    create_job_method: Literal["POST", "PUT"] = "POST"
+    create_job_body: dict[str, Any] = Field(default_factory=dict)
+    job_id_jmespath: str = "id"
+    upload_path_template: str
+    upload_method: Literal["PUT", "POST"] = "PUT"
+    upload_format: Literal["csv", "ndjson", "json"] = "csv"
+    close_path_template: str
+    close_method: Literal["PATCH", "POST", "PUT"] = "PATCH"
+    close_body: dict[str, Any] = Field(default_factory=lambda: {"state": "UploadComplete"})
+    poll_path_template: str
+    status_jmespath: str = "state"
+    complete_statuses: list[str] = Field(default_factory=lambda: ["JobComplete", "COMPLETED"])
+    failed_statuses: list[str] = Field(default_factory=lambda: ["Failed", "Aborted", "FAILED"])
+    succeeded_results_path_template: str
+    failed_results_path_template: str
+    result_format: Literal["csv", "json"] = "csv"
+    result_id_field: str = "sf__Id"
+    result_error_field: str = "sf__Error"
+    poll_interval_seconds: float = 0.2
+    max_poll_attempts: int = 20
+
+
+class YAMLEntitySpec(BaseModel):
+    """Declarative schema & endpoint definition for a single entity."""
+
+    name: str = ""
+    primary_key: str = "id"
+    external_id_field: str | None = None
+    soft_delete_field: str | None = None
+    fields: list[FieldSchema]
+    read: EndpointOpSpec | None = None
+    insert: EndpointOpSpec | None = None
+    patch: EndpointOpSpec | None = None
+    upsert: EndpointOpSpec | None = None
+    delete: EndpointOpSpec | None = None
+    async_bulk_job: AsyncBulkJobSpec | None = None
+    soft_delete_probe: EndpointOpSpec | None = None
+
+
+class YAMLConnectorSpec(BaseModel):
+    """Compile-once declarative YAML adapter executing with zero runtime LLM calls."""
+
+    version: str = "1.0"
+    system_name: str
+    base_url: str
+    auth_profile: str | None = None
+    allow_private_network: bool = False
+    entities: dict[str, YAMLEntitySpec]
+
+    @classmethod
+    def from_yaml(cls, raw_yaml: str) -> YAMLConnectorSpec:
+        return cls.model_validate(yaml.safe_load(raw_yaml))
+
+    def to_yaml(self) -> str:
+        return yaml.safe_dump(self.model_dump(mode="json"), sort_keys=False)
+
+    def compile_expressions(self) -> None:
+        """Validate all JMESPath expressions at compile time."""
+        for ent in self.entities.values():
+            for op in (
+                ent.read,
+                ent.insert,
+                ent.patch,
+                ent.upsert,
+                ent.delete,
+                ent.soft_delete_probe,
+            ):
+                if op is not None:
+                    jmespath.compile(op.items_jmespath)
+                    jmespath.compile(op.id_jmespath)
+                    if op.next_cursor_jmespath:
+                        jmespath.compile(op.next_cursor_jmespath)
+            if ent.async_bulk_job is not None:
+                jmespath.compile(ent.async_bulk_job.job_id_jmespath)
+                jmespath.compile(ent.async_bulk_job.status_jmespath)
+
+
+class YAMLSpecConnector:
+    """Deterministic connector executing declarative YAMLConnectorSpecs."""
+
+    def __init__(
+        self,
+        spec: YAMLConnectorSpec,
+        *,
+        broker: ConnectionBroker | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
+        sleep_fn: SleepFn = asyncio.sleep,
+    ) -> None:
+        self.spec = spec
+        self.spec.compile_expressions()
+        self.broker = broker
+        self._sleep = sleep_fn
+        self._client = create_guarded_async_client(
+            base_url=spec.base_url.rstrip("/"),
+            allow_private_network=spec.allow_private_network,
+            inner_transport=inner_transport,
+        )
+        self._catalog: SchemaCatalog | None = None
+
+    async def _auth_headers(self) -> dict[str, str]:
+        if self.broker is not None and self.spec.auth_profile is not None:
+            return await self.broker.get_auth_headers(self.spec.auth_profile, self._client)
+        return {}
+
+    async def discover_schema(self) -> SchemaCatalog:
+        entities: dict[str, EntitySchema] = {}
+        for name, ent in self.spec.entities.items():
+            entities[name] = EntitySchema(
+                name=name,
+                primary_key=ent.primary_key,
+                external_id_field=ent.external_id_field,
+                soft_delete_field=ent.soft_delete_field,
+                fields=ent.fields,
+                supports_patch=(ent.patch is not None),
+                supports_delete=(ent.delete is not None),
+                supports_upsert=(ent.upsert is not None or ent.async_bulk_job is not None),
+            )
+        self._catalog = SchemaCatalog(
+            system_name=self.spec.system_name,
+            protocol="yaml_spec",
+            entities=entities,
+        )
+        return self._catalog
+
+    async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
+        return []
+
+    async def read_batches(
+        self, entity: str, *, batch_size: int = 1000
+    ) -> AsyncIterator[pa.Table]:
+        catalog = self._catalog or await self.discover_schema()
+        ent_spec = self.spec.entities[entity]
+        if ent_spec.read is None:
+            return
+        arrow_schema = entity_to_arrow_schema(catalog.entities[entity])
+        cursor: str | None = None
+
+        while True:
+            headers = await self._auth_headers()
+            params = {ent_spec.read.cursor_param: cursor} if cursor else {}
+            resp = await self._client.request(
+                ent_spec.read.method,
+                ent_spec.read.path,
+                params=params,
+                headers=headers,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            records = jmespath.search(ent_spec.read.items_jmespath, payload) or []
+            if records:
+                cols = set(arrow_schema.names)
+                norm = [{c: r.get(c) for c in cols} for r in records]
+                for i in range(0, len(norm), batch_size):
+                    yield pa.Table.from_pylist(norm[i : i + batch_size], schema=arrow_schema)
+            if not ent_spec.read.next_cursor_jmespath:
+                break
+            cursor = jmespath.search(ent_spec.read.next_cursor_jmespath, payload)
+            if not cursor:
+                break
+
+    async def probe_soft_deleted(
+        self, entity: str, key_field: str, key_values: list[str]
+    ) -> dict[str, str]:
+        """Query soft-delete probe endpoint if declared in YAML spec."""
+        ent_spec = self.spec.entities[entity]
+        if ent_spec.soft_delete_probe is None:
+            return {}
+        headers = await self._auth_headers()
+        resp = await self._client.request(
+            ent_spec.soft_delete_probe.method,
+            ent_spec.soft_delete_probe.path,
+            params={"field": key_field, "values": ",".join(key_values), "include_deleted": "true"},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        items = jmespath.search(ent_spec.soft_delete_probe.items_jmespath, resp.json()) or []
+        return {
+            str(item[key_field]): str(item[ent_spec.primary_key])
+            for item in items
+            if key_field in item and ent_spec.primary_key in item
+        }
+
+    async def write_batch(
+        self,
+        entity: str,
+        batch: pa.Table,
+        *,
+        mode: Literal["insert", "patch"],
+        id_field: str = "id",
+        source_id_field: str = "__source_id",
+        idempotency_key: str | None = None,
+    ) -> list[WriteOperationResult]:
+        if self._catalog is None:
+            await self.discover_schema()
+        ent_spec = self.spec.entities[entity]
+        if mode == "insert" and ent_spec.async_bulk_job is not None:
+            return await self._execute_async_bulk_job(
+                ent_spec=ent_spec,
+                batch=batch,
+                source_id_field=source_id_field,
+                idempotency_key=idempotency_key,
+            )
+
+        op = ent_spec.insert if mode == "insert" else ent_spec.patch
+        if op is None:
+            raise ValueError(f"YAML spec for {entity!r} defines no {mode!r} operation")
+
+        headers = await self._auth_headers()
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
+        results: list[WriteOperationResult] = []
+        for row in batch.to_pylist():
+            payload = dict(row)
+            src_id = str(payload.pop(source_id_field, ""))
+            if mode == "patch":
+                target_id = str(payload.pop(id_field))
+                path = op.path.format(id=target_id, **payload)
+            else:
+                path = op.path.format(**payload)
+            resp = await self._client.request(op.method, path, json=payload, headers=headers)
+            if resp.status_code in {429, 502, 503, 504}:
+                raise BatchRetryableError(
+                    f"YAML endpoint transient HTTP {resp.status_code}",
+                    status_code=resp.status_code,
+                    retry_after=resp.headers.get("Retry-After"),
+                )
+            if 200 <= resp.status_code < 300:
+                data = resp.json() if resp.content else {}
+                minted = jmespath.search(op.id_jmespath, data) if data else None
+                results.append(
+                    WriteOperationResult(
+                        source_id=src_id,
+                        target_id=str(minted) if minted is not None else src_id,
+                        status="SUCCEEDED",
+                        status_code=resp.status_code,
+                        created_payload=data if isinstance(data, dict) else {},
+                    )
+                )
+            else:
+                results.append(
+                    WriteOperationResult(
+                        source_id=src_id,
+                        status="REJECTED",
+                        status_code=resp.status_code,
+                        error=f"HTTP {resp.status_code}: {resp.text}",
+                    )
+                )
+        return results
+
+    async def upsert_batch(
+        self,
+        entity: str,
+        batch: pa.Table,
+        *,
+        external_id_field: str,
+        id_field: str = "id",
+        source_id_field: str = "__source_id",
+        idempotency_key: str | None = None,
+    ) -> list[WriteOperationResult]:
+        """Execute declarative External-ID upsert or async bulk upsert job."""
+        ent_spec = self.spec.entities[entity]
+        if ent_spec.async_bulk_job is not None:
+            return await self._execute_async_bulk_job(
+                ent_spec=ent_spec,
+                batch=batch,
+                source_id_field=source_id_field,
+                idempotency_key=idempotency_key,
+            )
+        op = ent_spec.upsert or ent_spec.patch
+        if op is None:
+            return await self.write_batch(
+                entity,
+                batch,
+                mode="insert",
+                id_field=id_field,
+                source_id_field=source_id_field,
+                idempotency_key=idempotency_key,
+            )
+        headers = await self._auth_headers()
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
+        results: list[WriteOperationResult] = []
+        for row in batch.to_pylist():
+            payload = dict(row)
+            src_id = str(payload.pop(source_id_field, ""))
+            ext_val = payload.get(external_id_field, payload.get(id_field, ""))
+            path = op.path.format(
+                id=payload.get(id_field, ext_val),
+                external_id=ext_val,
+                **payload,
+            )
+            resp = await self._client.request(op.method, path, json=payload, headers=headers)
+            if 200 <= resp.status_code < 300:
+                data = resp.json() if resp.content else {}
+                minted = jmespath.search(op.id_jmespath, data) if data else ext_val
+                results.append(
+                    WriteOperationResult(
+                        source_id=src_id,
+                        target_id=str(minted),
+                        status="SUCCEEDED",
+                        status_code=resp.status_code,
+                        created_payload=data if isinstance(data, dict) else {},
+                    )
+                )
+            else:
+                results.append(
+                    WriteOperationResult(
+                        source_id=src_id,
+                        status="REJECTED",
+                        status_code=resp.status_code,
+                        error=f"HTTP {resp.status_code}: {resp.text}",
+                    )
+                )
+        return results
+
+    async def _execute_async_bulk_job(
+        self,
+        *,
+        ent_spec: YAMLEntitySpec,
+        batch: pa.Table,
+        source_id_field: str,
+        idempotency_key: str | None,
+    ) -> list[WriteOperationResult]:
+        """Run create_job -> upload_batch -> close_job -> poll_status -> fetch_results."""
+        job_spec = ent_spec.async_bulk_job
+        assert job_spec is not None
+        rows = batch.to_pylist()
+        if not rows:
+            return []
+
+        source_ids = [str(r.get(source_id_field, "")) for r in rows]
+        clean_rows = [{k: v for k, v in r.items() if k != source_id_field} for r in rows]
+
+        headers = await self._auth_headers()
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
+        # 1. Create async bulk job
+        create_resp = await self._client.request(
+            job_spec.create_job_method,
+            job_spec.create_job_path,
+            json=job_spec.create_job_body,
+            headers=headers,
+        )
+        create_resp.raise_for_status()
+        job_id = str(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
+
+        # 2. Upload batch payload (CSV, NDJSON, or JSON)
+        upload_headers = dict(headers)
+        if job_spec.upload_format == "csv":
+            buf = io.StringIO()
+            fieldnames = list(clean_rows[0].keys())
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(clean_rows)
+            upload_headers["Content-Type"] = "text/csv"
+            up_resp = await self._client.request(
+                job_spec.upload_method,
+                job_spec.upload_path_template.format(job_id=job_id),
+                content=buf.getvalue().encode("utf-8"),
+                headers=upload_headers,
+            )
+        elif job_spec.upload_format == "ndjson":
+            ndjson_body = "\n".join(json.dumps(r, default=str) for r in clean_rows)
+            upload_headers["Content-Type"] = "application/x-ndjson"
+            up_resp = await self._client.request(
+                job_spec.upload_method,
+                job_spec.upload_path_template.format(job_id=job_id),
+                content=ndjson_body.encode("utf-8"),
+                headers=upload_headers,
+            )
+        else:
+            up_resp = await self._client.request(
+                job_spec.upload_method,
+                job_spec.upload_path_template.format(job_id=job_id),
+                json=clean_rows,
+                headers=upload_headers,
+            )
+        up_resp.raise_for_status()
+
+        # 3. Close job to trigger server-side processing
+        close_resp = await self._client.request(
+            job_spec.close_method,
+            job_spec.close_path_template.format(job_id=job_id),
+            json=job_spec.close_body,
+            headers=headers,
+        )
+        close_resp.raise_for_status()
+
+        # 4. Poll job status with exponential backoff
+        final_status = ""
+        for attempt in range(job_spec.max_poll_attempts):
+            poll_resp = await self._client.get(
+                job_spec.poll_path_template.format(job_id=job_id),
+                headers=headers,
+            )
+            poll_resp.raise_for_status()
+            final_status = str(jmespath.search(job_spec.status_jmespath, poll_resp.json()))
+            if final_status in job_spec.complete_statuses:
+                break
+            if final_status in job_spec.failed_statuses:
+                raise RuntimeError(f"Async bulk job {job_id!r} failed with state {final_status!r}")
+            await self._sleep(min(5.0, job_spec.poll_interval_seconds * (1.5**attempt)))
+        else:
+            raise TimeoutError(f"Async bulk job {job_id!r} timed out (last state={final_status!r})")
+
+        # 5. Fetch both succeeded and failed row streams
+        succ_resp = await self._client.get(
+            job_spec.succeeded_results_path_template.format(job_id=job_id),
+            headers=headers,
+        )
+        succ_resp.raise_for_status()
+        fail_resp = await self._client.get(
+            job_spec.failed_results_path_template.format(job_id=job_id),
+            headers=headers,
+        )
+        fail_resp.raise_for_status()
+
+        succ_rows = _parse_bulk_result_stream(succ_resp, job_spec.result_format)
+        fail_rows = _parse_bulk_result_stream(fail_resp, job_spec.result_format)
+
+        # Match rows back by external_id / match field or positional order.
+        ext_field = ent_spec.external_id_field
+        results_by_ext: dict[str, WriteOperationResult] = {}
+        results_list: list[WriteOperationResult] = []
+
+        if ext_field:
+            for r in succ_rows:
+                ext_val = str(r.get(ext_field, ""))
+                results_by_ext[ext_val] = WriteOperationResult(
+                    source_id="",
+                    target_id=str(r.get(job_spec.result_id_field, "")),
+                    status="SUCCEEDED",
+                    status_code=200,
+                    created_payload=r,
+                )
+            for r in fail_rows:
+                ext_val = str(r.get(ext_field, ""))
+                results_by_ext[ext_val] = WriteOperationResult(
+                    source_id="",
+                    status="REJECTED",
+                    status_code=422,
+                    error=str(r.get(job_spec.result_error_field, "Bulk row failed")),
+                )
+            for sid, crow in zip(source_ids, clean_rows, strict=True):
+                ext_val = str(crow.get(ext_field, ""))
+                matched = results_by_ext.get(ext_val)
+                if matched is not None:
+                    results_list.append(matched.model_copy(update={"source_id": sid}))
+                else:
+                    results_list.append(
+                        WriteOperationResult(
+                            source_id=sid,
+                            status="REJECTED",
+                            error=f"Missing result row for {ext_field}={ext_val}",
+                        )
+                    )
+            return results_list
+
+        # Fallback: order-preserving merge if external_id_field not set
+        for idx, sid in enumerate(source_ids):
+            if idx < len(succ_rows):
+                r = succ_rows[idx]
+                results_list.append(
+                    WriteOperationResult(
+                        source_id=sid,
+                        target_id=str(r.get(job_spec.result_id_field, "")),
+                        status="SUCCEEDED",
+                        status_code=200,
+                        created_payload=r,
+                    )
+                )
+            else:
+                f_idx = idx - len(succ_rows)
+                err = (
+                    str(fail_rows[f_idx].get(job_spec.result_error_field, "Bulk row failed"))
+                    if f_idx < len(fail_rows)
+                    else "Unknown bulk failure"
+                )
+                results_list.append(
+                    WriteOperationResult(
+                        source_id=sid, status="REJECTED", status_code=422, error=err
+                    )
+                )
+        return results_list
+
+    async def compensate(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_id: str,
+        patch_fields: dict[str, Any] | None = None,
+    ) -> None:
+        ent_spec = self.spec.entities[entity]
+        headers = await self._auth_headers()
+        if action == "patch_null" and ent_spec.patch and patch_fields:
+            path = ent_spec.patch.path.format(id=target_id)
+            resp = await self._client.request(
+                ent_spec.patch.method,
+                path,
+                json=dict.fromkeys(patch_fields, None),
+                headers=headers,
+            )
+            if resp.status_code not in {200, 204, 404}:
+                resp.raise_for_status()
+        elif action == "delete" and ent_spec.delete:
+            path = ent_spec.delete.path.format(id=target_id)
+            resp = await self._client.request(ent_spec.delete.method, path, headers=headers)
+            if resp.status_code not in {200, 204, 404}:
+                resp.raise_for_status()
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
+def _parse_bulk_result_stream(resp: httpx.Response, fmt: str) -> list[dict[str, Any]]:
+    text = resp.text.strip()
+    if not text:
+        return []
+    if fmt == "json":
+        parsed = resp.json()
+        return list(parsed) if isinstance(parsed, list) else list(parsed.get("items", []))
+    reader = csv.DictReader(io.StringIO(text))
+    return [dict(row) for row in reader]
+
+
+def infer_fields_from_samples(samples: list[dict[str, Any]]) -> list[FieldSchema]:
+    """Infer basic FieldSchema list from up to 3 redacted structural sample records."""
+    if not samples:
+        return [FieldSchema(name="id", field_type=FieldType.STRING, is_primary_key=True)]
+    fields: list[FieldSchema] = []
+    for k, v in samples[0].items():
+        if isinstance(v, bool):
+            ftype = FieldType.BOOLEAN
+        elif isinstance(v, int):
+            ftype = FieldType.INT64
+        elif isinstance(v, float):
+            ftype = FieldType.FLOAT64
+        else:
+            ftype = FieldType.STRING
+        fields.append(FieldSchema(name=k, field_type=ftype, is_primary_key=(k == "id")))
+    return fields
