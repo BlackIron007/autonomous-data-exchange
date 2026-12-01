@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlencode
 
 import httpx
@@ -118,6 +120,39 @@ class ConnectionBroker:
             db_uri=db_uri,
             header_name=header_name,
             header_prefix=header_prefix,
+        )
+        self.vault.set(record)
+        return record
+
+    def import_sf_cli_session(
+        self,
+        *,
+        profile_name: str,
+        sf_org_display_json: str | dict[str, Any],
+        api_version: str = "v61.0",
+    ) -> CredentialRecord:
+        """Developer convenience: import `sf org display --json` session into encrypted vault."""
+        parsed = (
+            json.loads(sf_org_display_json)
+            if isinstance(sf_org_display_json, str)
+            else sf_org_display_json
+        )
+        res = parsed.get("result", parsed)
+        access_token = str(res.get("accessToken") or "")
+        instance_url = str(res.get("instanceUrl") or "")
+        if not access_token or not instance_url:
+            raise ValueError("sf org display JSON must contain accessToken and instanceUrl")
+
+        record = CredentialRecord(
+            profile_name=profile_name,
+            auth_type=AuthType.BEARER,
+            access_token=access_token,
+            extra={
+                "instance_url": instance_url.rstrip("/"),
+                "api_version": api_version,
+                "org_id": str(res.get("id", "")),
+                "username": str(res.get("username", "")),
+            },
         )
         self.vault.set(record)
         return record

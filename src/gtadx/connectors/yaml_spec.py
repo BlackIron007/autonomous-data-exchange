@@ -22,6 +22,8 @@ from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
     FieldType,
+    ForeignKeyEdge,
+    MappingSpec,
     SchemaCatalog,
     SideEffectDescriptor,
 )
@@ -68,6 +70,14 @@ class AsyncBulkJobSpec(BaseModel):
     max_poll_attempts: int = 20
 
 
+class CompositeGraphSpec(BaseModel):
+    """Declarative atomic multi-entity graph endpoint (e.g. Salesforce Composite Graph)."""
+
+    path: str
+    max_subrequests: int = 500
+    reference_prefix: str = "ref_"
+
+
 class YAMLEntitySpec(BaseModel):
     """Declarative schema & endpoint definition for a single entity."""
 
@@ -76,6 +86,7 @@ class YAMLEntitySpec(BaseModel):
     external_id_field: str | None = None
     soft_delete_field: str | None = None
     fields: list[FieldSchema]
+    foreign_keys: list[ForeignKeyEdge] = Field(default_factory=list)
     read: EndpointOpSpec | None = None
     insert: EndpointOpSpec | None = None
     patch: EndpointOpSpec | None = None
@@ -93,6 +104,7 @@ class YAMLConnectorSpec(BaseModel):
     base_url: str
     auth_profile: str | None = None
     allow_private_network: bool = False
+    composite_graph: CompositeGraphSpec | None = None
     entities: dict[str, YAMLEntitySpec]
 
     @classmethod
@@ -145,6 +157,118 @@ class YAMLSpecConnector:
         )
         self._catalog: SchemaCatalog | None = None
 
+    @property
+    def supports_atomic_graph(self) -> bool:
+        return self.spec.composite_graph is not None
+
+    async def write_atomic_graph_cluster(
+        self,
+        cluster_entities: list[str],
+        cluster_batches: dict[str, pa.Table],
+        *,
+        target_catalog: SchemaCatalog,
+        mapping: MappingSpec,
+    ) -> dict[str, list[WriteOperationResult]]:
+        """Execute required-cycle entities via declarative Composite Graph @{ref.id} refs."""
+        cg = self.spec.composite_graph
+        if cg is None:
+            raise RuntimeError("YAMLConnectorSpec lacks composite_graph configuration")
+
+        headers = await self._auth_headers()
+        rows_by_ent = {
+            ent: tbl.to_pylist() for ent, tbl in cluster_batches.items()
+        }
+        ref_lookup: dict[tuple[str, str], str] = {}
+        composite_reqs: list[dict[str, Any]] = []
+        meta_by_ref: dict[str, tuple[str, str, str]] = {}
+
+        counter = 0
+        for ent in cluster_entities:
+            ent_spec = self.spec.entities[ent]
+            if ent_spec.insert is None:
+                raise ValueError(f"Composite graph entity {ent!r} missing insert path")
+            emap = mapping.by_target(ent)
+            src_ent = emap.source_entity if emap else ent
+            for row in rows_by_ent.get(ent, []):
+                counter += 1
+                sid = str(row.get("__source_id", ""))
+                ref_id = f"{cg.reference_prefix}{ent}_{sid}"
+                ref_lookup[(src_ent, sid)] = ref_id
+                meta_by_ref[ref_id] = (ent, sid, ent_spec.primary_key)
+
+        for ent in cluster_entities:
+            ent_spec = self.spec.entities[ent]
+            assert ent_spec.insert is not None
+            tgt_schema = target_catalog.entities[ent]
+            for row in rows_by_ent.get(ent, []):
+                sid = str(row.get("__source_id", ""))
+                ref_id = f"{cg.reference_prefix}{ent}_{sid}"
+                body = {k: v for k, v in row.items() if k != "__source_id"}
+                for fk in tgt_schema.foreign_keys:
+                    raw_ref = body.get(fk.source_field)
+                    if raw_ref is None:
+                        continue
+                    parent_map = mapping.by_target(fk.target_entity)
+                    parent_src = parent_map.source_entity if parent_map else fk.target_entity
+                    parent_ref_id = ref_lookup.get((parent_src, str(raw_ref)))
+                    if parent_ref_id is not None:
+                        body[fk.source_field] = f"@{{{parent_ref_id}.{fk.target_field}}}"
+                composite_reqs.append(
+                    {
+                        "method": ent_spec.insert.method,
+                        "url": ent_spec.insert.path,
+                        "referenceId": ref_id,
+                        "body": body,
+                    }
+                )
+
+        resp = await self._client.post(
+            cg.path,
+            json={"graphs": [{"graphId": "g0", "compositeRequest": composite_reqs}]},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        results_by_ent: dict[str, list[WriteOperationResult]] = {e: [] for e in cluster_entities}
+        for graph in payload.get("graphs", []):
+            if not graph.get("isSuccessful", True):
+                err_txt = json.dumps(graph.get("graphResponse", {}), default=str)
+                for ref_id, (ent, sid, _) in meta_by_ref.items():
+                    results_by_ent[ent].append(
+                        WriteOperationResult(
+                            source_id=sid,
+                            status="REJECTED",
+                            status_code=422,
+                            error=f"Composite graph rollback ({ref_id}): {err_txt}",
+                        )
+                    )
+                continue
+            for item in graph.get("graphResponse", {}).get("compositeResponse", []):
+                ref_id = str(item.get("referenceId", ""))
+                ent, sid, pk = meta_by_ref[ref_id]
+                sc = int(item.get("httpStatusCode", 200))
+                body = item.get("body") or {}
+                if 200 <= sc < 300:
+                    results_by_ent[ent].append(
+                        WriteOperationResult(
+                            source_id=sid,
+                            target_id=str(body.get(pk, body.get("id", sid))),
+                            status="SUCCEEDED",
+                            status_code=sc,
+                            created_payload=body if isinstance(body, dict) else {},
+                        )
+                    )
+                else:
+                    results_by_ent[ent].append(
+                        WriteOperationResult(
+                            source_id=sid,
+                            status="REJECTED",
+                            status_code=sc,
+                            error=json.dumps(body, default=str),
+                        )
+                    )
+        return results_by_ent
+
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.spec.auth_profile is not None:
             return await self.broker.get_auth_headers(self.spec.auth_profile, self._client)
@@ -159,6 +283,7 @@ class YAMLSpecConnector:
                 external_id_field=ent.external_id_field,
                 soft_delete_field=ent.soft_delete_field,
                 fields=ent.fields,
+                foreign_keys=ent.foreign_keys,
                 supports_patch=(ent.patch is not None),
                 supports_delete=(ent.delete is not None),
                 supports_upsert=(ent.upsert is not None or ent.async_bulk_job is not None),

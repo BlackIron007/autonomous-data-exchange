@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec
 from gtadx.schema.ir import (
     EntityMapping,
+    EntitySchema,
     FieldMapping,
     MappingSpec,
     SchemaCatalog,
@@ -69,6 +70,15 @@ class MetadataLLMClient(Protocol):
         redacted_samples: dict[str, list[dict[str, Any]]],
     ) -> dict[str, Any]:
         """Return structured mapping proposals JSON from metadata + <=3 redacted samples."""
+
+    async def propose_repair_rule(
+        self,
+        *,
+        entity_schema: EntitySchema,
+        error_signature: str,
+        redacted_samples: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Synthesize a scalar DuckDB repair rule from error signature + <=3 redacted rows."""
 
 
 def _tokenize_name(name: str) -> list[str]:
@@ -164,6 +174,58 @@ class DeterministicMetadataMapper:
             )
         return {"entities": entity_proposals}
 
+    async def propose_repair_rule(
+        self,
+        *,
+        entity_schema: EntitySchema,
+        error_signature: str,
+        redacted_samples: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Heuristically synthesize deterministic DuckDB repair SQL from error signature."""
+        sig_lower = error_signature.lower()
+        sample = redacted_samples[0] if redacted_samples else {}
+
+        # Match negative numeric/budget rule (by keyword or negative value in failing sample)
+        if "negative" in sig_lower or "budget" in sig_lower or "validationrule" in sig_lower:
+            for fld in entity_schema.fields:
+                if fld.name in sample and fld.field_type.value in {"int64", "float64"}:
+                    val = sample[fld.name]
+                    if isinstance(val, (int, float)) and val < 0:
+                        return {
+                            "target_field": fld.name,
+                            "repair_sql": f'ABS("{fld.name}")',
+                            "confidence": 0.90,
+                            "rationale": f"Coerce negative {fld.name} to ABS({fld.name})",
+                        }
+
+        # Match picklist/enum or forbidden string prefix rule
+        if "picklist" in sig_lower or "status" in sig_lower or "country" in sig_lower:
+            for fld in entity_schema.fields:
+                if fld.name in sample and fld.field_type.value == "string":
+                    return {
+                        "target_field": fld.name,
+                        "repair_sql": f'UPPER(TRIM("{fld.name}"))',
+                        "confidence": 0.88,
+                        "rationale": f"Normalize picklist/string casing on {fld.name}",
+                    }
+
+        # Fallback: strip offending marker or trim whitespace on first string field in sample
+        if "forbidden" in sig_lower or "invalid" in sig_lower:
+            for fld in entity_schema.fields:
+                val = sample.get(fld.name)
+                if isinstance(val, str) and (
+                    "FORBIDDEN" in val.upper() or "INVALID" in val.upper()
+                ):
+                    return {
+                        "target_field": fld.name,
+                        "repair_sql": (
+                            f"TRIM(REGEXP_REPLACE(\"{fld.name}\", '(?i)(FORBIDDEN|INVALID)', ''))"
+                        ),
+                        "confidence": 0.86,
+                        "rationale": f"Strip blocked keyword from {fld.name}",
+                    }
+        return None
+
 
 class GeminiMetadataLLMClient:
     """Optional lightweight httpx Gemini REST client strictly bounded to metadata + <=3 samples."""
@@ -197,6 +259,47 @@ class GeminiMetadataLLMClient:
                 "source_catalog": source_catalog.model_dump(mode="json"),
                 "target_catalog": target_catalog.model_dump(mode="json"),
                 "redacted_samples": redacted_samples,
+            },
+            default=str,
+        )
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent"
+        )
+        body = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        if self._http_client is not None:
+            resp = await self._http_client.post(
+                url, params={"key": self.api_key}, json=body, timeout=30.0
+            )
+        else:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(url, params={"key": self.api_key}, json=body)
+        resp.raise_for_status()
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return dict(json.loads(text))
+
+    async def propose_repair_rule(
+        self,
+        *,
+        entity_schema: EntitySchema,
+        error_signature: str,
+        redacted_samples: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        if not self.api_key:
+            raise ValueError("GEMINI_API_KEY must be set to invoke GeminiMetadataLLMClient")
+        prompt = json.dumps(
+            {
+                "instruction": (
+                    "Synthesize ONE safe DuckDB scalar SQL repair expression for the failing "
+                    "target_field. Return JSON {'target_field': ..., 'repair_sql': ..., "
+                    "'confidence': ..., 'rationale': ...}."
+                ),
+                "entity_schema": entity_schema.model_dump(mode="json"),
+                "error_signature": error_signature,
+                "redacted_samples": redacted_samples[:3],
             },
             default=str,
         )
@@ -344,3 +447,24 @@ class AIMetadataCompiler:
             requires_hitl_review=any_review_needed,
             llm_tokens_at_runtime=0,
         )
+
+    async def propose_repair_rule(
+        self,
+        *,
+        entity_schema: EntitySchema,
+        error_signature: str,
+        redacted_samples: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Propose a validated scalar DuckDB repair rule from <=3 redacted failing samples."""
+        if len(redacted_samples) > 3:
+            raise ValueError("Metadata-only AI rule violated: maximum 3 failing samples allowed")
+        scrubbed = [redact_dict(r) for r in redacted_samples]
+        proposal = await self.llm.propose_repair_rule(
+            entity_schema=entity_schema,
+            error_signature=error_signature,
+            redacted_samples=scrubbed,
+        )
+        if proposal is None:
+            return None
+        validate_safe_scalar_sql(str(proposal["repair_sql"]))
+        return proposal

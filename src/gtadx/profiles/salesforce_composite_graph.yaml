@@ -1,0 +1,54 @@
+version: "1.0"
+system_name: salesforce_composite_graph
+base_url: ${base_url}
+auth_profile: ${auth_profile}
+composite_graph:
+  path: /services/data/${api_version}/composite/graph
+  max_subrequests: 500
+  reference_prefix: ref_
+entities:
+  Account:
+    primary_key: id
+    external_id_field: ${external_id_field}
+    fields:
+      - name: id
+        field_type: string
+        is_primary_key: true
+        read_only: true
+      - name: Name
+        field_type: string
+        nullable: false
+      - name: Primary_Contact__c
+        field_type: string
+        nullable: false
+    foreign_keys:
+      - source_entity: Account
+        source_field: Primary_Contact__c
+        target_entity: Contact
+        target_field: id
+        nullable: false
+    insert:
+      method: POST
+      path: /services/data/${api_version}/sobjects/Account
+  Contact:
+    primary_key: id
+    fields:
+      - name: id
+        field_type: string
+        is_primary_key: true
+        read_only: true
+      - name: LastName
+        field_type: string
+        nullable: false
+      - name: AccountId
+        field_type: string
+        nullable: false
+    foreign_keys:
+      - source_entity: Contact
+        source_field: AccountId
+        target_entity: Account
+        target_field: id
+        nullable: false
+    insert:
+      method: POST
+      path: /services/data/${api_version}/sobjects/Contact

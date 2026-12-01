@@ -1,0 +1,309 @@
+"""FastAPI + WebSocket Control Plane for GT-ADX."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import uuid
+from typing import Any, Literal
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+
+from gtadx.api.manager import ControlPlaneManager, RunConflictError
+from gtadx.api.models import (
+    ApplySelfHealRequest,
+    ApproveGateRequest,
+    CompileMappingRequest,
+    ConnectionSummary,
+    CreateRunRequest,
+    EntityDetailResponse,
+    PaginatedEntitiesResponse,
+    PKCECompleteRequest,
+    PKCEStartRequest,
+    RegisterConnectionRequest,
+    ResumeRunRequest,
+    RollbackRequest,
+    SFCliImportRequest,
+    StaticAuthRequest,
+)
+from gtadx.profiles.loader import list_profiles
+from gtadx.security.redactor import redact_text
+from gtadx.security.ssrf import SSRFBlockedError
+
+
+def _verify_api_token(
+    authorization: str | None = Header(default=None),
+) -> None:
+    expected = os.environ.get("GTADX_API_TOKEN", "").strip()
+    if not expected:
+        return
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    supplied = authorization.removeprefix("Bearer ").strip()
+    if not secrets.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="Invalid GTADX_API_TOKEN")
+
+
+def create_control_plane_app(
+    manager: ControlPlaneManager | None = None,
+    *,
+    cors_origins: list[str] | None = None,
+) -> FastAPI:
+    """Create the decoupled GT-ADX FastAPI + WebSocket control plane application."""
+    mgr = manager or ControlPlaneManager()
+    app = FastAPI(title="GT-ADX Control Plane API", version="0.1.0")
+    app.state.manager = mgr
+
+    origins = cors_origins or [
+        o.strip()
+        for o in os.environ.get("GTADX_CORS_ORIGINS", "http://localhost:3000").split(",")
+        if o.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    auth_dep = [Depends(_verify_api_token)]
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "service": "gt-adx"}
+
+    @app.get("/profiles", dependencies=auth_dep)
+    async def get_profiles() -> list[dict[str, str]]:
+        return list_profiles()
+
+    @app.post("/auth/static", dependencies=auth_dep)
+    async def register_static_auth(req: StaticAuthRequest) -> dict[str, str]:
+        rec = mgr.broker.register_static_profile(
+            profile_name=req.profile_name,
+            auth_type=req.auth_type,
+            api_key=req.api_key,
+            access_token=req.access_token,
+            db_uri=req.db_uri,
+            header_name=req.header_name,
+            header_prefix=req.header_prefix,
+        )
+        return {"profile_name": rec.profile_name, "auth_type": rec.auth_type.value}
+
+    @app.post("/auth/pkce/start", dependencies=auth_dep)
+    async def start_pkce(req: PKCEStartRequest) -> dict[str, str]:
+        sess = mgr.broker.start_pkce_session(
+            profile_name=req.profile_name,
+            auth_url=req.auth_url,
+            token_url=req.token_url,
+            client_id=req.client_id,
+            redirect_uri=req.redirect_uri,
+            scopes=req.scopes,
+        )
+        return {
+            "session_id": sess.session_id,
+            "authorization_url": sess.authorization_url,
+            "state": sess.state,
+            "expires_at_utc": sess.expires_at_utc,
+        }
+
+    @app.post("/auth/pkce/complete", dependencies=auth_dep)
+    async def complete_pkce(req: PKCECompleteRequest) -> dict[str, str]:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            rec = await mgr.broker.complete_pkce_session(
+                session_id=req.session_id,
+                code=req.code,
+                state=req.state,
+                http_client=client,
+            )
+        return {"profile_name": rec.profile_name, "status": "COMPLETED"}
+
+    @app.post("/auth/sf-cli-import", dependencies=auth_dep)
+    async def import_sf_cli(req: SFCliImportRequest) -> dict[str, str]:
+        try:
+            rec = mgr.broker.import_sf_cli_session(
+                profile_name=req.profile_name,
+                sf_org_display_json=req.sf_org_display_json,
+                api_version=req.api_version,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        return {
+            "profile_name": rec.profile_name,
+            "instance_url": rec.extra.get("instance_url", ""),
+            "api_version": rec.extra.get("api_version", ""),
+        }
+
+    @app.post("/connections", response_model=ConnectionSummary, dependencies=auth_dep)
+    async def create_connection(req: RegisterConnectionRequest) -> ConnectionSummary:
+        try:
+            return mgr.register_connection(req)
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.get("/connections", response_model=list[ConnectionSummary], dependencies=auth_dep)
+    async def list_connections() -> list[ConnectionSummary]:
+        return mgr.list_connections()
+
+    @app.get(
+        "/connections/{conn_id}/entities",
+        response_model=PaginatedEntitiesResponse,
+        dependencies=auth_dep,
+    )
+    async def list_connection_entities(
+        conn_id: str,
+        search: str = Query(default=""),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> PaginatedEntitiesResponse:
+        try:
+            return await mgr.list_entities(conn_id, search=search, limit=limit, offset=offset)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get(
+        "/connections/{conn_id}/entities/{entity_name}",
+        response_model=EntityDetailResponse,
+        dependencies=auth_dep,
+    )
+    async def get_connection_entity(conn_id: str, entity_name: str) -> EntityDetailResponse:
+        try:
+            ent = await mgr.get_entity_detail(conn_id, entity_name)
+            return EntityDetailResponse(conn_id=conn_id, entity=ent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/mappings/compile", dependencies=auth_dep)
+    async def compile_mapping(req: CompileMappingRequest) -> dict[str, Any]:
+        try:
+            compiled = await mgr.compile_mapping(req)
+            return compiled.model_dump(mode="json")
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.post("/runs", dependencies=auth_dep)
+    async def create_and_start_run(req: CreateRunRequest) -> dict[str, Any]:
+        run_id = req.run_id or f"run-{uuid.uuid4().hex[:10]}"
+        try:
+            result = await mgr.start_or_resume_run(
+                run_id=run_id,
+                source_conn_id=req.source_conn_id,
+                target_conn_id=req.target_conn_id,
+                mapping=req.mapping,
+                auto_approve=req.auto_approve,
+            )
+            return result.model_dump(mode="json")
+        except RunConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.get("/runs/{run_id}", dependencies=auth_dep)
+    async def get_run(run_id: str) -> dict[str, Any]:
+        try:
+            return mgr.get_run_summary(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/runs/{run_id}/events", dependencies=auth_dep)
+    async def get_run_events(
+        run_id: str, since_seq: int = Query(default=0, ge=0)
+    ) -> list[dict[str, Any]]:
+        return [e.model_dump(mode="json") for e in mgr.list_run_events(run_id, since_seq=since_seq)]
+
+    @app.post("/runs/{run_id}/approve", dependencies=auth_dep)
+    async def approve_gate(run_id: str, req: ApproveGateRequest) -> dict[str, str]:
+        try:
+            mgr.approve_gate(
+                run_id=run_id,
+                gate=req.gate,
+                approver=req.approver,
+                policy_overrides=req.policy_overrides,
+                notes=req.notes,
+            )
+            return {"run_id": run_id, "gate": req.gate.value, "status": "APPROVED"}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/runs/{run_id}/resume", dependencies=auth_dep)
+    async def resume_run(run_id: str, req: ResumeRunRequest) -> dict[str, Any]:
+        try:
+            result = await mgr.resume_existing_run(run_id, auto_approve=req.auto_approve)
+            return result.model_dump(mode="json")
+        except RunConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/runs/{run_id}/self-heal/propose", dependencies=auth_dep)
+    async def propose_self_heal(run_id: str) -> dict[str, Any]:
+        try:
+            plan = await mgr.propose_self_heal(run_id)
+            return plan.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/runs/{run_id}/self-heal/apply", dependencies=auth_dep)
+    async def apply_self_heal(run_id: str, req: ApplySelfHealRequest) -> dict[str, int]:
+        try:
+            return await mgr.apply_self_heal(run_id, auto_approve=req.auto_approve)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/runs/{run_id}/rollback", dependencies=auth_dep)
+    async def rollback_run(run_id: str, req: RollbackRequest) -> dict[str, Any]:
+        try:
+            res = await mgr.rollback_run(
+                run_id, confirm_sequence_gaps=req.confirm_sequence_gaps
+            )
+            return res.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/runs/{run_id}/certificate", dependencies=auth_dep)
+    async def get_certificate(
+        run_id: str,
+        format: Literal["json", "html"] = Query(default="json"),
+    ):
+        try:
+            cert, html_doc = mgr.generate_certificate(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if format == "html":
+            return HTMLResponse(content=html_doc)
+        return cert.model_dump(mode="json")
+
+    @app.websocket("/ws/runs/{run_id}")
+    async def stream_run_events(
+        websocket: WebSocket,
+        run_id: str,
+        since_seq: int = Query(default=0, ge=0),
+        token: str | None = Query(default=None),
+    ) -> None:
+        expected = os.environ.get("GTADX_API_TOKEN", "").strip()
+        if expected and (not token or not secrets.compare_digest(token, expected)):
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        last_sent = since_seq
+        try:
+            async with mgr.event_bus.subscribe(run_id) as queue:
+                # Replay any historical events missed prior to subscription.
+                for ev in mgr.list_run_events(run_id, since_seq=since_seq):
+                    await websocket.send_json(ev.model_dump(mode="json"))
+                    last_sent = max(last_sent, ev.seq_no)
+
+                while True:
+                    ev = await queue.get()
+                    if ev.seq_no > last_sent:
+                        await websocket.send_json(ev.model_dump(mode="json"))
+                        last_sent = ev.seq_no
+        except WebSocketDisconnect:
+            return
+
+    return app

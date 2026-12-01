@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import typer
@@ -56,3 +57,33 @@ def list_profiles(
     vault = _build_vault(vault_file)
     for name in vault.list_profiles():
         _console.print(f"- {name}")
+
+
+@auth_app.command("import-sf")
+def import_sf_cli(
+    profile: str = typer.Option(..., "--profile", help="GT-ADX profile name"),
+    target_org: str = typer.Option(..., "--target-org", help="Salesforce CLI org alias/username"),
+    api_version: str = typer.Option("v61.0", "--api-version"),
+    vault_file: Path | None = typer.Option(None, "--vault-file"),
+    state_db: Path = typer.Option(Path(".gtadx/state.sqlite"), "--state-db"),
+) -> None:
+    """Developer convenience: import an authenticated `sf org display --json` session."""
+    proc = subprocess.run(
+        ["sf", "org", "display", "--json", "--target-org", target_org],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    broker = ConnectionBroker(_build_vault(vault_file), session_db_path=state_db)
+    try:
+        rec = broker.import_sf_cli_session(
+            profile_name=profile,
+            sf_org_display_json=proc.stdout,
+            api_version=api_version,
+        )
+        _console.print(
+            f"[green]Imported Salesforce session[/green] '{profile}' "
+            f"({rec.extra.get('instance_url', '')})"
+        )
+    finally:
+        broker.close()

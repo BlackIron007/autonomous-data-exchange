@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState
 
 
@@ -52,9 +53,10 @@ class StateStore:
     def __init__(self, db_path: Path | str = ":memory:") -> None:
         if isinstance(db_path, Path):
             db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -87,9 +89,23 @@ class StateStore:
                 status TEXT NOT NULL,
                 target_id TEXT,
                 error_message TEXT,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                heal_attempt INTEGER NOT NULL DEFAULT 0,
                 updated_at_utc TEXT NOT NULL,
                 PRIMARY KEY (run_id, entity, source_id)
             );
+
+            CREATE TABLE IF NOT EXISTS run_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                seq_no INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                timestamp_utc TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_run_events_run_seq
+                ON run_events (run_id, seq_no);
 
             CREATE TABLE IF NOT EXISTS wal_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -241,22 +257,112 @@ class StateStore:
         status: RecordStatus,
         target_id: str | None = None,
         error_message: str | None = None,
+        payload: dict[str, Any] | None = None,
+        heal_attempt: int | None = None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
+        payload_json = json.dumps(payload, default=str) if payload is not None else None
         self.conn.execute(
             """
             INSERT INTO record_states
-                (run_id, entity, source_id, status, target_id, error_message, updated_at_utc)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (run_id, entity, source_id, status, target_id, error_message,
+                 payload_json, heal_attempt, updated_at_utc)
+            VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), COALESCE(?, 0), ?)
             ON CONFLICT(run_id, entity, source_id) DO UPDATE SET
                 status = excluded.status,
                 target_id = COALESCE(excluded.target_id, record_states.target_id),
                 error_message = excluded.error_message,
+                payload_json = COALESCE(?, record_states.payload_json),
+                heal_attempt = COALESCE(?, record_states.heal_attempt),
                 updated_at_utc = excluded.updated_at_utc
             """,
-            (run_id, entity, str(source_id), status.value, target_id, error_message, now),
+            (
+                run_id,
+                entity,
+                str(source_id),
+                status.value,
+                target_id,
+                error_message,
+                payload_json,
+                heal_attempt,
+                now,
+                payload_json,
+                heal_attempt,
+            ),
         )
         self.conn.commit()
+
+    def list_quarantined_records(self, run_id: str) -> list[dict[str, Any]]:
+        """Return all QUARANTINED records with stored payloads and heal_attempt counters."""
+        rows = self.conn.execute(
+            """
+            SELECT run_id, entity, source_id, status, error_message,
+                   payload_json, heal_attempt, updated_at_utc
+            FROM record_states
+            WHERE run_id = ? AND status = ?
+            ORDER BY entity, source_id
+            """,
+            (run_id, RecordStatus.QUARANTINED.value),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["payload"] = json.loads(item.pop("payload_json") or "{}")
+            result.append(item)
+        return result
+
+    def append_event(
+        self,
+        *,
+        run_id: str,
+        event_type: RunEventType,
+        payload: dict[str, Any] | None = None,
+    ) -> RunEvent:
+        """Persist a monotonic run lifecycle event for WebSocket replay."""
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM run_events WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        next_seq = int(row["max_seq"]) + 1
+        now = datetime.now(UTC).isoformat()
+        clean_payload = payload or {}
+        self.conn.execute(
+            """
+            INSERT INTO run_events (run_id, seq_no, event_type, payload_json, timestamp_utc)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (run_id, next_seq, event_type.value, json.dumps(clean_payload, default=str), now),
+        )
+        self.conn.commit()
+        return RunEvent(
+            run_id=run_id,
+            seq_no=next_seq,
+            event_type=event_type,
+            payload=clean_payload,
+            timestamp_utc=now,
+        )
+
+    def list_events(self, run_id: str, *, since_seq: int = 0) -> list[RunEvent]:
+        """Fetch persisted run events strictly after since_seq."""
+        rows = self.conn.execute(
+            """
+            SELECT run_id, seq_no, event_type, payload_json, timestamp_utc
+            FROM run_events
+            WHERE run_id = ? AND seq_no > ?
+            ORDER BY seq_no ASC
+            """,
+            (run_id, since_seq),
+        ).fetchall()
+        return [
+            RunEvent(
+                run_id=str(r["run_id"]),
+                seq_no=int(r["seq_no"]),
+                event_type=RunEventType(r["event_type"]),
+                payload=json.loads(r["payload_json"]),
+                timestamp_utc=str(r["timestamp_utc"]),
+            )
+            for r in rows
+        ]
 
     def get_record_status(self, run_id: str, entity: str, source_id: str) -> RecordStatus | None:
         row = self.conn.execute(

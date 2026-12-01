@@ -14,27 +14,31 @@ class WritePhase(BaseModel):
     """Single execution step in a cycle-broken migration plan."""
 
     phase_index: int
-    mode: Literal["insert", "patch"]
+    mode: Literal["insert", "patch", "atomic_graph"]
     entity: str
+    cluster_entities: list[str] = Field(default_factory=list)
     deferred_fk_fields: list[str] = Field(default_factory=list)
     depends_on_entities: list[str] = Field(default_factory=list)
 
 
 class MigrationPlan(BaseModel):
-    """Topologically ordered migration plan with cyclic SCC two-phase breaks."""
+    """Topologically ordered migration plan with cyclic SCC breaks and Gate 1 warnings."""
 
     sccs: list[list[str]] = Field(default_factory=list)
     phases: list[WritePhase] = Field(default_factory=list)
     rollback_order: list[str] = Field(default_factory=list)
+    blocking_warnings: list[str] = Field(default_factory=list)
 
 
 class CycleBreakingPlanner:
-    """Uses NetworkX Tarjan SCCs + condensation DAG to plan two-phase insert + PATCH loads."""
+    """Uses NetworkX Tarjan SCCs + condensation DAG to plan 2-phase or atomic_graph loads."""
 
     def build_plan(
         self,
         target_catalog: SchemaCatalog,
         target_entities: list[str],
+        *,
+        supports_atomic_graph: bool = False,
     ) -> MigrationPlan:
         """Compute dependency order, cyclic SCC breaks, and leaf-first rollback order."""
         included = set(target_entities)
@@ -60,6 +64,7 @@ class CycleBreakingPlanner:
         ordered_entities: list[str] = []
         phases: list[WritePhase] = []
         deferred_by_entity: dict[str, list[str]] = {}
+        blocking_warnings: list[str] = []
 
         for scc_id in topo_scc_ids:
             members = sorted(condensation.nodes[scc_id]["members"])
@@ -88,8 +93,6 @@ class CycleBreakingPlanner:
                 continue
 
             cyclic_sccs.append(members)
-            # Order members inside cyclic SCC: entities with fewer non-nullable intra-SCC FKs first
-            # so non-nullable edges are satisfied by earlier inserts wherever possible.
             member_set = set(members)
 
             def _scc_sort_key(
@@ -107,6 +110,50 @@ class CycleBreakingPlanner:
             scc_ordered = sorted(members, key=_scc_sort_key)
             pos = {name: idx for idx, name in enumerate(scc_ordered)}
 
+            # Detect whether any feedback edge in this SCC is required (nullable=False).
+            required_cycle_edges: list[ForeignKeyEdge] = []
+            for ent in scc_ordered:
+                for fk in edges_by_child[ent]:
+                    if (
+                        fk.target_entity in member_set
+                        and pos[fk.target_entity] >= pos[ent]
+                        and not fk.nullable
+                    ):
+                        required_cycle_edges.append(fk)
+
+            if required_cycle_edges:
+                ordered_entities.extend(scc_ordered)
+                external_deps = sorted(
+                    {
+                        fk.target_entity
+                        for ent in scc_ordered
+                        for fk in edges_by_child[ent]
+                        if fk.target_entity not in member_set
+                    }
+                )
+                if supports_atomic_graph:
+                    phases.append(
+                        WritePhase(
+                            phase_index=len(phases),
+                            mode="atomic_graph",
+                            entity=scc_ordered[0],
+                            cluster_entities=scc_ordered,
+                            deferred_fk_fields=[fk.source_field for fk in required_cycle_edges],
+                            depends_on_entities=external_deps,
+                        )
+                    )
+                else:
+                    edge_desc = ", ".join(
+                        f"{e.source_entity}.{e.source_field}->{e.target_entity}"
+                        for e in required_cycle_edges
+                    )
+                    blocking_warnings.append(
+                        f"Required-cycle escalation blocked for SCC {scc_ordered}: "
+                        f"non-nullable cycle ({edge_desc}) requires an atomic graph target "
+                        "(e.g., OData $batch Content-ID or Salesforce Composite Graph)."
+                    )
+                continue
+
             for ent in scc_ordered:
                 ordered_entities.append(ent)
                 deferred_fields: list[str] = []
@@ -115,11 +162,6 @@ class CycleBreakingPlanner:
                     if fk.target_entity in member_set:
                         # Defer self-loops or FKs pointing to entities inserted later in this SCC.
                         if pos[fk.target_entity] >= pos[ent]:
-                            if not fk.nullable:
-                                raise ValueError(
-                                    f"Unbreakable non-nullable cycle on {ent}.{fk.source_field} "
-                                    f"-> {fk.target_entity}.{fk.target_field}"
-                                )
                             deferred_fields.append(fk.source_field)
                         else:
                             satisfied_deps.append(fk.target_entity)
@@ -156,4 +198,5 @@ class CycleBreakingPlanner:
             sccs=cyclic_sccs,
             phases=phases,
             rollback_order=list(reversed(ordered_entities)),
+            blocking_warnings=blocking_warnings,
         )

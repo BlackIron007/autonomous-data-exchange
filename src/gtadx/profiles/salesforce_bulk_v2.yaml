@@ -1,0 +1,47 @@
+version: "1.0"
+system_name: salesforce_bulk_v2
+base_url: ${base_url}
+auth_profile: ${auth_profile}
+entities:
+  Account:
+    primary_key: Id
+    external_id_field: ${external_id_field}
+    fields:
+      - name: Id
+        field_type: string
+        is_primary_key: true
+        read_only: true
+      - name: ${external_id_field}
+        field_type: string
+        is_natural_key: true
+      - name: Name
+        field_type: string
+        nullable: false
+      - name: Industry
+        field_type: string
+      - name: Phone
+        field_type: string
+        semantic_hint: phone
+    async_bulk_job:
+      create_job_path: /services/data/${api_version}/jobs/ingest
+      create_job_method: POST
+      create_job_body:
+        object: ${object_name}
+        operation: upsert
+        externalIdFieldName: ${external_id_field}
+        contentType: CSV
+      job_id_jmespath: id
+      upload_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/batches
+      upload_method: PUT
+      upload_format: csv
+      close_path_template: /services/data/${api_version}/jobs/ingest/{job_id}
+      close_method: PATCH
+      close_body:
+        state: UploadComplete
+      poll_path_template: /services/data/${api_version}/jobs/ingest/{job_id}
+      status_jmespath: state
+      succeeded_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/successfulResults
+      failed_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/failedResults
+      result_format: csv
+      result_id_field: sf__Id
+      result_error_field: sf__Error

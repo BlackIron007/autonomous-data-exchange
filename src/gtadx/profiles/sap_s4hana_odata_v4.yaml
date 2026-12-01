@@ -1,0 +1,10 @@
+version: "1.0"
+system_name: sap_s4hana_odata_v4
+protocol: odata
+base_url: ${base_url}
+auth_profile: ${auth_profile}
+odata:
+  batch_format: multipart
+  enable_csrf_handshake: true
+  sap_client: "${sap_client}"
+  api_version: ${api_version}

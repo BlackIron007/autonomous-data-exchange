@@ -10,8 +10,10 @@ from pydantic import BaseModel, Field
 
 from gtadx.connectors.base import ProtocolConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher
+from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
+from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
 from gtadx.engine.state import RecordStatus, StateStore, WALAction
 from gtadx.engine.transform import DuckDBTransformer
 from gtadx.hitl.gates import (
@@ -25,7 +27,7 @@ from gtadx.hygiene.dedup import GoldenRecordDeduplicator, HygieneOutput, MergePr
 from gtadx.hygiene.normalize import cleanse_table
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
-from gtadx.schema.ir import MappingSpec
+from gtadx.schema.ir import MappingSpec, SchemaCatalog
 
 
 class MigrationResult(BaseModel):
@@ -64,6 +66,8 @@ class MigrationRunner:
         state_store: StateStore,
         *,
         dispatcher: BulkDispatcher | None = None,
+        event_bus: EventBus | None = None,
+        self_healer: QuarantineSelfHealer | None = None,
     ) -> None:
         self.state = state_store
         self.ledger = HITLLedger(state_store.conn)
@@ -73,6 +77,18 @@ class MigrationRunner:
         self.blast_analyzer = BlastRadiusAnalyzer()
         self.reconciler = ParityReconciler()
         self.dispatcher = dispatcher or BulkDispatcher()
+        self.event_bus = event_bus or EventBus()
+        self.self_healer = self_healer or QuarantineSelfHealer(dispatcher=self.dispatcher)
+
+    def _emit(
+        self,
+        run_id: str,
+        event_type: RunEventType,
+        payload: dict[str, Any] | None = None,
+    ) -> RunEvent:
+        event = self.state.append_event(run_id=run_id, event_type=event_type, payload=payload)
+        self.event_bus.publish(event)
+        return event
 
     def approve_gate(
         self,
@@ -143,6 +159,15 @@ class MigrationRunner:
             source_name="source",
             target_name="target",
         )
+        self._emit(
+            run_id,
+            RunEventType.GATE_PAUSED,
+            {
+                "state": paused_state.value,
+                "gate": gate.value,
+                "artifact_hash": artifact_hash,
+            },
+        )
         return MigrationResult(
             run_id=run_id,
             state=paused_state,
@@ -169,11 +194,26 @@ class MigrationRunner:
             source_name="source",
             target_name="target",
         )
+        self._emit(active_run_id, RunEventType.PHASE_STARTED, {"stage": "DISCOVERING"})
         source_catalog = await source.discover_schema()
         target_catalog = await target.discover_schema()
         side_effects = await target.inspect_side_effects()
         target_entities = [em.target_entity for em in mapping.entities]
-        plan = self.planner.build_plan(target_catalog, target_entities)
+        plan = self.planner.build_plan(
+            target_catalog,
+            target_entities,
+            supports_atomic_graph=bool(getattr(target, "supports_atomic_graph", False)),
+        )
+        self._emit(
+            active_run_id,
+            RunEventType.SCHEMA_DISCOVERED,
+            {
+                "source_entities": list(source_catalog.entities.keys()),
+                "target_entities": list(target_catalog.entities.keys()),
+                "sccs": plan.sccs,
+                "blocking_warnings": plan.blocking_warnings,
+            },
+        )
 
         schema_artifact = {
             "source_catalog": source_catalog.model_dump(mode="json"),
@@ -191,6 +231,9 @@ class MigrationRunner:
         if paused is not None:
             paused.plan = plan
             return paused
+
+        if plan.blocking_warnings:
+            raise ValueError("; ".join(plan.blocking_warnings))
 
         # --- Stage 2: PROFILING (Normalize & Golden-Record Dedup) -> Gate 2 ---
         self.state.upsert_run(
@@ -467,13 +510,104 @@ class MigrationRunner:
                                 source_id=res.source_id,
                                 status=RecordStatus.QUARANTINED,
                                 error_message=res.error,
+                                payload=row_lookup.get(res.source_id),
                             )
                             quarantined_or_blocked_counts[src_name] += 1
+                            self._emit(
+                                active_run_id,
+                                RunEventType.ROW_QUARANTINED,
+                                {
+                                    "entity": src_name,
+                                    "source_id": res.source_id,
+                                    "error": res.error,
+                                },
+                            )
 
+                    self._emit(
+                        active_run_id,
+                        RunEventType.BATCH_PROGRESS,
+                        {
+                            "entity": phase.entity,
+                            "mode": "insert",
+                            "succeeded": len(succeeded_rows),
+                            "total": len(sendable_rows),
+                        },
+                    )
                     if succeeded_rows:
                         expected_written_for_reconcile[src_name] = pa.Table.from_pylist(
                             succeeded_rows
                         )
+
+            elif phase.mode == "atomic_graph":
+                cluster_fn = getattr(target, "write_atomic_graph_cluster", None)
+                if not callable(cluster_fn):
+                    raise RuntimeError(
+                        f"Target lacks write_atomic_graph_cluster for {phase.cluster_entities}"
+                    )
+                cluster_batches = {
+                    ent: prepared_batches[ent]
+                    for ent in phase.cluster_entities
+                    if ent in prepared_batches and prepared_batches[ent].num_rows > 0
+                }
+                if cluster_batches:
+                    cluster_res = await cluster_fn(
+                        phase.cluster_entities,
+                        cluster_batches,
+                        target_catalog=target_catalog,
+                        mapping=mapping,
+                    )
+                    for tgt_ent, res_list in cluster_res.items():
+                        emap = mapping.by_target(tgt_ent)
+                        if emap is None:
+                            continue
+                        src_e = emap.source_entity
+                        h_e = hygiene_by_source.get(src_e)
+                        rows_map = {
+                            str(r["__source_id"]): r for r in cluster_batches[tgt_ent].to_pylist()
+                        }
+                        succ_rows: list[dict[str, Any]] = []
+                        for res in res_list:
+                            merged_ids = (
+                                h_e.golden_to_merged.get(res.source_id, [res.source_id])
+                                if h_e is not None
+                                else [res.source_id]
+                            )
+                            if res.status == "SUCCEEDED" and res.target_id is not None:
+                                self.state.put_key_mapping(
+                                    run_id=active_run_id,
+                                    source_entity=src_e,
+                                    source_ids=merged_ids,
+                                    golden_source_id=res.source_id,
+                                    target_entity=tgt_ent,
+                                    target_id=res.target_id,
+                                )
+                                self.state.set_record_state(
+                                    run_id=active_run_id,
+                                    entity=src_e,
+                                    source_id=res.source_id,
+                                    status=RecordStatus.SUCCEEDED,
+                                    target_id=res.target_id,
+                                )
+                                self.state.append_wal(
+                                    run_id=active_run_id,
+                                    action=WALAction.INSERT,
+                                    target_entity=tgt_ent,
+                                    target_id=res.target_id,
+                                    source_id=res.source_id,
+                                )
+                                succ_rows.append(rows_map[res.source_id])
+                            else:
+                                self.state.set_record_state(
+                                    run_id=active_run_id,
+                                    entity=src_e,
+                                    source_id=res.source_id,
+                                    status=RecordStatus.QUARANTINED,
+                                    error_message=res.error,
+                                    payload=rows_map.get(res.source_id),
+                                )
+                                quarantined_or_blocked_counts[src_e] += 1
+                        if succ_rows:
+                            expected_written_for_reconcile[src_e] = pa.Table.from_pylist(succ_rows)
 
             else:
                 # Phase 2: PATCH deferred cyclic FK fields once all Phase 1 IDs are minted.
@@ -545,6 +679,15 @@ class MigrationRunner:
                                 source_id=res.source_id,
                                 patch_fields=patched_cols,
                             )
+                            self._emit(
+                                active_run_id,
+                                RunEventType.CYCLE_PATCH_APPLIED,
+                                {
+                                    "entity": phase.entity,
+                                    "target_id": res.target_id,
+                                    "fields": list(patched_cols.keys()),
+                                },
+                            )
 
         # --- Stage 5: Post-Migration Parity Reconciliation & Final State ---
         reconcile_report = await self.reconciler.reconcile(
@@ -576,6 +719,11 @@ class MigrationRunner:
             state=final_state,
             source_name=source_catalog.system_name,
             target_name=target_catalog.system_name,
+        )
+        self._emit(
+            active_run_id,
+            RunEventType.PARITY_VERIFIED,
+            {"passed": reconcile_report.passed, "state": final_state.value},
         )
 
         return MigrationResult(
@@ -657,12 +805,74 @@ class MigrationRunner:
             source_name="source",
             target_name="target",
         )
+        self._emit(
+            run_id,
+            RunEventType.ROLLBACK_COMPLETED,
+            {"compensated_count": compensated},
+        )
         return MigrationResult(
             run_id=run_id,
             state=RunState.ROLLED_BACK,
             compensated_count=compensated,
             sequence_gap_warnings=seq_warnings,
         )
+
+    async def propose_self_heal(
+        self,
+        *,
+        run_id: str,
+        target_catalog: SchemaCatalog,
+        mapping: MappingSpec,
+    ) -> SelfHealPlan:
+        """Synthesize metadata-only quarantine repair proposals and emit SELF_HEAL_PROPOSED."""
+        plan = await self.self_healer.propose_repairs(
+            run_id=run_id,
+            target_catalog=target_catalog,
+            mapping=mapping,
+            state_store=self.state,
+            ledger=self.ledger,
+        )
+        self._emit(
+            run_id,
+            RunEventType.SELF_HEAL_PROPOSED,
+            {
+                "proposal_count": len(plan.proposals),
+                "artifact_hash": plan.artifact_hash,
+            },
+        )
+        return plan
+
+    async def apply_self_heal(
+        self,
+        *,
+        run_id: str,
+        target: ProtocolConnector,
+        target_catalog: SchemaCatalog,
+        mapping: MappingSpec,
+        auto_approve: bool = False,
+    ) -> dict[str, int]:
+        """Replay Gate-4-approved repaired rows (max 1 repair attempt per record)."""
+        summary = await self.self_healer.apply_repairs(
+            run_id=run_id,
+            target=target,
+            target_catalog=target_catalog,
+            mapping=mapping,
+            state_store=self.state,
+            ledger=self.ledger,
+            auto_approve=auto_approve,
+        )
+        counts = self.state.count_record_statuses(run_id)
+        if (
+            counts.get(RecordStatus.QUARANTINED.value, 0) == 0
+            and counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0) == 0
+        ):
+            self.state.upsert_run(
+                run_id=run_id,
+                state=RunState.COMPLETED,
+                source_name="source",
+                target_name="target",
+            )
+        return summary
 
 
 def _coerce_fk_value(raw_val: str, schema: Any, field_name: str) -> Any:

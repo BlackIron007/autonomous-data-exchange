@@ -463,6 +463,96 @@ class ODataConnector:
         self._catalog: SchemaCatalog | None = None
         self._csrf_token: str | None = None
         self.csrf_fetch_count: int = 0
+        self.supports_atomic_graph: bool = True
+
+    async def write_atomic_graph_cluster(
+        self,
+        cluster_entities: list[str],
+        cluster_batches: dict[str, pa.Table],
+        *,
+        target_catalog: SchemaCatalog,
+        mapping: Any,
+    ) -> dict[str, list[WriteOperationResult]]:
+        """Execute required-cycle cluster in one atomic OData $batch using $Content-ID refs."""
+        catalog = self._catalog or await self.discover_schema()
+        operations: list[dict[str, Any]] = []
+        meta: list[tuple[str, str, list[str]]] = []
+        cid_map: dict[tuple[str, str], int] = {}
+
+        cid = 0
+        for ent in cluster_entities:
+            emap = mapping.by_target(ent)
+            src_ent = emap.source_entity if emap else ent
+            for row in cluster_batches.get(ent, pa.table({})).to_pylist():
+                cid += 1
+                cid_map[(src_ent, str(row.get("__source_id", "")))] = cid
+
+        for ent in cluster_entities:
+            ent_schema = catalog.entities[ent]
+            key_fields = ent_schema.effective_key_fields()
+            for row in cluster_batches.get(ent, pa.table({})).to_pylist():
+                sid = str(row.get("__source_id", ""))
+                body = {k: v for k, v in row.items() if k != "__source_id"}
+                for fk in ent_schema.foreign_keys:
+                    raw_ref = body.get(fk.source_field)
+                    if raw_ref is None:
+                        continue
+                    parent_map = mapping.by_target(fk.target_entity)
+                    parent_src = parent_map.source_entity if parent_map else fk.target_entity
+                    ref_cid = cid_map.get((parent_src, str(raw_ref)))
+                    if ref_cid is not None:
+                        body[fk.source_field] = f"${ref_cid}"
+                op_cid = len(operations) + 1
+                operations.append(
+                    {"content_id": op_cid, "method": "POST", "url": ent, "body": body}
+                )
+                meta.append((ent, sid, key_fields))
+
+        resp = await self._send_batch_request(operations, idempotency_key=None)
+        if resp.status_code == 403 and self.enable_csrf_handshake:
+            await self._ensure_csrf_token(force_refresh=True)
+            resp = await self._send_batch_request(operations, idempotency_key=None)
+        resp.raise_for_status()
+
+        items = (
+            [
+                {"status_code": int(r.get("status", 500)), "body": r.get("body")}
+                for r in resp.json().get("responses", [])
+            ]
+            if self.batch_format == "json"
+            else parse_multipart_batch_response(resp.headers.get("content-type", ""), resp.content)
+        )
+        results_by_ent: dict[str, list[WriteOperationResult]] = {e: [] for e in cluster_entities}
+        for idx, (ent, sid, key_fields) in enumerate(meta):
+            item = items[idx] if idx < len(items) else {"status_code": 500, "body": "Missing"}
+            sc = item["status_code"]
+            body = item["body"]
+            if 200 <= sc < 300:
+                unwrapped = body.get("d", body) if isinstance(body, dict) else {}
+                minted = (
+                    EntitySchema.encode_key(unwrapped, key_fields)
+                    if isinstance(unwrapped, dict) and any(k in unwrapped for k in key_fields)
+                    else sid
+                )
+                results_by_ent[ent].append(
+                    WriteOperationResult(
+                        source_id=sid,
+                        target_id=minted,
+                        status="SUCCEEDED",
+                        status_code=sc,
+                        created_payload=unwrapped if isinstance(unwrapped, dict) else {},
+                    )
+                )
+            else:
+                results_by_ent[ent].append(
+                    WriteOperationResult(
+                        source_id=sid,
+                        status="REJECTED",
+                        status_code=sc,
+                        error=json.dumps(body, default=str),
+                    )
+                )
+        return results_by_ent
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
