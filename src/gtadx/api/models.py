@@ -48,13 +48,14 @@ class RegisterConnectionRequest(BaseModel):
     """Register a source or target connection endpoint (references auth_profile, never secrets)."""
 
     conn_id: str
-    protocol: Literal["sql", "openapi3", "odata", "graphql", "yaml_profile"]
+    protocol: Literal["sql", "openapi3", "odata", "graphql", "yaml_profile", "yaml_spec"]
     endpoint_url: str
     auth_profile: str | None = None
     profile_template: str | None = None
     api_version: str = "v61.0"
     allow_private_network: bool = False
     sdl_text: str | None = None
+    yaml_spec_text: str | None = None
     extra_vars: dict[str, str] = Field(default_factory=dict)
 
 
@@ -109,6 +110,7 @@ class CreateRunRequest(BaseModel):
 class ApproveGateRequest(BaseModel):
     gate: GateName
     approver: str
+    expected_artifact_hash: str | None = None
     policy_overrides: dict[str, Any] = Field(default_factory=dict)
     notes: str = ""
 

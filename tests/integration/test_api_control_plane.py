@@ -64,9 +64,11 @@ def test_api_self_service_discovery_compile_hitl_self_heal_ws_and_certificate(
     auth_headers = {"Authorization": "Bearer studio-secret-token"}
 
     with TestClient(api) as client:
-        # 1. Auth guard check
+        # 1. Auth guard + CORS check (including 127.0.0.1:3000)
         assert client.get("/profiles").status_code == 401
-        assert client.get("/health").status_code == 200
+        health = client.get("/health", headers={"Origin": "http://127.0.0.1:3000"})
+        assert health.status_code == 200
+        assert health.headers.get("access-control-allow-origin") == "http://127.0.0.1:3000"
         assert client.get("/profiles", headers=auth_headers).status_code == 200
 
         # 2. SSRF block on private HTTP connection without allow_private_network
@@ -140,11 +142,33 @@ def test_api_self_service_discovery_compile_hitl_self_heal_ws_and_certificate(
         assert r1.status_code == 200
         assert r1.json()["state"] == "AWAITING_SCHEMA_APPROVAL"
 
+        # Stale hash check + gate artifact inspection
+        gate1 = client.get("/runs/api-run-1/gates/schema_approval", headers=auth_headers)
+        assert gate1.status_code == 200
+        g1_hash = gate1.json()["artifact_hash"]
+        stale_resp = client.post(
+            "/runs/api-run-1/approve",
+            headers=auth_headers,
+            json={
+                "gate": "schema_approval",
+                "approver": "ui-operator",
+                "expected_artifact_hash": "deadbeef" * 8,
+            },
+        )
+        assert stale_resp.status_code == 409
+        assert stale_resp.json()["detail"]["latest_artifact_hash"] == g1_hash
+
         for gate in ("schema_approval", "hygiene_approval", "execution_approval"):
+            gate_info = client.get(f"/runs/api-run-1/gates/{gate}", headers=auth_headers)
+            assert gate_info.status_code == 200
             app_r = client.post(
                 "/runs/api-run-1/approve",
                 headers=auth_headers,
-                json={"gate": gate, "approver": "ui-operator"},
+                json={
+                    "gate": gate,
+                    "approver": "ui-operator",
+                    "expected_artifact_hash": gate_info.json()["artifact_hash"],
+                },
             )
             assert app_r.status_code == 200
             res_r = client.post(
@@ -157,6 +181,13 @@ def test_api_self_service_discovery_compile_hitl_self_heal_ws_and_certificate(
         # NegativeOps (-25000) is quarantined!
         assert res_r.json()["state"] == "QUARANTINE_REVIEW"
         assert res_r.json()["quarantined_count"] == 1
+        q_resp = client.get("/runs/api-run-1/quarantine", headers=auth_headers)
+        assert q_resp.status_code == 200
+        assert len(q_resp.json()["quarantined"]) == 1
+
+        runs_resp = client.get("/runs", headers=auth_headers)
+        assert runs_resp.status_code == 200
+        assert any(r["run_id"] == "api-run-1" for r in runs_resp.json())
 
         # 6. Quarantine Self-Healer propose + Gate 4 approve + apply -> COMPLETED
         heal_prop = client.post("/runs/api-run-1/self-heal/propose", headers=auth_headers)
@@ -195,7 +226,12 @@ def test_api_self_service_discovery_compile_hitl_self_heal_ws_and_certificate(
             assert first_ev["run_id"] == "api-run-1"
             assert first_ev["seq_no"] == 1
 
-        # 9. 1-click Rollback via REST
+        # 9. Rollback preflight sequence-gap warning + 1-click Rollback via REST
+        rb_pre = client.get("/runs/api-run-1/rollback/preflight", headers=auth_headers)
+        assert rb_pre.status_code == 200
+        assert rb_pre.json()["requires_sequence_confirmation"] is True
+        assert len(rb_pre.json()["sequence_gap_warnings"]) >= 1
+
         rb = client.post(
             "/runs/api-run-1/rollback",
             headers=auth_headers,

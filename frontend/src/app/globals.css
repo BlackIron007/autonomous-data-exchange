@@ -1,0 +1,44 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    background-color: #f7f6f4;
+    color: #161326;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+/* Custom hairline scrollbars for high-density data tables */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f7f6f4;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d3cec7;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #9ca3af;
+}
+
+@keyframes gtFlowDash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.gt-animated-edge {
+  stroke-dasharray: 6 6;
+  animation: gtFlowDash 1.1s linear infinite;
+}

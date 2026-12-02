@@ -51,6 +51,8 @@ pnpm-debug.log*
 .next/
 out/
 coverage/
+*.tsbuildinfo
+next-env.d.ts
 
 # --- OS & Editors ---
 .DS_Store

@@ -28,7 +28,7 @@ app.command("rollback")(rollback_cmd)
 @app.command("serve")
 def serve_cmd(
     host: str = typer.Option("127.0.0.1", "--host"),
-    port: int = typer.Option(8080, "--port"),
+    port: int = typer.Option(8000, "--port"),
     state_db: Path = typer.Option(Path(".gtadx/state.sqlite"), "--state-db"),
 ) -> None:
     """Start the FastAPI + WebSocket Control Plane API."""

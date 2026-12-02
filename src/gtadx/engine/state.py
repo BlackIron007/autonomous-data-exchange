@@ -167,6 +167,16 @@ class StateStore:
         ).fetchone()
         return RunState(row["state"]) if row else None
 
+    def list_runs(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT run_id, state, source_name, target_name, created_at_utc, updated_at_utc
+            FROM pipeline_runs
+            ORDER BY updated_at_utc DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def record_hygiene_lineage(
         self,
         *,

@@ -22,13 +22,15 @@ from gtadx.connectors.graphql import GraphQLConnector
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
-from gtadx.connectors.yaml_spec import YAMLSpecConnector
+from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
 from gtadx.engine.events import EventBus, RunEvent
 from gtadx.engine.runner import MigrationResult, MigrationRunner
 from gtadx.engine.self_heal import SelfHealPlan
-from gtadx.engine.state import StateStore
+from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.hitl.gates import GateName, RunState
+from gtadx.preflight.blast_radius import BlastRadiusReport
+from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.profiles.loader import load_yaml_profile_spec
 from gtadx.schema.ai_mapper import AIMetadataCompiler, CompiledMappingProposal
 from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog
@@ -38,6 +40,18 @@ from gtadx.security.ssrf import validate_url
 
 class RunConflictError(RuntimeError):
     """Raised when a concurrent resume/run request hits an already-executing run_id."""
+
+
+class StaleArtifactHashError(RuntimeError):
+    """Raised when an operator submits an HITL approval for a superseded artifact hash."""
+
+    def __init__(self, expected_hash: str, latest_hash: str) -> None:
+        self.expected_hash = expected_hash
+        self.latest_hash = latest_hash
+        super().__init__(
+            f"Stale artifact hash: expected={expected_hash[:12]}..., "
+            f"latest={latest_hash[:12]}..."
+        )
 
 
 class ControlPlaneManager:
@@ -189,6 +203,15 @@ class ControlPlaneManager:
                 broker=self.broker,
                 inner_transport=self._transport_override,
             )
+        if req.protocol == "yaml_spec":
+            if not req.yaml_spec_text:
+                raise ValueError("yaml_spec connection requires yaml_spec_text")
+            spec = YAMLConnectorSpec.from_yaml(req.yaml_spec_text)
+            return YAMLSpecConnector(
+                spec,
+                broker=self.broker,
+                inner_transport=self._transport_override,
+            )
         raise ValueError(f"Unsupported protocol: {req.protocol!r}")
 
     async def get_catalog(self, conn_id: str) -> SchemaCatalog:
@@ -312,9 +335,20 @@ class ControlPlaneManager:
         run_id: str,
         gate: GateName,
         approver: str,
+        expected_artifact_hash: str | None = None,
         policy_overrides: dict[str, Any] | None = None,
         notes: str = "",
     ) -> None:
+        if expected_artifact_hash is not None:
+            artifact = self.runner.ledger.get_gate_artifact(run_id, gate)
+            if artifact is None:
+                raise KeyError(
+                    f"No pending artifact found for run={run_id!r}, gate={gate.value!r}"
+                )
+            if artifact["artifact_hash"] != expected_artifact_hash:
+                raise StaleArtifactHashError(
+                    expected_artifact_hash, artifact["artifact_hash"]
+                )
         self.runner.approve_gate(
             run_id=run_id,
             gate=gate,
@@ -322,6 +356,61 @@ class ControlPlaneManager:
             policy_overrides=policy_overrides,
             notes=notes,
         )
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        return self.state.list_runs()
+
+    def get_gate_artifact(self, run_id: str, gate: GateName) -> dict[str, Any]:
+        artifact = self.runner.ledger.get_gate_artifact(run_id, gate)
+        if artifact is None:
+            raise KeyError(f"No gate artifact for run={run_id!r}, gate={gate.value!r}")
+        decision = self.runner.ledger.has_valid_approval(
+            run_id=run_id,
+            gate=gate,
+            expected_hash=artifact["artifact_hash"],
+        )
+        return {
+            "run_id": run_id,
+            "gate": gate.value,
+            "artifact_hash": artifact["artifact_hash"],
+            "approved": decision is not None,
+            "decision": decision.model_dump(mode="json") if decision else None,
+            "payload": artifact["payload"],
+        }
+
+    def get_quarantine_records(self, run_id: str) -> dict[str, Any]:
+        if self.state.get_run_state(run_id) is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        records = self.state.list_record_states(run_id)
+        quarantined = [
+            r for r in records if r["status"] == RecordStatus.QUARANTINED.value
+        ]
+        blocked = [
+            r for r in records if r["status"] == RecordStatus.BLOCKED_ON_PARENT.value
+        ]
+        return {
+            "run_id": run_id,
+            "quarantined": quarantined,
+            "blocked_on_parent": blocked,
+        }
+
+    def get_rollback_preflight(self, run_id: str) -> dict[str, Any]:
+        if self.state.get_run_state(run_id) is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        blast_artifact = self.runner.ledger.get_gate_artifact(
+            run_id, GateName.EXECUTION_APPROVAL
+        )
+        seq_warnings: list[str] = []
+        if blast_artifact is not None:
+            report = BlastRadiusReport.model_validate(blast_artifact["payload"])
+            seq_warnings = SequenceGuard.rollback_sequence_warnings(report.sequence_findings)
+        wal_entries = self.state.get_applied_wal_reverse(run_id)
+        return {
+            "run_id": run_id,
+            "applied_wal_count": len(wal_entries),
+            "sequence_gap_warnings": seq_warnings,
+            "requires_sequence_confirmation": len(seq_warnings) > 0,
+        }
 
     def get_run_summary(self, run_id: str) -> dict[str, Any]:
         state = self.state.get_run_state(run_id)

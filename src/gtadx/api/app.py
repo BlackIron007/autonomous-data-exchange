@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
-from gtadx.api.manager import ControlPlaneManager, RunConflictError
+from gtadx.api.manager import ControlPlaneManager, RunConflictError, StaleArtifactHashError
 from gtadx.api.models import (
     ApplySelfHealRequest,
     ApproveGateRequest,
@@ -29,6 +29,7 @@ from gtadx.api.models import (
     SFCliImportRequest,
     StaticAuthRequest,
 )
+from gtadx.hitl.gates import GateName
 from gtadx.profiles.loader import list_profiles
 from gtadx.security.redactor import redact_text
 from gtadx.security.ssrf import SSRFBlockedError
@@ -59,7 +60,9 @@ def create_control_plane_app(
 
     origins = cors_origins or [
         o.strip()
-        for o in os.environ.get("GTADX_CORS_ORIGINS", "http://localhost:3000").split(",")
+        for o in os.environ.get(
+            "GTADX_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+        ).split(",")
         if o.strip()
     ]
     app.add_middleware(
@@ -201,10 +204,35 @@ def create_control_plane_app(
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
+    @app.get("/runs", dependencies=auth_dep)
+    async def list_runs() -> list[dict[str, Any]]:
+        return mgr.list_runs()
+
     @app.get("/runs/{run_id}", dependencies=auth_dep)
     async def get_run(run_id: str) -> dict[str, Any]:
         try:
             return mgr.get_run_summary(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/runs/{run_id}/gates/{gate}", dependencies=auth_dep)
+    async def get_run_gate(run_id: str, gate: GateName) -> dict[str, Any]:
+        try:
+            return mgr.get_gate_artifact(run_id, gate)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/runs/{run_id}/quarantine", dependencies=auth_dep)
+    async def get_run_quarantine(run_id: str) -> dict[str, Any]:
+        try:
+            return mgr.get_quarantine_records(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/runs/{run_id}/rollback/preflight", dependencies=auth_dep)
+    async def get_rollback_preflight(run_id: str) -> dict[str, Any]:
+        try:
+            return mgr.get_rollback_preflight(run_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -221,10 +249,20 @@ def create_control_plane_app(
                 run_id=run_id,
                 gate=req.gate,
                 approver=req.approver,
+                expected_artifact_hash=req.expected_artifact_hash,
                 policy_overrides=req.policy_overrides,
                 notes=req.notes,
             )
             return {"run_id": run_id, "gate": req.gate.value, "status": "APPROVED"}
+        except StaleArtifactHashError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": str(exc),
+                    "expected_artifact_hash": exc.expected_hash,
+                    "latest_artifact_hash": exc.latest_hash,
+                },
+            ) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
