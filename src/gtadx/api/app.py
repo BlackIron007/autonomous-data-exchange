@@ -8,18 +8,42 @@ import uuid
 from typing import Any, Literal
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
-from gtadx.api.manager import ControlPlaneManager, RunConflictError, StaleArtifactHashError
+from gtadx.api.manager import (
+    ControlPlaneManager,
+    DuplicateSchemaError,
+    RunConflictError,
+    SecretInputPolicyError,
+    StaleArtifactHashError,
+)
 from gtadx.api.models import (
+    AddFieldRequest,
+    AddFieldResponse,
     ApplySelfHealRequest,
     ApproveGateRequest,
     CompileMappingRequest,
     ConnectionSummary,
     CreateRunRequest,
+    CreateVirtualEntityRequest,
     EntityDetailResponse,
+    LLMSettingsView,
+    LLMTestResponse,
+    MappingPreviewRequest,
+    MappingPreviewResponse,
     PaginatedEntitiesResponse,
     PKCECompleteRequest,
     PKCEStartRequest,
@@ -28,9 +52,15 @@ from gtadx.api.models import (
     RollbackRequest,
     SFCliImportRequest,
     StaticAuthRequest,
+    UpdateLLMSettingsRequest,
+    UpdateMappingRequest,
+    UpdateMappingResponse,
 )
+from gtadx.auth.vault import SecretResolutionError
+from gtadx.connectors.file_upload import FileUploadOptions
 from gtadx.hitl.gates import GateName
 from gtadx.profiles.loader import list_profiles
+from gtadx.schema.ir import EntitySchema
 from gtadx.security.redactor import redact_text
 from gtadx.security.ssrf import SSRFBlockedError
 
@@ -78,6 +108,27 @@ def create_control_plane_app(
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "gt-adx"}
+
+    @app.get("/settings/llm", response_model=LLMSettingsView, dependencies=auth_dep)
+    async def get_llm_settings() -> LLMSettingsView:
+        return mgr.get_llm_settings()
+
+    @app.post("/settings/llm", response_model=LLMSettingsView, dependencies=auth_dep)
+    async def update_llm_settings(req: UpdateLLMSettingsRequest) -> LLMSettingsView:
+        try:
+            return mgr.update_llm_settings(req)
+        except SecretInputPolicyError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except (SSRFBlockedError, SecretResolutionError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.post("/settings/llm/test", response_model=LLMTestResponse, dependencies=auth_dep)
+    async def test_llm_settings() -> LLMTestResponse:
+        try:
+            res = await mgr.test_llm_settings()
+            return LLMTestResponse.model_validate(res)
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.get("/profiles", dependencies=auth_dep)
     async def get_profiles() -> list[dict[str, str]]:
@@ -147,6 +198,32 @@ def create_control_plane_app(
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
+    @app.post("/connections/upload", response_model=ConnectionSummary, dependencies=auth_dep)
+    async def upload_connection_file(
+        file: UploadFile = File(...),
+        conn_id: str = Form(default="file_source"),
+        header_row: int = Form(default=1),
+        skip_footer_rows: int = Form(default=0),
+        sync_mode: Literal["full", "incremental"] = Form(default="full"),
+        watermark_column: str | None = Form(default=None),
+    ) -> ConnectionSummary:
+        payload = await file.read()
+        opts = FileUploadOptions(
+            header_row=max(1, header_row),
+            skip_footer_rows=max(0, skip_footer_rows),
+            sync_mode=sync_mode,
+            watermark_column=watermark_column or None,
+        )
+        try:
+            return mgr.register_file_upload(
+                conn_id=conn_id,
+                filename=file.filename or "upload.csv",
+                payload=payload,
+                options=opts,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
     @app.get("/connections", response_model=list[ConnectionSummary], dependencies=auth_dep)
     async def list_connections() -> list[ConnectionSummary]:
         return mgr.list_connections()
@@ -179,12 +256,60 @@ def create_control_plane_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post(
+        "/connections/{conn_id}/entities",
+        response_model=EntitySchema,
+        dependencies=auth_dep,
+    )
+    async def create_virtual_entity(
+        conn_id: str, req: CreateVirtualEntityRequest
+    ) -> EntitySchema:
+        try:
+            return await mgr.add_virtual_entity(conn_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DuplicateSchemaError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post(
+        "/connections/{conn_id}/entities/{entity_name}/fields",
+        response_model=AddFieldResponse,
+        dependencies=auth_dep,
+    )
+    async def add_connection_entity_field(
+        conn_id: str, entity_name: str, req: AddFieldRequest
+    ) -> AddFieldResponse:
+        try:
+            return await mgr.add_entity_field(conn_id, entity_name, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DuplicateSchemaError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/mappings/compile", dependencies=auth_dep)
     async def compile_mapping(req: CompileMappingRequest) -> dict[str, Any]:
         try:
             compiled = await mgr.compile_mapping(req)
             return compiled.model_dump(mode="json")
         except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.put("/mappings/{mapping_id}", response_model=UpdateMappingResponse, dependencies=auth_dep)
+    async def update_mapping(
+        mapping_id: str, req: UpdateMappingRequest
+    ) -> UpdateMappingResponse:
+        try:
+            return await mgr.update_mapping(mapping_id, req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.post("/mappings/preview", response_model=MappingPreviewResponse, dependencies=auth_dep)
+    async def preview_mapping(req: MappingPreviewRequest) -> MappingPreviewResponse:
+        try:
+            return await mgr.preview_mapping(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.post("/runs", dependencies=auth_dep)

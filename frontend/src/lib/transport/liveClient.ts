@@ -1,10 +1,16 @@
 import {
+  AddFieldInput,
+  AddFieldResponse,
   AuditCertificatePayload,
   CompiledMappingProposal,
   ConnectionSummary,
+  CreateVirtualEntityInput,
   EntitySchema,
   GateArtifactSnapshot,
   GateName,
+  LLMSettingsView,
+  LLMTestResponse,
+  MappingPreviewResponse,
   PaginatedEntitiesResponse,
   QuarantineSnapshot,
   RegisterConnectionInput,
@@ -16,6 +22,8 @@ import {
   StaleArtifactHashError,
   StaticAuthInput,
   StudioTransport,
+  UpdateLLMSettingsInput,
+  UpdateMappingResponse,
 } from "@/types/studio";
 
 export class LiveEngineTransport implements StudioTransport {
@@ -123,9 +131,12 @@ export class LiveEngineTransport implements StudioTransport {
   }
 
   async listRuns(): Promise<RunSummary[]> {
-    const res = await this.request<{ runs: Array<{ run_id: string; state: RunState }> }>("/runs");
-    if (!res.runs || res.runs.length === 0) return [];
-    const summaries = await Promise.all(res.runs.map((r) => this.getRunSummary(r.run_id)));
+    const res = await this.request<
+      Array<{ run_id: string; state: RunState }> | { runs: Array<{ run_id: string; state: RunState }> }
+    >("/runs");
+    const runList = Array.isArray(res) ? res : res.runs ?? [];
+    if (runList.length === 0) return [];
+    const summaries = await Promise.all(runList.map((r) => this.getRunSummary(r.run_id)));
     return summaries;
   }
 
@@ -255,5 +266,93 @@ export class LiveEngineTransport implements StudioTransport {
     );
     const html = htmlResp.ok ? await htmlResp.text() : "<p>Certificate unavailable</p>";
     return { json, html };
+  }
+
+  getLLMSettings() {
+    return this.request<LLMSettingsView>("/settings/llm");
+  }
+
+  updateLLMSettings(input: UpdateLLMSettingsInput) {
+    return this.request<LLMSettingsView>("/settings/llm", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  testLLMSettings() {
+    return this.request<LLMTestResponse>("/settings/llm/test", { method: "POST" });
+  }
+
+  async uploadConnectionFile(input: {
+    file: File;
+    conn_id: string;
+    header_row: number;
+    skip_footer_rows: number;
+    sync_mode: "full" | "incremental";
+    watermark_column?: string;
+  }): Promise<ConnectionSummary> {
+    const form = new FormData();
+    form.append("file", input.file);
+    form.append("conn_id", input.conn_id);
+    form.append("header_row", String(input.header_row));
+    form.append("skip_footer_rows", String(input.skip_footer_rows));
+    form.append("sync_mode", input.sync_mode);
+    if (input.watermark_column) {
+      form.append("watermark_column", input.watermark_column);
+    }
+    const headers: Record<string, string> = {};
+    if (this.apiToken) {
+      headers.Authorization = `Bearer ${this.apiToken}`;
+    }
+    const resp = await fetch(`${this.baseUrl}/connections/upload`, {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(text || resp.statusText);
+    }
+    return (await resp.json()) as ConnectionSummary;
+  }
+
+  addVirtualEntity(connId: string, input: CreateVirtualEntityInput) {
+    return this.request<EntitySchema>(`/connections/${encodeURIComponent(connId)}/entities`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  addEntityField(connId: string, entityName: string, input: AddFieldInput) {
+    return this.request<AddFieldResponse>(
+      `/connections/${encodeURIComponent(connId)}/entities/${encodeURIComponent(entityName)}/fields`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      }
+    );
+  }
+
+  updateMapping(
+    mappingId: string,
+    input: { mapping: CompiledMappingProposal["mapping_spec"]; run_id?: string | null }
+  ) {
+    return this.request<UpdateMappingResponse>(`/mappings/${encodeURIComponent(mappingId)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  previewMapping(input: {
+    source_conn_id: string;
+    target_conn_id: string;
+    entity_mapping: CompiledMappingProposal["mapping_spec"]["entities"][number];
+    sample_rows?: Array<Record<string, unknown>>;
+    redact_pii?: boolean;
+  }) {
+    return this.request<MappingPreviewResponse>("/mappings/preview", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   }
 }

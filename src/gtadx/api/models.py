@@ -7,8 +7,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from gtadx.auth.vault import AuthType
+from gtadx.engine.transform import XRayPreviewRow
 from gtadx.hitl.gates import GateName
-from gtadx.schema.ir import EntitySchema, MappingSpec
+from gtadx.schema.ir import (
+    EntityMapping,
+    EntitySchema,
+    FieldSchema,
+    FieldType,
+    MappingSpec,
+)
+from gtadx.schema.llm_provider import LLMProviderType
 
 
 class StaticAuthRequest(BaseModel):
@@ -48,7 +56,9 @@ class RegisterConnectionRequest(BaseModel):
     """Register a source or target connection endpoint (references auth_profile, never secrets)."""
 
     conn_id: str
-    protocol: Literal["sql", "openapi3", "odata", "graphql", "yaml_profile", "yaml_spec"]
+    protocol: Literal[
+        "sql", "openapi3", "odata", "graphql", "yaml_profile", "yaml_spec", "file_upload"
+    ]
     endpoint_url: str
     auth_profile: str | None = None
     profile_template: str | None = None
@@ -56,6 +66,8 @@ class RegisterConnectionRequest(BaseModel):
     allow_private_network: bool = False
     sdl_text: str | None = None
     yaml_spec_text: str | None = None
+    sync_mode: Literal["full", "incremental"] = "full"
+    watermark_column: str | None = None
     extra_vars: dict[str, str] = Field(default_factory=dict)
 
 
@@ -68,6 +80,9 @@ class ConnectionSummary(BaseModel):
     auth_profile: str | None = None
     profile_template: str | None = None
     allow_private_network: bool = False
+    sync_mode: str = "full"
+    watermark_column: str | None = None
+    upload_diagnostics: dict[str, Any] | None = None
 
 
 class EntityListItem(BaseModel):
@@ -125,3 +140,98 @@ class ApplySelfHealRequest(BaseModel):
 
 class RollbackRequest(BaseModel):
     confirm_sequence_gaps: bool = False
+
+
+class LLMSettingsView(BaseModel):
+    """Public LLM configuration view (never echoes plaintext API secrets)."""
+
+    provider: LLMProviderType
+    base_url: str
+    model: str
+    secret_ref: str
+    allow_private_network: bool = False
+    fallback_to_deterministic: bool = True
+    has_api_key: bool = False
+    secret_preview: str | None = None
+    allow_ui_secret_input: bool = True
+    secret_mode_label: str = "Cloud Vault / Env Reference Mode (Zero Browser Key Exposure)"
+    last_fallback_used: bool = False
+    last_fallback_reason: str | None = None
+
+
+class UpdateLLMSettingsRequest(BaseModel):
+    """Update active metadata-only LLM provider, model, base_url, or Secret Reference URI."""
+
+    provider: LLMProviderType
+    base_url: str | None = None
+    model: str | None = None
+    secret_ref: str | None = None
+    api_key: str | None = None
+    allow_private_network: bool = False
+    fallback_to_deterministic: bool = True
+
+
+class LLMTestResponse(BaseModel):
+    ok: bool
+    provider: str
+    model: str
+    base_url: str
+    secret_ref: str
+    has_resolved_secret: bool
+    fallback_active: bool
+    latency_ms: float
+    message: str
+
+
+class CreateVirtualEntityRequest(BaseModel):
+    name: str
+    primary_key: str = "Id"
+    natural_keys: list[str] = Field(default_factory=list)
+    external_id_field: str | None = None
+    fields: list[FieldSchema] = Field(default_factory=list)
+
+
+class AddFieldRequest(BaseModel):
+    name: str
+    field_type: FieldType = FieldType.STRING
+    nullable: bool = True
+    default_value: Any = None
+    is_primary_key: bool = False
+    is_external_id: bool = False
+    is_auto_number: bool = False
+    semantic_hint: str | None = None
+    run_id: str | None = None
+
+
+class AddFieldResponse(BaseModel):
+    conn_id: str
+    entity: EntitySchema
+    sql_ddl: str
+    salesforce_xml: str
+    invalidated_run_ids: list[str] = Field(default_factory=list)
+
+
+class UpdateMappingRequest(BaseModel):
+    mapping: MappingSpec
+    run_id: str | None = None
+
+
+class UpdateMappingResponse(BaseModel):
+    mapping_id: str
+    mapping: MappingSpec
+    gate1_artifact_hash: str | None = None
+
+
+class MappingPreviewRequest(BaseModel):
+    source_conn_id: str
+    target_conn_id: str
+    entity_mapping: EntityMapping
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
+    redact_pii: bool = True
+
+
+class MappingPreviewResponse(BaseModel):
+    rows: list[XRayPreviewRow]
+    warning_count: int = 0
+    error_count: int = 0
+    llm_tokens_at_runtime: int = 0

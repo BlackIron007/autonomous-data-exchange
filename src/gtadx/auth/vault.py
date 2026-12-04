@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import os
+from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
@@ -45,7 +46,75 @@ class CredentialRecord(BaseModel):
     auth_url: str | None = None
     scopes: list[str] = Field(default_factory=list)
     subject_token: str | None = None
+    secret_ref: str | None = None
     extra: dict[str, str] = Field(default_factory=dict)
+
+
+class SecretResolutionError(RuntimeError):
+    """Raised when a pluggable secret reference URI cannot be resolved."""
+
+
+SecretProviderHook = Callable[[str], str | None]
+
+
+class SecretReferenceResolver:
+    """Resolves pluggable Secret Reference URIs (env://, vault://, aws-sm://, azure-kv://, gcp-sm://).
+
+    Never logs or caches resolved secret material beyond the active request scope.
+    """
+
+    CLOUD_SCHEMES = ("aws-sm", "azure-kv", "gcp-sm")
+
+    def __init__(self, vault: SecretVault | None = None) -> None:
+        self._vault = vault
+        self._hooks: dict[str, SecretProviderHook] = {}
+
+    def register_provider(self, scheme: str, provider: SecretProviderHook) -> None:
+        """Register an external enterprise vault resolver (e.g., aws-sm, azure-kv, gcp-sm)."""
+        normalized = scheme.strip().lower().rstrip(":/")
+        self._hooks[normalized] = provider
+
+    @staticmethod
+    def is_secret_ref(value: str | None) -> bool:
+        """Return True if value looks like a supported scheme://path reference URI."""
+        return bool(value and "://" in value)
+
+    def validate_ref(self, secret_ref: str) -> tuple[str, str]:
+        """Parse and validate syntax of a secret reference URI into (scheme, target)."""
+        if "://" not in secret_ref:
+            raise SecretResolutionError(
+                f"Invalid secret_ref {secret_ref!r}: expected scheme://path format "
+                "(e.g. env://OPENROUTER_API_KEY, vault://profile, aws-sm://secret-id)"
+            )
+        scheme, target = secret_ref.split("://", 1)
+        scheme = scheme.strip().lower()
+        target = target.strip()
+        supported = {"env", "vault", "keyring", *self.CLOUD_SCHEMES, *self._hooks.keys()}
+        if scheme not in supported or not target:
+            raise SecretResolutionError(
+                f"Unsupported or empty secret_ref scheme {scheme!r}; "
+                f"supported schemes: {sorted(supported)}"
+            )
+        return scheme, target
+
+    def resolve(self, secret_ref: str) -> str | None:
+        """Resolve secret_ref to a plaintext secret without persisting raw values."""
+        scheme, target = self.validate_ref(secret_ref)
+        if scheme in self._hooks:
+            return self._hooks[scheme](target)
+        if scheme == "env":
+            val = os.environ.get(target)
+            return val if val else None
+        if scheme in {"vault", "keyring"}:
+            if self._vault is None:
+                return None
+            rec = self._vault.get(target)
+            if rec is None:
+                return None
+            return rec.api_key or rec.access_token or rec.db_uri
+        raise SecretResolutionError(
+            f"Cloud vault scheme '{scheme}://' requires a registered enterprise provider hook"
+        )
 
 
 class SecretVault(Protocol):

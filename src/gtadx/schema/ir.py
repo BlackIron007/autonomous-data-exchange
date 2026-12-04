@@ -38,6 +38,7 @@ class FieldSchema(BaseModel):
     nullable: bool = True
     is_primary_key: bool = False
     is_natural_key: bool = False
+    is_external_id: bool = False
     is_auto_number: bool = False
     sequence_name: str | None = None
     sequence_strategy: SequenceStrategy = SequenceStrategy.READ_ONLY_SKIP
@@ -131,11 +132,24 @@ class SchemaCatalog(BaseModel):
 
 
 class FieldMapping(BaseModel):
-    """Field-level mapping from source field to target field."""
+    """Field-level mapping supporting direct, N:1 merge, 1:N split, constants & SQL."""
 
-    source_field: str
+    source_field: str = ""
     target_field: str
     transform_sql: str | None = None
+    source_fields: list[str] = Field(default_factory=list)
+    mapping_kind: Literal[
+        "direct", "merge", "split", "constant", "sql_expr", "picklist"
+    ] = "direct"
+    constant_value: Any = None
+    picklist_map: dict[str, str] = Field(default_factory=dict)
+    picklist_default: str | None = None
+
+    def effective_source_fields(self) -> list[str]:
+        """Return all referenced source field names in deterministic order."""
+        if self.source_fields:
+            return list(self.source_fields)
+        return [self.source_field] if self.source_field else []
 
 
 class EntityMapping(BaseModel):

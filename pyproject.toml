@@ -19,16 +19,20 @@ dependencies = [
     "lxml>=5.2.0",
     "mcp>=1.2.0",
     "networkx>=3.3",
+    "openpyxl>=3.1.5",
     "phonenumbers>=8.13.40",
     "pyarrow>=16.0.0",
     "pycountry>=24.6.1",
     "pydantic>=2.7.0",
     "pyjwt>=2.9.0",
+    "python-dotenv>=1.0.1",
+    "python-multipart>=0.0.18",
     "pyyaml>=6.0.2",
     "rich>=13.7.0",
     "sqlalchemy>=2.0.30",
     "typer>=0.12.3",
     "uvicorn[standard]>=0.30.0",
+    "xlrd>=2.0.1",
 ]
 
 [dependency-groups]

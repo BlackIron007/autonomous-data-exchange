@@ -40,11 +40,21 @@ export interface ConnectionSummary {
   auth_profile?: string | null;
   profile_template?: string | null;
   allow_private_network: boolean;
+  sync_mode?: string;
+  watermark_column?: string | null;
+  upload_diagnostics?: Record<string, unknown> | null;
 }
 
 export interface RegisterConnectionInput {
   conn_id: string;
-  protocol: "sql" | "openapi3" | "odata" | "graphql" | "yaml_profile" | "yaml_spec";
+  protocol:
+    | "sql"
+    | "openapi3"
+    | "odata"
+    | "graphql"
+    | "yaml_profile"
+    | "yaml_spec"
+    | "file_upload";
   endpoint_url: string;
   auth_profile?: string;
   profile_template?: string;
@@ -52,6 +62,8 @@ export interface RegisterConnectionInput {
   allow_private_network?: boolean;
   sdl_text?: string;
   yaml_spec_text?: string;
+  sync_mode?: "full" | "incremental";
+  watermark_column?: string;
 }
 
 export interface StaticAuthInput {
@@ -84,10 +96,12 @@ export interface FieldSchema {
   nullable: boolean;
   is_primary_key: boolean;
   is_natural_key: boolean;
+  is_external_id?: boolean;
   is_auto_number: boolean;
   sequence_name?: string | null;
   sequence_strategy?: string;
   read_only: boolean;
+  default?: string | number | boolean | null;
   semantic_hint?: string | null;
 }
 
@@ -135,16 +149,135 @@ export interface FieldMappingProposal {
   picklist_maps: PicklistValueMapping[];
 }
 
+export type MappingKind =
+  | "direct"
+  | "merge"
+  | "split"
+  | "constant"
+  | "sql_expr"
+  | "picklist";
+
+export interface EditableFieldMapping {
+  source_field: string;
+  source_fields?: string[];
+  target_field: string;
+  mapping_kind?: MappingKind;
+  transform_sql?: string | null;
+  constant_value?: string | number | boolean | null;
+  picklist_map?: Record<string, string>;
+  picklist_default?: string | null;
+  confidence?: number;
+  rationale?: string;
+  needs_review?: boolean;
+}
+
+export type LLMProviderType =
+  | "openrouter"
+  | "openai"
+  | "anthropic"
+  | "gemini"
+  | "ollama"
+  | "vllm"
+  | "deterministic";
+
+export interface LLMSettingsView {
+  provider: LLMProviderType;
+  base_url: string;
+  model: string;
+  secret_ref: string;
+  allow_private_network: boolean;
+  fallback_to_deterministic: boolean;
+  has_api_key: boolean;
+  secret_preview: string | null;
+  allow_ui_secret_input: boolean;
+  secret_mode_label: string;
+  last_fallback_used: boolean;
+  last_fallback_reason: string | null;
+}
+
+export interface UpdateLLMSettingsInput {
+  provider: LLMProviderType;
+  base_url?: string;
+  model?: string;
+  secret_ref?: string;
+  api_key?: string;
+  allow_private_network?: boolean;
+  fallback_to_deterministic?: boolean;
+}
+
+export interface LLMTestResponse {
+  ok: boolean;
+  provider: string;
+  model: string;
+  base_url: string;
+  secret_ref: string;
+  has_resolved_secret: boolean;
+  fallback_active: boolean;
+  latency_ms: number;
+  message: string;
+}
+
+export interface CreateVirtualEntityInput {
+  name: string;
+  primary_key: string;
+  natural_keys?: string[];
+  external_id_field?: string | null;
+  fields?: FieldSchema[];
+}
+
+export interface AddFieldInput {
+  name: string;
+  field_type: string;
+  nullable?: boolean;
+  default_value?: string | number | boolean | null;
+  is_primary_key?: boolean;
+  is_external_id?: boolean;
+  is_auto_number?: boolean;
+  semantic_hint?: string | null;
+  run_id?: string | null;
+}
+
+export interface AddFieldResponse {
+  conn_id: string;
+  entity: EntitySchema;
+  sql_ddl: string;
+  salesforce_xml: string;
+  invalidated_run_ids: string[];
+}
+
+export interface XRayCellWarning {
+  target_field: string;
+  severity: "warning" | "error";
+  code: string;
+  message: string;
+}
+
+export interface XRayPreviewRow {
+  row_index: number;
+  source_row: Record<string, unknown>;
+  target_row: Record<string, unknown>;
+  cell_warnings: Record<string, XRayCellWarning[]>;
+}
+
+export interface MappingPreviewResponse {
+  rows: XRayPreviewRow[];
+  warning_count: number;
+  error_count: number;
+  llm_tokens_at_runtime: number;
+}
+
+export interface UpdateMappingResponse {
+  mapping_id: string;
+  mapping: CompiledMappingProposal["mapping_spec"];
+  gate1_artifact_hash: string | null;
+}
+
 export interface CompiledMappingProposal {
   mapping_spec: {
     entities: Array<{
       source_entity: string;
       target_entity: string;
-      field_mappings: Array<{
-        source_field: string;
-        target_field: string;
-        transform_sql?: string | null;
-      }>;
+      field_mappings: EditableFieldMapping[];
       match_keys: string[];
       fuzzy_match_fields: string[];
       numeric_reconcile_fields: string[];
@@ -351,5 +484,29 @@ export interface StudioTransport {
   rollbackRun(runId: string, confirmSequenceGaps: boolean): Promise<{ state: RunState; compensated_count: number }>;
   getRunEvents(runId: string, sinceSeq?: number): Promise<RunEvent[]>;
   getCertificate(runId: string): Promise<{ json: AuditCertificatePayload; html: string }>;
+  getLLMSettings(): Promise<LLMSettingsView>;
+  updateLLMSettings(input: UpdateLLMSettingsInput): Promise<LLMSettingsView>;
+  testLLMSettings(): Promise<LLMTestResponse>;
+  uploadConnectionFile(input: {
+    file: File;
+    conn_id: string;
+    header_row: number;
+    skip_footer_rows: number;
+    sync_mode: "full" | "incremental";
+    watermark_column?: string;
+  }): Promise<ConnectionSummary>;
+  addVirtualEntity(connId: string, input: CreateVirtualEntityInput): Promise<EntitySchema>;
+  addEntityField(connId: string, entityName: string, input: AddFieldInput): Promise<AddFieldResponse>;
+  updateMapping(
+    mappingId: string,
+    input: { mapping: CompiledMappingProposal["mapping_spec"]; run_id?: string | null }
+  ): Promise<UpdateMappingResponse>;
+  previewMapping(input: {
+    source_conn_id: string;
+    target_conn_id: string;
+    entity_mapping: CompiledMappingProposal["mapping_spec"]["entities"][number];
+    sample_rows?: Array<Record<string, unknown>>;
+    redact_pii?: boolean;
+  }): Promise<MappingPreviewResponse>;
   simulateArtifactDrift?(runId: string, gate: GateName): Promise<string>;
 }

@@ -6,10 +6,12 @@ import {
   ChevronRight,
   Database,
   ExternalLink,
+  FileSpreadsheet,
   KeyRound,
   Plus,
   Search,
   ShieldCheck,
+  UploadCloud,
 } from "lucide-react";
 import { DrawerShell } from "@/components/drawers/DrawerShell";
 import {
@@ -63,6 +65,12 @@ export function ConnectDrawer({
   const [allowPrivate, setAllowPrivate] = useState(false);
   const [pkceUrl, setPkceUrl] = useState<string | null>(null);
   const [rawSpecText, setRawSpecText] = useState("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [headerRow, setHeaderRow] = useState(1);
+  const [skipFooterRows, setSkipFooterRows] = useState(0);
+  const [syncMode, setSyncMode] = useState<"full" | "incremental">("full");
+  const [watermarkColumn, setWatermarkColumn] = useState("");
+  const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -98,6 +106,27 @@ export function ConnectDrawer({
     setStatusMsg(null);
     setPkceUrl(null);
     try {
+      if (protocol === "file_upload") {
+        if (!selectedFile) {
+          setStatusMsg("Select or drop an Excel (.xlsx/.xls), CSV, TSV, or Parquet file first.");
+          return;
+        }
+        const created = await transport.uploadConnectionFile({
+          file: selectedFile,
+          conn_id: connId.trim() || "file_source",
+          header_row: headerRow,
+          skip_footer_rows: skipFooterRows,
+          sync_mode: syncMode,
+          watermark_column: syncMode === "incremental" ? watermarkColumn.trim() : undefined,
+        });
+        onConnectionAdded(created);
+        setSelectedConnId(created.conn_id);
+        setStatusMsg(
+          `Staged '${selectedFile.name}' into ZDR DuckDB as '${created.conn_id}' (${syncMode}).`
+        );
+        return;
+      }
+
       const profileName = `${connId}_cred`;
       if (authMode === "oauth_pkce") {
         const pkce = await transport.startPkce({
@@ -128,6 +157,8 @@ export function ConnectDrawer({
         allow_private_network: allowPrivate,
         sdl_text: protocol === "graphql" && rawSpecText ? rawSpecText : undefined,
         yaml_spec_text: protocol === "yaml_spec" && rawSpecText ? rawSpecText : undefined,
+        sync_mode: syncMode,
+        watermark_column: syncMode === "incremental" ? watermarkColumn.trim() : undefined,
       });
       onConnectionAdded(created);
       setSelectedConnId(created.conn_id);
@@ -295,6 +326,7 @@ export function ConnectDrawer({
               <select
                 value={protocol}
                 onChange={(e) => setProtocol(e.target.value as RegisterConnectionInput["protocol"])}
+                data-testid="protocol-driver-select"
                 className="w-full border border-gt-border rounded px-2.5 py-1.5 text-xs bg-white"
               >
                 <option value="openapi3">OpenAPI 3.x / REST</option>
@@ -303,120 +335,240 @@ export function ConnectDrawer({
                 <option value="sql">SQL Database (INFORMATION_SCHEMA)</option>
                 <option value="yaml_profile">Enterprise Profile (SF Bulk 2.0 / Graph)</option>
                 <option value="yaml_spec">Undocumented JSON / YAML Spec</option>
+                <option value="file_upload">File Upload (Excel / CSV / Parquet)</option>
               </select>
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-2">
-              <label className="block text-[11px] font-medium text-gt-slate mb-1">
-                Instance / Endpoint URL or DB URI
-              </label>
-              <input
-                value={endpointUrl}
-                onChange={(e) => setEndpointUrl(e.target.value)}
-                required
-                className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-medium text-gt-slate mb-1">
-                API Version
-              </label>
-              <input
-                value={apiVersion}
-                onChange={(e) => setApiVersion(e.target.value)}
-                className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
-              />
-            </div>
-          </div>
-
-          {protocol === "yaml_profile" && (
-            <div>
-              <label className="block text-[11px] font-medium text-gt-slate mb-1">
-                Enterprise Profile Template
-              </label>
-              <select
-                value={profileTemplate}
-                onChange={(e) => setProfileTemplate(e.target.value)}
-                className="w-full border border-gt-border rounded px-2.5 py-1.5 text-xs bg-white"
+          {protocol === "file_upload" ? (
+            <div className="space-y-3">
+              <div
+                data-testid="file-dropzone"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) setSelectedFile(f);
+                }}
+                className={`border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
+                  dragOver
+                    ? "border-gt-teal bg-teal-50/40"
+                    : "border-gt-border bg-gt-canvas/60 hover:border-gt-purple"
+                }`}
               >
-                <option value="salesforce_composite_graph">salesforce_composite_graph</option>
-                <option value="salesforce_bulk_v2">salesforce_bulk_v2</option>
-                <option value="sap_s4hana_odata_v4">sap_s4hana_odata_v4</option>
-              </select>
+                <UploadCloud className="w-6 h-6 text-gt-purple mx-auto mb-1.5" strokeWidth={1.5} />
+                <div className="font-medium text-gt-ink">
+                  {selectedFile ? (
+                    <span className="inline-flex items-center gap-1.5 font-mono text-gt-purple">
+                      <FileSpreadsheet className="w-4 h-4 text-gt-teal" strokeWidth={1.5} />
+                      {selectedFile.name} ({Math.max(1, Math.round(selectedFile.size / 1024))} KB)
+                    </span>
+                  ) : (
+                    "Drag & drop .xlsx, .xls, .csv, .tsv, or .parquet here"
+                  )}
+                </div>
+                <label className="mt-2 inline-block px-3 py-1 rounded border border-gt-purple text-gt-purple bg-white hover:bg-purple-50 font-semibold cursor-pointer">
+                  <span>Browse Device File</span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xlsm,.xls,.csv,.tsv,.parquet"
+                    data-testid="file-upload-input"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] ?? null;
+                      setSelectedFile(f);
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                    Header Row (1-indexed)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={headerRow}
+                    onChange={(e) => setHeaderRow(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                    Skip Footer Summary Rows
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={skipFooterRows}
+                    onChange={(e) => setSkipFooterRows(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+              </div>
             </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-2">
+                  <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                    Instance / Endpoint URL or DB URI
+                  </label>
+                  <input
+                    value={endpointUrl}
+                    onChange={(e) => setEndpointUrl(e.target.value)}
+                    required
+                    className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                    API Version
+                  </label>
+                  <input
+                    value={apiVersion}
+                    onChange={(e) => setApiVersion(e.target.value)}
+                    className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              {protocol === "yaml_profile" && (
+                <div>
+                  <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                    Enterprise Profile Template
+                  </label>
+                  <select
+                    value={profileTemplate}
+                    onChange={(e) => setProfileTemplate(e.target.value)}
+                    className="w-full border border-gt-border rounded px-2.5 py-1.5 text-xs bg-white"
+                  >
+                    <option value="salesforce_composite_graph">salesforce_composite_graph</option>
+                    <option value="salesforce_bulk_v2">salesforce_bulk_v2</option>
+                    <option value="sap_s4hana_odata_v4">sap_s4hana_odata_v4</option>
+                  </select>
+                </div>
+              )}
+
+              {(protocol === "graphql" || protocol === "yaml_spec") && (
+                <div>
+                  <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                    {protocol === "graphql"
+                      ? "Optional SDL Fallback"
+                      : "Declarative YAML Adapter Spec"}
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={rawSpecText}
+                    onChange={(e) => setRawSpecText(e.target.value)}
+                    placeholder="Paste SDL or declarative YAML spec..."
+                    className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3 items-end">
+                <div>
+                  <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                    Auth Modality (Vaulted in Broker)
+                  </label>
+                  <select
+                    value={authMode}
+                    onChange={(e) =>
+                      setAuthMode(e.target.value as "oauth_pkce" | "api_key" | "db_uri")
+                    }
+                    className="w-full border border-gt-border rounded px-2.5 py-1.5 text-xs bg-white"
+                  >
+                    <option value="oauth_pkce">OAuth 2.1 Browser PKCE Consent</option>
+                    <option value="api_key">API Key / Bearer Token</option>
+                    <option value="db_uri">Database URI Credential</option>
+                  </select>
+                </div>
+
+                {authMode !== "oauth_pkce" ? (
+                  <div>
+                    <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                      Secret Value (Masked)
+                    </label>
+                    <input
+                      type="password"
+                      value={secretValue}
+                      onChange={(e) => setSecretValue(e.target.value)}
+                      placeholder="Stored encrypted via SecretVault"
+                      className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-gt-slate flex items-center gap-1.5 pb-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
+                    <span>Generates stateful S256 PKCE URL</span>
+                  </div>
+                )}
+              </div>
+            </>
           )}
 
-          {(protocol === "graphql" || protocol === "yaml_spec") && (
+          {/* Sync Mode Control */}
+          <div className="grid grid-cols-2 gap-3 pt-1 border-t border-gt-border">
             <div>
               <label className="block text-[11px] font-medium text-gt-slate mb-1">
-                {protocol === "graphql" ? "Optional SDL Fallback" : "Declarative YAML Adapter Spec"}
-              </label>
-              <textarea
-                rows={3}
-                value={rawSpecText}
-                onChange={(e) => setRawSpecText(e.target.value)}
-                placeholder="Paste SDL or declarative YAML spec..."
-                className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-[11px]"
-              />
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-3 items-end">
-            <div>
-              <label className="block text-[11px] font-medium text-gt-slate mb-1">
-                Auth Modality (Vaulted in Broker)
+                Sync Strategy
               </label>
               <select
-                value={authMode}
-                onChange={(e) =>
-                  setAuthMode(e.target.value as "oauth_pkce" | "api_key" | "db_uri")
-                }
+                value={syncMode}
+                onChange={(e) => setSyncMode(e.target.value as "full" | "incremental")}
+                data-testid="sync-mode-select"
                 className="w-full border border-gt-border rounded px-2.5 py-1.5 text-xs bg-white"
               >
-                <option value="oauth_pkce">OAuth 2.1 Browser PKCE Consent</option>
-                <option value="api_key">API Key / Bearer Token</option>
-                <option value="db_uri">Database URI Credential</option>
+                <option value="full">Full Load</option>
+                <option value="incremental">Incremental Delta (Watermark)</option>
               </select>
             </div>
-
-            {authMode !== "oauth_pkce" ? (
+            {syncMode === "incremental" && (
               <div>
                 <label className="block text-[11px] font-medium text-gt-slate mb-1">
-                  Secret Value (Masked)
+                  Watermark Column
                 </label>
                 <input
-                  type="password"
-                  value={secretValue}
-                  onChange={(e) => setSecretValue(e.target.value)}
-                  placeholder="Stored encrypted via SecretVault"
+                  value={watermarkColumn}
+                  onChange={(e) => setWatermarkColumn(e.target.value)}
+                  placeholder="UPDATED_AT / SystemModstamp"
+                  data-testid="watermark-column-input"
                   className="w-full border border-gt-border rounded px-2.5 py-1.5 font-mono text-xs"
                 />
-              </div>
-            ) : (
-              <div className="text-[11px] text-gt-slate flex items-center gap-1.5 pb-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
-                <span>Generates stateful S256 PKCE URL</span>
               </div>
             )}
           </div>
 
           <div className="flex items-center justify-between pt-1">
-            <label className="inline-flex items-center gap-2 text-[11px] text-gt-slate cursor-pointer">
-              <input
-                type="checkbox"
-                checked={allowPrivate}
-                onChange={(e) => setAllowPrivate(e.target.checked)}
-              />
-              <span>Allow private/loopback network (--allow-private-network)</span>
-            </label>
+            {protocol !== "file_upload" ? (
+              <label className="inline-flex items-center gap-2 text-[11px] text-gt-slate cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allowPrivate}
+                  onChange={(e) => setAllowPrivate(e.target.checked)}
+                />
+                <span>Allow private/loopback network (--allow-private-network)</span>
+              </label>
+            ) : (
+              <span className="text-[11px] text-gt-teal font-medium">
+                Zero-Data-Retention Ephemeral DuckDB Staging
+              </span>
+            )}
 
             <button
               type="submit"
+              data-testid="connect-submit-btn"
               className="px-3 py-1.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white font-semibold"
             >
-              Connect & Introspect
+              {protocol === "file_upload" ? "Stage & Introspect File" : "Connect & Introspect"}
             </button>
           </div>
         </form>
@@ -432,7 +584,10 @@ export function ConnectDrawer({
         )}
 
         {statusMsg && (
-          <div className="p-2 rounded bg-gt-canvas border border-gt-border text-xs font-mono text-gt-ink">
+          <div
+            data-testid="connect-status-msg"
+            className="p-2 rounded bg-gt-canvas border border-gt-border text-xs font-mono text-gt-ink"
+          >
             {statusMsg}
           </div>
         )}

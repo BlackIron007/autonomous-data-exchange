@@ -1,12 +1,19 @@
 import {
+  AddFieldInput,
+  AddFieldResponse,
   AuditCertificatePayload,
   BlastRadiusReport,
   CompiledMappingProposal,
   ConnectionSummary,
+  CreateVirtualEntityInput,
+  EditableFieldMapping,
   EntityListItem,
   EntitySchema,
   GateArtifactSnapshot,
   GateName,
+  LLMSettingsView,
+  LLMTestResponse,
+  MappingPreviewResponse,
   MergeProposal,
   MigrationPlan,
   PaginatedEntitiesResponse,
@@ -20,6 +27,10 @@ import {
   StaleArtifactHashError,
   StaticAuthInput,
   StudioTransport,
+  UpdateLLMSettingsInput,
+  UpdateMappingResponse,
+  XRayCellWarning,
+  XRayPreviewRow,
 } from "@/types/studio";
 
 const CORE_SOURCE_ENTITIES: EntitySchema[] = [
@@ -398,6 +409,24 @@ export class InteractiveSandboxTransport implements StudioTransport {
 
   private sourceList = buildCatalogList(CORE_SOURCE_ENTITIES, 854, "ERP_");
   private targetList = buildCatalogList(CORE_TARGET_ENTITIES, 862, "SF_");
+  private customEntities: Record<string, Record<string, EntitySchema>> = {};
+  private customFields: Record<string, Record<string, EntitySchema["fields"]>> = {};
+  private uploadedRows: Record<string, Record<string, Array<Record<string, unknown>>>> = {};
+  private llmSettings: LLMSettingsView = {
+    provider: "openrouter",
+    base_url: "https://openrouter.ai/api/v1",
+    model: "meta-llama/llama-3-8b-instruct",
+    secret_ref: "env://OPENROUTER_API_KEY",
+    allow_private_network: false,
+    fallback_to_deterministic: true,
+    has_api_key: false,
+    secret_preview: null,
+    allow_ui_secret_input: true,
+    secret_mode_label: "Cloud Vault / Env Reference Mode (Zero Browser Key Exposure)",
+    last_fallback_used: false,
+    last_fallback_reason: null,
+  };
+  private savedMapping: CompiledMappingProposal["mapping_spec"] | null = null;
 
   private runState: RunState = "AWAITING_SCHEMA_APPROVAL";
   private gateHashes: Record<GateName, string> = {
@@ -554,7 +583,26 @@ export class InteractiveSandboxTransport implements StudioTransport {
     connId: string,
     params: { search?: string; limit?: number; offset?: number }
   ): Promise<PaginatedEntitiesResponse> {
-    const base = connId.startsWith("src") ? this.sourceList : this.targetList;
+    const uploaded = this.customEntities[connId];
+    const base: EntityListItem[] =
+      uploaded && !connId.startsWith("src") && !connId.startsWith("tgt")
+        ? Object.values(uploaded).map((e) => ({
+            name: e.name,
+            primary_key: e.primary_key,
+            field_count: e.fields.length,
+            fk_count: e.foreign_keys.length,
+            side_effect_count: e.side_effects.length,
+          }))
+        : [
+            ...(connId.startsWith("src") ? this.sourceList : this.targetList),
+            ...Object.values(uploaded ?? {}).map((e) => ({
+              name: e.name,
+              primary_key: e.primary_key,
+              field_count: e.fields.length,
+              fk_count: e.foreign_keys.length,
+              side_effect_count: e.side_effects.length,
+            })),
+          ];
     const needle = (params.search ?? "").trim().toLowerCase();
     const filtered = needle ? base.filter((e) => e.name.toLowerCase().includes(needle)) : base;
     const offset = params.offset ?? 0;
@@ -569,10 +617,15 @@ export class InteractiveSandboxTransport implements StudioTransport {
   }
 
   async getEntityDetail(connId: string, entityName: string): Promise<EntitySchema> {
+    const customEnt = this.customEntities[connId]?.[entityName];
     const pool = [...CORE_SOURCE_ENTITIES, ...CORE_TARGET_ENTITIES];
-    const found = pool.find((e) => e.name === entityName);
-    if (found) {
-      return found;
+    const baseFound = customEnt ?? pool.find((e) => e.name === entityName);
+    const added = this.customFields[connId]?.[entityName] ?? [];
+    if (baseFound) {
+      return {
+        ...baseFound,
+        fields: [...baseFound.fields, ...added],
+      };
     }
     return {
       name: entityName,
@@ -607,6 +660,7 @@ export class InteractiveSandboxTransport implements StudioTransport {
           is_auto_number: false,
           read_only: false,
         },
+        ...added,
       ],
       foreign_keys: [],
       side_effects: [],
@@ -1118,5 +1172,374 @@ export class InteractiveSandboxTransport implements StudioTransport {
   </table>
 </body></html>`;
     return { json: cert, html };
+  }
+
+  async getLLMSettings(): Promise<LLMSettingsView> {
+    return { ...this.llmSettings };
+  }
+
+  async updateLLMSettings(input: UpdateLLMSettingsInput): Promise<LLMSettingsView> {
+    if (
+      input.base_url &&
+      !input.allow_private_network &&
+      (input.base_url.includes("169.254.") ||
+        input.base_url.includes("127.0.0.1") ||
+        input.base_url.includes("localhost"))
+    ) {
+      throw new Error(
+        "SSRFBlockedError: Private LLM base_url blocked unless allow_private_network is enabled"
+      );
+    }
+    const defaults: Record<string, { base_url: string; model: string; secret_ref: string }> = {
+      openrouter: {
+        base_url: "https://openrouter.ai/api/v1",
+        model: "meta-llama/llama-3-8b-instruct",
+        secret_ref: "env://OPENROUTER_API_KEY",
+      },
+      openai: {
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        secret_ref: "env://OPENAI_API_KEY",
+      },
+      anthropic: {
+        base_url: "https://api.anthropic.com/v1",
+        model: "claude-3-5-haiku-latest",
+        secret_ref: "env://ANTHROPIC_API_KEY",
+      },
+      gemini: {
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        model: "gemini-2.5-flash",
+        secret_ref: "env://GEMINI_API_KEY",
+      },
+      ollama: {
+        base_url: "http://127.0.0.1:11434/v1",
+        model: "llama3.1:8b",
+        secret_ref: "env://OLLAMA_API_KEY",
+      },
+      vllm: {
+        base_url: "http://127.0.0.1:8001/v1",
+        model: "meta-llama/Meta-Llama-3-8B-Instruct",
+        secret_ref: "env://VLLM_API_KEY",
+      },
+      deterministic: {
+        base_url: "internal://deterministic",
+        model: "gtadx-heuristic-v1",
+        secret_ref: "",
+      },
+    };
+    const d = defaults[input.provider] ?? defaults.openrouter;
+    const rawKey = input.api_key?.trim() ?? "";
+    if (rawKey && !this.llmSettings.allow_ui_secret_input) {
+      throw new Error("Raw API key input is disabled in production policy.");
+    }
+    this.llmSettings = {
+      ...this.llmSettings,
+      provider: input.provider,
+      base_url: input.base_url?.trim() || d.base_url,
+      model: input.model?.trim() || d.model,
+      secret_ref: rawKey
+        ? `vault://gtadx_llm_${input.provider}`
+        : (input.secret_ref ?? d.secret_ref),
+      allow_private_network: Boolean(input.allow_private_network),
+      fallback_to_deterministic: input.fallback_to_deterministic ?? true,
+      has_api_key: Boolean(rawKey || this.llmSettings.has_api_key),
+      secret_preview: rawKey ? `${rawKey.slice(0, 4)}***${rawKey.slice(-4)}` : this.llmSettings.secret_preview,
+    };
+    return { ...this.llmSettings };
+  }
+
+  async testLLMSettings(): Promise<LLMTestResponse> {
+    return {
+      ok: true,
+      provider: this.llmSettings.provider,
+      model: this.llmSettings.model,
+      base_url: this.llmSettings.base_url,
+      secret_ref: this.llmSettings.secret_ref,
+      has_resolved_secret: this.llmSettings.has_api_key,
+      fallback_active: this.llmSettings.provider === "deterministic" || !this.llmSettings.has_api_key,
+      latency_ms: 4.2,
+      message: `Sandbox metadata probe ready (${this.llmSettings.provider}: ${this.llmSettings.model}).`,
+    };
+  }
+
+  async uploadConnectionFile(input: {
+    file: File;
+    conn_id: string;
+    header_row: number;
+    skip_footer_rows: number;
+    sync_mode: "full" | "incremental";
+    watermark_column?: string;
+  }): Promise<ConnectionSummary> {
+    const ext = input.file.name.split(".").pop()?.toLowerCase() ?? "csv";
+    const entityName = input.file.name.replace(/\.[^.]+$/, "") || "UploadedSheet";
+    let headers = ["EMP_CODE", "DEPT_TITLE", "COST_CENTER_BUDGET", "COUNTRY_RAW"];
+    const sampleRows: Array<Record<string, unknown>> = [];
+
+    if (ext === "csv" || ext === "tsv") {
+      const delim = ext === "tsv" ? "\t" : ",";
+      const text =
+        typeof input.file.text === "function"
+          ? await input.file.text()
+          : await new Promise<string>((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result ?? ""));
+              reader.readAsText(input.file);
+            });
+      const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const hIdx = Math.max(0, input.header_row - 1);
+      if (hIdx < lines.length) {
+        headers = lines[hIdx].split(delim).map((h, i) => h.trim() || `column_${i + 1}`);
+        const end = input.skip_footer_rows > 0 ? lines.length - input.skip_footer_rows : lines.length;
+        for (const rowLine of lines.slice(hIdx + 1, end)) {
+          const vals = rowLine.split(delim);
+          const obj: Record<string, unknown> = {};
+          headers.forEach((h, i) => {
+            obj[h] = vals[i]?.trim() ?? null;
+          });
+          sampleRows.push(obj);
+        }
+      }
+    }
+
+    const schema: EntitySchema = {
+      name: entityName,
+      primary_key: headers[0] ?? "__row_id",
+      natural_keys: [headers[0] ?? "__row_id"],
+      fields: headers.map((h, idx) => ({
+        name: h,
+        field_type: "string",
+        nullable: idx !== 0,
+        is_primary_key: idx === 0,
+        is_natural_key: idx === 0,
+        is_auto_number: false,
+        read_only: false,
+      })),
+      foreign_keys: [],
+      side_effects: [],
+    };
+    this.customEntities[input.conn_id] = { [entityName]: schema };
+    if (sampleRows.length > 0) {
+      this.uploadedRows[input.conn_id] = { [entityName]: sampleRows };
+    }
+    const summary: ConnectionSummary = {
+      conn_id: input.conn_id,
+      protocol: "file_upload",
+      endpoint_url: `upload://${input.file.name}`,
+      allow_private_network: false,
+      sync_mode: input.sync_mode,
+      watermark_column: input.watermark_column ?? null,
+      upload_diagnostics: {
+        filename: input.file.name,
+        sheets: { [entityName]: { row_count: sampleRows.length || 12, columns: headers } },
+      },
+    };
+    this.connections = [...this.connections.filter((c) => c.conn_id !== input.conn_id), summary];
+    return summary;
+  }
+
+  async addVirtualEntity(connId: string, input: CreateVirtualEntityInput): Promise<EntitySchema> {
+    if (this.customEntities[connId]?.[input.name]) {
+      throw new Error(`Entity '${input.name}' already exists on '${connId}'`);
+    }
+    const ent: EntitySchema = {
+      name: input.name,
+      primary_key: input.primary_key,
+      natural_keys: input.natural_keys ?? [],
+      external_id_field: input.external_id_field ?? null,
+      fields: input.fields ?? [
+        {
+          name: input.primary_key,
+          field_type: "string",
+          nullable: false,
+          is_primary_key: true,
+          is_natural_key: false,
+          is_auto_number: false,
+          read_only: false,
+        },
+      ],
+      foreign_keys: [],
+      side_effects: [],
+    };
+    this.customEntities[connId] = { ...(this.customEntities[connId] ?? {}), [input.name]: ent };
+    this.gateHashes.schema_approval = `${Date.now().toString(16).padStart(16, "0")}b4f21a90d4e55f71c28e33a09b4e11d722ca8b9910f4c12`;
+    return ent;
+  }
+
+  async addEntityField(
+    connId: string,
+    entityName: string,
+    input: AddFieldInput
+  ): Promise<AddFieldResponse> {
+    const existing = await this.getEntityDetail(connId, entityName);
+    if (existing.fields.some((f) => f.name === input.name)) {
+      throw new Error(`Field '${input.name}' already exists on '${entityName}'`);
+    }
+    const newField: EntitySchema["fields"][number] = {
+      name: input.name,
+      field_type: input.field_type,
+      nullable: input.nullable ?? true,
+      default: input.default_value ?? null,
+      is_primary_key: Boolean(input.is_primary_key),
+      is_natural_key: false,
+      is_external_id: Boolean(input.is_external_id),
+      is_auto_number: Boolean(input.is_auto_number),
+      read_only: false,
+      semantic_hint: input.semantic_hint ?? null,
+    };
+    const byConn = this.customFields[connId] ?? {};
+    this.customFields[connId] = {
+      ...byConn,
+      [entityName]: [...(byConn[entityName] ?? []), newField],
+    };
+    const updated = await this.getEntityDetail(connId, entityName);
+    const sqlType =
+      input.field_type === "float64"
+        ? "DOUBLE PRECISION"
+        : input.field_type === "int64"
+          ? "BIGINT"
+          : input.field_type === "boolean"
+            ? "BOOLEAN"
+            : "VARCHAR(255)";
+    const sqlDdl = `ALTER TABLE "${entityName}" ADD COLUMN "${input.name}" ${sqlType}${input.nullable === false ? " NOT NULL" : ""}${input.is_external_id ? " UNIQUE" : ""};`;
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const sfXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">',
+      `  <fullName>${esc(input.name)}</fullName>`,
+      `  <label>${esc(input.name.replace(/__c$/, "").replace(/_/g, " "))}</label>`,
+      `  <type>${input.field_type === "float64" || input.field_type === "int64" ? "Number" : input.field_type === "boolean" ? "Checkbox" : "Text"}</type>`,
+      ...(input.is_external_id ? ["  <externalId>true</externalId>", "  <unique>true</unique>"] : []),
+      `  <required>${input.nullable === false ? "true" : "false"}</required>`,
+      "</CustomField>",
+    ].join("\n");
+    this.gateHashes.schema_approval = `${Date.now().toString(16).padStart(16, "0")}f9b2c1a90d4e55f71c28e33a09b4e11d722ca8b9910f4c12`;
+    return {
+      conn_id: connId,
+      entity: updated,
+      sql_ddl: sqlDdl,
+      salesforce_xml: sfXml,
+      invalidated_run_ids: ["ADX-2026-089"],
+    };
+  }
+
+  async updateMapping(
+    mappingId: string,
+    input: { mapping: CompiledMappingProposal["mapping_spec"]; run_id?: string | null }
+  ): Promise<UpdateMappingResponse> {
+    this.savedMapping = input.mapping;
+    this.gateHashes.schema_approval = `${Date.now().toString(16).padStart(16, "0")}a1c2d3e4f5061728394a5b6c7d8e9f001122334455667788`;
+    return {
+      mapping_id: mappingId,
+      mapping: input.mapping,
+      gate1_artifact_hash: this.gateHashes.schema_approval,
+    };
+  }
+
+  async previewMapping(input: {
+    source_conn_id: string;
+    target_conn_id: string;
+    entity_mapping: CompiledMappingProposal["mapping_spec"]["entities"][number];
+    sample_rows?: Array<Record<string, unknown>>;
+    redact_pii?: boolean;
+  }): Promise<MappingPreviewResponse> {
+    const tgtSchema = await this.getEntityDetail(
+      input.target_conn_id,
+      input.entity_mapping.target_entity
+    );
+    const defaultSamples: Array<Record<string, unknown>> = Array.from({ length: 10 }, (_, idx) => ({
+      DEPT_PK: `000${100 + idx}`,
+      DEPT_TITLE: idx === 1 ? null : ["Finance HQ", "", "Risk & Tax", "ERP Cloud", "Treasury", "People Ops", "Legal", "Advisory", "Audit Core", "Digital"][idx],
+      COST_CENTER_BUDGET: idx === 2 ? -25000 : 120000 + idx * 15000,
+      COUNTRY_RAW: idx % 2 === 0 ? "bharat / in" : "united states",
+      FIRST_NAME: ["Ananya", "Rohan", "Kavya", "Vikram", "Neha", "Arjun", "Meera", "Kabir", "Ishaan", "Diya"][idx],
+      LAST_NAME: ["Sharma", "Mehta", "Nair", "Iyer", "Kapoor", "Rao", "Verma", "Joshi", "Sen", "Das"][idx],
+      MGR_EMP_ID: `EMP-${10 + idx}`,
+      ssn: `123-45-${1001 + idx}`,
+    }));
+    const raw =
+      input.sample_rows?.slice(0, 10) ??
+      this.uploadedRows[input.source_conn_id]?.[input.entity_mapping.source_entity]?.slice(0, 10) ??
+      defaultSamples;
+
+    let warningCount = 0;
+    let errorCount = 0;
+    const rows: XRayPreviewRow[] = raw.slice(0, 10).map((src, idx) => {
+      const targetRow: Record<string, unknown> = {};
+      const cellWarnings: Record<string, XRayCellWarning[]> = {};
+      const fms: EditableFieldMapping[] = input.entity_mapping.field_mappings;
+
+      for (const fm of fms) {
+        const kind = fm.mapping_kind ?? "direct";
+        let val: unknown = null;
+        if (kind === "constant") {
+          val = fm.constant_value ?? null;
+        } else if (kind === "merge") {
+          const cols = fm.source_fields?.length ? fm.source_fields : [fm.source_field];
+          val = cols
+            .map((c) => src[c])
+            .filter((v) => v !== null && v !== undefined && String(v).trim() !== "")
+            .join(" ");
+        } else if (kind === "split") {
+          const s = src[fm.source_field];
+          val = s == null ? null : String(s).trim().split(/\s+/)[0] ?? null;
+        } else if (kind === "picklist") {
+          const s = src[fm.source_field];
+          const key = s == null ? "" : String(s);
+          val = fm.picklist_map?.[key] ?? fm.picklist_default ?? (s ?? null);
+        } else {
+          const rawVal = src[fm.source_field];
+          if (fm.transform_sql?.toUpperCase().includes("UPPER")) {
+            val = rawVal == null ? null : String(rawVal).trim().toUpperCase();
+          } else if (fm.transform_sql?.toUpperCase().includes("ABS") && typeof rawVal === "number") {
+            val = Math.abs(rawVal);
+          } else {
+            val = rawVal ?? null;
+          }
+        }
+        targetRow[fm.target_field] = val;
+        const meta = tgtSchema.fields.find((f) => f.name === fm.target_field);
+        if (meta && !meta.nullable && (val === null || val === "")) {
+          cellWarnings[fm.target_field] = [
+            {
+              target_field: fm.target_field,
+              severity: "error",
+              code: "null_into_non_nullable",
+              message: `${fm.target_field} is non-nullable on target`,
+            },
+          ];
+          errorCount += 1;
+        } else if (typeof val === "number" && val < 0) {
+          cellWarnings[fm.target_field] = [
+            {
+              target_field: fm.target_field,
+              severity: "warning",
+              code: "negative_numeric",
+              message: "Negative currency value flagged by validation preview",
+            },
+          ];
+          warningCount += 1;
+        }
+      }
+
+      const maskedSrc = { ...src };
+      if (input.redact_pii !== false && maskedSrc.ssn) {
+        maskedSrc.ssn = `***${String(maskedSrc.ssn).slice(-4)}`;
+      }
+      return {
+        row_index: idx + 1,
+        source_row: maskedSrc,
+        target_row: targetRow,
+        cell_warnings: cellWarnings,
+      };
+    });
+
+    void this.savedMapping;
+    return {
+      rows,
+      warning_count: warningCount,
+      error_count: errorCount,
+      llm_tokens_at_runtime: 0,
+    };
   }
 }

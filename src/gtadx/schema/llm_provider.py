@@ -1,0 +1,460 @@
+"""Universal swappable MetadataLLMClient for OpenRouter, OpenAI, Anthropic, Gemini & Ollama."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import time
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+import httpx
+from dotenv import load_dotenv
+from pydantic import BaseModel
+
+from gtadx.auth.vault import SecretReferenceResolver, SecretResolutionError
+from gtadx.schema.ai_mapper import DeterministicMetadataMapper
+from gtadx.schema.ir import EntitySchema, SchemaCatalog
+from gtadx.security.redactor import redact_text
+from gtadx.security.ssrf import (
+    ResolverFn,
+    SSRFBlockedError,
+    create_guarded_async_client,
+    validate_url,
+)
+
+LLMProviderType = Literal[
+    "openrouter",
+    "openai",
+    "anthropic",
+    "gemini",
+    "ollama",
+    "vllm",
+    "deterministic",
+]
+
+PROVIDER_DEFAULTS: dict[LLMProviderType, dict[str, str]] = {
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "meta-llama/llama-3-8b-instruct",
+        "secret_ref": "env://OPENROUTER_API_KEY",
+    },
+    "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "secret_ref": "env://OPENAI_API_KEY",
+    },
+    "anthropic": {
+        "base_url": "https://api.anthropic.com/v1",
+        "model": "claude-3-5-haiku-latest",
+        "secret_ref": "env://ANTHROPIC_API_KEY",
+    },
+    "gemini": {
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "model": "gemini-2.5-flash",
+        "secret_ref": "env://GEMINI_API_KEY",
+    },
+    "ollama": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "llama3.1:8b",
+        "secret_ref": "env://OLLAMA_API_KEY",
+    },
+    "vllm": {
+        "base_url": "http://127.0.0.1:8001/v1",
+        "model": "meta-llama/Meta-Llama-3-8B-Instruct",
+        "secret_ref": "env://VLLM_API_KEY",
+    },
+    "deterministic": {
+        "base_url": "internal://deterministic",
+        "model": "gtadx-heuristic-v1",
+        "secret_ref": "",
+    },
+}
+
+
+def load_local_env() -> None:
+    """Load local .env file without overriding already-set process environment variables."""
+    load_dotenv(override=False)
+
+
+def is_ui_raw_secret_allowed() -> bool:
+    """Return True if raw API key submission via HTTP UI is permitted by server policy."""
+    explicit = os.environ.get("GTADX_ALLOW_UI_SECRET_INPUT")
+    if explicit is not None:
+        return explicit.strip().lower() in {"1", "true", "yes", "on"}
+    env_mode = os.environ.get("GTADX_ENV", "development").strip().lower()
+    return env_mode != "production"
+
+
+class LLMConfig(BaseModel):
+    """Non-secret configuration for GT-ADX metadata-only LLM execution."""
+
+    provider: LLMProviderType = "openrouter"
+    base_url: str = "https://openrouter.ai/api/v1"
+    model: str = "meta-llama/llama-3-8b-instruct"
+    secret_ref: str = "env://OPENROUTER_API_KEY"
+    allow_private_network: bool = False
+    fallback_to_deterministic: bool = True
+    timeout_seconds: float = 25.0
+
+    @classmethod
+    def from_env(cls) -> LLMConfig:
+        """Build default LLMConfig from local .env / environment variables."""
+        load_local_env()
+        raw_provider = os.environ.get("GTADX_LLM_PROVIDER", "openrouter").strip().lower()
+        provider: LLMProviderType = (
+            raw_provider if raw_provider in PROVIDER_DEFAULTS else "openrouter"  # type: ignore[assignment]
+        )
+        defaults = PROVIDER_DEFAULTS[provider]
+        base_url = os.environ.get("GTADX_LLM_BASE_URL", defaults["base_url"]).strip()
+        model = os.environ.get("GTADX_LLM_MODEL", defaults["model"]).strip()
+        secret_ref = os.environ.get("GTADX_LLM_SECRET_REF", defaults["secret_ref"]).strip()
+        allow_priv = os.environ.get("GTADX_LLM_ALLOW_PRIVATE_NETWORK", "false").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        return cls(
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            secret_ref=secret_ref,
+            allow_private_network=allow_priv,
+        )
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Strip markdown fences / leading commentary and extract the outermost JSON object."""
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("LLM response did not contain a JSON object")
+
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start : idx + 1]
+                    parsed = json.loads(candidate)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Extracted JSON root is not an object")
+                    return parsed
+    raise ValueError("Unterminated JSON object in LLM response")
+
+
+class UniversalLLMClient:
+    """Swappable MetadataLLMClient with OpenAI-compat, Anthropic, Gemini & offline fallback."""
+
+    def __init__(
+        self,
+        *,
+        config: LLMConfig | None = None,
+        secret_resolver: SecretReferenceResolver | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
+        dns_resolver: ResolverFn = socket.getaddrinfo,
+    ) -> None:
+        self.config = config or LLMConfig.from_env()
+        self.secret_resolver = secret_resolver or SecretReferenceResolver()
+        self._inner_transport = inner_transport
+        self._dns_resolver = dns_resolver
+        self._fallback = DeterministicMetadataMapper()
+        self.last_fallback_used: bool = False
+        self.last_fallback_reason: str | None = None
+
+    def resolve_secret(self) -> tuple[str | None, str | None]:
+        """Resolve secret_ref cleanly; return (secret_or_none, warning_or_none)."""
+        ref = self.config.secret_ref.strip()
+        if not ref:
+            return None, None
+        try:
+            secret = self.secret_resolver.resolve(ref)
+            if not secret:
+                return None, f"Secret reference {ref!r} is currently unset"
+            return secret, None
+        except SecretResolutionError as exc:
+            return None, str(exc)
+
+    def _validate_provider_url(self) -> str:
+        if self.config.provider == "deterministic":
+            return self.config.base_url
+        base = self.config.base_url.rstrip("/")
+        return validate_url(
+            base,
+            allow_private_network=self.config.allow_private_network,
+            resolver=self._dns_resolver,
+        )
+
+    @staticmethod
+    def host_of(url: str) -> str:
+        return (urlparse(url).hostname or "").lower()
+
+    async def _invoke_dialect(
+        self,
+        *,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        max_tokens: int = 1200,
+    ) -> dict[str, Any]:
+        if self.config.provider == "deterministic":
+            raise RuntimeError("Deterministic provider selected")
+
+        base = self._validate_provider_url()
+        secret, secret_err = self.resolve_secret()
+        is_local_self_hosted = self.config.provider in {"ollama", "vllm"}
+        if not secret and not is_local_self_hosted:
+            raise ValueError(secret_err or "No API secret configured for remote LLM provider")
+
+        user_json = json.dumps(user_payload, default=str)
+
+        async with create_guarded_async_client(
+            allow_private_network=self.config.allow_private_network,
+            inner_transport=self._inner_transport,
+            resolver=self._dns_resolver,
+            timeout=self.config.timeout_seconds,
+        ) as client:
+            if self.config.provider in {"openrouter", "openai", "ollama", "vllm"}:
+                url = f"{base}/chat/completions"
+                headers: dict[str, str] = {"Content-Type": "application/json"}
+                if secret:
+                    headers["Authorization"] = f"Bearer {secret}"
+                if self.config.provider == "openrouter":
+                    headers["HTTP-Referer"] = "https://gtadx.local"
+                    headers["X-Title"] = "GT-ADX Studio"
+                body: dict[str, Any] = {
+                    "model": self.config.model,
+                    "temperature": 0.0,
+                    "max_tokens": max_tokens,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_json},
+                    ],
+                }
+                if self.config.provider == "openai":
+                    body["response_format"] = {"type": "json_object"}
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                return extract_json_object(str(content))
+
+            if self.config.provider == "anthropic":
+                url = f"{base}/messages"
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-api-key": secret or "",
+                    "anthropic-version": "2023-06-01",
+                }
+                body = {
+                    "model": self.config.model,
+                    "max_tokens": max_tokens,
+                    "system": system_prompt,
+                    "messages": [{"role": "user", "content": user_json}],
+                }
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                blocks = resp.json()["content"]
+                text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+                return extract_json_object(text)
+
+            if self.config.provider == "gemini":
+                url = f"{base}/models/{self.config.model}:generateContent"
+                body = {
+                    "contents": [{"parts": [{"text": f"{system_prompt}\n\n{user_json}"}]}],
+                    "generationConfig": {"responseMimeType": "application/json"},
+                }
+                resp = await client.post(url, params={"key": secret or ""}, json=body)
+                resp.raise_for_status()
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                return extract_json_object(str(text))
+
+        raise ValueError(f"Unsupported LLM provider: {self.config.provider!r}")
+
+    async def propose_mappings(
+        self,
+        *,
+        source_catalog: SchemaCatalog,
+        target_catalog: SchemaCatalog,
+        redacted_samples: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Return mapping JSON from configured LLM dialect, falling back safely if offline."""
+        self.last_fallback_used = False
+        self.last_fallback_reason = None
+
+        if self.config.provider == "deterministic":
+            return await self._fallback.propose_mappings(
+                source_catalog=source_catalog,
+                target_catalog=target_catalog,
+                redacted_samples=redacted_samples,
+            )
+
+        bounded_samples = {k: v[:3] for k, v in redacted_samples.items()}
+        system_prompt = (
+            "You are GT-ADX schema mapper. Map source_catalog entities/fields to target_catalog "
+            "using metadata + up to 3 redacted samples. Output strict JSON: "
+            "{'entities': [{'source_entity': str, 'target_entity': str, 'fields': "
+            "[{'source_field': str, 'target_field': str, 'confidence': float, "
+            "'rationale': str, 'transform_sql': str|null, 'picklist_maps': []}]}]}."
+        )
+        payload = {
+            "source_catalog": source_catalog.model_dump(mode="json"),
+            "target_catalog": target_catalog.model_dump(mode="json"),
+            "redacted_samples": bounded_samples,
+        }
+        try:
+            return await self._invoke_dialect(system_prompt=system_prompt, user_payload=payload)
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:
+            if not self.config.fallback_to_deterministic:
+                raise RuntimeError(redact_text(str(exc))) from exc
+            self.last_fallback_used = True
+            self.last_fallback_reason = redact_text(str(exc))
+            return await self._fallback.propose_mappings(
+                source_catalog=source_catalog,
+                target_catalog=target_catalog,
+                redacted_samples=bounded_samples,
+            )
+
+    async def propose_repair_rule(
+        self,
+        *,
+        entity_schema: EntitySchema,
+        error_signature: str,
+        redacted_samples: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Synthesize scalar repair expression via active dialect with deterministic fallback."""
+        self.last_fallback_used = False
+        self.last_fallback_reason = None
+
+        if self.config.provider == "deterministic":
+            return await self._fallback.propose_repair_rule(
+                entity_schema=entity_schema,
+                error_signature=error_signature,
+                redacted_samples=redacted_samples[:3],
+            )
+
+        system_prompt = (
+            "Synthesize ONE safe DuckDB scalar SQL repair expression for the failing target_field. "
+            "Return strict JSON {'target_field': str, 'repair_sql': str, "
+            "'confidence': float, 'rationale': str}."
+        )
+        payload = {
+            "entity_schema": entity_schema.model_dump(mode="json"),
+            "error_signature": error_signature,
+            "redacted_samples": redacted_samples[:3],
+        }
+        try:
+            return await self._invoke_dialect(
+                system_prompt=system_prompt, user_payload=payload, max_tokens=512
+            )
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:
+            if not self.config.fallback_to_deterministic:
+                raise RuntimeError(redact_text(str(exc))) from exc
+            self.last_fallback_used = True
+            self.last_fallback_reason = redact_text(str(exc))
+            return await self._fallback.propose_repair_rule(
+                entity_schema=entity_schema,
+                error_signature=error_signature,
+                redacted_samples=redacted_samples[:3],
+            )
+
+    async def test_connection(self) -> dict[str, Any]:
+        """Run a 1-token metadata-only connectivity probe against the active LLM provider."""
+        t0 = time.perf_counter()
+        if self.config.provider == "deterministic":
+            return {
+                "ok": True,
+                "provider": self.config.provider,
+                "model": self.config.model,
+                "base_url": self.config.base_url,
+                "secret_ref": self.config.secret_ref,
+                "has_resolved_secret": False,
+                "fallback_active": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "message": "Deterministic offline heuristic mapper active ($0.00 cost).",
+            }
+
+        self._validate_provider_url()
+        secret, secret_err = self.resolve_secret()
+        has_secret = bool(secret)
+        if not has_secret and self.config.provider not in {"ollama", "vllm"}:
+            return {
+                "ok": False,
+                "provider": self.config.provider,
+                "model": self.config.model,
+                "base_url": self.config.base_url,
+                "secret_ref": self.config.secret_ref,
+                "has_resolved_secret": False,
+                "fallback_active": True,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "message": (
+                    f"{secret_err or 'No secret resolved'} — offline DeterministicMetadataMapper "
+                    "will be used automatically."
+                ),
+            }
+
+        try:
+            parsed = await self._invoke_dialect(
+                system_prompt='Reply ONLY with strict JSON {"status": "ok"}.',
+                user_payload={"probe": "gtadx_metadata_ping"},
+                max_tokens=32,
+            )
+            ok = isinstance(parsed, dict) and bool(parsed)
+            return {
+                "ok": ok,
+                "provider": self.config.provider,
+                "model": self.config.model,
+                "base_url": self.config.base_url,
+                "secret_ref": self.config.secret_ref,
+                "has_resolved_secret": has_secret,
+                "fallback_active": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "message": f"Connected to {self.config.provider} ({self.config.model}).",
+            }
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:
+            return {
+                "ok": False,
+                "provider": self.config.provider,
+                "model": self.config.model,
+                "base_url": self.config.base_url,
+                "secret_ref": self.config.secret_ref,
+                "has_resolved_secret": has_secret,
+                "fallback_active": True,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "message": f"Probe failed ({redact_text(str(exc))}); deterministic fallback ready.",
+            }

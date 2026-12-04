@@ -9,6 +9,7 @@ import { SchemaGraphDrawer } from "@/components/drawers/SchemaGraphDrawer";
 import { CommandPalette } from "@/components/shell/CommandPalette";
 import { ExecutiveCommandBar } from "@/components/shell/ExecutiveCommandBar";
 import { HitlGovernanceHud } from "@/components/shell/HitlGovernanceHud";
+import { LLMSettingsModal } from "@/components/shell/LLMSettingsModal";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { InteractiveSandboxTransport } from "@/lib/transport/sandboxClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
@@ -44,6 +45,8 @@ export default function SpatialStudioPage() {
   const [mode, setMode] = useState<StudioMode>("sandbox");
   const [activeDrawer, setActiveDrawer] = useState<DrawerTab>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [llmModalOpen, setLlmModalOpen] = useState(false);
+  const [llmLabel, setLlmLabel] = useState("llama-3-8b");
   const [liveHealthy, setLiveHealthy] = useState<boolean | null>(null);
 
   const liveClient = useMemo(() => new LiveEngineTransport(), []);
@@ -87,6 +90,13 @@ export default function SpatialStudioPage() {
     setStaleError(null);
     const conns = await transport.listConnections().catch(() => []);
     setConnections(conns);
+    void transport
+      .getLLMSettings()
+      .then((s) => {
+        const shortModel = s.model.split("/").pop() ?? s.model;
+        setLlmLabel(shortModel.slice(0, 14));
+      })
+      .catch(() => {});
     if (conns.length >= 1) {
       const srcRes = await transport
         .listEntities(conns[0].conn_id, { limit: 1, offset: 0 })
@@ -184,6 +194,8 @@ export default function SpatialStudioPage() {
         activeDrawer={activeDrawer}
         onSelectDrawer={setActiveDrawer}
         onOpenPalette={() => setPaletteOpen(true)}
+        onOpenLLMModal={() => setLlmModalOpen(true)}
+        llmLabel={llmLabel}
         mode={mode}
         onToggleMode={(next) => {
           setMode(next);
@@ -248,6 +260,7 @@ export default function SpatialStudioPage() {
           connections={connections}
           onConnectionAdded={(c) => {
             setConnections((prev) => [...prev.filter((x) => x.conn_id !== c.conn_id), c]);
+            void refreshState();
           }}
           onClose={() => setActiveDrawer(null)}
         />
@@ -257,6 +270,8 @@ export default function SpatialStudioPage() {
         <SchemaGraphDrawer
           transport={transport}
           runId={runId}
+          connections={connections}
+          onSchemaOrMappingSaved={refreshState}
           onClose={() => setActiveDrawer(null)}
         />
       )}
@@ -287,8 +302,19 @@ export default function SpatialStudioPage() {
         onSelectDrawer={setActiveDrawer}
         onApproveCurrentGate={() => void handleApproveAndAdvance()}
         onExportCertificate={() => setActiveDrawer("cutover")}
+        onOpenLLMModal={() => setLlmModalOpen(true)}
         mode={mode}
         onToggleMode={setMode}
+      />
+
+      <LLMSettingsModal
+        open={llmModalOpen}
+        transport={transport}
+        onClose={() => setLlmModalOpen(false)}
+        onUpdated={(view) => {
+          const shortModel = view.model.split("/").pop() ?? view.model;
+          setLlmLabel(shortModel.slice(0, 14));
+        }}
       />
     </div>
   );

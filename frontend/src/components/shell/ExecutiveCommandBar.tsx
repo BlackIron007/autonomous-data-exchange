@@ -2,6 +2,7 @@
 
 import {
   Command,
+  Cpu,
   Download,
   Lock,
   Radio,
@@ -15,6 +16,8 @@ interface ExecutiveCommandBarProps {
   activeDrawer: DrawerTab;
   onSelectDrawer: (tab: DrawerTab) => void;
   onOpenPalette: () => void;
+  onOpenLLMModal: () => void;
+  llmLabel: string;
   mode: StudioMode;
   onToggleMode: (mode: StudioMode) => void;
   liveHealthy: boolean | null;
@@ -33,6 +36,8 @@ export function ExecutiveCommandBar({
   activeDrawer,
   onSelectDrawer,
   onOpenPalette,
+  onOpenLLMModal,
+  llmLabel,
   mode,
   onToggleMode,
   liveHealthy,
@@ -81,15 +86,15 @@ export function ExecutiveCommandBar({
       </div>
 
       {/* Center: Command Palette trigger + 4-stage quick-focus pills */}
-      <div className="hidden lg:flex items-center gap-2 min-w-0">
+      <div className="hidden lg:flex items-center gap-1.5 min-w-0">
         <button
           type="button"
           onClick={onOpenPalette}
           data-testid="cmd-palette-trigger"
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/15 border border-white/15 text-[11px] text-purple-100 transition-colors w-[180px] xl:w-[215px] whitespace-nowrap shrink-0"
+          className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-white/10 hover:bg-white/15 border border-white/15 text-[11px] text-purple-100 transition-colors w-[150px] xl:w-[170px] whitespace-nowrap shrink-0"
         >
           <Command className="w-3.5 h-3.5 text-gt-teal shrink-0" strokeWidth={1.5} />
-          <span className="truncate">Inspect graph, gate, or action...</span>
+          <span className="truncate">Command...</span>
           <kbd className="ml-auto px-1.5 py-0.5 text-[10px] font-mono rounded bg-black/25 text-purple-200 border border-white/15 shrink-0">
             Ctrl+K
           </kbd>
@@ -118,8 +123,19 @@ export function ExecutiveCommandBar({
         </nav>
       </div>
 
-      {/* Right: Mode Switcher + ZDR/SSRF Shield + Export Certificate */}
+      {/* Right: Model & LLM + Mode Switcher + Audit Certificate */}
       <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+        <button
+          type="button"
+          onClick={onOpenLLMModal}
+          data-testid="llm-settings-btn"
+          title={`Model & LLM Provider (${llmLabel})`}
+          className="px-2 py-1 rounded-md bg-white/10 hover:bg-white/15 border border-white/20 text-[11px] font-medium text-purple-100 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        >
+          <Cpu className="w-3.5 h-3.5 text-gt-teal shrink-0" strokeWidth={1.5} />
+          <span className="hidden xl:inline">{llmLabel}</span>
+          <span className="xl:hidden">LLM</span>
+        </button>
         <div
           className="flex items-center rounded-md bg-black/25 p-0.5 border border-white/15 text-[11px]"
           role="group"

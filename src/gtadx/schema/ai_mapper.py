@@ -23,7 +23,10 @@ from gtadx.security.redactor import redact_dict
 
 _UNSAFE_SQL_RE = re.compile(
     r"\b(select|insert|update|delete|drop|alter|create|attach|detach|copy|pragma|"
-    r"read_csv|read_csv_auto|read_parquet|read_json|httpfs|install|load)\b|;|--|/\*",
+    r"install|load|export|import|getenv|current_setting|set_setting|glob|list_files|"
+    r"query_table|duckdb_[a-z0-9_]*|sqlite_[a-z0-9_]*|postgres_[a-z0-9_]*|"
+    r"mysql_[a-z0-9_]*|iceberg_[a-z0-9_]*|delta_[a-z0-9_]*|parquet_[a-z0-9_]*|"
+    r"read_[a-z0-9_]*|write_[a-z0-9_]*|http_[a-z0-9_]*)\b|;|--|/\*",
     re.IGNORECASE,
 )
 
@@ -325,8 +328,45 @@ class GeminiMetadataLLMClient:
 
 def validate_safe_scalar_sql(expr: str) -> None:
     """Ensure AI-generated transform_sql contains only safe scalar expressions (no I/O/DDL)."""
+    if not expr or not expr.strip():
+        raise ValueError("Empty SQL expression rejected")
     if _UNSAFE_SQL_RE.search(expr):
         raise ValueError(f"Unsafe or non-scalar SQL expression rejected: {expr!r}")
+
+    # Verify balanced string quotes and parentheses to prevent alias-escape injections
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        nxt = expr[i + 1] if i + 1 < len(expr) else ""
+        if in_single:
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    raise ValueError(f"Unbalanced parentheses in SQL expression: {expr!r}")
+        i += 1
+    if in_single or in_double or depth != 0:
+        raise ValueError(f"Unterminated quote or parentheses in SQL expression: {expr!r}")
 
 
 class AIMetadataCompiler:
@@ -384,12 +424,22 @@ class AIMetadataCompiler:
             fms: list[FieldMapping] = []
             proposals: list[FieldMappingProposal] = []
             for f_item in ent_item.get("fields", []):
-                sf_name = str(f_item["source_field"])
+                mapping_kind = str(f_item.get("mapping_kind", "direct"))
+                sf_name = str(f_item.get("source_field", ""))
+                sf_list = [str(s) for s in f_item.get("source_fields", [])]
                 tf_name = str(f_item["target_field"])
-                if sf_name not in src_fields or tf_name not in tgt_fields:
+                referenced_sources = sf_list or ([sf_name] if sf_name else [])
+
+                if tf_name not in tgt_fields:
+                    raise ValueError(
+                        f"Hallucinated target field rejected: {tgt_name}.{tf_name}"
+                    )
+                if mapping_kind != "constant" and (
+                    not referenced_sources or any(s not in src_fields for s in referenced_sources)
+                ):
                     raise ValueError(
                         f"Hallucinated field mapping rejected: "
-                        f"{src_name}.{sf_name} -> {tgt_name}.{tf_name}"
+                        f"{src_name}.{referenced_sources} -> {tgt_name}.{tf_name}"
                     )
                 t_sql = f_item.get("transform_sql")
                 if t_sql:
@@ -411,8 +461,13 @@ class AIMetadataCompiler:
                 fms.append(
                     FieldMapping(
                         source_field=sf_name,
+                        source_fields=sf_list,
                         target_field=tf_name,
                         transform_sql=t_sql,
+                        mapping_kind=mapping_kind,  # type: ignore[arg-type]
+                        constant_value=f_item.get("constant_value"),
+                        picklist_map={pm.source_value: pm.target_value for pm in picklists},
+                        picklist_default=f_item.get("picklist_default"),
                     )
                 )
                 proposals.append(

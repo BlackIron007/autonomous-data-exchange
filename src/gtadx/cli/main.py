@@ -12,6 +12,9 @@ from gtadx.api.manager import ControlPlaneManager
 from gtadx.cli.auth_cmd import auth_app
 from gtadx.cli.rollback_cmd import rollback_cmd
 from gtadx.cli.sync_cmd import approve_cmd, discover_cmd, run_cmd
+from gtadx.schema.llm_provider import load_local_env
+
+load_local_env()
 
 app = typer.Typer(
     name="gtadx",

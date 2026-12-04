@@ -204,4 +204,69 @@ describe("GT-ADX Spatial Studio", () => {
       );
     });
   });
+
+  it("supports Milestone 4 LLM settings, file upload staging, schema customizer, manual mapping Undo/Redo, and 10-Row X-Ray preview", async () => {
+    render(<SpatialStudioPage />);
+
+    // 1. Open LLM Settings Modal via Executive Command Bar
+    fireEvent.click(screen.getByTestId("llm-settings-btn"));
+    expect(await screen.findByTestId("llm-settings-modal")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Cloud Vault \/ Env Reference Mode \(Zero Browser Key Exposure\)/i)
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("llm-model-input")).toHaveValue("meta-llama/llama-3-8b-instruct");
+    fireEvent.click(screen.getByTestId("llm-test-btn"));
+    expect(await screen.findByTestId("llm-probe-result")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("llm-modal-close-btn"));
+
+    // 2. Open Stage 01 ConnectDrawer & upload CSV with leading-zero IDs
+    fireEvent.click(screen.getByTestId("stage-pill-connect"));
+    fireEvent.change(await screen.findByTestId("protocol-driver-select"), {
+      target: { value: "file_upload" },
+    });
+    const csvFile = new File(["EMP_ID,NAME\n0001042,Ananya\n"], "payroll.csv", {
+      type: "text/csv",
+    });
+    const fileInput = screen.getByTestId("file-upload-input") as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [csvFile] } });
+    fireEvent.change(screen.getByTestId("sync-mode-select"), {
+      target: { value: "incremental" },
+    });
+    fireEvent.change(screen.getByTestId("watermark-column-input"), {
+      target: { value: "UPDATED_AT" },
+    });
+    fireEvent.click(screen.getByTestId("connect-submit-btn"));
+    expect(await screen.findByText(/Staged 'payroll.csv'/i)).toBeInTheDocument();
+
+    // 3. Open Stage 02 Schema Workbench: Custom Field -> Mapping Undo/Redo -> 10-Row X-Ray
+    fireEvent.click(screen.getByTestId("stage-pill-schema"));
+    expect(await screen.findByTestId("drawer-02")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("tab-schema-customizer"));
+    expect(await screen.findByTestId("schema-customizer-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("add-field-btn"));
+    expect(await screen.findByTestId("ddl-snippet-box")).toHaveTextContent(
+      /ALTER TABLE "Department__c" ADD COLUMN "Cost_Center__c"/i
+    );
+    expect(screen.getByTestId("sf-xml-snippet-box")).toHaveTextContent(
+      "<fullName>Cost_Center__c</fullName>"
+    );
+
+    fireEvent.click(screen.getByTestId("tab-mapping-matrix"));
+    const rowsBefore = screen.getAllByTestId(/^mapping-row-/).length;
+    fireEvent.click(screen.getByTestId("add-mapping-btn"));
+    expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore + 1);
+    fireEvent.click(screen.getByTestId("undo-mapping-btn"));
+    expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore);
+    fireEvent.click(screen.getByTestId("redo-mapping-btn"));
+    expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore + 1);
+
+    fireEvent.click(screen.getByTestId("save-mapping-btn"));
+    expect(await screen.findByTestId("mapping-status-msg")).toHaveTextContent(/Saved/i);
+
+    fireEvent.click(screen.getByTestId("tab-xray-preview"));
+    const xrayTable = await screen.findByTestId("xray-table");
+    expect(xrayTable).toBeInTheDocument();
+    expect(screen.getByText(/Rows Evaluated: 10/i)).toBeInTheDocument();
+  });
 });

@@ -1,11 +1,141 @@
-"""DuckDB vectorized mapping projection, natural-key dedup, and parent-ID batch sorting."""
+"""DuckDB vectorized mapping projection, natural-key dedup, X-Ray preview & parent sorting."""
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 import duckdb
 import pyarrow as pa
+from pydantic import BaseModel, Field
 
-from gtadx.schema.ir import EntityMapping, EntitySchema, SequenceStrategy
+from gtadx.schema.ai_mapper import validate_safe_scalar_sql
+from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, FieldType, SequenceStrategy
+from gtadx.security.redactor import redact_dict
+
+_PII_HINT_TOKENS = {
+    "ssn",
+    "tax_id",
+    "tin",
+    "pan",
+    "aadhaar",
+    "passport",
+    "credit_card",
+    "card_number",
+    "cvv",
+    "password",
+    "secret",
+    "token",
+    "salary",
+}
+
+
+class XRayCellWarning(BaseModel):
+    """Per-cell validation or conversion diagnostic surfaced during 10-Row X-Ray Preview."""
+
+    target_field: str
+    severity: Literal["warning", "error"] = "warning"
+    code: str
+    message: str
+
+
+class XRayPreviewRow(BaseModel):
+    """Single source-to-target transformed row in 10-Row X-Ray Preview."""
+
+    row_index: int
+    source_row: dict[str, Any]
+    target_row: dict[str, Any]
+    cell_warnings: dict[str, list[XRayCellWarning]] = Field(default_factory=dict)
+
+
+class XRayPreviewResult(BaseModel):
+    """Result returned by DuckDBTransformer.preview_transform."""
+
+    rows: list[XRayPreviewRow]
+    warning_count: int = 0
+    error_count: int = 0
+    llm_tokens_at_runtime: int = 0
+
+
+def _sql_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, (int, float)):
+        return str(value)
+    escaped = str(value).replace("'", "''")
+    return f"'{escaped}'"
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def build_field_projection_sql(fm: FieldMapping) -> str:
+    """Compile a FieldMapping (direct, merge, split, constant, picklist, sql_expr) to SQL."""
+    target_ident = _quote_ident(fm.target_field)
+    kind = fm.mapping_kind
+    sources = fm.effective_source_fields()
+
+    if kind == "constant":
+        return f"({_sql_literal(fm.constant_value)}) AS {target_ident}"
+
+    if kind == "picklist":
+        if not sources:
+            raise ValueError(f"Picklist mapping for {fm.target_field!r} requires a source_field")
+        src_ident = _quote_ident(sources[0])
+        if not fm.picklist_map:
+            fallback_sql = (
+                _sql_literal(fm.picklist_default)
+                if fm.picklist_default is not None
+                else src_ident
+            )
+            return f"({fallback_sql}) AS {target_ident}"
+        clauses = " ".join(
+            f"WHEN {_sql_literal(k)} THEN {_sql_literal(v)}"
+            for k, v in fm.picklist_map.items()
+        )
+        else_sql = (
+            _sql_literal(fm.picklist_default)
+            if fm.picklist_default is not None
+            else f"CAST({src_ident} AS VARCHAR)"
+        )
+        return (
+            f"(CASE CAST({src_ident} AS VARCHAR) {clauses} ELSE {else_sql} END) AS {target_ident}"
+        )
+
+    if fm.transform_sql:
+        validate_safe_scalar_sql(fm.transform_sql)
+        return f"({fm.transform_sql}) AS {target_ident}"
+
+    if kind == "merge":
+        if not sources:
+            raise ValueError(f"Merge mapping for {fm.target_field!r} requires source_fields")
+        cols = ", ".join(_quote_ident(s) for s in sources)
+        return f"CONCAT_WS(' ', {cols}) AS {target_ident}"
+
+    if kind == "split":
+        if not sources:
+            raise ValueError(f"Split mapping for {fm.target_field!r} requires source_field")
+        return f"SPLIT_PART(CAST({_quote_ident(sources[0])} AS VARCHAR), ' ', 1) AS {target_ident}"
+
+    if not sources:
+        raise ValueError(f"Direct mapping for {fm.target_field!r} requires source_field")
+    return f"{_quote_ident(sources[0])} AS {target_ident}"
+
+
+def _mask_pii_fields(row: dict[str, Any]) -> dict[str, Any]:
+    cleaned = redact_dict(row)
+    out: dict[str, Any] = {}
+    for key, val in cleaned.items():
+        low = key.lower()
+        if val is not None and any(tok in low for tok in _PII_HINT_TOKENS):
+            text = str(val)
+            tail = text[-4:] if len(text) > 4 else ""
+            out[key] = f"***{tail}"
+        else:
+            out[key] = val
+    return out
 
 
 class DuckDBTransformer:
@@ -30,29 +160,31 @@ class DuckDBTransformer:
             if f.is_auto_number and mapping.sequence_strategy == SequenceStrategy.READ_ONLY_SKIP
         }
 
-        select_exprs: list[str] = [f'CAST("{source_pk}" AS VARCHAR) AS "__source_id"']
+        select_exprs: list[str] = [f'CAST({_quote_ident(source_pk)} AS VARCHAR) AS "__source_id"']
         projected_targets: list[str] = []
+        seen_targets: set[str] = set()
         for fm in mapping.field_mappings:
             if fm.target_field in auto_readonly:
                 continue
+            if fm.target_field in seen_targets:
+                raise ValueError(f"Duplicate target field mapping: {fm.target_field!r}")
+            seen_targets.add(fm.target_field)
             projected_targets.append(fm.target_field)
-            if fm.transform_sql:
-                select_exprs.append(f'({fm.transform_sql}) AS "{fm.target_field}"')
-            else:
-                select_exprs.append(f'"{fm.source_field}" AS "{fm.target_field}"')
+            select_exprs.append(build_field_projection_sql(fm))
 
         con = duckdb.connect(":memory:")
         try:
             con.register("raw_src", source_table)
             proj_sql = f"SELECT {', '.join(select_exprs)} FROM raw_src"
 
-            if mapping.match_keys:
-                valid_keys = [k for k in mapping.match_keys if k in projected_targets]
-            else:
-                valid_keys = []
+            valid_keys = (
+                [k for k in mapping.match_keys if k in projected_targets]
+                if mapping.match_keys
+                else []
+            )
 
             if valid_keys:
-                partition_expr = ", ".join(f'"{k}"' for k in valid_keys)
+                partition_expr = ", ".join(_quote_ident(k) for k in valid_keys)
                 dedup_sql = f"""
                     WITH projected AS ({proj_sql}),
                     ranked AS (
@@ -73,7 +205,7 @@ class DuckDBTransformer:
             if parent_sort_field and parent_sort_field in projected_targets:
                 final_sql = (
                     f"SELECT * FROM ({dedup_sql}) "
-                    f'ORDER BY "{parent_sort_field}" ASC NULLS LAST, "__source_id" ASC'
+                    f'ORDER BY {_quote_ident(parent_sort_field)} ASC NULLS LAST, "__source_id" ASC'
                 )
             else:
                 final_sql = f'SELECT * FROM ({dedup_sql}) ORDER BY "__source_id" ASC'
@@ -81,3 +213,126 @@ class DuckDBTransformer:
             return con.sql(final_sql).to_arrow_table()
         finally:
             con.close()
+
+    def preview_transform(
+        self,
+        *,
+        source_table: pa.Table,
+        mapping: EntityMapping,
+        target_schema: EntitySchema,
+        limit: int = 10,
+        redact_pii: bool = True,
+    ) -> XRayPreviewResult:
+        """Execute field rules over <=10 sample rows in ephemeral DuckDB returning X-Ray diffs."""
+        capped = min(max(1, limit), 10)
+        sample_table = source_table.slice(0, min(capped, source_table.num_rows))
+        raw_sources = sample_table.to_pylist()
+        if not raw_sources:
+            return XRayPreviewResult(rows=[], warning_count=0, error_count=0)
+
+        auto_readonly = {
+            f.name
+            for f in target_schema.fields
+            if f.is_auto_number and mapping.sequence_strategy == SequenceStrategy.READ_ONLY_SKIP
+        }
+        tgt_field_meta = {f.name: f for f in target_schema.fields}
+
+        con = duckdb.connect(":memory:")
+        col_outputs: dict[str, list[Any]] = {}
+        col_errors: dict[str, str] = {}
+        try:
+            con.register("xray_src", sample_table)
+            for fm in mapping.field_mappings:
+                if fm.target_field in auto_readonly:
+                    continue
+                if fm.target_field in col_outputs or fm.target_field in col_errors:
+                    col_errors[fm.target_field] = (
+                        f"Duplicate target mapping for {fm.target_field!r}"
+                    )
+                    continue
+                try:
+                    proj_sql = build_field_projection_sql(fm)
+                    tbl = con.sql(f"SELECT {proj_sql} FROM xray_src").to_arrow_table()
+                    col_outputs[fm.target_field] = tbl.column(0).to_pylist()
+                except Exception as exc:
+                    col_errors[fm.target_field] = str(exc)
+                    col_outputs[fm.target_field] = [None] * len(raw_sources)
+        finally:
+            con.close()
+
+        preview_rows: list[XRayPreviewRow] = []
+        warning_count = 0
+        error_count = 0
+
+        for idx, src_row in enumerate(raw_sources):
+            tgt_row: dict[str, Any] = {}
+            cell_warnings: dict[str, list[XRayCellWarning]] = {}
+
+            for fm in mapping.field_mappings:
+                tf_name = fm.target_field
+                if tf_name in auto_readonly:
+                    continue
+                val = col_outputs.get(tf_name, [None] * len(raw_sources))[idx]
+                tgt_row[tf_name] = val
+                warns: list[XRayCellWarning] = []
+
+                if tf_name in col_errors:
+                    warns.append(
+                        XRayCellWarning(
+                            target_field=tf_name,
+                            severity="error",
+                            code="sql_eval_error",
+                            message=col_errors[tf_name],
+                        )
+                    )
+                    error_count += 1
+                else:
+                    tf_meta = tgt_field_meta.get(tf_name)
+                    if tf_meta is not None:
+                        if not tf_meta.nullable and (val is None or val == ""):
+                            warns.append(
+                                XRayCellWarning(
+                                    target_field=tf_name,
+                                    severity="error",
+                                    code="null_into_non_nullable",
+                                    message=f"{tf_name} is non-nullable on target",
+                                )
+                            )
+                            error_count += 1
+                        elif val is not None and tf_meta.field_type in {
+                            FieldType.INT64,
+                            FieldType.FLOAT64,
+                        }:
+                            try:
+                                float(val)
+                            except (ValueError, TypeError):
+                                warns.append(
+                                    XRayCellWarning(
+                                        target_field=tf_name,
+                                        severity="warning",
+                                        code="type_mismatch",
+                                        message=f"Value {val!r} is not {tf_meta.field_type.value}",
+                                    )
+                                )
+                                warning_count += 1
+
+                if warns:
+                    cell_warnings[tf_name] = warns
+
+            safe_src = _mask_pii_fields(src_row) if redact_pii else redact_dict(src_row)
+            safe_tgt = _mask_pii_fields(tgt_row) if redact_pii else redact_dict(tgt_row)
+            preview_rows.append(
+                XRayPreviewRow(
+                    row_index=idx + 1,
+                    source_row=safe_src,
+                    target_row=safe_tgt,
+                    cell_warnings=cell_warnings,
+                )
+            )
+
+        return XRayPreviewResult(
+            rows=preview_rows,
+            warning_count=warning_count,
+            error_count=error_count,
+            llm_tokens_at_runtime=0,
+        )
