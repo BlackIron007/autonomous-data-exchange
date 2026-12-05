@@ -4,7 +4,6 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   CheckCircle2,
-  Cpu,
   FileCheck2,
   GitBranch,
   Plug,
@@ -20,7 +19,7 @@ export interface PaletteAction {
   label: string;
   subtitle: string;
   category: string;
-  icon: "connect" | "schema" | "preflight" | "cutover" | "approve" | "cert" | "mode" | "llm";
+  icon: "connect" | "schema" | "preflight" | "cutover" | "approve" | "cert" | "mode";
   run: () => void;
 }
 
@@ -30,7 +29,6 @@ interface CommandPaletteProps {
   onSelectDrawer: (tab: DrawerTab) => void;
   onApproveCurrentGate: () => void;
   onExportCertificate: () => void;
-  onOpenLLMModal?: () => void;
   mode: StudioMode;
   onToggleMode: (mode: StudioMode) => void;
 }
@@ -41,7 +39,6 @@ export function CommandPalette({
   onSelectDrawer,
   onApproveCurrentGate,
   onExportCertificate,
-  onOpenLLMModal,
   mode,
   onToggleMode,
 }: CommandPaletteProps) {
@@ -129,17 +126,6 @@ export function CommandPalette({
         },
       },
       {
-        id: "open-llm-settings",
-        label: "Configure Model & Swappable LLM Provider",
-        subtitle: "Switch OpenRouter, OpenAI, Anthropic, Gemini, Ollama & Vault secret ref",
-        category: "AI",
-        icon: "llm",
-        run: () => {
-          onOpenLLMModal?.();
-          onClose();
-        },
-      },
-      {
         id: "switch-mode",
         label:
           mode === "sandbox"
@@ -154,7 +140,7 @@ export function CommandPalette({
         },
       },
     ],
-    [mode, onApproveCurrentGate, onClose, onExportCertificate, onOpenLLMModal, onSelectDrawer, onToggleMode]
+    [mode, onApproveCurrentGate, onClose, onExportCertificate, onSelectDrawer, onToggleMode]
   );
 
   if (!open) return null;
@@ -186,8 +172,6 @@ export function CommandPalette({
         return <FileCheck2 className={cls} strokeWidth={1.5} />;
       case "mode":
         return <Sparkles className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.5} />;
-      case "llm":
-        return <Cpu className="w-4 h-4 text-gt-purple shrink-0" strokeWidth={1.5} />;
     }
   };
 

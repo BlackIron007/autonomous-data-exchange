@@ -248,7 +248,7 @@ class FileUploadConnector:
             vals = col_values[i]
             non_null = [v for v in vals if v is not None and v != ""]
             low = h.lower()
-            is_id_name = low == "id" or low.endswith("_pk") or low.endswith("_id")
+            is_id_name = low == "id" or low.endswith(("_pk", "_id", "_code", "_key"))
             if (
                 is_id_name
                 and len(non_null) == len(raw_rows)

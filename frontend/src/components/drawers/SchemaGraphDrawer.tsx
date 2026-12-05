@@ -20,6 +20,7 @@ import {
 import { DrawerShell } from "@/components/drawers/DrawerShell";
 import { SchemaCustomizerPanel } from "@/components/drawers/mapping/SchemaCustomizerPanel";
 import { XRayPreviewTab } from "@/components/drawers/mapping/XRayPreviewTab";
+import { ForensicsPanel } from "@/components/drawers/shared/ForensicsPanel";
 import {
   ConnectionSummary,
   EditableFieldMapping,
@@ -406,6 +407,20 @@ export function SchemaGraphDrawer({
             <div>{plan.blocking_warnings.join(" | ")}</div>
           </div>
         )}
+
+        <ForensicsPanel
+          transport={transport}
+          connId={sourceConnId}
+          runId={runId}
+          onPromoted={async () => {
+            await loadEntityListsAndSchemas();
+            if (runId) {
+              const gate = await transport.getGateArtifact(runId, "schema_approval").catch(() => null);
+              setPlan((gate?.payload?.plan as MigrationPlan | undefined) ?? null);
+            }
+            await onSchemaOrMappingSaved?.();
+          }}
+        />
       </section>
 
       {activeTab === "customizer" && (

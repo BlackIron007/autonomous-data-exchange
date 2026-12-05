@@ -19,6 +19,7 @@ class EntityReconciliation(BaseModel):
     source_entity: str
     target_entity: str
     source_total_rows: int
+    excluded_by_rule_count: int = 0
     merged_duplicates_count: int
     quarantined_or_blocked_count: int
     expected_target_rows: int
@@ -63,6 +64,7 @@ class ParityReconciler:
         raw_source_counts: dict[str, int],
         merged_duplicate_counts: dict[str, int],
         quarantined_or_blocked_counts: dict[str, int],
+        excluded_by_rule_counts: dict[str, int] | None = None,
         ledger: HITLLedger,
     ) -> ReconciliationReport:
         """Verify parity against target connector and persist ReconciliationReport."""
@@ -91,9 +93,10 @@ class ParityReconciler:
                 tgt_tbl = target_tables.get(tgt_name)
 
                 raw_total = raw_source_counts.get(src_name, 0)
+                excluded_cnt = (excluded_by_rule_counts or {}).get(src_name, 0)
                 merged_cnt = merged_duplicate_counts.get(src_name, 0)
                 q_or_b_cnt = quarantined_or_blocked_counts.get(src_name, 0)
-                expected_rows = max(0, raw_total - merged_cnt - q_or_b_cnt)
+                expected_rows = max(0, raw_total - excluded_cnt - merged_cnt - q_or_b_cnt)
                 actual_rows = tgt_tbl.num_rows if tgt_tbl is not None else 0
 
                 notes: list[str] = []
@@ -180,6 +183,7 @@ class ParityReconciler:
                         source_entity=src_name,
                         target_entity=tgt_name,
                         source_total_rows=raw_total,
+                        excluded_by_rule_count=excluded_cnt,
                         merged_duplicates_count=merged_cnt,
                         quarantined_or_blocked_count=q_or_b_cnt,
                         expected_target_rows=expected_rows,

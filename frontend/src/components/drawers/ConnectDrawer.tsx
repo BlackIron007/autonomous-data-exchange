@@ -14,6 +14,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { DrawerShell } from "@/components/drawers/DrawerShell";
+import { ForensicsPanel } from "@/components/drawers/shared/ForensicsPanel";
 import {
   ConnectionSummary,
   EntityListItem,
@@ -24,15 +25,19 @@ import {
 
 interface ConnectDrawerProps {
   transport: StudioTransport;
+  runId?: string;
   connections: ConnectionSummary[];
   onConnectionAdded: (conn: ConnectionSummary) => void;
+  onSchemaChanged?: () => Promise<void> | void;
   onClose: () => void;
 }
 
 export function ConnectDrawer({
   transport,
+  runId,
   connections,
   onConnectionAdded,
+  onSchemaChanged,
   onClose,
 }: ConnectDrawerProps) {
   const [selectedConnId, setSelectedConnId] = useState<string>(
@@ -291,6 +296,25 @@ export function ConnectDrawer({
             </div>
           </div>
         )}
+
+        <ForensicsPanel
+          transport={transport}
+          connId={selectedConnId}
+          runId={runId}
+          onPromoted={async () => {
+            if (selectedEntity) {
+              await inspectEntity(selectedEntity.name).catch(() => {});
+            }
+            const refreshed = await transport
+              .listEntities(selectedConnId, { search, limit, offset })
+              .catch(() => null);
+            if (refreshed) {
+              setTotalEntities(refreshed.total);
+              setEntities(refreshed.entities);
+            }
+            await onSchemaChanged?.();
+          }}
+        />
       </section>
 
       {/* Self-Service Endpoint Onboarding */}

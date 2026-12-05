@@ -27,12 +27,13 @@ from gtadx.api.manager import (
     ControlPlaneManager,
     DuplicateSchemaError,
     RunConflictError,
-    SecretInputPolicyError,
     StaleArtifactHashError,
 )
 from gtadx.api.models import (
     AddFieldRequest,
     AddFieldResponse,
+    ApplyRuleRequest,
+    ApplyRuleResponse,
     ApplySelfHealRequest,
     ApproveGateRequest,
     CompileMappingRequest,
@@ -40,25 +41,28 @@ from gtadx.api.models import (
     CreateRunRequest,
     CreateVirtualEntityRequest,
     EntityDetailResponse,
-    LLMSettingsView,
-    LLMTestResponse,
+    ForensicsResponse,
     MappingPreviewRequest,
     MappingPreviewResponse,
     PaginatedEntitiesResponse,
     PKCECompleteRequest,
     PKCEStartRequest,
+    PromoteFKRequest,
+    PromoteFKResponse,
     RegisterConnectionRequest,
+    RemoveRuleResponse,
     ResumeRunRequest,
     RollbackRequest,
+    RuleCompilePreviewRequest,
+    RuleCompilePreviewResponse,
     SFCliImportRequest,
     StaticAuthRequest,
-    UpdateLLMSettingsRequest,
     UpdateMappingRequest,
     UpdateMappingResponse,
 )
-from gtadx.auth.vault import SecretResolutionError
 from gtadx.connectors.file_upload import FileUploadOptions
 from gtadx.hitl.gates import GateName
+from gtadx.hygiene.rule_compiler import BusinessRuleSpec
 from gtadx.profiles.loader import list_profiles
 from gtadx.schema.ir import EntitySchema
 from gtadx.security.redactor import redact_text
@@ -107,28 +111,7 @@ def create_control_plane_app(
 
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "service": "gt-adx"}
-
-    @app.get("/settings/llm", response_model=LLMSettingsView, dependencies=auth_dep)
-    async def get_llm_settings() -> LLMSettingsView:
-        return mgr.get_llm_settings()
-
-    @app.post("/settings/llm", response_model=LLMSettingsView, dependencies=auth_dep)
-    async def update_llm_settings(req: UpdateLLMSettingsRequest) -> LLMSettingsView:
-        try:
-            return mgr.update_llm_settings(req)
-        except SecretInputPolicyError as exc:
-            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
-        except (SSRFBlockedError, SecretResolutionError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
-
-    @app.post("/settings/llm/test", response_model=LLMTestResponse, dependencies=auth_dep)
-    async def test_llm_settings() -> LLMTestResponse:
-        try:
-            res = await mgr.test_llm_settings()
-            return LLMTestResponse.model_validate(res)
-        except SSRFBlockedError as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        return {"status": "ok", "service": "gt-adx", **mgr.get_ai_health_status()}
 
     @app.get("/profiles", dependencies=auth_dep)
     async def get_profiles() -> list[dict[str, str]]:
@@ -285,6 +268,77 @@ def create_control_plane_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except DuplicateSchemaError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post(
+        "/connections/{conn_id}/forensics",
+        response_model=ForensicsResponse,
+        dependencies=auth_dep,
+    )
+    async def analyze_connection_forensics(conn_id: str) -> ForensicsResponse:
+        try:
+            proposals = await mgr.analyze_forensics(conn_id)
+            return ForensicsResponse(conn_id=conn_id, proposals=proposals)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/connections/{conn_id}/forensics/promote",
+        response_model=PromoteFKResponse,
+        dependencies=auth_dep,
+    )
+    async def promote_connection_fk(
+        conn_id: str, req: PromoteFKRequest
+    ) -> PromoteFKResponse:
+        try:
+            return await mgr.promote_foreign_key(conn_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/rules/compile-preview",
+        response_model=RuleCompilePreviewResponse,
+        dependencies=auth_dep,
+    )
+    async def compile_preview_business_rule(
+        req: RuleCompilePreviewRequest,
+    ) -> RuleCompilePreviewResponse:
+        try:
+            return await mgr.compile_preview_rule(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, SSRFBlockedError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.post("/rules/apply", response_model=ApplyRuleResponse, dependencies=auth_dep)
+    async def apply_business_rule(req: ApplyRuleRequest) -> ApplyRuleResponse:
+        try:
+            return await mgr.apply_business_rule(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, SSRFBlockedError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.get(
+        "/runs/{run_id}/rules",
+        response_model=list[BusinessRuleSpec],
+        dependencies=auth_dep,
+    )
+    async def get_run_rules(run_id: str) -> list[BusinessRuleSpec]:
+        try:
+            return mgr.list_run_rules(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete(
+        "/runs/{run_id}/rules/{rule_id}",
+        response_model=RemoveRuleResponse,
+        dependencies=auth_dep,
+    )
+    async def delete_run_rule(run_id: str, rule_id: str) -> RemoveRuleResponse:
+        try:
+            return await mgr.remove_business_rule(run_id, rule_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/mappings/compile", dependencies=auth_dep)
     async def compile_mapping(req: CompileMappingRequest) -> dict[str, Any]:

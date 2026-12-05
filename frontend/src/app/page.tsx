@@ -9,7 +9,6 @@ import { SchemaGraphDrawer } from "@/components/drawers/SchemaGraphDrawer";
 import { CommandPalette } from "@/components/shell/CommandPalette";
 import { ExecutiveCommandBar } from "@/components/shell/ExecutiveCommandBar";
 import { HitlGovernanceHud } from "@/components/shell/HitlGovernanceHud";
-import { LLMSettingsModal } from "@/components/shell/LLMSettingsModal";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { InteractiveSandboxTransport } from "@/lib/transport/sandboxClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
@@ -45,8 +44,8 @@ export default function SpatialStudioPage() {
   const [mode, setMode] = useState<StudioMode>("sandbox");
   const [activeDrawer, setActiveDrawer] = useState<DrawerTab>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [llmModalOpen, setLlmModalOpen] = useState(false);
-  const [llmLabel, setLlmLabel] = useState("llama-3-8b");
+  const [aiMode, setAiMode] = useState<"metadata_ai" | "deterministic">("deterministic");
+  const [aiStatusLabel, setAiStatusLabel] = useState("0 GPU \u00b7 Deterministic Mode");
   const [liveHealthy, setLiveHealthy] = useState<boolean | null>(null);
 
   const liveClient = useMemo(() => new LiveEngineTransport(), []);
@@ -88,15 +87,18 @@ export default function SpatialStudioPage() {
 
   const refreshState = useCallback(async () => {
     setStaleError(null);
-    const conns = await transport.listConnections().catch(() => []);
+    const [conns, health] = await Promise.all([
+      transport.listConnections().catch(() => []),
+      transport.checkHealth().catch(() => ({
+        ok: false,
+        service: "unreachable",
+        ai_mode: "deterministic" as const,
+        ai_status_label: "0 GPU \u00b7 Deterministic Mode",
+      })),
+    ]);
     setConnections(conns);
-    void transport
-      .getLLMSettings()
-      .then((s) => {
-        const shortModel = s.model.split("/").pop() ?? s.model;
-        setLlmLabel(shortModel.slice(0, 14));
-      })
-      .catch(() => {});
+    setAiMode(health.ai_mode);
+    setAiStatusLabel(health.ai_status_label);
     if (conns.length >= 1) {
       const srcRes = await transport
         .listEntities(conns[0].conn_id, { limit: 1, offset: 0 })
@@ -194,8 +196,8 @@ export default function SpatialStudioPage() {
         activeDrawer={activeDrawer}
         onSelectDrawer={setActiveDrawer}
         onOpenPalette={() => setPaletteOpen(true)}
-        onOpenLLMModal={() => setLlmModalOpen(true)}
-        llmLabel={llmLabel}
+        aiMode={aiMode}
+        aiStatusLabel={aiStatusLabel}
         mode={mode}
         onToggleMode={(next) => {
           setMode(next);
@@ -257,11 +259,13 @@ export default function SpatialStudioPage() {
       {activeDrawer === "connect" && (
         <ConnectDrawer
           transport={transport}
+          runId={runId}
           connections={connections}
           onConnectionAdded={(c) => {
             setConnections((prev) => [...prev.filter((x) => x.conn_id !== c.conn_id), c]);
             void refreshState();
           }}
+          onSchemaChanged={refreshState}
           onClose={() => setActiveDrawer(null)}
         />
       )}
@@ -280,6 +284,8 @@ export default function SpatialStudioPage() {
         <PreflightHygieneDrawer
           transport={transport}
           runId={runId}
+          connections={connections}
+          onHygieneUpdated={refreshState}
           onClose={() => setActiveDrawer(null)}
         />
       )}
@@ -302,19 +308,8 @@ export default function SpatialStudioPage() {
         onSelectDrawer={setActiveDrawer}
         onApproveCurrentGate={() => void handleApproveAndAdvance()}
         onExportCertificate={() => setActiveDrawer("cutover")}
-        onOpenLLMModal={() => setLlmModalOpen(true)}
         mode={mode}
         onToggleMode={setMode}
-      />
-
-      <LLMSettingsModal
-        open={llmModalOpen}
-        transport={transport}
-        onClose={() => setLlmModalOpen(false)}
-        onUpdated={(view) => {
-          const shortModel = view.model.split("/").pop() ?? view.model;
-          setLlmLabel(shortModel.slice(0, 14));
-        }}
       />
     </div>
   );

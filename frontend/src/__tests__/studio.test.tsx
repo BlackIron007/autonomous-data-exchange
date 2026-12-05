@@ -205,22 +205,23 @@ describe("GT-ADX Spatial Studio", () => {
     });
   });
 
-  it("supports Milestone 4 LLM settings, file upload staging, schema customizer, manual mapping Undo/Redo, and 10-Row X-Ray preview", async () => {
+  it("supports Milestone 4.5 read-only AI status, Hidden FK Forensics, file upload staging, schema customizer, Undo/Redo, 10-Row X-Ray, and Plain-English Business Rules", async () => {
     render(<SpatialStudioPage />);
 
-    // 1. Open LLM Settings Modal via Executive Command Bar
-    fireEvent.click(screen.getByTestId("llm-settings-btn"));
-    expect(await screen.findByTestId("llm-settings-modal")).toBeInTheDocument();
-    expect(
-      screen.getByText(/Cloud Vault \/ Env Reference Mode \(Zero Browser Key Exposure\)/i)
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("llm-model-input")).toHaveValue("meta-llama/llama-3-8b-instruct");
-    fireEvent.click(screen.getByTestId("llm-test-btn"));
-    expect(await screen.findByTestId("llm-probe-result")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("llm-modal-close-btn"));
+    // 1. Read-only AI status pill visible; interactive LLM config controls completely removed
+    const aiPill = await screen.findByTestId("ai-status-pill");
+    expect(aiPill).toHaveTextContent(/0 GPU · Deterministic Mode/i);
+    expect(screen.queryByTestId("llm-settings-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("llm-settings-modal")).not.toBeInTheDocument();
 
-    // 2. Open Stage 01 ConnectDrawer & upload CSV with leading-zero IDs
+    // 2. Open Stage 01 ConnectDrawer -> Scan Hidden FKs -> Promote -> Upload CSV
     fireEvent.click(screen.getByTestId("stage-pill-connect"));
+    expect(await screen.findByTestId("forensics-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("scan-forensics-btn"));
+    expect(await screen.findByTestId("forensics-proposal-0")).toHaveTextContent(/COST_CENTER_REF/i);
+    fireEvent.click(screen.getByTestId("promote-fk-btn-0"));
+    expect(await screen.findByTestId("forensics-status-msg")).toHaveTextContent(/Promoted/i);
+
     fireEvent.change(await screen.findByTestId("protocol-driver-select"), {
       target: { value: "file_upload" },
     });
@@ -268,5 +269,27 @@ describe("GT-ADX Spatial Studio", () => {
     const xrayTable = await screen.findByTestId("xray-table");
     expect(xrayTable).toBeInTheDocument();
     expect(screen.getByText(/Rows Evaluated: 10/i)).toBeInTheDocument();
+
+    // 4. Open Stage 03 Pre-Flight Hygiene -> Plain-English Business Rule Compile/Apply/Remove
+    fireEvent.click(screen.getByTestId("stage-pill-preflight"));
+    expect(await screen.findByTestId("business-rule-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("rule-preview-btn"));
+    expect(await screen.findByTestId("rule-impact-preview")).toBeInTheDocument();
+    expect(screen.getByTestId("rule-rows-before")).toHaveTextContent("10");
+    expect(screen.getByTestId("rule-rows-excluded")).toHaveTextContent("2");
+    expect(screen.getByTestId("rule-impact-preview")).toHaveTextContent("***1001");
+
+    fireEvent.click(screen.getByTestId("rule-apply-btn"));
+    expect(await screen.findByTestId("rule-status-msg")).toHaveTextContent(
+      /Gate 2 SHA-256 updated/i
+    );
+    const activeRuleEl = await screen.findByTestId(/^active-rule-/);
+    const ruleIdAttr = activeRuleEl.getAttribute("data-testid") ?? "";
+    const ruleId = ruleIdAttr.replace("active-rule-", "");
+    fireEvent.click(screen.getByTestId(`remove-rule-btn-${ruleId}`));
+    await waitFor(() => {
+      expect(screen.queryByTestId(`active-rule-${ruleId}`)).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("rule-status-msg")).toHaveTextContent(/Gate 2 SHA-256 refreshed/i);
   });
 });

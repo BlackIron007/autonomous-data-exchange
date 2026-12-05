@@ -1,33 +1,41 @@
 import {
   AddFieldInput,
   AddFieldResponse,
+  ApplyRuleInput,
+  ApplyRuleResponse,
   AuditCertificatePayload,
   BlastRadiusReport,
+  BusinessRuleSpec,
   CompiledMappingProposal,
   ConnectionSummary,
   CreateVirtualEntityInput,
   EditableFieldMapping,
   EntityListItem,
   EntitySchema,
+  ForensicsResponse,
   GateArtifactSnapshot,
   GateName,
-  LLMSettingsView,
-  LLMTestResponse,
   MappingPreviewResponse,
   MergeProposal,
   MigrationPlan,
   PaginatedEntitiesResponse,
+  PromoteFKInput,
+  PromoteFKResponse,
+  ProposedForeignKeyEdge,
   QuarantineSnapshot,
   RegisterConnectionInput,
+  RemoveRuleResponse,
   RollbackPreflight,
+  RuleCompilePreviewResponse,
+  RuleSampleDiff,
   RunEvent,
   RunState,
   RunSummary,
   SelfHealPlan,
   StaleArtifactHashError,
   StaticAuthInput,
+  StudioHealthStatus,
   StudioTransport,
-  UpdateLLMSettingsInput,
   UpdateMappingResponse,
   XRayCellWarning,
   XRayPreviewRow,
@@ -411,21 +419,10 @@ export class InteractiveSandboxTransport implements StudioTransport {
   private targetList = buildCatalogList(CORE_TARGET_ENTITIES, 862, "SF_");
   private customEntities: Record<string, Record<string, EntitySchema>> = {};
   private customFields: Record<string, Record<string, EntitySchema["fields"]>> = {};
+  private customFks: Record<string, Record<string, EntitySchema["foreign_keys"]>> = {};
+  private promotedProposals = new Set<string>();
+  private activeRulesByRun: Record<string, BusinessRuleSpec[]> = {};
   private uploadedRows: Record<string, Record<string, Array<Record<string, unknown>>>> = {};
-  private llmSettings: LLMSettingsView = {
-    provider: "openrouter",
-    base_url: "https://openrouter.ai/api/v1",
-    model: "meta-llama/llama-3-8b-instruct",
-    secret_ref: "env://OPENROUTER_API_KEY",
-    allow_private_network: false,
-    fallback_to_deterministic: true,
-    has_api_key: false,
-    secret_preview: null,
-    allow_ui_secret_input: true,
-    secret_mode_label: "Cloud Vault / Env Reference Mode (Zero Browser Key Exposure)",
-    last_fallback_used: false,
-    last_fallback_reason: null,
-  };
   private savedMapping: CompiledMappingProposal["mapping_spec"] | null = null;
 
   private runState: RunState = "AWAITING_SCHEMA_APPROVAL";
@@ -493,8 +490,13 @@ export class InteractiveSandboxTransport implements StudioTransport {
     this.listeners.forEach((fn) => fn(ev));
   }
 
-  async checkHealth() {
-    return { ok: true, service: "gt-adx-sandbox" };
+  async checkHealth(): Promise<StudioHealthStatus> {
+    return {
+      ok: true,
+      service: "gt-adx-sandbox",
+      ai_mode: "deterministic",
+      ai_status_label: "0 GPU \u00b7 Deterministic Mode",
+    };
   }
 
   async listProfiles() {
@@ -621,10 +623,12 @@ export class InteractiveSandboxTransport implements StudioTransport {
     const pool = [...CORE_SOURCE_ENTITIES, ...CORE_TARGET_ENTITIES];
     const baseFound = customEnt ?? pool.find((e) => e.name === entityName);
     const added = this.customFields[connId]?.[entityName] ?? [];
+    const addedFks = this.customFks[connId]?.[entityName] ?? [];
     if (baseFound) {
       return {
         ...baseFound,
         fields: [...baseFound.fields, ...added],
+        foreign_keys: [...baseFound.foreign_keys, ...addedFks],
       };
     }
     return {
@@ -662,7 +666,7 @@ export class InteractiveSandboxTransport implements StudioTransport {
         },
         ...added,
       ],
-      foreign_keys: [],
+      foreign_keys: [...addedFks],
       side_effects: [],
     };
   }
@@ -1174,91 +1178,230 @@ export class InteractiveSandboxTransport implements StudioTransport {
     return { json: cert, html };
   }
 
-  async getLLMSettings(): Promise<LLMSettingsView> {
-    return { ...this.llmSettings };
+  async analyzeForensics(connId: string): Promise<ForensicsResponse> {
+    const candidates: ProposedForeignKeyEdge[] = [
+      {
+        source_entity: "Employees",
+        source_col: "COST_CENTER_REF",
+        target_entity: "Departments",
+        target_col: "DEPT_PK",
+        overlap_ratio: 1.0,
+        confidence: 0.97,
+        source_distinct_count: 8,
+        target_distinct_count: 10,
+        rationale:
+          "DuckDB set inclusion: 8/8 non-null child values exist in Departments.DEPT_PK (overlap=100%)",
+      },
+      {
+        source_entity: "Employees",
+        source_col: "MGR_EMP_PK",
+        target_entity: "Employees",
+        target_col: "EMP_PK",
+        overlap_ratio: 0.94,
+        confidence: 0.91,
+        source_distinct_count: 16,
+        target_distinct_count: 20,
+        rationale:
+          "Nullable hierarchy FK: non-null TRIM overlap=94% with Employees.EMP_PK",
+      },
+    ];
+    const filtered = candidates.filter((p) => {
+      const k = `${connId}:${p.source_entity}.${p.source_col}->${p.target_entity}.${p.target_col}`;
+      return !this.promotedProposals.has(k);
+    });
+    return { conn_id: connId, proposals: filtered };
   }
 
-  async updateLLMSettings(input: UpdateLLMSettingsInput): Promise<LLMSettingsView> {
-    if (
-      input.base_url &&
-      !input.allow_private_network &&
-      (input.base_url.includes("169.254.") ||
-        input.base_url.includes("127.0.0.1") ||
-        input.base_url.includes("localhost"))
-    ) {
+  async promoteForeignKey(
+    connId: string,
+    input: PromoteFKInput
+  ): Promise<PromoteFKResponse> {
+    const edge = {
+      source_entity: input.source_entity,
+      source_field: input.source_col,
+      target_entity: input.target_entity,
+      target_field: input.target_col,
+      nullable: input.nullable ?? true,
+    };
+    const byConn = this.customFks[connId] ?? {};
+    this.customFks[connId] = {
+      ...byConn,
+      [input.source_entity]: [...(byConn[input.source_entity] ?? []), edge],
+    };
+    this.promotedProposals.add(
+      `${connId}:${input.source_entity}.${input.source_col}->${input.target_entity}.${input.target_col}`
+    );
+    const rid = input.run_id ?? "ADX-2026-089";
+    this.gateHashes.schema_approval = `${Date.now().toString(16).padStart(16, "0")}e7b2c1a90d4e55f71c28e33a09b4e11d722ca8b9910f4c12`;
+    this.approvedGates.delete("schema_approval");
+    this.emitEvent("SCHEMA_DISCOVERED", {
+      promoted_fk: `${input.source_entity}.${input.source_col} -> ${input.target_entity}.${input.target_col}`,
+      invalidated_gate: "schema_approval",
+    });
+    return {
+      conn_id: connId,
+      entity: await this.getEntityDetail(connId, input.source_entity),
+      edge,
+      invalidated_run_ids: [rid],
+    };
+  }
+
+  private compileRuleDeterministic(entity: string, ruleText: string): BusinessRuleSpec {
+    const text = ruleText.trim();
+    const excludeMatch = text.match(
+      /exclude\s+(?:all\s+)?(?:records\s+)?where\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|is)\s*'([^']+)'/i
+    );
+    const excludeYearMatch = text.match(/before\s+(\d{4})/i);
+    const excludeSql = excludeMatch
+      ? `"${excludeMatch[1]}" = '${excludeMatch[2]}'`
+      : excludeYearMatch
+        ? `EXTRACT(YEAR FROM TRY_CAST("CREATED_AT" AS TIMESTAMP)) < ${excludeYearMatch[1]}`
+        : null;
+
+    const updates: Record<string, string> = {};
+    const setMatch = text.match(
+      /set\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|to)\s*'([^']+)'(?:\s+when\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|is)\s*'([^']+)')?/i
+    );
+    if (setMatch) {
+      const tgtCol = setMatch[1];
+      const val = `'${setMatch[2]}'`;
+      if (setMatch[3] && setMatch[4]) {
+        const cond = `"${setMatch[3]}" = '${setMatch[4]}'`;
+        updates[tgtCol] = `CASE WHEN COALESCE((${cond}), FALSE) THEN ${val} ELSE "${tgtCol}" END`;
+      } else {
+        updates[tgtCol] = val;
+      }
+    }
+
+    if (!excludeSql && Object.keys(updates).length === 0) {
       throw new Error(
-        "SSRFBlockedError: Private LLM base_url blocked unless allow_private_network is enabled"
+        "Unable to parse plain-English rule in offline Sandbox mode. Try: Exclude records where STATUS = 'Archived', and set ISO_Country__c = 'IN' when COUNTRY_RAW = 'Bharat'"
       );
     }
-    const defaults: Record<string, { base_url: string; model: string; secret_ref: string }> = {
-      openrouter: {
-        base_url: "https://openrouter.ai/api/v1",
-        model: "meta-llama/llama-3-8b-instruct",
-        secret_ref: "env://OPENROUTER_API_KEY",
-      },
-      openai: {
-        base_url: "https://api.openai.com/v1",
-        model: "gpt-4o-mini",
-        secret_ref: "env://OPENAI_API_KEY",
-      },
-      anthropic: {
-        base_url: "https://api.anthropic.com/v1",
-        model: "claude-3-5-haiku-latest",
-        secret_ref: "env://ANTHROPIC_API_KEY",
-      },
-      gemini: {
-        base_url: "https://generativelanguage.googleapis.com/v1beta",
-        model: "gemini-2.5-flash",
-        secret_ref: "env://GEMINI_API_KEY",
-      },
-      ollama: {
-        base_url: "http://127.0.0.1:11434/v1",
-        model: "llama3.1:8b",
-        secret_ref: "env://OLLAMA_API_KEY",
-      },
-      vllm: {
-        base_url: "http://127.0.0.1:8001/v1",
-        model: "meta-llama/Meta-Llama-3-8B-Instruct",
-        secret_ref: "env://VLLM_API_KEY",
-      },
-      deterministic: {
-        base_url: "internal://deterministic",
-        model: "gtadx-heuristic-v1",
-        secret_ref: "",
-      },
+
+    const digest = Array.from(text).reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 7);
+    return {
+      rule_id: `rule-${digest.toString(16).slice(0, 8)}`,
+      entity,
+      rule_text: text,
+      exclude_where_sql: excludeSql,
+      column_updates: updates,
+      rationale: "Deterministic offline compiler (0 runtime LLM tokens)",
+      used_fallback: true,
+      llm_tokens_at_runtime: 0,
     };
-    const d = defaults[input.provider] ?? defaults.openrouter;
-    const rawKey = input.api_key?.trim() ?? "";
-    if (rawKey && !this.llmSettings.allow_ui_secret_input) {
-      throw new Error("Raw API key input is disabled in production policy.");
-    }
-    this.llmSettings = {
-      ...this.llmSettings,
-      provider: input.provider,
-      base_url: input.base_url?.trim() || d.base_url,
-      model: input.model?.trim() || d.model,
-      secret_ref: rawKey
-        ? `vault://gtadx_llm_${input.provider}`
-        : (input.secret_ref ?? d.secret_ref),
-      allow_private_network: Boolean(input.allow_private_network),
-      fallback_to_deterministic: input.fallback_to_deterministic ?? true,
-      has_api_key: Boolean(rawKey || this.llmSettings.has_api_key),
-      secret_preview: rawKey ? `${rawKey.slice(0, 4)}***${rawKey.slice(-4)}` : this.llmSettings.secret_preview,
-    };
-    return { ...this.llmSettings };
   }
 
-  async testLLMSettings(): Promise<LLMTestResponse> {
+  async compilePreviewRule(input: {
+    source_conn_id: string;
+    entity: string;
+    rule_text: string;
+    sample_rows?: Array<Record<string, unknown>>;
+    redact_pii?: boolean;
+  }): Promise<RuleCompilePreviewResponse> {
+    const rule = this.compileRuleDeterministic(input.entity, input.rule_text);
+    const baseSamples: Array<Record<string, unknown>> =
+      input.sample_rows?.slice(0, 10) ??
+      this.uploadedRows[input.source_conn_id]?.[input.entity]?.slice(0, 10) ??
+      Array.from({ length: 10 }, (_, idx) => ({
+        EMP_PK: `EMP-${100 + idx}`,
+        FIRST_NAME: ["Ananya", "Rohan", "Kavya", "Vikram", "Neha", "Arjun", "Meera", "Kabir", "Ishaan", "Diya"][idx],
+        STATUS: idx < 2 ? "Archived" : idx === 5 ? null : "Active",
+        COUNTRY_RAW: idx % 2 === 0 ? "Bharat" : "US",
+        ISO_Country__c: idx % 2 === 0 ? "IN" : "US",
+        CREATED_AT: idx === 1 ? "2019-04-12" : "2024-06-15",
+        ssn: `123-45-${1001 + idx}`,
+      }));
+
+    let rowsExcluded = 0;
+    let rowsModified = 0;
+    const sampleDiffs: RuleSampleDiff[] = baseSamples.map((raw, idx) => {
+      const before = { ...raw };
+      if (input.redact_pii !== false && before.ssn) {
+        before.ssn = `***${String(before.ssn).slice(-4)}`;
+      }
+      let excluded = false;
+      if (rule.exclude_where_sql) {
+        const m = rule.exclude_where_sql.match(/^"([^"]+)"\s*=\s*'([^']+)'$/);
+        const y = rule.exclude_where_sql.match(/<\s*(\d{4})$/);
+        if (m) {
+          excluded = before[m[1]] === m[2];
+        } else if (y) {
+          const yr = Number(String(before.CREATED_AT ?? "9999").slice(0, 4));
+          excluded = yr < Number(y[1]);
+        }
+      }
+      if (excluded) {
+        rowsExcluded += 1;
+        return { row_index: idx + 1, status: "EXCLUDED", before_row: before, after_row: {} };
+      }
+
+      const after = { ...before };
+      let modified = false;
+      for (const [col, expr] of Object.entries(rule.column_updates)) {
+        const cm = expr.match(/^CASE WHEN COALESCE\(\("([^"]+)"\s*=\s*'([^']+)'\), FALSE\) THEN '([^']+)' ELSE /);
+        if (cm) {
+          if (before[cm[1]] === cm[2] && after[col] !== cm[3]) {
+            after[col] = cm[3];
+            modified = true;
+          }
+        } else if (expr.startsWith("'") && expr.endsWith("'")) {
+          const val = expr.slice(1, -1);
+          if (after[col] !== val) {
+            after[col] = val;
+            modified = true;
+          }
+        }
+      }
+      if (modified) rowsModified += 1;
+      return {
+        row_index: idx + 1,
+        status: modified ? "MODIFIED" : "UNCHANGED",
+        before_row: before,
+        after_row: after,
+      };
+    });
+
     return {
-      ok: true,
-      provider: this.llmSettings.provider,
-      model: this.llmSettings.model,
-      base_url: this.llmSettings.base_url,
-      secret_ref: this.llmSettings.secret_ref,
-      has_resolved_secret: this.llmSettings.has_api_key,
-      fallback_active: this.llmSettings.provider === "deterministic" || !this.llmSettings.has_api_key,
-      latency_ms: 4.2,
-      message: `Sandbox metadata probe ready (${this.llmSettings.provider}: ${this.llmSettings.model}).`,
+      rule,
+      rows_before: baseSamples.length,
+      rows_excluded: rowsExcluded,
+      rows_modified: rowsModified,
+      sample_diffs: sampleDiffs,
+      llm_tokens_at_runtime: 0,
+    };
+  }
+
+  async applyRule(input: ApplyRuleInput): Promise<ApplyRuleResponse> {
+    const rule = input.rule ?? this.compileRuleDeterministic(input.entity, input.rule_text);
+    const existing = this.activeRulesByRun[input.run_id] ?? [];
+    const next = [...existing.filter((r) => r.rule_id !== rule.rule_id), rule];
+    this.activeRulesByRun[input.run_id] = next;
+    this.gateHashes.hygiene_approval = `${Date.now().toString(16).padStart(16, "0")}b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1`;
+    this.approvedGates.delete("hygiene_approval");
+    return {
+      run_id: input.run_id,
+      entity: input.entity,
+      rule,
+      gate2_artifact_hash: this.gateHashes.hygiene_approval,
+      active_rules: next,
+    };
+  }
+
+  async listRunRules(runId: string): Promise<BusinessRuleSpec[]> {
+    return [...(this.activeRulesByRun[runId] ?? [])];
+  }
+
+  async removeRule(runId: string, ruleId: string): Promise<RemoveRuleResponse> {
+    const next = (this.activeRulesByRun[runId] ?? []).filter((r) => r.rule_id !== ruleId);
+    this.activeRulesByRun[runId] = next;
+    this.gateHashes.hygiene_approval = `${Date.now().toString(16).padStart(16, "0")}d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4`;
+    this.approvedGates.delete("hygiene_approval");
+    return {
+      run_id: runId,
+      removed_rule_id: ruleId,
+      gate2_artifact_hash: this.gateHashes.hygiene_approval,
+      remaining_rules: next,
     };
   }
 

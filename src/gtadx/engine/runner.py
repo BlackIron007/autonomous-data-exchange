@@ -25,6 +25,7 @@ from gtadx.hitl.gates import (
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.hygiene.dedup import GoldenRecordDeduplicator, HygieneOutput, MergeProposal
 from gtadx.hygiene.normalize import cleanse_table
+from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
@@ -56,6 +57,25 @@ async def _read_all_batches(connector: ProtocolConnector, entity: str) -> pa.Tab
     if not batches:
         return None
     return pa.concat_tables(batches)
+
+
+def build_schema_gate_artifact(
+    source_catalog: SchemaCatalog,
+    target_catalog: SchemaCatalog,
+    mapping: MappingSpec,
+    plan: MigrationPlan,
+) -> dict[str, Any]:
+    """Build Gate 1 SCHEMA_APPROVAL payload isolated from Gate 2 business_rules."""
+    mapping_payload = mapping.model_dump(mode="json")
+    for entity_mapping in mapping_payload.get("entities", []):
+        if isinstance(entity_mapping, dict):
+            entity_mapping.pop("business_rules", None)
+    return {
+        "source_catalog": source_catalog.model_dump(mode="json"),
+        "target_catalog": target_catalog.model_dump(mode="json"),
+        "mapping": mapping_payload,
+        "plan": plan.model_dump(mode="json"),
+    }
 
 
 class MigrationRunner:
@@ -215,12 +235,9 @@ class MigrationRunner:
             },
         )
 
-        schema_artifact = {
-            "source_catalog": source_catalog.model_dump(mode="json"),
-            "target_catalog": target_catalog.model_dump(mode="json"),
-            "mapping": mapping.model_dump(mode="json"),
-            "plan": plan.model_dump(mode="json"),
-        }
+        schema_artifact = build_schema_gate_artifact(
+            source_catalog, target_catalog, mapping, plan
+        )
         paused = self._check_or_auto_approve(
             run_id=active_run_id,
             gate=GateName.SCHEMA_APPROVAL,
@@ -244,8 +261,10 @@ class MigrationRunner:
         )
         hygiene_by_source: dict[str, HygieneOutput] = {}
         raw_source_counts: dict[str, int] = {}
+        excluded_by_rule_counts: dict[str, int] = {}
         merged_duplicate_counts: dict[str, int] = {}
         all_proposals: list[MergeProposal] = []
+        rule_engine = BusinessRuleEngine()
 
         for entity_map in mapping.entities:
             src_name = entity_map.source_entity
@@ -253,10 +272,18 @@ class MigrationRunner:
             raw_tbl = await _read_all_batches(source, src_name)
             if raw_tbl is None:
                 raw_source_counts[src_name] = 0
+                excluded_by_rule_counts[src_name] = 0
                 merged_duplicate_counts[src_name] = 0
                 continue
 
             raw_source_counts[src_name] = raw_tbl.num_rows
+            excluded_cnt = 0
+            if entity_map.business_rules:
+                rules = [
+                    BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules
+                ]
+                raw_tbl, excluded_cnt = rule_engine.apply_rules(table=raw_tbl, rules=rules)
+            excluded_by_rule_counts[src_name] = excluded_cnt
             target_to_source = {
                 fm.target_field: fm.source_field for fm in entity_map.field_mappings
             }
@@ -297,7 +324,13 @@ class MigrationRunner:
 
         hygiene_artifact = {
             "raw_counts": raw_source_counts,
+            "excluded_by_rule": excluded_by_rule_counts,
             "merged_duplicates": merged_duplicate_counts,
+            "applied_rules": {
+                em.source_entity: em.business_rules
+                for em in mapping.entities
+                if em.business_rules
+            },
             "proposals": [p.model_dump(mode="json") for p in all_proposals],
         }
         paused = self._check_or_auto_approve(
@@ -699,6 +732,7 @@ class MigrationRunner:
             raw_source_counts=raw_source_counts,
             merged_duplicate_counts=merged_duplicate_counts,
             quarantined_or_blocked_counts=quarantined_or_blocked_counts,
+            excluded_by_rule_counts=excluded_by_rule_counts,
             ledger=self.ledger,
         )
 

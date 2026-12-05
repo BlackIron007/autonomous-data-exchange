@@ -171,50 +171,100 @@ export interface EditableFieldMapping {
   needs_review?: boolean;
 }
 
-export type LLMProviderType =
-  | "openrouter"
-  | "openai"
-  | "anthropic"
-  | "gemini"
-  | "ollama"
-  | "vllm"
-  | "deterministic";
-
-export interface LLMSettingsView {
-  provider: LLMProviderType;
-  base_url: string;
-  model: string;
-  secret_ref: string;
-  allow_private_network: boolean;
-  fallback_to_deterministic: boolean;
-  has_api_key: boolean;
-  secret_preview: string | null;
-  allow_ui_secret_input: boolean;
-  secret_mode_label: string;
-  last_fallback_used: boolean;
-  last_fallback_reason: string | null;
-}
-
-export interface UpdateLLMSettingsInput {
-  provider: LLMProviderType;
-  base_url?: string;
-  model?: string;
-  secret_ref?: string;
-  api_key?: string;
-  allow_private_network?: boolean;
-  fallback_to_deterministic?: boolean;
-}
-
-export interface LLMTestResponse {
+export interface StudioHealthStatus {
   ok: boolean;
-  provider: string;
-  model: string;
-  base_url: string;
-  secret_ref: string;
-  has_resolved_secret: boolean;
-  fallback_active: boolean;
-  latency_ms: number;
-  message: string;
+  service: string;
+  ai_mode: "metadata_ai" | "deterministic";
+  ai_status_label: string;
+}
+
+export interface ProposedForeignKeyEdge {
+  source_entity: string;
+  source_col: string;
+  target_entity: string;
+  target_col: string;
+  overlap_ratio: number;
+  confidence: number;
+  source_distinct_count: number;
+  target_distinct_count: number;
+  rationale: string;
+}
+
+export interface ForensicsResponse {
+  conn_id: string;
+  proposals: ProposedForeignKeyEdge[];
+}
+
+export interface PromoteFKInput {
+  source_entity: string;
+  source_col: string;
+  target_entity: string;
+  target_col: string;
+  nullable?: boolean;
+  run_id?: string | null;
+}
+
+export interface PromoteFKResponse {
+  conn_id: string;
+  entity: EntitySchema;
+  edge: {
+    source_entity: string;
+    source_field: string;
+    target_entity: string;
+    target_field: string;
+    nullable: boolean;
+  };
+  invalidated_run_ids: string[];
+}
+
+export interface BusinessRuleSpec {
+  rule_id: string;
+  entity: string;
+  rule_text: string;
+  exclude_where_sql?: string | null;
+  column_updates: Record<string, string>;
+  rationale: string;
+  used_fallback: boolean;
+  llm_tokens_at_runtime: number;
+}
+
+export interface RuleSampleDiff {
+  row_index: number;
+  status: "EXCLUDED" | "MODIFIED" | "UNCHANGED";
+  before_row: Record<string, unknown>;
+  after_row: Record<string, unknown>;
+}
+
+export interface RuleCompilePreviewResponse {
+  rule: BusinessRuleSpec;
+  rows_before: number;
+  rows_excluded: number;
+  rows_modified: number;
+  sample_diffs: RuleSampleDiff[];
+  llm_tokens_at_runtime: number;
+}
+
+export interface ApplyRuleInput {
+  run_id: string;
+  source_conn_id?: string | null;
+  entity: string;
+  rule_text: string;
+  rule?: BusinessRuleSpec | null;
+}
+
+export interface ApplyRuleResponse {
+  run_id: string;
+  entity: string;
+  rule: BusinessRuleSpec;
+  gate2_artifact_hash: string | null;
+  active_rules: BusinessRuleSpec[];
+}
+
+export interface RemoveRuleResponse {
+  run_id: string;
+  removed_rule_id: string;
+  gate2_artifact_hash: string | null;
+  remaining_rules: BusinessRuleSpec[];
 }
 
 export interface CreateVirtualEntityInput {
@@ -445,7 +495,7 @@ export class StaleArtifactHashError extends Error {
 
 export interface StudioTransport {
   readonly mode: StudioMode;
-  checkHealth(): Promise<{ ok: boolean; service: string }>;
+  checkHealth(): Promise<StudioHealthStatus>;
   listProfiles(): Promise<Array<{ name: string; protocol: string; description: string }>>;
   registerStaticAuth(input: StaticAuthInput): Promise<{ profile_name: string }>;
   startPkce(input: {
@@ -484,9 +534,18 @@ export interface StudioTransport {
   rollbackRun(runId: string, confirmSequenceGaps: boolean): Promise<{ state: RunState; compensated_count: number }>;
   getRunEvents(runId: string, sinceSeq?: number): Promise<RunEvent[]>;
   getCertificate(runId: string): Promise<{ json: AuditCertificatePayload; html: string }>;
-  getLLMSettings(): Promise<LLMSettingsView>;
-  updateLLMSettings(input: UpdateLLMSettingsInput): Promise<LLMSettingsView>;
-  testLLMSettings(): Promise<LLMTestResponse>;
+  analyzeForensics(connId: string): Promise<ForensicsResponse>;
+  promoteForeignKey(connId: string, input: PromoteFKInput): Promise<PromoteFKResponse>;
+  compilePreviewRule(input: {
+    source_conn_id: string;
+    entity: string;
+    rule_text: string;
+    sample_rows?: Array<Record<string, unknown>>;
+    redact_pii?: boolean;
+  }): Promise<RuleCompilePreviewResponse>;
+  applyRule(input: ApplyRuleInput): Promise<ApplyRuleResponse>;
+  listRunRules(runId: string): Promise<BusinessRuleSpec[]>;
+  removeRule(runId: string, ruleId: string): Promise<RemoveRuleResponse>;
   uploadConnectionFile(input: {
     file: File;
     conn_id: string;

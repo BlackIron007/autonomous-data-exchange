@@ -1,28 +1,34 @@
 import {
   AddFieldInput,
   AddFieldResponse,
+  ApplyRuleInput,
+  ApplyRuleResponse,
   AuditCertificatePayload,
+  BusinessRuleSpec,
   CompiledMappingProposal,
   ConnectionSummary,
   CreateVirtualEntityInput,
   EntitySchema,
+  ForensicsResponse,
   GateArtifactSnapshot,
   GateName,
-  LLMSettingsView,
-  LLMTestResponse,
   MappingPreviewResponse,
   PaginatedEntitiesResponse,
+  PromoteFKInput,
+  PromoteFKResponse,
   QuarantineSnapshot,
   RegisterConnectionInput,
+  RemoveRuleResponse,
   RollbackPreflight,
+  RuleCompilePreviewResponse,
   RunEvent,
   RunState,
   RunSummary,
   SelfHealPlan,
   StaleArtifactHashError,
   StaticAuthInput,
+  StudioHealthStatus,
   StudioTransport,
-  UpdateLLMSettingsInput,
   UpdateMappingResponse,
 } from "@/types/studio";
 
@@ -87,12 +93,27 @@ export class LiveEngineTransport implements StudioTransport {
     return (await resp.json()) as T;
   }
 
-  async checkHealth(): Promise<{ ok: boolean; service: string }> {
+  async checkHealth(): Promise<StudioHealthStatus> {
     try {
-      const data = await this.request<{ status: string; service: string }>("/health");
-      return { ok: data.status === "ok", service: data.service };
+      const data = await this.request<{
+        status: string;
+        service: string;
+        ai_mode?: "metadata_ai" | "deterministic";
+        ai_status_label?: string;
+      }>("/health");
+      return {
+        ok: data.status === "ok",
+        service: data.service,
+        ai_mode: data.ai_mode ?? "deterministic",
+        ai_status_label: data.ai_status_label ?? "0 GPU \u00b7 Deterministic Mode",
+      };
     } catch {
-      return { ok: false, service: "unreachable" };
+      return {
+        ok: false,
+        service: "unreachable",
+        ai_mode: "deterministic",
+        ai_status_label: "0 GPU \u00b7 Deterministic Mode",
+      };
     }
   }
 
@@ -268,19 +289,51 @@ export class LiveEngineTransport implements StudioTransport {
     return { json, html };
   }
 
-  getLLMSettings() {
-    return this.request<LLMSettingsView>("/settings/llm");
+  analyzeForensics(connId: string) {
+    return this.request<ForensicsResponse>(`/connections/${encodeURIComponent(connId)}/forensics`, {
+      method: "POST",
+    });
   }
 
-  updateLLMSettings(input: UpdateLLMSettingsInput) {
-    return this.request<LLMSettingsView>("/settings/llm", {
+  promoteForeignKey(connId: string, input: PromoteFKInput) {
+    return this.request<PromoteFKResponse>(
+      `/connections/${encodeURIComponent(connId)}/forensics/promote`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      }
+    );
+  }
+
+  compilePreviewRule(input: {
+    source_conn_id: string;
+    entity: string;
+    rule_text: string;
+    sample_rows?: Array<Record<string, unknown>>;
+    redact_pii?: boolean;
+  }) {
+    return this.request<RuleCompilePreviewResponse>("/rules/compile-preview", {
       method: "POST",
       body: JSON.stringify(input),
     });
   }
 
-  testLLMSettings() {
-    return this.request<LLMTestResponse>("/settings/llm/test", { method: "POST" });
+  applyRule(input: ApplyRuleInput) {
+    return this.request<ApplyRuleResponse>("/rules/apply", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  listRunRules(runId: string) {
+    return this.request<BusinessRuleSpec[]>(`/runs/${encodeURIComponent(runId)}/rules`);
+  }
+
+  removeRule(runId: string, ruleId: string) {
+    return this.request<RemoveRuleResponse>(
+      `/runs/${encodeURIComponent(runId)}/rules/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE" }
+    );
   }
 
   async uploadConnectionFile(input: {

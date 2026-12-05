@@ -391,6 +391,42 @@ class UniversalLLMClient:
                 redacted_samples=redacted_samples[:3],
             )
 
+    async def compile_business_rule(
+        self,
+        *,
+        entity_schema: EntitySchema,
+        rule_text: str,
+    ) -> dict[str, Any] | None:
+        """Compile plain-English rule into DuckDB SQL from schema metadata only (zero rows)."""
+        self.last_fallback_used = False
+        self.last_fallback_reason = None
+
+        if self.config.provider == "deterministic":
+            return None
+
+        system_prompt = (
+            "Compile the natural-language business rule into safe DuckDB SQL using ONLY columns "
+            "present in entity_schema (zero data rows). Return strict JSON: "
+            "{'exclude_where_sql': str|null, 'column_updates': {col: expr_sql}, 'rationale': str}. "
+            "Never emit SELECT, DML, DDL, file I/O, or system functions."
+        )
+        payload = {
+            "entity_schema": entity_schema.model_dump(mode="json"),
+            "rule_text": rule_text,
+        }
+        try:
+            return await self._invoke_dialect(
+                system_prompt=system_prompt, user_payload=payload, max_tokens=512
+            )
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:
+            if not self.config.fallback_to_deterministic:
+                raise RuntimeError(redact_text(str(exc))) from exc
+            self.last_fallback_used = True
+            self.last_fallback_reason = redact_text(str(exc))
+            return None
+
     async def test_connection(self) -> dict[str, Any]:
         """Run a 1-token metadata-only connectivity probe against the active LLM provider."""
         t0 = time.perf_counter()

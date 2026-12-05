@@ -9,14 +9,16 @@ from pydantic import BaseModel, Field
 from gtadx.auth.vault import AuthType
 from gtadx.engine.transform import XRayPreviewRow
 from gtadx.hitl.gates import GateName
+from gtadx.hygiene.rule_compiler import BusinessRuleSpec, RuleSampleDiff
+from gtadx.schema.fk_forensics import ProposedForeignKeyEdge
 from gtadx.schema.ir import (
     EntityMapping,
     EntitySchema,
     FieldSchema,
     FieldType,
+    ForeignKeyEdge,
     MappingSpec,
 )
-from gtadx.schema.llm_provider import LLMProviderType
 
 
 class StaticAuthRequest(BaseModel):
@@ -142,47 +144,6 @@ class RollbackRequest(BaseModel):
     confirm_sequence_gaps: bool = False
 
 
-class LLMSettingsView(BaseModel):
-    """Public LLM configuration view (never echoes plaintext API secrets)."""
-
-    provider: LLMProviderType
-    base_url: str
-    model: str
-    secret_ref: str
-    allow_private_network: bool = False
-    fallback_to_deterministic: bool = True
-    has_api_key: bool = False
-    secret_preview: str | None = None
-    allow_ui_secret_input: bool = True
-    secret_mode_label: str = "Cloud Vault / Env Reference Mode (Zero Browser Key Exposure)"
-    last_fallback_used: bool = False
-    last_fallback_reason: str | None = None
-
-
-class UpdateLLMSettingsRequest(BaseModel):
-    """Update active metadata-only LLM provider, model, base_url, or Secret Reference URI."""
-
-    provider: LLMProviderType
-    base_url: str | None = None
-    model: str | None = None
-    secret_ref: str | None = None
-    api_key: str | None = None
-    allow_private_network: bool = False
-    fallback_to_deterministic: bool = True
-
-
-class LLMTestResponse(BaseModel):
-    ok: bool
-    provider: str
-    model: str
-    base_url: str
-    secret_ref: str
-    has_resolved_secret: bool
-    fallback_active: bool
-    latency_ms: float
-    message: str
-
-
 class CreateVirtualEntityRequest(BaseModel):
     name: str
     primary_key: str = "Id"
@@ -235,3 +196,64 @@ class MappingPreviewResponse(BaseModel):
     warning_count: int = 0
     error_count: int = 0
     llm_tokens_at_runtime: int = 0
+
+
+class PromoteFKRequest(BaseModel):
+    source_entity: str
+    source_col: str
+    target_entity: str
+    target_col: str
+    nullable: bool = True
+    run_id: str | None = None
+
+
+class PromoteFKResponse(BaseModel):
+    conn_id: str
+    entity: EntitySchema
+    edge: ForeignKeyEdge
+    invalidated_run_ids: list[str] = Field(default_factory=list)
+
+
+class ForensicsResponse(BaseModel):
+    conn_id: str
+    proposals: list[ProposedForeignKeyEdge] = Field(default_factory=list)
+
+
+class RuleCompilePreviewRequest(BaseModel):
+    source_conn_id: str
+    entity: str
+    rule_text: str
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    redact_pii: bool = True
+
+
+class RuleCompilePreviewResponse(BaseModel):
+    rule: BusinessRuleSpec
+    rows_before: int
+    rows_excluded: int
+    rows_modified: int
+    sample_diffs: list[RuleSampleDiff] = Field(default_factory=list)
+    llm_tokens_at_runtime: int = 0
+
+
+class ApplyRuleRequest(BaseModel):
+    run_id: str
+    source_conn_id: str | None = None
+    entity: str
+    rule_text: str
+    rule: BusinessRuleSpec | None = None
+
+
+class ApplyRuleResponse(BaseModel):
+    run_id: str
+    entity: str
+    rule: BusinessRuleSpec
+    gate2_artifact_hash: str | None = None
+    active_rules: list[BusinessRuleSpec] = Field(default_factory=list)
+
+
+class RemoveRuleResponse(BaseModel):
+    run_id: str
+    removed_rule_id: str
+    gate2_artifact_hash: str | None = None
+    remaining_rules: list[BusinessRuleSpec] = Field(default_factory=list)

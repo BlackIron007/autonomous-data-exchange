@@ -13,23 +13,26 @@ import pyarrow as pa
 from gtadx.api.models import (
     AddFieldRequest,
     AddFieldResponse,
+    ApplyRuleRequest,
+    ApplyRuleResponse,
     CompileMappingRequest,
     ConnectionSummary,
     CreateVirtualEntityRequest,
     EntityListItem,
-    LLMSettingsView,
     MappingPreviewRequest,
     MappingPreviewResponse,
     PaginatedEntitiesResponse,
+    PromoteFKRequest,
+    PromoteFKResponse,
     RegisterConnectionRequest,
-    UpdateLLMSettingsRequest,
+    RemoveRuleResponse,
+    RuleCompilePreviewRequest,
+    RuleCompilePreviewResponse,
     UpdateMappingRequest,
     UpdateMappingResponse,
 )
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.auth.vault import (
-    AuthType,
-    CredentialRecord,
     EncryptedEnvelopeVault,
     KeyringVault,
     SecretReferenceResolver,
@@ -44,23 +47,26 @@ from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
 from gtadx.engine.events import EventBus, RunEvent
-from gtadx.engine.runner import MigrationResult, MigrationRunner
+from gtadx.engine.runner import MigrationResult, MigrationRunner, build_schema_gate_artifact
 from gtadx.engine.self_heal import SelfHealPlan
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import build_field_projection_sql
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
+from gtadx.hygiene.normalize import cleanse_table
+from gtadx.hygiene.rule_compiler import (
+    BusinessRuleCompiler,
+    BusinessRuleEngine,
+    BusinessRuleSpec,
+    validate_business_rule_sql,
+)
 from gtadx.preflight.blast_radius import BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.profiles.loader import load_yaml_profile_spec
 from gtadx.schema.ai_mapper import AIMetadataCompiler, CompiledMappingProposal
 from gtadx.schema.ddl_export import generate_target_field_snippets
-from gtadx.schema.ir import EntitySchema, FieldSchema, MappingSpec, SchemaCatalog
-from gtadx.schema.llm_provider import (
-    PROVIDER_DEFAULTS,
-    LLMConfig,
-    UniversalLLMClient,
-    is_ui_raw_secret_allowed,
-)
+from gtadx.schema.fk_forensics import ProposedForeignKeyEdge, RelationshipForensicsAnalyzer
+from gtadx.schema.ir import EntitySchema, FieldSchema, ForeignKeyEdge, MappingSpec, SchemaCatalog
+from gtadx.schema.llm_provider import LLMConfig, UniversalLLMClient
 from gtadx.security.redactor import redact_url
 from gtadx.security.ssrf import validate_url
 
@@ -73,10 +79,6 @@ class DuplicateSchemaError(RuntimeError):
     """Raised when a user adds a virtual entity or custom field that already exists."""
 
 
-class SecretInputPolicyError(PermissionError):
-    """Raised when raw LLM API key entry via HTTP UI is blocked by policy."""
-
-
 class _OverlayConnectorProxy:
     """Thin ProtocolConnector proxy applying persisted custom schema overlays on discovery."""
 
@@ -85,10 +87,12 @@ class _OverlayConnectorProxy:
         inner: ProtocolConnector,
         custom_entities: dict[str, EntitySchema],
         custom_fields: dict[str, list[FieldSchema]],
+        custom_fks: dict[str, list[ForeignKeyEdge]] | None = None,
     ) -> None:
         self._inner = inner
         self._custom_entities = custom_entities
         self._custom_fields = custom_fields
+        self._custom_fks = custom_fks or {}
 
     @property
     def supports_atomic_graph(self) -> bool:
@@ -112,6 +116,19 @@ class _OverlayConnectorProxy:
                         ent.external_id_field = fld.name
                     if fld.is_primary_key:
                         ent.primary_key = fld.name
+        for ent_name, added_fks in self._custom_fks.items():
+            ent = merged.entities.get(ent_name)
+            if ent is None:
+                continue
+            existing_edges = {
+                (fk.source_entity, fk.source_field, fk.target_entity, fk.target_field)
+                for fk in ent.foreign_keys
+            }
+            for fk in added_fks:
+                key = (fk.source_entity, fk.source_field, fk.target_entity, fk.target_field)
+                if key not in existing_edges:
+                    ent.foreign_keys.append(fk.model_copy(deep=True))
+                    existing_edges.add(key)
         return merged
 
     async def inspect_side_effects(self):
@@ -209,11 +226,15 @@ class ControlPlaneManager:
         self._file_connectors: dict[str, FileUploadConnector] = {}
         self._custom_entities: dict[str, dict[str, EntitySchema]] = {}
         self._custom_fields: dict[str, dict[str, list[FieldSchema]]] = {}
+        self._custom_fks: dict[str, dict[str, list[ForeignKeyEdge]]] = {}
         self._mappings: dict[str, MappingSpec] = {}
         self._catalog_cache: dict[str, SchemaCatalog] = {}
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._run_locks: dict[str, asyncio.Lock] = {}
         self._active_runs: set[str] = set()
+        self.forensics = RelationshipForensicsAnalyzer()
+        self.rule_compiler = BusinessRuleCompiler(llm_client=self.llm_client)
+        self.rule_engine = BusinessRuleEngine()
 
     def _lock_for_run(self, run_id: str) -> asyncio.Lock:
         if run_id not in self._run_locks:
@@ -321,9 +342,10 @@ class ControlPlaneManager:
     def _wrap_overlays(self, conn_id: str, conn: ProtocolConnector) -> ProtocolConnector:
         custom_ents = self._custom_entities.get(conn_id, {})
         custom_flds = self._custom_fields.get(conn_id, {})
-        if not custom_ents and not custom_flds:
+        custom_fks = self._custom_fks.get(conn_id, {})
+        if not custom_ents and not custom_flds and not custom_fks:
             return conn
-        return _OverlayConnectorProxy(conn, custom_ents, custom_flds)
+        return _OverlayConnectorProxy(conn, custom_ents, custom_flds, custom_fks)
 
     def build_connector(self, conn_id: str) -> ProtocolConnector:
         """Instantiate the protocol connector for conn_id on demand (with custom overlays)."""
@@ -664,89 +686,20 @@ class ControlPlaneManager:
     def get_run_state(self, run_id: str) -> RunState | None:
         return self.state.get_run_state(run_id)
 
-    def get_llm_settings(self) -> LLMSettingsView:
-        """Return non-secret LLM configuration view (never echoes plaintext keys)."""
+    def get_ai_health_status(self) -> dict[str, str]:
+        """Return strictly non-secret AI capability mode without exposing keys or vault refs."""
         secret, _ = self.llm_client.resolve_secret()
-        preview: str | None = None
-        if secret:
-            tail = secret[-4:] if len(secret) > 4 else ""
-            head = secret[:5] if len(secret) > 8 else ""
-            preview = f"{head}***{tail}"
-        return LLMSettingsView(
-            provider=self.llm_config.provider,
-            base_url=self.llm_config.base_url,
-            model=self.llm_config.model,
-            secret_ref=self.llm_config.secret_ref,
-            allow_private_network=self.llm_config.allow_private_network,
-            fallback_to_deterministic=self.llm_config.fallback_to_deterministic,
-            has_api_key=bool(secret),
-            secret_preview=preview,
-            allow_ui_secret_input=is_ui_raw_secret_allowed(),
-            last_fallback_used=self.llm_client.last_fallback_used,
-            last_fallback_reason=self.llm_client.last_fallback_reason,
+        is_metadata_ai = self.llm_config.provider != "deterministic" and (
+            bool(secret) or self.llm_config.provider in {"ollama", "vllm"}
         )
-
-    def update_llm_settings(self, req: UpdateLLMSettingsRequest) -> LLMSettingsView:
-        """Swap provider/model/base_url/secret_ref with SSRF guard & Secret-Ref policy."""
-        defaults = PROVIDER_DEFAULTS[req.provider]
-        base_url = (req.base_url or defaults["base_url"]).strip()
-        model = (req.model or defaults["model"]).strip()
-
-        if req.provider != "deterministic":
-            validate_url(base_url, allow_private_network=req.allow_private_network)
-
-        old_host = UniversalLLMClient.host_of(self.llm_config.base_url)
-        new_host = UniversalLLMClient.host_of(base_url)
-
-        secret_ref = (
-            req.secret_ref.strip() if req.secret_ref is not None else defaults["secret_ref"]
-        )
-        if req.api_key and req.api_key.strip():
-            if not is_ui_raw_secret_allowed():
-                raise SecretInputPolicyError(
-                    "Raw API key input via browser UI is disabled in production "
-                    "(GTADX_ENV=production / GTADX_ALLOW_UI_SECRET_INPUT=false). "
-                    "Configure secret_ref (env://, vault://, aws-sm://, azure-kv://, gcp-sm://)."
-                )
-            vault_profile = f"gtadx_llm_{req.provider}"
-            self.broker.vault.set(
-                CredentialRecord(
-                    profile_name=vault_profile,
-                    auth_type=AuthType.API_KEY,
-                    api_key=req.api_key.strip(),
-                )
-            )
-            secret_ref = f"vault://{vault_profile}"
-        elif (
-            old_host != new_host
-            and req.secret_ref is None
-            and self.llm_config.secret_ref.startswith("vault://gtadx_llm_")
-        ):
-            # Never carry a local vaulted raw key over to a different host automatically
-            secret_ref = defaults["secret_ref"]
-
-        if secret_ref:
-            self.secret_resolver.validate_ref(secret_ref)
-
-        self.llm_config = LLMConfig(
-            provider=req.provider,
-            base_url=base_url,
-            model=model,
-            secret_ref=secret_ref,
-            allow_private_network=req.allow_private_network,
-            fallback_to_deterministic=req.fallback_to_deterministic,
-        )
-        self.llm_client = UniversalLLMClient(
-            config=self.llm_config,
-            secret_resolver=self.secret_resolver,
-            inner_transport=self._transport_override,
-        )
-        if not self._compiler_overridden:
-            self.compiler.llm = self.llm_client
-        return self.get_llm_settings()
-
-    async def test_llm_settings(self) -> dict[str, Any]:
-        return await self.llm_client.test_connection()
+        return {
+            "ai_mode": "metadata_ai" if is_metadata_ai else "deterministic",
+            "ai_status_label": (
+                "0 GPU \u00b7 Metadata AI Active"
+                if is_metadata_ai
+                else "0 GPU \u00b7 Deterministic Mode"
+            ),
+        }
 
     async def _rehash_gate1_for_run(self, run_id: str) -> str | None:
         cfg = self._run_configs.get(run_id)
@@ -765,12 +718,9 @@ class ControlPlaneManager:
             target_entities,
             supports_atomic_graph=bool(getattr(target_conn, "supports_atomic_graph", False)),
         )
-        schema_artifact = {
-            "source_catalog": source_catalog.model_dump(mode="json"),
-            "target_catalog": target_catalog.model_dump(mode="json"),
-            "mapping": mapping.model_dump(mode="json"),
-            "plan": plan.model_dump(mode="json"),
-        }
+        schema_artifact = build_schema_gate_artifact(
+            source_catalog, target_catalog, mapping, plan
+        )
         new_hash = compute_artifact_hash(schema_artifact)
         self.runner.ledger.save_gate_artifact(
             run_id=run_id,
@@ -923,6 +873,256 @@ class ControlPlaneManager:
             warning_count=xray.warning_count,
             error_count=xray.error_count,
             llm_tokens_at_runtime=xray.llm_tokens_at_runtime,
+        )
+
+    async def _sample_entity_table(
+        self, conn_id: str, entity_name: str, *, limit: int = 5000
+    ) -> pa.Table | None:
+        if conn_id in self._file_connectors:
+            rows = self._file_connectors[conn_id].sample_rows(entity_name, limit=limit)
+            return pa.Table.from_pylist(rows) if rows else None
+        conn = self.build_connector(conn_id)
+        rows: list[dict[str, Any]] = []
+        async for batch in conn.read_batches(entity_name, batch_size=min(limit, 1000)):
+            rows.extend(batch.to_pylist())
+            if len(rows) >= limit:
+                rows = rows[:limit]
+                break
+        return pa.Table.from_pylist(rows) if rows else None
+
+    async def analyze_forensics(
+        self, conn_id: str, *, max_scan_rows: int = 5000
+    ) -> list[ProposedForeignKeyEdge]:
+        catalog = await self.get_catalog(conn_id)
+        tables: dict[str, pa.Table] = {}
+        for ent_name in catalog.entities:
+            tbl = await self._sample_entity_table(conn_id, ent_name, limit=max_scan_rows)
+            if tbl is not None and tbl.num_rows > 0:
+                tables[ent_name] = tbl
+        return self.forensics.analyze(catalog=catalog, tables_by_entity=tables)
+
+    async def promote_foreign_key(
+        self, conn_id: str, req: PromoteFKRequest
+    ) -> PromoteFKResponse:
+        src_ent = await self.get_entity_detail(conn_id, req.source_entity)
+        tgt_ent = await self.get_entity_detail(conn_id, req.target_entity)
+        if src_ent.get_field(req.source_col) is None:
+            raise KeyError(
+                f"Source field {req.source_col!r} not found on {conn_id}.{req.source_entity}"
+            )
+        if tgt_ent.get_field(req.target_col) is None:
+            raise KeyError(
+                f"Target field {req.target_col!r} not found on {conn_id}.{req.target_entity}"
+            )
+
+        edge = ForeignKeyEdge(
+            source_entity=req.source_entity,
+            source_field=req.source_col,
+            target_entity=req.target_entity,
+            target_field=req.target_col,
+            nullable=req.nullable,
+        )
+        self._custom_fks.setdefault(conn_id, {}).setdefault(req.source_entity, []).append(edge)
+        self._catalog_cache.pop(conn_id, None)
+        updated_ent = await self.get_entity_detail(conn_id, req.source_entity)
+
+        invalidated: list[str] = []
+        target_rids = (
+            [req.run_id]
+            if req.run_id
+            else [
+                rid
+                for rid, cfg in self._run_configs.items()
+                if cfg["source_conn_id"] == conn_id or cfg["target_conn_id"] == conn_id
+            ]
+        )
+        for rid in target_rids:
+            if await self._rehash_gate1_for_run(rid) is not None:
+                invalidated.append(rid)
+
+        return PromoteFKResponse(
+            conn_id=conn_id,
+            entity=updated_ent,
+            edge=edge,
+            invalidated_run_ids=invalidated,
+        )
+
+    async def _rehash_gate2_for_run(self, run_id: str) -> str | None:
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            return None
+        artifact = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+        if artifact is None:
+            return None
+
+        source_conn_id: str = cfg["source_conn_id"]
+        mapping: MappingSpec = cfg["mapping"]
+        source_catalog = await self.get_catalog(source_conn_id)
+        raw_counts: dict[str, int] = {}
+        excluded_counts: dict[str, int] = {}
+        merged_counts: dict[str, int] = {}
+        proposals = []
+
+        for em in mapping.entities:
+            src_name = em.source_entity
+            src_schema = source_catalog.entities[src_name]
+            raw_tbl = await self._sample_entity_table(source_conn_id, src_name, limit=50000)
+            if raw_tbl is None:
+                raw_counts[src_name] = 0
+                excluded_counts[src_name] = 0
+                merged_counts[src_name] = 0
+                continue
+
+            raw_counts[src_name] = raw_tbl.num_rows
+            excl_cnt = 0
+            if em.business_rules:
+                rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
+                raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
+            excluded_counts[src_name] = excl_cnt
+
+            target_to_source = {fm.target_field: fm.source_field for fm in em.field_mappings}
+            fuzzy_fields = [target_to_source.get(f, f) for f in em.fuzzy_match_fields]
+            blocking = (
+                target_to_source.get(em.fuzzy_blocking_key, em.fuzzy_blocking_key)
+                if em.fuzzy_blocking_key
+                else None
+            )
+            hints = {
+                f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
+            }
+            cleansed = cleanse_table(
+                raw_tbl,
+                semantic_hints=hints,
+                match_columns=fuzzy_fields or None,
+            )
+            dedup = self.runner.deduplicator.deduplicate(
+                entity=src_name,
+                table=cleansed,
+                primary_key=src_schema.primary_key,
+                fuzzy_fields=fuzzy_fields,
+                blocking_field=blocking,
+                threshold=em.fuzzy_threshold,
+            )
+            merged_counts[src_name] = dedup.input_row_count - dedup.output_row_count
+            proposals.extend(dedup.proposals)
+
+        hygiene_artifact = {
+            "raw_counts": raw_counts,
+            "excluded_by_rule": excluded_counts,
+            "merged_duplicates": merged_counts,
+            "applied_rules": {
+                em.source_entity: em.business_rules
+                for em in mapping.entities
+                if em.business_rules
+            },
+            "proposals": [p.model_dump(mode="json") for p in proposals],
+        }
+        new_hash = compute_artifact_hash(hygiene_artifact)
+        self.runner.ledger.save_gate_artifact(
+            run_id=run_id,
+            gate=GateName.HYGIENE_APPROVAL,
+            artifact_hash=new_hash,
+            artifact_payload=hygiene_artifact,
+        )
+        return new_hash
+
+    async def compile_preview_rule(
+        self, req: RuleCompilePreviewRequest
+    ) -> RuleCompilePreviewResponse:
+        schema = await self.get_entity_detail(req.source_conn_id, req.entity)
+        rule = await self.rule_compiler.compile(schema=schema, rule_text=req.rule_text)
+
+        if req.sample_rows:
+            tbl = pa.Table.from_pylist(req.sample_rows)
+        else:
+            fetched = await self._sample_entity_table(req.source_conn_id, req.entity, limit=5000)
+            tbl = fetched if fetched is not None else pa.table({})
+
+        if tbl.num_rows == 0:
+            return RuleCompilePreviewResponse(
+                rule=rule, rows_before=0, rows_excluded=0, rows_modified=0, sample_diffs=[]
+            )
+
+        impact = self.rule_engine.preview_impact(
+            table=tbl,
+            schema=schema,
+            rule=rule,
+            limit=10,
+            redact_pii=req.redact_pii,
+        )
+        return RuleCompilePreviewResponse(
+            rule=impact.rule,
+            rows_before=impact.rows_before,
+            rows_excluded=impact.rows_excluded,
+            rows_modified=impact.rows_modified,
+            sample_diffs=impact.sample_diffs,
+            llm_tokens_at_runtime=impact.llm_tokens_at_runtime,
+        )
+
+    async def apply_business_rule(self, req: ApplyRuleRequest) -> ApplyRuleResponse:
+        cfg = self._run_configs.get(req.run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={req.run_id!r}")
+        source_conn_id = req.source_conn_id or cfg["source_conn_id"]
+        schema = await self.get_entity_detail(source_conn_id, req.entity)
+        if req.rule is not None:
+            rule = req.rule
+            validate_business_rule_sql(rule, schema)
+        else:
+            rule = await self.rule_compiler.compile(schema=schema, rule_text=req.rule_text)
+
+        mapping: MappingSpec = cfg["mapping"]
+        em = mapping.by_source(req.entity)
+        if em is None:
+            raise KeyError(f"Entity {req.entity!r} not in mapping for run_id={req.run_id!r}")
+        em.business_rules = [
+            r for r in em.business_rules if r.get("rule_id") != rule.rule_id
+        ] + [rule.model_dump(mode="json")]
+
+        gate2_hash = await self._rehash_gate2_for_run(req.run_id)
+        active = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
+        return ApplyRuleResponse(
+            run_id=req.run_id,
+            entity=req.entity,
+            rule=rule,
+            gate2_artifact_hash=gate2_hash,
+            active_rules=active,
+        )
+
+    def list_run_rules(self, run_id: str) -> list[BusinessRuleSpec]:
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        mapping: MappingSpec = cfg["mapping"]
+        rules: list[BusinessRuleSpec] = []
+        for em in mapping.entities:
+            for raw in em.business_rules:
+                rules.append(BusinessRuleSpec.model_validate(raw))
+        return rules
+
+    async def remove_business_rule(
+        self, run_id: str, rule_id: str
+    ) -> RemoveRuleResponse:
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        mapping: MappingSpec = cfg["mapping"]
+        removed = False
+        for em in mapping.entities:
+            before_len = len(em.business_rules)
+            em.business_rules = [
+                r for r in em.business_rules if r.get("rule_id") != rule_id
+            ]
+            if len(em.business_rules) != before_len:
+                removed = True
+        if not removed:
+            raise KeyError(f"Unknown rule_id={rule_id!r} on run_id={run_id!r}")
+        gate2_hash = await self._rehash_gate2_for_run(run_id)
+        return RemoveRuleResponse(
+            run_id=run_id,
+            removed_rule_id=rule_id,
+            gate2_artifact_hash=gate2_hash,
+            remaining_rules=self.list_run_rules(run_id),
         )
 
     def close(self) -> None:

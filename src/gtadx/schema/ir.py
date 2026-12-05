@@ -164,6 +164,7 @@ class EntityMapping(BaseModel):
     fuzzy_threshold: float = 0.88
     numeric_reconcile_fields: list[str] = Field(default_factory=list)
     sequence_strategy: SequenceStrategy = SequenceStrategy.READ_ONLY_SKIP
+    business_rules: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class MappingSpec(BaseModel):
