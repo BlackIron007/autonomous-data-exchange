@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 
@@ -235,9 +236,7 @@ class MigrationRunner:
             },
         )
 
-        schema_artifact = build_schema_gate_artifact(
-            source_catalog, target_catalog, mapping, plan
-        )
+        schema_artifact = build_schema_gate_artifact(source_catalog, target_catalog, mapping, plan)
         paused = self._check_or_auto_approve(
             run_id=active_run_id,
             gate=GateName.SCHEMA_APPROVAL,
@@ -279,9 +278,7 @@ class MigrationRunner:
             raw_source_counts[src_name] = raw_tbl.num_rows
             excluded_cnt = 0
             if entity_map.business_rules:
-                rules = [
-                    BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules
-                ]
+                rules = [BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules]
                 raw_tbl, excluded_cnt = rule_engine.apply_rules(table=raw_tbl, rules=rules)
             excluded_by_rule_counts[src_name] = excluded_cnt
             target_to_source = {
@@ -327,9 +324,7 @@ class MigrationRunner:
             "excluded_by_rule": excluded_by_rule_counts,
             "merged_duplicates": merged_duplicate_counts,
             "applied_rules": {
-                em.source_entity: em.business_rules
-                for em in mapping.entities
-                if em.business_rules
+                em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
             },
             "proposals": [p.model_dump(mode="json") for p in all_proposals],
         }
@@ -431,6 +426,7 @@ class MigrationRunner:
                 deferred_set = set(phase.deferred_fk_fields)
 
                 for row in rows:
+                    raw_row = dict(row)
                     golden_sid = str(row["__source_id"])
                     # Check non-deferred FK edges for parent quarantine/block before calling target!
                     blocked_reason: str | None = None
@@ -478,6 +474,7 @@ class MigrationRunner:
                             source_id=golden_sid,
                             status=RecordStatus.BLOCKED_ON_PARENT,
                             error_message=blocked_reason,
+                            payload=raw_row,
                         )
                         quarantined_or_blocked_counts[src_name] += 1
                         continue
@@ -527,6 +524,7 @@ class MigrationRunner:
                                 source_id=res.source_id,
                                 status=RecordStatus.SUCCEEDED,
                                 target_id=res.target_id,
+                                payload=row_lookup.get(res.source_id),
                             )
                             self.state.append_wal(
                                 run_id=active_run_id,
@@ -620,6 +618,7 @@ class MigrationRunner:
                                     source_id=res.source_id,
                                     status=RecordStatus.SUCCEEDED,
                                     target_id=res.target_id,
+                                    payload=rows_map.get(res.source_id),
                                 )
                                 self.state.append_wal(
                                     run_id=active_run_id,
@@ -679,9 +678,7 @@ class MigrationRunner:
                             active_run_id, ref_map.source_entity, str(raw_ref)
                         )
                         if resolved_target_id is not None:
-                            patch_payload[df] = _coerce_fk_value(
-                                resolved_target_id, tgt_schema, df
-                            )
+                            patch_payload[df] = _coerce_fk_value(resolved_target_id, tgt_schema, df)
                             has_any_patch = True
                     if has_any_patch:
                         patch_rows.append(patch_payload)
@@ -788,9 +785,7 @@ class MigrationRunner:
         seq_warnings: list[str] = []
         if blast_artifact is not None:
             blast_report = BlastRadiusReport.model_validate(blast_artifact["payload"])
-            seq_warnings = SequenceGuard.rollback_sequence_warnings(
-                blast_report.sequence_findings
-            )
+            seq_warnings = SequenceGuard.rollback_sequence_warnings(blast_report.sequence_findings)
 
         if seq_warnings and not confirm_sequence_gaps:
             return MigrationResult(
@@ -895,16 +890,81 @@ class MigrationRunner:
             ledger=self.ledger,
             auto_approve=auto_approve,
         )
+
+        # Refresh ParityReconciler telemetry from Gate 2 artifact + persisted record states.
+        records = self.state.list_record_states(run_id)
+        hygiene_art = self.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+        if hygiene_art is not None:
+            h_payload = hygiene_art["payload"]
+            raw_source_counts = {str(k): int(v) for k, v in h_payload.get("raw_counts", {}).items()}
+            excluded_by_rule_counts = {
+                str(k): int(v) for k, v in h_payload.get("excluded_by_rule", {}).items()
+            }
+            merged_duplicate_counts = {
+                str(k): int(v) for k, v in h_payload.get("merged_duplicates", {}).items()
+            }
+        else:
+            raw_source_counts = {}
+            for rec in records:
+                ent = str(rec["entity"])
+                raw_source_counts[ent] = raw_source_counts.get(ent, 0) + 1
+            excluded_by_rule_counts = {em.source_entity: 0 for em in mapping.entities}
+            merged_duplicate_counts = {em.source_entity: 0 for em in mapping.entities}
+
+        quarantined_or_blocked_counts: dict[str, int] = {
+            em.source_entity: 0 for em in mapping.entities
+        }
+        succeeded_payloads: dict[str, list[dict[str, Any]]] = {}
+        for rec in records:
+            ent = str(rec["entity"])
+            st = str(rec["status"])
+            if st in {
+                RecordStatus.QUARANTINED.value,
+                RecordStatus.BLOCKED_ON_PARENT.value,
+                RecordStatus.REJECTED.value,
+            }:
+                quarantined_or_blocked_counts[ent] = quarantined_or_blocked_counts.get(ent, 0) + 1
+            elif st == RecordStatus.SUCCEEDED.value:
+                raw_p = rec.get("payload_json")
+                parsed_p = json.loads(raw_p) if isinstance(raw_p, str) and raw_p else {}
+                if isinstance(parsed_p, dict) and parsed_p:
+                    succeeded_payloads.setdefault(ent, []).append(parsed_p)
+
+        expected_source_tables: dict[str, pa.Table] = {
+            ent: pa.Table.from_pylist(rows) for ent, rows in succeeded_payloads.items() if rows
+        }
+        reconcile_report = await self.reconciler.reconcile(
+            run_id=run_id,
+            mapping=mapping,
+            target_catalog=target_catalog,
+            target_connector=target,
+            expected_source_tables=expected_source_tables,
+            raw_source_counts=raw_source_counts,
+            merged_duplicate_counts=merged_duplicate_counts,
+            quarantined_or_blocked_counts=quarantined_or_blocked_counts,
+            excluded_by_rule_counts=excluded_by_rule_counts,
+            ledger=self.ledger,
+        )
+
         counts = self.state.count_record_statuses(run_id)
         if (
             counts.get(RecordStatus.QUARANTINED.value, 0) == 0
             and counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0) == 0
+            and reconcile_report.passed
         ):
+            run_info = self.state.get_run_info(run_id)
+            source_name = str(run_info["source_name"]) if run_info else target_catalog.system_name
+            target_name = str(run_info["target_name"]) if run_info else target_catalog.system_name
             self.state.upsert_run(
                 run_id=run_id,
                 state=RunState.COMPLETED,
-                source_name="source",
-                target_name="target",
+                source_name=source_name,
+                target_name=target_name,
+            )
+            self._emit(
+                run_id,
+                RunEventType.PARITY_VERIFIED,
+                {"passed": reconcile_report.passed, "state": RunState.COMPLETED.value},
             )
         return summary
 

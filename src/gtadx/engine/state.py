@@ -167,6 +167,13 @@ class StateStore:
         ).fetchone()
         return RunState(row["state"]) if row else None
 
+    def get_run_info(self, run_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT run_id, state, source_name, target_name FROM pipeline_runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
     def list_runs(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
@@ -207,6 +214,17 @@ class StateStore:
             (run_id, entity, str(source_id)),
         ).fetchone()
         return str(row["golden_source_id"]) if row else str(source_id)
+
+    def get_merged_source_ids(self, run_id: str, entity: str, golden_source_id: str) -> list[str]:
+        rows = self.conn.execute(
+            """
+            SELECT merged_source_id FROM hygiene_lineage
+            WHERE run_id = ? AND entity = ? AND golden_source_id = ?
+            """,
+            (run_id, entity, str(golden_source_id)),
+        ).fetchall()
+        merged = [str(r["merged_source_id"]) for r in rows]
+        return merged if merged else [str(golden_source_id)]
 
     def put_key_mapping(
         self,

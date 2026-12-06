@@ -2,12 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
-import { InteractiveSandboxTransport } from "@/lib/transport/sandboxClient";
 import { RunEvent, StudioTransport } from "@/types/studio";
 
 export function useRunEventStream(runId: string, transport: StudioTransport) {
   const [events, setEvents] = useState<RunEvent[]>([]);
-  const [wsStatus, setWsStatus] = useState<"idle" | "connected" | "reconnecting" | "sandbox">(
+  const [wsStatus, setWsStatus] = useState<"idle" | "connected" | "reconnecting">(
     "idle"
   );
   const lastSeqRef = useRef<number>(0);
@@ -40,10 +39,10 @@ export function useRunEventStream(runId: string, transport: StudioTransport) {
       }
     };
 
-    if (transport instanceof InteractiveSandboxTransport) {
-      setWsStatus("sandbox");
-      void transport.getRunEvents(runId, 0).then(appendDeduped);
-      const unsub = transport.subscribeSandboxEvents((ev) => {
+    if (typeof transport.subscribeEvents === "function") {
+      setWsStatus("connected");
+      void transport.getRunEvents(runId, 0).then(appendDeduped).catch(() => {});
+      const unsub = transport.subscribeEvents(runId, (ev) => {
         if (ev.run_id === runId) {
           appendDeduped([ev]);
         }
@@ -54,8 +53,12 @@ export function useRunEventStream(runId: string, transport: StudioTransport) {
       };
     }
 
+    void transport.getRunEvents(runId, 0).then(appendDeduped).catch(() => {});
+
     if (!(transport instanceof LiveEngineTransport) || typeof WebSocket === "undefined") {
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
     let socket: WebSocket | null = null;

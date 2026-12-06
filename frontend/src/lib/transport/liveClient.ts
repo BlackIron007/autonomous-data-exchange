@@ -4,16 +4,23 @@ import {
   ApplyRuleInput,
   ApplyRuleResponse,
   AuditCertificatePayload,
+  BlastRadiusReport,
   BusinessRuleSpec,
   CompiledMappingProposal,
   ConnectionSummary,
+  CreateRunInput,
   CreateVirtualEntityInput,
   EntitySchema,
   ForensicsResponse,
   GateArtifactSnapshot,
   GateName,
   MappingPreviewResponse,
+  MigrationResult,
   PaginatedEntitiesResponse,
+  ProbeConnectionRequest,
+  ProbeConnectionResponse,
+  ProbeError,
+  ProbeErrorDetail,
   PromoteFKInput,
   PromoteFKResponse,
   QuarantineSnapshot,
@@ -33,7 +40,6 @@ import {
 } from "@/types/studio";
 
 export class LiveEngineTransport implements StudioTransport {
-  readonly mode = "live" as const;
   private readonly baseUrl: string;
   private readonly apiToken: string;
 
@@ -64,9 +70,10 @@ export class LiveEngineTransport implements StudioTransport {
     }
     const resp = await fetch(`${this.baseUrl}${path}`, { ...init, headers });
     if (!resp.ok) {
+      let parsed: Record<string, unknown> | null = null;
       let detail: unknown = resp.statusText;
       try {
-        const parsed = await resp.json();
+        parsed = (await resp.json()) as Record<string, unknown>;
         detail = parsed?.detail ?? detail;
       } catch {
         // ignore non-json error bodies
@@ -83,10 +90,25 @@ export class LiveEngineTransport implements StudioTransport {
           latest_artifact_hash: string;
         };
         throw new StaleArtifactHashError(
-          d.message ?? "Stale HITL artifact hash",
+          d.message ?? "Approval snapshot changed before confirmation",
           d.expected_artifact_hash ?? "",
           d.latest_artifact_hash
         );
+      }
+      if (parsed && ("error_title" in parsed || "plain_english_reason" in parsed)) {
+        const errDetail = parsed as unknown as ProbeErrorDetail;
+        throw new ProbeError(resp.status, {
+          error_title: errDetail.error_title ?? "Connection failed",
+          plain_english_reason:
+            errDetail.plain_english_reason ??
+            (typeof detail === "string" ? detail : "Unable to complete request."),
+          suggested_fix:
+            errDetail.suggested_fix ?? "Check your address and credentials, then try again.",
+          technical_detail:
+            errDetail.technical_detail ?? (typeof detail === "string" ? detail : resp.statusText),
+          code: errDetail.code ?? "CONNECTION_FAILED",
+          steps: Array.isArray(errDetail.steps) ? errDetail.steps : [],
+        });
       }
       throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
     }
@@ -105,14 +127,14 @@ export class LiveEngineTransport implements StudioTransport {
         ok: data.status === "ok",
         service: data.service,
         ai_mode: data.ai_mode ?? "deterministic",
-        ai_status_label: data.ai_status_label ?? "0 GPU \u00b7 Deterministic Mode",
+        ai_status_label: data.ai_status_label ?? "Standard Mode",
       };
     } catch {
       return {
         ok: false,
         service: "unreachable",
         ai_mode: "deterministic",
-        ai_status_label: "0 GPU \u00b7 Deterministic Mode",
+        ai_status_label: "Offline",
       };
     }
   }
@@ -128,23 +150,6 @@ export class LiveEngineTransport implements StudioTransport {
       method: "POST",
       body: JSON.stringify(input),
     });
-  }
-
-  startPkce(input: {
-    profile_name: string;
-    auth_url: string;
-    token_url: string;
-    client_id: string;
-    redirect_uri: string;
-    scopes: string[];
-  }) {
-    return this.request<{ session_id: string; authorization_url: string; state: string }>(
-      "/auth/pkce/start",
-      {
-        method: "POST",
-        body: JSON.stringify(input),
-      }
-    );
   }
 
   listConnections() {
@@ -166,6 +171,49 @@ export class LiveEngineTransport implements StudioTransport {
       method: "POST",
       body: JSON.stringify(input),
     });
+  }
+
+  async probeConnection(input: ProbeConnectionRequest): Promise<ProbeConnectionResponse> {
+    try {
+      return await this.request<ProbeConnectionResponse>("/connections/probe", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    } catch (err) {
+      if (err instanceof ProbeError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new ProbeError(502, {
+        error_title: "Could not reach the server",
+        plain_english_reason:
+          "We could not complete the connection check to this system or the local transfer service.",
+        suggested_fix:
+          "Verify the web address or database path is correct and that the service is running, then try again.",
+        technical_detail: message,
+        code: "CONNECTION_FAILED",
+        steps: [
+          {
+            step: 1,
+            name: "Network Reachability",
+            status: "failed",
+            detail: message,
+          },
+          {
+            step: 2,
+            name: "Protocol Detection",
+            status: "skipped",
+            detail: "Skipped after reachability check failed.",
+          },
+          {
+            step: 3,
+            name: "Auth & Discovery",
+            status: "skipped",
+            detail: "Skipped after reachability check failed.",
+          },
+        ],
+      });
+    }
   }
 
   listEntities(
@@ -201,6 +249,13 @@ export class LiveEngineTransport implements StudioTransport {
     });
   }
 
+  createRun(input: CreateRunInput) {
+    return this.request<MigrationResult>("/runs", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
   getRunSummary(runId: string) {
     return this.request<RunSummary>(`/runs/${encodeURIComponent(runId)}`);
   }
@@ -208,6 +263,12 @@ export class LiveEngineTransport implements StudioTransport {
   getGateArtifact(runId: string, gate: GateName) {
     return this.request<GateArtifactSnapshot>(
       `/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gate)}`
+    );
+  }
+
+  getSafetyPreview(runId: string) {
+    return this.request<BlastRadiusReport>(
+      `/runs/${encodeURIComponent(runId)}/safety-preview`
     );
   }
 
@@ -240,13 +301,14 @@ export class LiveEngineTransport implements StudioTransport {
   }
 
   applySelfHeal(runId: string) {
-    return this.request<{ repaired_succeeded: number; still_quarantined: number }>(
-      `/runs/${encodeURIComponent(runId)}/self-heal/apply`,
-      {
-        method: "POST",
-        body: JSON.stringify({ auto_approve: false }),
-      }
-    );
+    return this.request<{
+      repaired_succeeded: number;
+      still_quarantined: number;
+      unblocked_succeeded?: number;
+    }>(`/runs/${encodeURIComponent(runId)}/self-heal/apply`, {
+      method: "POST",
+      body: JSON.stringify({ auto_approve: false }),
+    });
   }
 
   getRollbackPreflight(runId: string) {
@@ -285,7 +347,7 @@ export class LiveEngineTransport implements StudioTransport {
       `${this.baseUrl}/runs/${encodeURIComponent(runId)}/certificate?format=html`,
       { headers }
     );
-    const html = htmlResp.ok ? await htmlResp.text() : "<p>Certificate unavailable</p>";
+    const html = htmlResp.ok ? await htmlResp.text() : "<p>Final report unavailable</p>";
     return { json, html };
   }
 
@@ -363,10 +425,39 @@ export class LiveEngineTransport implements StudioTransport {
       body: form,
     });
     if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(text || resp.statusText);
+      let msg = resp.statusText;
+      try {
+        const parsed = (await resp.json()) as { detail?: string; plain_english_reason?: string };
+        msg = parsed.plain_english_reason ?? parsed.detail ?? msg;
+      } catch {
+        const text = await resp.text().catch(() => "");
+        if (text) msg = text;
+      }
+      throw new Error(msg);
     }
     return (await resp.json()) as ConnectionSummary;
+  }
+
+  async downloadExportFile(
+    connId: string,
+    format: "xlsx" | "csv"
+  ): Promise<{ blob: Blob; filename: string }> {
+    const headers: Record<string, string> = {};
+    if (this.apiToken) {
+      headers.Authorization = `Bearer ${this.apiToken}`;
+    }
+    const resp = await fetch(
+      `${this.baseUrl}/connections/${encodeURIComponent(connId)}/export?format=${encodeURIComponent(format)}`,
+      { headers }
+    );
+    if (!resp.ok) {
+      throw new Error(`Could not download exported file (${resp.statusText}).`);
+    }
+    const disp = resp.headers.get("Content-Disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(disp);
+    const filename = match?.[1] ?? `cleaned-export.${format}`;
+    const blob = await resp.blob();
+    return { blob, filename };
   }
 
   addVirtualEntity(connId: string, input: CreateVirtualEntityInput) {

@@ -1,11 +1,32 @@
 import fs from "node:fs";
 import path from "node:path";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import SpatialStudioPage from "@/app/page";
-import { InteractiveSandboxTransport } from "@/lib/transport/sandboxClient";
+import { describe, expect, it, vi } from "vitest";
+import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
-import { RunEvent, StaleArtifactHashError } from "@/types/studio";
+import { RunEvent } from "@/types/studio";
+import { MockStudioTransport } from "./mockStudioTransport";
+
+const BANNED_JARGON_TERMS = [
+  "Tarjan SCC",
+  "Jaro-Winkler",
+  "DuckDB",
+  "Canonical Schema IR",
+  "WAL",
+  "SSRF",
+  "S256 PKCE",
+  "Gate 1",
+  "Gate 2",
+  "Gate 3",
+  "Gate 4",
+  "SHA-256",
+  "BLOCKED_ON_PARENT",
+  "key_map",
+  "Connection ID",
+  "Arrow",
+  "Payload",
+  "Introspect",
+];
 
 function walkSourceFiles(dir: string): string[] {
   const results: string[] = [];
@@ -20,276 +41,333 @@ function walkSourceFiles(dir: string): string[] {
   return results;
 }
 
-describe("GT-ADX Spatial Studio", () => {
-  it("contains zero Unicode emojis anywhere in frontend/src", () => {
+function assertNoBannedJargonInPrimaryUI(container: HTMLElement, stepLabel: string) {
+  const text = container.textContent ?? "";
+  for (const term of BANNED_JARGON_TERMS) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Word-boundary check for short acronyms like WAL, SSRF, Arrow so we don't match unrelated substrings like "allowing" or "narrow"
+    const pattern =
+      term.length <= 6 && /^[A-Za-z]+$/.test(term)
+        ? new RegExp(`\\b${escaped}\\b`, "i")
+        : new RegExp(escaped, "i");
+    expect(
+      pattern.test(text),
+      `Banned developer jargon "${term}" leaked into primary UI at ${stepLabel}`
+    ).toBe(false);
+  }
+}
+
+describe("GT-ADX 4-Step Commercial Studio", () => {
+  it("contains zero Unicode emojis, zero demo/sandbox code, and removes legacy dead files", () => {
     const srcDir = path.resolve(__dirname, "..");
     const files = walkSourceFiles(srcDir);
     expect(files.length).toBeGreaterThan(5);
+
     const emojiPattern = /\p{Extended_Pictographic}/u;
     for (const file of files) {
       const content = fs.readFileSync(file, "utf-8");
       expect(emojiPattern.test(content), `Unexpected emoji found in ${file}`).toBe(false);
+
+      // Outside this test file, ensure zero references to sandbox/demo mode
+      if (!file.endsWith("studio.test.tsx")) {
+        expect(content).not.toMatch(/Interactive Client Sandbox/i);
+        expect(content).not.toMatch(/sandboxClient/);
+        expect(content).not.toMatch(/seed-sample-run/);
+      }
+    }
+
+    const legacyPaths = [
+      "lib/transport/sandboxClient.ts",
+      "components/shell/ExecutiveCommandBar.tsx",
+      "components/shell/CommandPalette.tsx",
+      "components/shell/HitlGovernanceHud.tsx",
+      "components/canvas/PipelineCanvas.tsx",
+      "components/canvas/StageNodes.tsx",
+      "components/canvas/DirectionalEdge.tsx",
+      "components/drawers/DrawerShell.tsx",
+      "components/drawers/ConnectDrawer.tsx",
+      "components/drawers/SchemaGraphDrawer.tsx",
+      "components/drawers/PreflightHygieneDrawer.tsx",
+      "components/drawers/CutoverAuditDrawer.tsx",
+      "components/drawers/mapping/SchemaCustomizerPanel.tsx",
+      "components/drawers/mapping/XRayPreviewTab.tsx",
+      "components/drawers/shared/ForensicsPanel.tsx",
+    ];
+    for (const rel of legacyPaths) {
+      expect(fs.existsSync(path.join(srcDir, rel)), `Legacy file still exists: ${rel}`).toBe(
+        false
+      );
     }
   });
 
-  it("supports paginated 854/862 discovery, Gate 1-3 HITL progression, stale hash 409 conflict, AI self-heal, rollback preflight, and audit certificate in Sandbox", async () => {
-    const sandbox = new InteractiveSandboxTransport();
-    const runId = "ADX-2026-089";
-
-    const srcPage1 = await sandbox.listEntities("src_legacy_sap_sql", { limit: 10, offset: 0 });
-    expect(srcPage1.total).toBe(854);
-    expect(srcPage1.entities).toHaveLength(10);
-
-    const tgtFiltered = await sandbox.listEntities("tgt_salesforce_odata", {
-      search: "Vendor",
-      limit: 20,
-      offset: 0,
-    });
-    expect(tgtFiltered.entities.some((e) => e.name.includes("Vendor"))).toBe(true);
-
-    const tgtPage1 = await sandbox.listEntities("tgt_salesforce_odata", { limit: 5, offset: 0 });
-    expect(tgtPage1.total).toBe(862);
-
-    // Gate 1: stale hash conflict before normal approval
-    const gate1Before = await sandbox.getGateArtifact(runId, "schema_approval");
-    await sandbox.simulateArtifactDrift(runId, "schema_approval");
-
-    await expect(
-      sandbox.approveGate(runId, {
-        gate: "schema_approval",
-        approver: "lead@gtbharat.in",
-        expected_artifact_hash: gate1Before.artifact_hash,
-      })
-    ).rejects.toBeInstanceOf(StaleArtifactHashError);
-
-    const gate1Latest = await sandbox.getGateArtifact(runId, "schema_approval");
-    await sandbox.approveGate(runId, {
-      gate: "schema_approval",
-      approver: "lead@gtbharat.in",
-      expected_artifact_hash: gate1Latest.artifact_hash,
-    });
-    const afterGate1 = await sandbox.resumeRun(runId);
-    expect(afterGate1.state).toBe("AWAITING_HYGIENE_APPROVAL");
-
-    // Gate 2: Hygiene approval -> Gate 3
-    const gate2 = await sandbox.getGateArtifact(runId, "hygiene_approval");
-    await sandbox.approveGate(runId, {
-      gate: "hygiene_approval",
-      approver: "steward@gtbharat.in",
-      expected_artifact_hash: gate2.artifact_hash,
-    });
-    const afterGate2 = await sandbox.resumeRun(runId);
-    expect(afterGate2.state).toBe("AWAITING_EXECUTION_APPROVAL");
-
-    // Gate 3: Execution approval -> Quarantine review
-    const gate3 = await sandbox.getGateArtifact(runId, "execution_approval");
-    await sandbox.approveGate(runId, {
-      gate: "execution_approval",
-      approver: "ciso@gtbharat.in",
-      expected_artifact_hash: gate3.artifact_hash,
-    });
-    const afterGate3 = await sandbox.resumeRun(runId);
-    expect(afterGate3.state).toBe("QUARANTINE_REVIEW");
-
-    // AI Self-Heal proposal + Gate 4 approval + apply -> Completed
-    const plan = await sandbox.proposeSelfHeal(runId);
-    expect(plan.proposals).toHaveLength(1);
-    expect(plan.proposals[0].repair_sql).toContain('ABS("Annual_Budget__c")');
-
-    await sandbox.approveGate(runId, {
-      gate: "quarantine_resolution",
-      approver: "steward@gtbharat.in",
-      expected_artifact_hash: plan.artifact_hash,
-    });
-    const healRes = await sandbox.applySelfHeal(runId);
-    expect(healRes.repaired_succeeded).toBe(1);
-    expect(healRes.still_quarantined).toBe(0);
-
-    const completedRun = await sandbox.getRunSummary(runId);
-    expect(completedRun.state).toBe("COMPLETED");
-
-    // Certificate generation
-    const cert = await sandbox.getCertificate(runId);
-    expect(cert.json.run_id).toBe(runId);
-    expect(cert.html).toContain("Grant Thornton Bharat LLP");
-
-    // WAL Rollback preflight & execution
-    const preflight = await sandbox.getRollbackPreflight(runId);
-    expect(preflight.requires_sequence_confirmation).toBe(true);
-    expect(preflight.sequence_gap_warnings.length).toBeGreaterThan(0);
-
-    const rolledBack = await sandbox.rollbackRun(runId, true);
-    expect(rolledBack.state).toBe("ROLLED_BACK");
-    expect(rolledBack.compensated_count).toBeGreaterThan(0);
-  });
-
   it("deduplicates duplicate seq_no events in useRunEventStream", async () => {
-    const sandbox = new InteractiveSandboxTransport();
-    const { result } = renderHook(() => useRunEventStream("ADX-2026-089", sandbox));
+    const transport = new MockStudioTransport();
+    await transport.createRun({
+      run_id: "run-dedup-1",
+      source_conn_id: "src_1",
+      target_conn_id: "tgt_1",
+      mapping: { entities: [] },
+    });
+
+    const { result } = renderHook(() => useRunEventStream("run-dedup-1", transport));
 
     await waitFor(() => {
-      expect(result.current.wsStatus).toBe("sandbox");
-      expect(result.current.events.length).toBeGreaterThan(0);
+      expect(result.current.wsStatus).toBe("connected");
+      expect(result.current.events.length).toBe(2);
     });
 
-    const initialCount = result.current.events.length;
-    const duplicateEv: RunEvent = {
-      ...result.current.events[0],
-    };
-
+    const duplicateEv: RunEvent = { ...result.current.events[0] };
     act(() => {
-      // Emit duplicate seq_no via private subscription test path by pushing identical seq via another event trigger or subscribing
-      for (const listener of (sandbox as unknown as { listeners: Set<(ev: RunEvent) => void> }).listeners) {
-        listener(duplicateEv);
-        listener(duplicateEv);
-      }
+      transport.emitEvent(duplicateEv);
+      transport.emitEvent(duplicateEv);
     });
-
-    expect(result.current.events).toHaveLength(initialCount);
+    expect(result.current.events).toHaveLength(2);
 
     const freshEv: RunEvent = {
-      run_id: "ADX-2026-089",
-      seq_no: 999,
+      run_id: "run-dedup-1",
+      seq_no: 42,
       event_type: "BATCH_PROGRESS",
-      payload: { processed: 42 },
-      timestamp_utc: "2026-12-02T00:00:00Z",
+      payload: { entity: "Departments", succeeded: 5, total: 5 },
+      timestamp_utc: "2026-12-06T06:00:05Z",
     };
-
     act(() => {
-      for (const listener of (sandbox as unknown as { listeners: Set<(ev: RunEvent) => void> }).listeners) {
-        listener(freshEv);
-        listener(freshEv);
-      }
+      transport.emitEvent(freshEv);
+      transport.emitEvent(freshEv);
     });
-
-    expect(result.current.events).toHaveLength(initialCount + 1);
-    expect(result.current.events.filter((e) => e.seq_no === 999)).toHaveLength(1);
+    expect(result.current.events).toHaveLength(3);
+    expect(result.current.events.filter((e) => e.seq_no === 42)).toHaveLength(1);
   });
 
-  it("renders Spatial Studio shell, stage drawers, Command Palette (Ctrl+K), and HITL approval HUD", async () => {
-    render(<SpatialStudioPage />);
+  it("handles honest 502 probe failure and 401 inline sign-in retry without leaking raw secrets", async () => {
+    const transport = new MockStudioTransport();
+    const { container } = render(<StudioWorkspace transport={transport} />);
 
-    expect(screen.getByText(/Grant Thornton Bharat LLP/i)).toBeInTheDocument();
-    expect(screen.getByTestId("mode-live-btn")).toHaveTextContent("Live Engine");
-    expect(screen.getByTestId("mode-sandbox-btn")).toHaveTextContent("Interactive Client Sandbox");
-
-    // 4 canvas nodes rendered inside React Flow
     await waitFor(() => {
-      expect(screen.getByTestId("canvas-node-source")).toBeInTheDocument();
-      expect(screen.getByTestId("canvas-node-scc")).toBeInTheDocument();
-      expect(screen.getByTestId("canvas-node-hygiene")).toBeInTheDocument();
-      expect(screen.getByTestId("canvas-node-target")).toBeInTheDocument();
+      expect(screen.getByTestId("engine-status-pill")).toHaveTextContent("Ready");
     });
 
-    // Click stage 01 pill -> opens drawer-01
-    fireEvent.click(screen.getByTestId("stage-pill-connect"));
-    expect(await screen.findByTestId("drawer-01")).toBeInTheDocument();
-
-    // Open Command Palette with Ctrl+K
-    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    expect(await screen.findByTestId("command-palette-modal")).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    await waitFor(() => {
-      expect(screen.queryByTestId("command-palette-modal")).not.toBeInTheDocument();
+    // Select Other App / API on Source
+    fireEvent.click(screen.getByTestId("source-tile-api"));
+    fireEvent.change(screen.getByTestId("source-endpoint-input"), {
+      target: { value: "https://nonexistent.invalid/api" },
     });
+    fireEvent.click(screen.getByTestId("source-connect-btn"));
 
-    // Approve Gate 1 via HITL Governance HUD
-    await waitFor(() => {
-      expect(screen.getByTestId("hud-approve-gate-btn")).toBeEnabled();
+    const errCard = await screen.findByTestId("source-error-card");
+    expect(errCard).toHaveTextContent("We couldn't reach that server address");
+    expect(screen.queryByTestId("source-tech-details-body")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("source-connected-banner")).not.toBeInTheDocument();
+
+    // Expand technical details on click
+    fireEvent.click(screen.getByTestId("source-tech-details-toggle"));
+    expect(await screen.findByTestId("source-tech-details-body")).toHaveTextContent("ENOTFOUND");
+
+    // 401 AUTH_REQUIRED -> inline sign-in retry saves token via POST /auth/static and probes with auth_profile only
+    fireEvent.change(screen.getByTestId("source-endpoint-input"), {
+      target: { value: "https://auth-gated.example.com/api" },
     });
-    fireEvent.click(screen.getByTestId("hud-approve-gate-btn"));
-    await waitFor(() => {
-      expect(screen.getByTestId("hitl-governance-hud")).toHaveTextContent(
-        /AWAITING HYGIENE APPROVAL/i
+    fireEvent.click(screen.getByTestId("source-connect-btn"));
+
+    expect(await screen.findByTestId("source-auth-retry-box")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("source-auth-retry-input"), {
+      target: { value: "super-secret-token-123" },
+    });
+    fireEvent.click(screen.getByTestId("source-auth-retry-btn"));
+
+    expect(await screen.findByTestId("source-connected-banner")).toHaveTextContent("Connected");
+    expect(transport.savedAuthProfiles.size).toBe(1);
+
+    const lastProbe = transport.calls.filter((c) => c.method === "probeConnection").pop();
+    expect(JSON.stringify(lastProbe?.args)).not.toContain("super-secret-token-123");
+    assertNoBannedJargonInPrimaryUI(container, "Step 1 error & auth retry");
+  });
+
+  it("executes the full 4-step studio workflow with fresh hash fetch before /approve, self-heal, export, and undo", async () => {
+    const originalCreateObjectUrl = URL.createObjectURL;
+    const originalRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-url");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const transport = new MockStudioTransport();
+
+      const { container } = render(<StudioWorkspace transport={transport} />);
+      expect(screen.getByText("Grant Thornton Bharat LLP")).toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(container, "Step 1 initial");
+
+      // --- STEP 1: Connect ---
+      const csvFile = new File(["ID,DEPT_CODE,DEPT_NAME\n1,FIN,Finance\n"], "company.csv", {
+        type: "text/csv",
+      });
+      fireEvent.change(screen.getByTestId("source-file-input"), {
+        target: { files: [csvFile] },
+      });
+
+      expect(await screen.findByTestId("source-connected-banner")).toHaveTextContent(
+        "Connected — 2 tables, 10 rows"
       );
-    });
-  });
+      expect(await screen.findByTestId("target-connected-banner")).toHaveTextContent("Connected");
 
-  it("supports Milestone 4.5 read-only AI status, Hidden FK Forensics, file upload staging, schema customizer, Undo/Redo, 10-Row X-Ray, and Plain-English Business Rules", async () => {
-    render(<SpatialStudioPage />);
+      // Choose Data to Transfer + Find hidden links between tables (2+ source tables)
+      expect(await screen.findByTestId("choose-data-card")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("find-hidden-links-btn"));
+      expect(await screen.findByTestId("hidden-links-panel")).toHaveTextContent(
+        /Employees\.DEPT_REF/i
+      );
+      fireEvent.click(screen.getByTestId("confirm-link-btn-Employees-DEPT_REF"));
+      await waitFor(() => {
+        expect(screen.getByTestId("hidden-links-panel")).toHaveTextContent(/Linked/i);
+      });
 
-    // 1. Read-only AI status pill visible; interactive LLM config controls completely removed
-    const aiPill = await screen.findByTestId("ai-status-pill");
-    expect(aiPill).toHaveTextContent(/0 GPU · Deterministic Mode/i);
-    expect(screen.queryByTestId("llm-settings-btn")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("llm-settings-modal")).not.toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(container, "Step 1 connected");
+      fireEvent.click(screen.getByTestId("continue-to-match-btn"));
 
-    // 2. Open Stage 01 ConnectDrawer -> Scan Hidden FKs -> Promote -> Upload CSV
-    fireEvent.click(screen.getByTestId("stage-pill-connect"));
-    expect(await screen.findByTestId("forensics-panel")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("scan-forensics-btn"));
-    expect(await screen.findByTestId("forensics-proposal-0")).toHaveTextContent(/COST_CENTER_REF/i);
-    fireEvent.click(screen.getByTestId("promote-fk-btn-0"));
-    expect(await screen.findByTestId("forensics-status-msg")).toHaveTextContent(/Promoted/i);
+      // --- STEP 2: Match Fields ---
+      expect(await screen.findByTestId("entity-switcher")).toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(container, "Step 2 Match Fields");
 
-    fireEvent.change(await screen.findByTestId("protocol-driver-select"), {
-      target: { value: "file_upload" },
-    });
-    const csvFile = new File(["EMP_ID,NAME\n0001042,Ananya\n"], "payroll.csv", {
-      type: "text/csv",
-    });
-    const fileInput = screen.getByTestId("file-upload-input") as HTMLInputElement;
-    fireEvent.change(fileInput, { target: { files: [csvFile] } });
-    fireEvent.change(screen.getByTestId("sync-mode-select"), {
-      target: { value: "incremental" },
-    });
-    fireEvent.change(screen.getByTestId("watermark-column-input"), {
-      target: { value: "UPDATED_AT" },
-    });
-    fireEvent.click(screen.getByTestId("connect-submit-btn"));
-    expect(await screen.findByText(/Staged 'payroll.csv'/i)).toBeInTheDocument();
+      // Customize popover
+      fireEvent.click(screen.getByTestId("customize-btn-0"));
+      expect(await screen.findByTestId("customize-popover-0")).toBeInTheDocument();
 
-    // 3. Open Stage 02 Schema Workbench: Custom Field -> Mapping Undo/Redo -> 10-Row X-Ray
-    fireEvent.click(screen.getByTestId("stage-pill-schema"));
-    expect(await screen.findByTestId("drawer-02")).toBeInTheDocument();
+      // Add mapping row + Undo / Redo
+      const rowsBefore = screen.getAllByTestId(/^mapping-row-/).length;
+      fireEvent.click(screen.getByTestId("add-mapping-row-btn"));
+      expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore + 1);
+      fireEvent.click(screen.getByTestId("undo-mapping-btn"));
+      expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore);
+      fireEvent.click(screen.getByTestId("redo-mapping-btn"));
+      expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore + 1);
+      // Remove added duplicate target mapping row before saving
+      fireEvent.click(screen.getByTestId("undo-mapping-btn"));
 
-    fireEvent.click(screen.getByTestId("tab-schema-customizer"));
-    expect(await screen.findByTestId("schema-customizer-panel")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("add-field-btn"));
-    expect(await screen.findByTestId("ddl-snippet-box")).toHaveTextContent(
-      /ALTER TABLE "Department__c" ADD COLUMN "Cost_Center__c"/i
-    );
-    expect(screen.getByTestId("sf-xml-snippet-box")).toHaveTextContent(
-      "<fullName>Cost_Center__c</fullName>"
-    );
+      // + Add Field
+      fireEvent.click(screen.getByTestId("open-add-field-btn"));
+      fireEvent.change(screen.getByTestId("new-field-name-input"), {
+        target: { value: "Cost_Center" },
+      });
+      fireEvent.click(screen.getByTestId("submit-add-field-btn"));
+      await waitFor(() => {
+        expect(
+          transport.calls.some((c) => c.method === "addEntityField")
+        ).toBe(true);
+      });
 
-    fireEvent.click(screen.getByTestId("tab-mapping-matrix"));
-    const rowsBefore = screen.getAllByTestId(/^mapping-row-/).length;
-    fireEvent.click(screen.getByTestId("add-mapping-btn"));
-    expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore + 1);
-    fireEvent.click(screen.getByTestId("undo-mapping-btn"));
-    expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore);
-    fireEvent.click(screen.getByTestId("redo-mapping-btn"));
-    expect(screen.getAllByTestId(/^mapping-row-/).length).toBe(rowsBefore + 1);
+      // Preview Data tab (10 real rows)
+      fireEvent.click(screen.getByTestId("tab-preview-data"));
+      const previewTable = await screen.findByTestId("preview-data-table");
+      expect(previewTable).toHaveTextContent("Val_1");
+      expect(previewTable).toHaveTextContent("Shortened to fit column width");
+      assertNoBannedJargonInPrimaryUI(container, "Step 2 Preview Data");
 
-    fireEvent.click(screen.getByTestId("save-mapping-btn"));
-    expect(await screen.findByTestId("mapping-status-msg")).toHaveTextContent(/Saved/i);
+      // Relationships tab
+      fireEvent.click(screen.getByTestId("tab-relationships"));
+      expect(await screen.findByTestId("relationships-panel")).toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(container, "Step 2 Relationships");
 
-    fireEvent.click(screen.getByTestId("tab-xray-preview"));
-    const xrayTable = await screen.findByTestId("xray-table");
-    expect(xrayTable).toBeInTheDocument();
-    expect(screen.getByText(/Rows Evaluated: 10/i)).toBeInTheDocument();
+      // Continue to Clean & Review (must fetch fresh Gate 1 hash immediately prior to approveGate)
+      transport.simulateGate1Drift = true;
+      fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
 
-    // 4. Open Stage 03 Pre-Flight Hygiene -> Plain-English Business Rule Compile/Apply/Remove
-    fireEvent.click(screen.getByTestId("stage-pill-preflight"));
-    expect(await screen.findByTestId("business-rule-panel")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("rule-preview-btn"));
-    expect(await screen.findByTestId("rule-impact-preview")).toBeInTheDocument();
-    expect(screen.getByTestId("rule-rows-before")).toHaveTextContent("10");
-    expect(screen.getByTestId("rule-rows-excluded")).toHaveTextContent("2");
-    expect(screen.getByTestId("rule-impact-preview")).toHaveTextContent("***1001");
+      // --- STEP 3: Clean & Review ---
+      expect(await screen.findByTestId("card-duplicate-cleanup")).toBeInTheDocument();
+      expect(await screen.findByTestId("duplicate-merge-D001")).toBeInTheDocument();
+      expect(screen.getByTestId("card-safety-check")).toHaveTextContent("Safe to proceed");
+      assertNoBannedJargonInPrimaryUI(container, "Step 3 initial");
 
-    fireEvent.click(screen.getByTestId("rule-apply-btn"));
-    expect(await screen.findByTestId("rule-status-msg")).toHaveTextContent(
-      /Gate 2 SHA-256 updated/i
-    );
-    const activeRuleEl = await screen.findByTestId(/^active-rule-/);
-    const ruleIdAttr = activeRuleEl.getAttribute("data-testid") ?? "";
-    const ruleId = ruleIdAttr.replace("active-rule-", "");
-    fireEvent.click(screen.getByTestId(`remove-rule-btn-${ruleId}`));
-    await waitFor(() => {
-      expect(screen.queryByTestId(`active-rule-${ruleId}`)).not.toBeInTheDocument();
-    });
-    expect(screen.getByTestId("rule-status-msg")).toHaveTextContent(/Gate 2 SHA-256 refreshed/i);
+      // Verify Gate 1 fresh hash was fetched and used on approveGate
+      const g1ApproveCall = transport.calls.find(
+        (c) =>
+          c.method === "approveGate" &&
+          (c.args[1] as { gate: string }).gate === "schema_approval"
+      );
+      expect((g1ApproveCall?.args[1] as { expected_artifact_hash?: string }).expected_artifact_hash).toBe(
+        "hash_g1_fresh"
+      );
+
+      // Optional Filter & Cleanup Rule
+      fireEvent.change(screen.getByTestId("rule-input"), {
+        target: { value: "Exclude records where STATUS = 'Archived'" },
+      });
+      fireEvent.click(screen.getByTestId("rule-preview-btn"));
+      expect(await screen.findByTestId("rule-impact-preview")).toBeInTheDocument();
+      expect(screen.getByTestId("rule-rows-before")).toHaveTextContent("6");
+      expect(screen.getByTestId("rule-rows-excluded")).toHaveTextContent("1");
+
+      fireEvent.click(screen.getByTestId("rule-apply-btn"));
+      const activeRuleEl = await screen.findByTestId(/^active-rule-/);
+      const ruleId = (activeRuleEl.getAttribute("data-testid") ?? "").replace("active-rule-", "");
+      fireEvent.click(screen.getByTestId(`remove-rule-btn-${ruleId}`));
+      await waitFor(() => {
+        expect(screen.queryByTestId(`active-rule-${ruleId}`)).not.toBeInTheDocument();
+      });
+
+      assertNoBannedJargonInPrimaryUI(container, "Step 3 after rules");
+      transport.simulateGate2Drift = true;
+      transport.simulateGate3Drift = true;
+      fireEvent.click(screen.getByTestId("approve-start-transfer-btn"));
+
+      // --- STEP 4: Transfer & Report ---
+      expect(await screen.findByTestId("summary-metrics-grid")).toBeInTheDocument();
+      expect(screen.getByTestId("metric-transferred")).toHaveTextContent("8");
+      expect(screen.getByTestId("metric-duplicates-cleaned")).toHaveTextContent("1");
+      expect(screen.getByTestId("metric-paused-review")).toHaveTextContent("2");
+      expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Paused");
+
+      // Gate 2 and Gate 3 fresh hash verification
+      const g2Approve = transport.calls.find(
+        (c) =>
+          c.method === "approveGate" &&
+          (c.args[1] as { gate: string }).gate === "hygiene_approval"
+      );
+      const g3Approve = transport.calls.find(
+        (c) =>
+          c.method === "approveGate" &&
+          (c.args[1] as { gate: string }).gate === "execution_approval"
+      );
+      expect((g2Approve?.args[1] as { expected_artifact_hash?: string }).expected_artifact_hash).toBe(
+        "hash_g2_fresh"
+      );
+      expect((g3Approve?.args[1] as { expected_artifact_hash?: string }).expected_artifact_hash).toBe(
+        "hash_g3_fresh"
+      );
+
+      // Raw log collapsed by default
+      expect(screen.queryByTestId("raw-log-panel")).not.toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(container, "Step 4 paused");
+
+      // Fix Paused Records -> Apply Fix & Retry -> 100% Match
+      expect(await screen.findByTestId("fix-paused-records-card")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("apply-fix-retry-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("100% Match");
+        expect(screen.getByTestId("metric-paused-review")).toHaveTextContent("0");
+        expect(screen.getByTestId("metric-transferred")).toHaveTextContent("10");
+      });
+
+      // Download Cleaned File + Download Final Report
+      fireEvent.click(await screen.findByTestId("download-cleaned-file-btn"));
+      await waitFor(() => {
+        expect(
+          transport.calls.some((c) => c.method === "downloadExportFile")
+        ).toBe(true);
+      });
+      fireEvent.click(await screen.findByTestId("download-report-html-btn"));
+
+      // Undo Transfer with sequence-gap confirmation modal
+      fireEvent.click(screen.getByTestId("undo-transfer-btn"));
+      expect(await screen.findByTestId("undo-transfer-modal")).toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(container, "Step 4 Undo modal");
+
+      fireEvent.click(screen.getByTestId("ack-seq-gap-checkbox"));
+      fireEvent.click(screen.getByTestId("confirm-undo-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Undone");
+      });
+      assertNoBannedJargonInPrimaryUI(container, "Step 4 after undo");
+    } finally {
+      URL.createObjectURL = originalCreateObjectUrl;
+      URL.revokeObjectURL = originalRevokeObjectUrl;
+    }
   });
 });

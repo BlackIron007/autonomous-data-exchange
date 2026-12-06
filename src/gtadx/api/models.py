@@ -10,6 +10,7 @@ from gtadx.auth.vault import AuthType
 from gtadx.engine.transform import XRayPreviewRow
 from gtadx.hitl.gates import GateName
 from gtadx.hygiene.rule_compiler import BusinessRuleSpec, RuleSampleDiff
+from gtadx.preflight.sequence_guard import SequenceFinding
 from gtadx.schema.fk_forensics import ProposedForeignKeyEdge
 from gtadx.schema.ir import (
     EntityMapping,
@@ -18,6 +19,7 @@ from gtadx.schema.ir import (
     FieldType,
     ForeignKeyEdge,
     MappingSpec,
+    SideEffectDescriptor,
 )
 
 
@@ -59,9 +61,17 @@ class RegisterConnectionRequest(BaseModel):
 
     conn_id: str
     protocol: Literal[
-        "sql", "openapi3", "odata", "graphql", "yaml_profile", "yaml_spec", "file_upload"
+        "sql",
+        "openapi3",
+        "odata",
+        "graphql",
+        "yaml_profile",
+        "yaml_spec",
+        "file_upload",
+        "file_export",
     ]
     endpoint_url: str
+    role: Literal["source", "target"] | None = None
     auth_profile: str | None = None
     profile_template: str | None = None
     api_version: str = "v61.0"
@@ -70,6 +80,8 @@ class RegisterConnectionRequest(BaseModel):
     yaml_spec_text: str | None = None
     sync_mode: Literal["full", "incremental"] = "full"
     watermark_column: str | None = None
+    export_format: Literal["xlsx", "csv"] = "xlsx"
+    target_mirror_conn_id: str | None = None
     extra_vars: dict[str, str] = Field(default_factory=dict)
 
 
@@ -93,6 +105,70 @@ class EntityListItem(BaseModel):
     field_count: int
     fk_count: int
     side_effect_count: int
+    row_count: int | None = None
+
+
+class ProbeStep(BaseModel):
+    """Single step in the 3-step live connection probe handshake."""
+
+    step: int
+    name: Literal["Network Reachability", "Protocol Detection", "Auth & Discovery"]
+    status: Literal["passed", "failed", "action_required", "skipped"]
+    detail: str
+
+
+class ProbeErrorDetail(BaseModel):
+    """Structured plain-English error payload returned on connection or probe failures."""
+
+    error_title: str
+    plain_english_reason: str
+    suggested_fix: str
+    technical_detail: str
+    code: str = "CONNECTION_FAILED"
+    steps: list[ProbeStep] = Field(default_factory=list)
+
+
+class ProbeConnectionRequest(BaseModel):
+    """Request to run a live 3-step connection probe and optionally register the connection."""
+
+    conn_id: str | None = None
+    role: Literal["source", "target"] = "source"
+    protocol: Literal[
+        "auto",
+        "sql",
+        "openapi3",
+        "odata",
+        "graphql",
+        "yaml_profile",
+        "yaml_spec",
+        "file_upload",
+        "file_export",
+    ] = "auto"
+    endpoint_url: str
+    auth_profile: str | None = None
+    profile_template: str | None = None
+    api_version: str = "v61.0"
+    allow_private_network: bool = False
+    sdl_text: str | None = None
+    yaml_spec_text: str | None = None
+    register_on_success: bool = True
+    export_format: Literal["xlsx", "csv"] = "xlsx"
+    target_mirror_conn_id: str | None = None
+    extra_vars: dict[str, str] = Field(default_factory=dict)
+
+
+class ProbeConnectionResponse(BaseModel):
+    """Successful 3-step connection probe response with entity & row summaries."""
+
+    status: Literal["connected"] = "connected"
+    conn_id: str
+    detected_protocol: str
+    endpoint_url: str
+    steps: list[ProbeStep]
+    entity_count: int
+    total_rows: int | None = None
+    entities: list[EntityListItem] = Field(default_factory=list)
+    summary: ConnectionSummary
 
 
 class PaginatedEntitiesResponse(BaseModel):
@@ -257,3 +333,19 @@ class RemoveRuleResponse(BaseModel):
     removed_rule_id: str
     gate2_artifact_hash: str | None = None
     remaining_rules: list[BusinessRuleSpec] = Field(default_factory=list)
+
+
+class SafetyPreviewResponse(BaseModel):
+    """Live pre-transfer safety check response wrapping BlastRadiusReport."""
+
+    run_id: str
+    affected_entities: list[str]
+    estimated_inserts: dict[str, int]
+    estimated_updates: dict[str, int] = Field(default_factory=dict)
+    sequence_findings: list[SequenceFinding] = Field(default_factory=list)
+    side_effects: list[SideEffectDescriptor] = Field(default_factory=list)
+    parent_lock_order_applied: bool = True
+    irreversible_risk_score: int = Field(ge=0, le=100)
+    warnings: list[str] = Field(default_factory=list)
+    requires_confirmation: bool = True
+    plain_english_summary: list[str] = Field(default_factory=list)

@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
-import "@xyflow/react/dist/style.css";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -14,9 +13,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "GT-ADX | Autonomous Data Architecture Studio — Grant Thornton Bharat LLP",
+  title: "GT-ADX | Autonomous Data Exchange — Grant Thornton Bharat LLP",
   description:
-    "Universal protocol data exchange, Tarjan SCC cycle-breaking, HITL governance, and reversible migration studio.",
+    "Guided data transfer, field matching, duplicate cleanup, and verified reporting studio.",
 };
 
 export default function RootLayout({
@@ -26,7 +25,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`}>
-      <body className="font-sans bg-gt-canvas text-gt-ink overflow-hidden">{children}</body>
+      <body className="font-sans bg-gt-canvas text-gt-ink min-h-screen overflow-y-auto">
+        {children}
+      </body>
     </html>
   );
 }

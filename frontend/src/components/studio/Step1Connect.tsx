@@ -1,0 +1,1223 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Database,
+  FileSpreadsheet,
+  Globe,
+  KeyRound,
+  Layers,
+  Link2,
+  Loader2,
+  UploadCloud,
+} from "lucide-react";
+import {
+  CompiledMappingProposal,
+  ConnectionSummary,
+  ConnectorProtocol,
+  EntityListItem,
+  MigrationResult,
+  ProbeError,
+  ProbeStep,
+  ProposedForeignKeyEdge,
+  StudioTransport,
+} from "@/types/studio";
+
+export type ConnectorTile = "file" | "salesforce" | "sap" | "database" | "api";
+
+export interface SelectedEntityPair {
+  sourceEntity: string;
+  targetEntity: string;
+}
+
+export interface Step1ConnectState {
+  sourceConn: ConnectionSummary | null;
+  targetConn: ConnectionSummary | null;
+  sourceEntities: EntityListItem[];
+  targetEntities: EntityListItem[];
+  targetExportFormat: "xlsx" | "csv";
+  selectedPairs: SelectedEntityPair[];
+}
+
+interface Step1ConnectProps {
+  transport: StudioTransport;
+  initialState: Step1ConnectState;
+  onCompleteStep1: (result: {
+    state: Step1ConnectState;
+    runResult: MigrationResult;
+    mappingSpec: CompiledMappingProposal["mapping_spec"];
+    proposalsByEntity: Record<string, CompiledMappingProposal["field_proposals"]>;
+  }) => void;
+}
+
+interface SidePanelState {
+  tile: ConnectorTile;
+  endpointUrl: string;
+  credentialValue: string;
+  credentialType: "bearer" | "api_key" | "db_uri";
+  allowPrivate: boolean;
+  headerRow: number;
+  exportFormat: "xlsx" | "csv";
+  probing: boolean;
+  steps: ProbeStep[];
+  conn: ConnectionSummary | null;
+  entities: EntityListItem[];
+  totalRows: number | null;
+  errorDetail: {
+    status: number;
+    errorTitle: string;
+    reason: string;
+    suggestedFix: string;
+    technicalDetail: string;
+    code: string;
+  } | null;
+  needsAuthRetry: boolean;
+  retryToken: string;
+  showTechDetails: boolean;
+  selectedFile: File | null;
+}
+
+const TILES: Array<{ id: ConnectorTile; label: string; icon: typeof FileSpreadsheet }> = [
+  { id: "file", label: "Excel / CSV File", icon: FileSpreadsheet },
+  { id: "salesforce", label: "Salesforce", icon: Cloud },
+  { id: "sap", label: "SAP / OData", icon: Layers },
+  { id: "database", label: "Database", icon: Database },
+  { id: "api", label: "Other App / API", icon: Globe },
+];
+
+function randomId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${rand}`;
+}
+
+function makeInitialSide(
+  defaultTile: ConnectorTile,
+  existingConn: ConnectionSummary | null,
+  existingEntities: EntityListItem[],
+  exportFormat: "xlsx" | "csv" = "xlsx"
+): SidePanelState {
+  let tile = defaultTile;
+  if (existingConn) {
+    if (existingConn.protocol === "file_upload" || existingConn.protocol === "file_export") {
+      tile = "file";
+    } else if (existingConn.protocol === "sql") {
+      tile = "database";
+    } else if (existingConn.protocol === "odata") {
+      tile = "sap";
+    } else if (existingConn.profile_template?.includes("salesforce")) {
+      tile = "salesforce";
+    } else {
+      tile = "api";
+    }
+  }
+  const knownRows = existingEntities.reduce(
+    (acc, e) => (typeof e.row_count === "number" ? acc + e.row_count : acc),
+    0
+  );
+  const hasAnyRowCount = existingEntities.some((e) => typeof e.row_count === "number");
+  return {
+    tile,
+    endpointUrl:
+      existingConn &&
+      !existingConn.endpoint_url.startsWith("upload://") &&
+      !existingConn.endpoint_url.startsWith("export://")
+        ? existingConn.endpoint_url
+        : "",
+    credentialValue: "",
+    credentialType: tile === "database" ? "db_uri" : "bearer",
+    allowPrivate: existingConn?.allow_private_network ?? false,
+    headerRow: 1,
+    exportFormat,
+    probing: false,
+    steps: existingConn
+      ? [
+          { step: 1, name: "Network Reachability", status: "passed", detail: "Reachable" },
+          { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
+          { step: 3, name: "Auth & Discovery", status: "passed", detail: "Tables loaded" },
+        ]
+      : [],
+    conn: existingConn,
+    entities: existingEntities,
+    totalRows: hasAnyRowCount ? knownRows : null,
+    errorDetail: null,
+    needsAuthRetry: false,
+    retryToken: "",
+    showTechDetails: false,
+    selectedFile: null,
+  };
+}
+
+function defaultTargetMatch(sourceName: string, targetEntities: EntityListItem[]): string {
+  if (targetEntities.length === 0) return sourceName;
+  const lower = sourceName.toLowerCase();
+  const exact = targetEntities.find((t) => t.name.toLowerCase() === lower);
+  if (exact) return exact.name;
+  const stem = lower.replace(/s$/, "");
+  const fuzzy = targetEntities.find((t) =>
+    t.name.toLowerCase().replace(/__c$/, "").includes(stem)
+  );
+  return fuzzy?.name ?? targetEntities[0].name;
+}
+
+export function Step1Connect({
+  transport,
+  initialState,
+  onCompleteStep1,
+}: Step1ConnectProps) {
+  const [source, setSource] = useState<SidePanelState>(() =>
+    makeInitialSide("file", initialState.sourceConn, initialState.sourceEntities)
+  );
+  const [target, setTarget] = useState<SidePanelState>(() =>
+    makeInitialSide(
+      "file",
+      initialState.targetConn,
+      initialState.targetEntities,
+      initialState.targetExportFormat
+    )
+  );
+
+  const [dragOverSource, setDragOverSource] = useState(false);
+  const [checkedSources, setCheckedSources] = useState<Record<string, boolean>>(() => {
+    const map: Record<string, boolean> = {};
+    for (const p of initialState.selectedPairs) {
+      map[p.sourceEntity] = true;
+    }
+    return map;
+  });
+  const [pairMap, setPairMap] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const p of initialState.selectedPairs) {
+      map[p.sourceEntity] = p.targetEntity;
+    }
+    return map;
+  });
+
+  // Hidden links (forensics)
+  const [linksOpen, setLinksOpen] = useState(false);
+  const [scanningLinks, setScanningLinks] = useState(false);
+  const [linkProposals, setLinkProposals] = useState<ProposedForeignKeyEdge[]>([]);
+  const [linksMessage, setLinksMessage] = useState<string | null>(null);
+  const [promotingLinkKey, setPromotingLinkKey] = useState<string | null>(null);
+
+  const [continuing, setContinuing] = useState(false);
+  const [continueError, setContinueError] = useState<string | null>(null);
+
+  // Keep entity checkboxes & target pairings synchronized whenever source/target entities update
+  useEffect(() => {
+    if (source.entities.length === 0) return;
+    setCheckedSources((prev) => {
+      const next = { ...prev };
+      const hasAnyChecked = Object.values(next).some(Boolean);
+      for (const ent of source.entities) {
+        if (!(ent.name in next)) {
+          next[ent.name] = !hasAnyChecked || source.entities.length <= 5;
+        }
+      }
+      return next;
+    });
+  }, [source.entities]);
+
+  useEffect(() => {
+    if (source.entities.length === 0) return;
+    setPairMap((prev) => {
+      const next = { ...prev };
+      for (const ent of source.entities) {
+        if (!next[ent.name] || !target.entities.some((t) => t.name === next[ent.name])) {
+          next[ent.name] = defaultTargetMatch(ent.name, target.entities);
+        }
+      }
+      return next;
+    });
+  }, [source.entities, target.entities]);
+
+  const targetTileRef = useRef<ConnectorTile>(target.tile);
+  targetTileRef.current = target.tile;
+  const targetOpGenRef = useRef(0);
+
+  const syncFileExportTarget = useCallback(
+    async (sourceConnId: string | null, format: "xlsx" | "csv", existingTgtConnId?: string) => {
+      if (targetTileRef.current !== "file") return;
+      const gen = ++targetOpGenRef.current;
+      const connId = existingTgtConnId ?? randomId("conn_tgt");
+      setTarget((prev) => ({
+        ...prev,
+        probing: true,
+        errorDetail: null,
+      }));
+      try {
+        const created = await transport.registerConnection({
+          conn_id: connId,
+          role: "target",
+          protocol: "file_export",
+          endpoint_url: `export://cleaned.${format}`,
+          export_format: format,
+          target_mirror_conn_id: sourceConnId ?? undefined,
+        });
+        if (targetOpGenRef.current !== gen || targetTileRef.current !== "file") return;
+        let ents: EntityListItem[] = [];
+        if (sourceConnId) {
+          const listed = await transport
+            .listEntities(created.conn_id, { limit: 100, offset: 0 })
+            .catch(() => null);
+          if (targetOpGenRef.current !== gen || targetTileRef.current !== "file") return;
+          ents = listed?.entities ?? [];
+        }
+        setTarget((prev) => {
+          if (prev.tile !== "file") return prev;
+          return {
+            ...prev,
+            probing: false,
+            conn: created,
+            entities: ents,
+            exportFormat: format,
+            errorDetail: null,
+            steps: [
+              {
+                step: 1,
+                name: "Network Reachability",
+                status: "passed",
+                detail: "Local export ready",
+              },
+              {
+                step: 2,
+                name: "Protocol Detection",
+                status: "passed",
+                detail: `${format.toUpperCase()} workbook formatter`,
+              },
+              {
+                step: 3,
+                name: "Auth & Discovery",
+                status: "passed",
+                detail:
+                  ents.length > 0
+                    ? `Mirrored ${ents.length} table${ents.length === 1 ? "" : "s"} from source`
+                    : "Will match your source columns once source connects",
+              },
+            ],
+          };
+        });
+      } catch (err) {
+        if (targetOpGenRef.current !== gen || targetTileRef.current !== "file") return;
+        setTarget((prev) => ({
+          ...prev,
+          probing: false,
+          conn: null,
+          errorDetail: {
+            status: 400,
+            errorTitle: "Could not prepare export file",
+            reason: err instanceof Error ? err.message : "Export setup failed.",
+            suggestedFix: "Select .xlsx or .csv format and try again.",
+            technicalDetail: err instanceof Error ? err.message : String(err),
+            code: "EXPORT_SETUP_FAILED",
+          },
+        }));
+      }
+    },
+    [transport]
+  );
+
+  const handleSourceFileUpload = async (file: File, headerRow: number) => {
+    const connId = source.conn?.conn_id ?? randomId("conn_src");
+    setSource((prev) => ({
+      ...prev,
+      selectedFile: file,
+      probing: true,
+      errorDetail: null,
+      steps: [
+        { step: 1, name: "Network Reachability", status: "passed", detail: "File received" },
+        { step: 2, name: "Protocol Detection", status: "passed", detail: "Spreadsheet / CSV" },
+        { step: 3, name: "Auth & Discovery", status: "passed", detail: "Reading sheets and columns" },
+      ],
+    }));
+    try {
+      const summary = await transport.uploadConnectionFile({
+        file,
+        conn_id: connId,
+        header_row: headerRow,
+        skip_footer_rows: 0,
+        sync_mode: "full",
+      });
+      const listed = await transport.listEntities(summary.conn_id, { limit: 100, offset: 0 });
+      const totalRows = listed.entities.reduce(
+        (sum, e) => (typeof e.row_count === "number" ? sum + e.row_count : sum),
+        0
+      );
+      const hasRowCounts = listed.entities.some((e) => typeof e.row_count === "number");
+      setSource((prev) => ({
+        ...prev,
+        probing: false,
+        conn: summary,
+        entities: listed.entities,
+        totalRows: hasRowCounts ? totalRows : null,
+        errorDetail: null,
+      }));
+      if (targetTileRef.current === "file") {
+        await syncFileExportTarget(summary.conn_id, target.exportFormat, target.conn?.conn_id);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setSource((prev) => ({
+        ...prev,
+        probing: false,
+        conn: null,
+        entities: [],
+        errorDetail: {
+          status: 400,
+          errorTitle: "Could not read that file",
+          reason: msg,
+          suggestedFix: "Check that the file is a valid .xlsx, .csv, .tsv, or .parquet file and verify the header row number.",
+          technicalDetail: msg,
+          code: "FILE_UPLOAD_FAILED",
+        },
+      }));
+    }
+  };
+
+  const handleProbeSide = async (role: "source" | "target", overrideCredential?: string) => {
+    const side = role === "source" ? source : target;
+    const setSide = role === "source" ? setSource : setTarget;
+
+    if (!side.endpointUrl.trim()) {
+      setSide((prev) => ({
+        ...prev,
+        errorDetail: {
+          status: 400,
+          errorTitle: "Enter an address first",
+          reason: "Please provide a web address or database connection string before connecting.",
+          suggestedFix: "Enter a valid https:// URL or database address.",
+          technicalDetail: "Empty endpoint_url",
+          code: "EMPTY_ENDPOINT",
+        },
+      }));
+      return;
+    }
+
+    const targetGen = role === "target" ? ++targetOpGenRef.current : 0;
+    const connId = side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt");
+    const secretToSave = (overrideCredential ?? side.credentialValue).trim();
+
+    setSide((prev) => ({
+      ...prev,
+      probing: true,
+      errorDetail: null,
+      needsAuthRetry: false,
+      steps: [
+        { step: 1, name: "Network Reachability", status: "passed", detail: "Checking address..." },
+        { step: 2, name: "Protocol Detection", status: "skipped", detail: "Waiting..." },
+        { step: 3, name: "Auth & Discovery", status: "skipped", detail: "Waiting..." },
+      ],
+    }));
+
+    try {
+      let authProfile: string | undefined = side.conn?.auth_profile ?? undefined;
+      if (secretToSave) {
+        const profileName = randomId("auth");
+        await transport.registerStaticAuth({
+          profile_name: profileName,
+          auth_type: side.tile === "database" ? "db_uri" : side.credentialType,
+          api_key: side.credentialType === "api_key" ? secretToSave : undefined,
+          access_token: side.credentialType === "bearer" ? secretToSave : undefined,
+          db_uri: side.tile === "database" || side.credentialType === "db_uri" ? secretToSave : undefined,
+        });
+        authProfile = profileName;
+      }
+
+      let protocol: ConnectorProtocol = "auto";
+      let profileTemplate: string | undefined;
+      if (side.tile === "database") {
+        protocol = "sql";
+      } else if (side.tile === "sap") {
+        protocol = "odata";
+      } else if (side.tile === "salesforce") {
+        protocol = "yaml_profile";
+        profileTemplate = "salesforce_composite_graph";
+      }
+
+      const res = await transport.probeConnection({
+        conn_id: connId,
+        role,
+        protocol,
+        endpoint_url: side.endpointUrl.trim(),
+        auth_profile: authProfile,
+        profile_template: profileTemplate,
+        api_version: "v61.0",
+        allow_private_network: side.allowPrivate,
+        register_on_success: true,
+      });
+
+      const listed = await transport
+        .listEntities(res.conn_id, { limit: 100, offset: 0 })
+        .catch(() => null);
+      const entities = listed?.entities.length ? listed.entities : res.entities;
+      const totalRows =
+        res.total_rows ??
+        (entities.some((e) => typeof e.row_count === "number")
+          ? entities.reduce((sum, e) => (typeof e.row_count === "number" ? sum + e.row_count : sum), 0)
+          : null);
+
+      if (role === "target" && targetOpGenRef.current !== targetGen) return;
+
+      setSide((prev) => ({
+        ...prev,
+        probing: false,
+        conn: res.summary,
+        entities,
+        totalRows,
+        steps: res.steps,
+        errorDetail: null,
+        needsAuthRetry: false,
+        retryToken: "",
+      }));
+
+      if (role === "source" && targetTileRef.current === "file") {
+        await syncFileExportTarget(res.conn_id, target.exportFormat, target.conn?.conn_id);
+      }
+    } catch (err) {
+      if (role === "target" && targetOpGenRef.current !== targetGen) return;
+      if (err instanceof ProbeError) {
+        setSide((prev) => ({
+          ...prev,
+          probing: false,
+          conn: null,
+          entities: [],
+          totalRows: null,
+          steps: err.detail.steps.length > 0 ? err.detail.steps : prev.steps,
+          needsAuthRetry: err.status === 401 || err.detail.code === "AUTH_REQUIRED",
+          errorDetail: {
+            status: err.status,
+            errorTitle: err.detail.error_title,
+            reason: err.detail.plain_english_reason,
+            suggestedFix: err.detail.suggested_fix,
+            technicalDetail: err.detail.technical_detail,
+            code: err.detail.code,
+          },
+        }));
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSide((prev) => ({
+          ...prev,
+          probing: false,
+          conn: null,
+          entities: [],
+          totalRows: null,
+          errorDetail: {
+            status: 502,
+            errorTitle: "Connection check failed",
+            reason: msg,
+            suggestedFix: "Verify the address and credentials, then try again.",
+            technicalDetail: msg,
+            code: "CONNECTION_FAILED",
+          },
+        }));
+      }
+    }
+  };
+
+  const handleFindHiddenLinks = async () => {
+    if (!source.conn) return;
+    setLinksOpen(true);
+    setScanningLinks(true);
+    setLinksMessage(null);
+    try {
+      const res = await transport.analyzeForensics(source.conn.conn_id);
+      setLinkProposals(res.proposals);
+      if (res.proposals.length === 0) {
+        setLinksMessage("No additional hidden links were found between these tables.");
+      }
+    } catch (err) {
+      setLinksMessage(err instanceof Error ? err.message : "Could not scan table links.");
+    } finally {
+      setScanningLinks(false);
+    }
+  };
+
+  const handleConfirmLink = async (edge: ProposedForeignKeyEdge) => {
+    if (!source.conn) return;
+    const key = `${edge.source_entity}.${edge.source_col}->${edge.target_entity}.${edge.target_col}`;
+    setPromotingLinkKey(key);
+    try {
+      await transport.promoteForeignKey(source.conn.conn_id, {
+        source_entity: edge.source_entity,
+        source_col: edge.source_col,
+        target_entity: edge.target_entity,
+        target_col: edge.target_col,
+        nullable: true,
+      });
+      setLinkProposals((prev) =>
+        prev.filter(
+          (p) =>
+            !(
+              p.source_entity === edge.source_entity &&
+              p.source_col === edge.source_col &&
+              p.target_entity === edge.target_entity &&
+              p.target_col === edge.target_col
+            )
+        )
+      );
+      setLinksMessage(
+        `Linked ${edge.source_entity}.${edge.source_col} to ${edge.target_entity}.${edge.target_col}.`
+      );
+    } catch (err) {
+      setLinksMessage(err instanceof Error ? err.message : "Could not confirm link.");
+    } finally {
+      setPromotingLinkKey(null);
+    }
+  };
+
+  const selectedPairs: SelectedEntityPair[] = source.entities
+    .filter((ent) => checkedSources[ent.name])
+    .map((ent) => ({
+      sourceEntity: ent.name,
+      targetEntity: pairMap[ent.name] || defaultTargetMatch(ent.name, target.entities),
+    }));
+
+  const bothConnected = Boolean(source.conn && target.conn);
+  const canContinue = bothConnected && selectedPairs.length > 0 && !continuing;
+
+  const handleContinue = async () => {
+    if (!source.conn || !target.conn || selectedPairs.length === 0) return;
+    setContinuing(true);
+    setContinueError(null);
+    try {
+      const compiledList = await Promise.all(
+        selectedPairs.map((pair) =>
+          transport.compileMapping({
+            source_conn_id: source.conn!.conn_id,
+            source_entity: pair.sourceEntity,
+            target_conn_id: target.conn!.conn_id,
+            target_entity: pair.targetEntity,
+          })
+        )
+      );
+
+      const entitiesSpec = compiledList.flatMap((c) => c.mapping_spec.entities);
+      const proposalsByEntity: Record<string, CompiledMappingProposal["field_proposals"]> = {};
+      selectedPairs.forEach((pair, idx) => {
+        proposalsByEntity[pair.sourceEntity] = compiledList[idx].field_proposals;
+      });
+
+      const mappingSpec: CompiledMappingProposal["mapping_spec"] = {
+        entities: entitiesSpec,
+      };
+
+      const runResult = await transport.createRun({
+        source_conn_id: source.conn.conn_id,
+        target_conn_id: target.conn.conn_id,
+        mapping: mappingSpec,
+        auto_approve: false,
+      });
+
+      onCompleteStep1({
+        state: {
+          sourceConn: source.conn,
+          targetConn: target.conn,
+          sourceEntities: source.entities,
+          targetEntities: target.entities,
+          targetExportFormat: target.exportFormat,
+          selectedPairs,
+        },
+        runResult,
+        mappingSpec,
+        proposalsByEntity,
+      });
+    } catch (err) {
+      setContinueError(
+        err instanceof Error
+          ? err.message
+          : "Could not prepare field matches for the selected tables."
+      );
+    } finally {
+      setContinuing(false);
+    }
+  };
+
+  const renderSideCard = (role: "source" | "target") => {
+    const isSource = role === "source";
+    const side = isSource ? source : target;
+    const setSide = isSource ? setSource : setTarget;
+
+    return (
+      <section
+        data-testid={`${role}-connect-card`}
+        className="bg-white border border-gt-border rounded-lg p-6 space-y-5"
+      >
+        <div className="space-y-1">
+          <h2 className="text-base font-semibold text-gt-ink">
+            {isSource ? "Where is your data coming from?" : "Where should it go?"}
+          </h2>
+          <p className="text-sm text-gt-slate">
+            {isSource
+              ? "Upload a spreadsheet or connect to the system holding your source records."
+              : "Export a cleaned file or send records directly to a destination system."}
+          </p>
+        </div>
+
+        {/* Tile Picker */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          {TILES.map((tile) => {
+            const Icon = tile.icon;
+            const active = side.tile === tile.id;
+            return (
+              <button
+                key={tile.id}
+                type="button"
+                data-testid={`${role}-tile-${tile.id}`}
+                onClick={() => {
+                  if (!isSource) {
+                    targetTileRef.current = tile.id;
+                    targetOpGenRef.current += 1;
+                  }
+                  setSide((prev) => ({
+                    ...prev,
+                    tile: tile.id,
+                    credentialType: tile.id === "database" ? "db_uri" : "bearer",
+                    errorDetail: null,
+                    needsAuthRetry: false,
+                    probing: false,
+                    steps: [],
+                    conn: null,
+                    entities: [],
+                  }));
+                  if (!isSource && tile.id === "file") {
+                    void syncFileExportTarget(
+                      source.conn?.conn_id ?? null,
+                      side.exportFormat
+                    );
+                  }
+                }}
+                className={`p-3 rounded-md border text-left transition-colors flex items-center gap-2 text-xs font-medium ${
+                  active
+                    ? "border-gt-purple bg-purple-50/70 text-gt-purpleDark"
+                    : "border-gt-border bg-gt-canvas/40 text-gt-ink hover:border-gt-purple/60"
+                }`}
+              >
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${active ? "text-gt-purple" : "text-gt-slate"}`}
+                  strokeWidth={1.5}
+                />
+                <span className="leading-snug">{tile.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Excel / CSV File Mode */}
+        {side.tile === "file" ? (
+          isSource ? (
+            <div className="space-y-3">
+              <div
+                data-testid="source-file-dropzone"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverSource(true);
+                }}
+                onDragLeave={() => setDragOverSource(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOverSource(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) void handleSourceFileUpload(f, side.headerRow);
+                }}
+                className={`border-2 border-dashed rounded-lg p-6 text-center transition-colors ${
+                  dragOverSource
+                    ? "border-gt-teal bg-teal-50/40"
+                    : "border-gt-border bg-gt-canvas/50 hover:border-gt-purple/60"
+                }`}
+              >
+                <UploadCloud className="w-7 h-7 text-gt-purple mx-auto mb-2" strokeWidth={1.5} />
+                <div className="text-sm font-medium text-gt-ink">
+                  {side.selectedFile
+                    ? side.selectedFile.name
+                    : "Drop an Excel (.xlsx) or CSV file here"}
+                </div>
+                <p className="text-xs text-gt-slate mt-1">
+                  Supports .xlsx, .xlsm, .xls, .csv, .tsv, and .parquet
+                </p>
+                <label className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md border border-gt-purple text-gt-purple bg-white hover:bg-purple-50 text-xs font-medium cursor-pointer">
+                  <span>Choose file</span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xlsm,.xls,.csv,.tsv,.parquet"
+                    data-testid="source-file-input"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleSourceFileUpload(f, side.headerRow);
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 text-xs">
+                <label className="flex items-center gap-2 text-gt-slate">
+                  <span>Header row</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={side.headerRow}
+                    onChange={(e) => {
+                      const val = Math.max(1, Number(e.target.value) || 1);
+                      setSource((prev) => ({ ...prev, headerRow: val }));
+                    }}
+                    className="w-16 border border-gt-border rounded px-2 py-1 text-gt-ink bg-white"
+                  />
+                </label>
+                {side.selectedFile && (
+                  <button
+                    type="button"
+                    disabled={side.probing}
+                    onClick={() =>
+                      side.selectedFile && void handleSourceFileUpload(side.selectedFile, side.headerRow)
+                    }
+                    className="text-xs font-medium text-gt-purple hover:underline"
+                  >
+                    Re-read file
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="text-xs font-medium text-gt-slate">Export file format</div>
+              <div className="grid grid-cols-2 gap-3">
+                {(["xlsx", "csv"] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    data-testid={`target-export-format-${fmt}`}
+                    onClick={() => {
+                      setTarget((prev) => ({ ...prev, exportFormat: fmt }));
+                      void syncFileExportTarget(source.conn?.conn_id ?? null, fmt, target.conn?.conn_id);
+                    }}
+                    className={`p-3 rounded-md border text-left transition-colors ${
+                      side.exportFormat === fmt
+                        ? "border-gt-purple bg-purple-50/70 text-gt-purpleDark"
+                        : "border-gt-border bg-white text-gt-ink hover:border-gt-purple/50"
+                    }`}
+                  >
+                    <div className="text-sm font-semibold">
+                      {fmt === "xlsx" ? "Excel (.xlsx)" : "CSV (.csv)"}
+                    </div>
+                    <div className="text-xs text-gt-slate mt-0.5">
+                      {fmt === "xlsx"
+                        ? "Multi-sheet workbook"
+                        : "Comma-separated values"}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              {!side.conn && (
+                <button
+                  type="button"
+                  data-testid="target-file-ready-btn"
+                  onClick={() =>
+                    void syncFileExportTarget(source.conn?.conn_id ?? null, side.exportFormat)
+                  }
+                  className="px-4 py-2 rounded-md bg-gt-purple text-white text-xs font-medium hover:bg-gt-purpleDark"
+                >
+                  Use {side.exportFormat.toUpperCase()} Export
+                </button>
+              )}
+            </div>
+          )
+        ) : (
+          /* Live URL / Database / Cloud */
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-gt-slate mb-1">
+                {side.tile === "database" ? "Database address" : "Server or web address"}
+              </label>
+              <input
+                type="text"
+                value={side.endpointUrl}
+                onChange={(e) =>
+                  setSide((prev) => ({ ...prev, endpointUrl: e.target.value }))
+                }
+                data-testid={`${role}-endpoint-input`}
+                placeholder={
+                  side.tile === "database"
+                    ? "sqlite:///path/to/database.sqlite or postgresql://..."
+                    : "https://api.example.com"
+                }
+                className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-gt-slate mb-1">
+                  Sign-in method
+                </label>
+                <select
+                  value={side.credentialType}
+                  onChange={(e) =>
+                    setSide((prev) => ({
+                      ...prev,
+                      credentialType: e.target.value as "bearer" | "api_key" | "db_uri",
+                    }))
+                  }
+                  aria-label={`${role} sign-in method`}
+                  className="w-full border border-gt-border rounded-md px-2.5 py-2 text-xs bg-white text-gt-ink"
+                >
+                  <option value="bearer">Access token</option>
+                  <option value="api_key">API key</option>
+                  <option value="db_uri">Database login</option>
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-gt-slate mb-1">
+                  Credentials (optional)
+                </label>
+                <input
+                  type="password"
+                  value={side.credentialValue}
+                  onChange={(e) =>
+                    setSide((prev) => ({ ...prev, credentialValue: e.target.value }))
+                  }
+                  data-testid={`${role}-credential-input`}
+                  placeholder="Stored securely; never shown again"
+                  className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={side.allowPrivate}
+                  onChange={(e) =>
+                    setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
+                  }
+                  data-testid={`${role}-private-net-checkbox`}
+                />
+                <span>Allow local or private network address</span>
+              </label>
+
+              <button
+                type="button"
+                disabled={side.probing}
+                onClick={() => void handleProbeSide(role)}
+                data-testid={`${role}-connect-btn`}
+                className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {side.probing && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />}
+                <span>{side.probing ? "Checking..." : "Connect"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inline 3-Step Handshake Checklist */}
+        {side.steps.length > 0 && (
+          <div
+            data-testid={`${role}-probe-steps`}
+            className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-1.5"
+          >
+            {side.steps.map((st) => (
+              <div key={st.step} className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  {st.status === "passed" ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-gt-teal shrink-0" strokeWidth={1.75} />
+                  ) : st.status === "failed" || st.status === "action_required" ? (
+                    <AlertCircle className="w-3.5 h-3.5 text-gt-coral shrink-0" strokeWidth={1.75} />
+                  ) : (
+                    <span className="w-3.5 h-3.5 rounded-full border border-gt-border inline-block shrink-0" />
+                  )}
+                  <span className="font-medium text-gt-ink">
+                    {st.step}. {st.name}
+                  </span>
+                </div>
+                <span className="text-gt-slate truncate">{st.detail}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Connected Summary */}
+        {side.conn && !side.errorDetail && (
+          <div
+            data-testid={`${role}-connected-banner`}
+            className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-3 flex items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2 text-gt-ink font-medium">
+              <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+              <span>
+                Connected
+                {side.entities.length > 0
+                  ? ` — ${side.entities.length} table${side.entities.length === 1 ? "" : "s"}${
+                      side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
+                    }`
+                  : side.tile === "file" && !isSource
+                    ? ` — ${side.exportFormat.toUpperCase()} export ready`
+                    : ""}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Calm Coral Error Card + Optional 401 Sign-In Retry */}
+        {side.errorDetail && (
+          <div
+            data-testid={`${role}-error-card`}
+            className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 space-y-2.5 text-xs"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-gt-coral shrink-0 mt-0.5" strokeWidth={1.75} />
+              <div className="space-y-1 min-w-0">
+                <div className="font-semibold text-gt-ink">{side.errorDetail.errorTitle}</div>
+                <p className="text-gt-ink">{side.errorDetail.reason}</p>
+                <p className="text-gt-slate">{side.errorDetail.suggestedFix}</p>
+              </div>
+            </div>
+
+            {side.needsAuthRetry && (
+              <div
+                data-testid={`${role}-auth-retry-box`}
+                className="pt-2 border-t border-gt-coral/25 flex flex-wrap items-center gap-2"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-gt-purple shrink-0" strokeWidth={1.5} />
+                <input
+                  type="password"
+                  value={side.retryToken}
+                  onChange={(e) =>
+                    setSide((prev) => ({ ...prev, retryToken: e.target.value }))
+                  }
+                  data-testid={`${role}-auth-retry-input`}
+                  placeholder="Enter access token or API key to sign in"
+                  className="flex-1 min-w-[180px] border border-gt-border rounded px-2.5 py-1.5 text-xs bg-white"
+                />
+                <button
+                  type="button"
+                  disabled={side.probing || !side.retryToken.trim()}
+                  onClick={() => void handleProbeSide(role, side.retryToken)}
+                  data-testid={`${role}-auth-retry-btn`}
+                  className="px-3 py-1.5 rounded bg-gt-purple text-white font-medium disabled:opacity-50"
+                >
+                  Sign in &amp; Retry
+                </button>
+              </div>
+            )}
+
+            <div>
+              <button
+                type="button"
+                onClick={() =>
+                  setSide((prev) => ({ ...prev, showTechDetails: !prev.showTechDetails }))
+                }
+                data-testid={`${role}-tech-details-toggle`}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
+              >
+                {side.showTechDetails ? (
+                  <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                )}
+                <span>Show technical details</span>
+              </button>
+              {side.showTechDetails && (
+                <pre
+                  data-testid={`${role}-tech-details-body`}
+                  className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto whitespace-pre-wrap"
+                >
+                  {`HTTP ${side.errorDetail.status} (${side.errorDetail.code})\n${side.errorDetail.technicalDetail}`}
+                </pre>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  return (
+    <div className="space-y-8">
+      {/* Page Title */}
+      <div className="space-y-1.5">
+        <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">Connect your data</h1>
+        <p className="text-sm text-gt-slate">
+          Choose where your records are coming from and where you want to send them.
+        </p>
+      </div>
+
+      {/* Side-by-Side Source & Destination Cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {renderSideCard("source")}
+        {renderSideCard("target")}
+      </div>
+
+      {/* Choose Data to Transfer */}
+      {bothConnected && source.entities.length > 0 && (
+        <section
+          data-testid="choose-data-card"
+          className="bg-white border border-gt-border rounded-lg p-6 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-gt-ink">Choose Data to Transfer</h2>
+              <p className="text-sm text-gt-slate">
+                Select which tables or sheets to include and confirm where each one should land.
+              </p>
+            </div>
+            {source.entities.length >= 2 && (
+              <button
+                type="button"
+                onClick={() => void handleFindHiddenLinks()}
+                data-testid="find-hidden-links-btn"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-gt-purple hover:underline"
+              >
+                <Link2 className="w-3.5 h-3.5" strokeWidth={1.5} />
+                <span>Find hidden links between tables</span>
+              </button>
+            )}
+          </div>
+
+          <div className="divide-y divide-gt-border border border-gt-border rounded-md">
+            {source.entities.map((ent) => {
+              const checked = Boolean(checkedSources[ent.name]);
+              const matchedTarget =
+                pairMap[ent.name] || defaultTargetMatch(ent.name, target.entities);
+              return (
+                <div
+                  key={ent.name}
+                  data-testid={`entity-row-${ent.name}`}
+                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-white"
+                >
+                  <label className="flex items-center gap-3 cursor-pointer min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setCheckedSources((prev) => ({
+                          ...prev,
+                          [ent.name]: e.target.checked,
+                        }))
+                      }
+                      data-testid={`entity-checkbox-${ent.name}`}
+                      className="rounded border-gt-border text-gt-purple focus:ring-gt-purple"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-gt-ink truncate">{ent.name}</div>
+                      <div className="text-xs text-gt-slate">
+                        {ent.field_count} columns
+                        {typeof ent.row_count === "number"
+                          ? ` • ${ent.row_count.toLocaleString()} rows`
+                          : ""}
+                      </div>
+                    </div>
+                  </label>
+
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-gt-slate">Destination:</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-gt-teal" strokeWidth={1.5} />
+                    <select
+                      value={matchedTarget}
+                      disabled={!checked}
+                      onChange={(e) =>
+                        setPairMap((prev) => ({ ...prev, [ent.name]: e.target.value }))
+                      }
+                      aria-label={`Destination table for ${ent.name}`}
+                      className="border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink disabled:opacity-50"
+                    >
+                      {(target.entities.length > 0
+                        ? target.entities
+                        : [{ name: matchedTarget }]
+                      ).map((te) => (
+                        <option key={te.name} value={te.name}>
+                          {te.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {linksOpen && (
+            <div
+              data-testid="hidden-links-panel"
+              className="border border-gt-border rounded-md p-4 bg-gt-canvas/50 space-y-2.5 text-xs"
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-gt-ink">
+                  Suggested links between your source tables
+                </span>
+                {scanningLinks && (
+                  <span className="inline-flex items-center gap-1 text-gt-slate">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
+                    Scanning...
+                  </span>
+                )}
+              </div>
+
+              {linksMessage && <p className="text-gt-slate">{linksMessage}</p>}
+
+              {linkProposals.map((edge) => {
+                const key = `${edge.source_entity}.${edge.source_col}->${edge.target_entity}.${edge.target_col}`;
+                return (
+                  <div
+                    key={key}
+                    className="flex flex-wrap items-center justify-between gap-2 bg-white border border-gt-border rounded px-3 py-2"
+                  >
+                    <div>
+                      <span className="font-medium text-gt-ink">
+                        {edge.source_entity}.{edge.source_col}
+                      </span>{" "}
+                      matches{" "}
+                      <span className="font-medium text-gt-purple">
+                        {edge.target_entity}.{edge.target_col}
+                      </span>{" "}
+                      <span className="text-gt-slate">
+                        ({Math.round(edge.overlap_ratio * 100)}% overlap)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={promotingLinkKey === key}
+                      onClick={() => void handleConfirmLink(edge)}
+                      data-testid={`confirm-link-btn-${edge.source_entity}-${edge.source_col}`}
+                      className="px-3 py-1 rounded bg-gt-purple text-white font-medium disabled:opacity-50"
+                    >
+                      {promotingLinkKey === key ? "Linking..." : "Confirm link"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {continueError && (
+        <div
+          data-testid="step1-continue-error"
+          className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
+          <span>{continueError}</span>
+        </div>
+      )}
+
+      {/* Bottom Action Bar */}
+      <div className="flex items-center justify-end pt-2 border-t border-gt-border">
+        <button
+          type="button"
+          disabled={!canContinue}
+          onClick={() => void handleContinue()}
+          data-testid="continue-to-match-btn"
+          className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          {continuing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
+          <span>Continue to Match Fields →</span>
+        </button>
+      </div>
+    </div>
+  );
+}

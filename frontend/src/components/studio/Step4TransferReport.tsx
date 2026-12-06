@@ -1,0 +1,634 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertCircle,
+  AlertOctagon,
+  ArrowLeft,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileSpreadsheet,
+  Loader2,
+  RotateCcw,
+  Wrench,
+} from "lucide-react";
+import {
+  AuditCertificatePayload,
+  QuarantineSnapshot,
+  RollbackPreflight,
+  RunEvent,
+  RunSummary,
+  SelfHealPlan,
+  StudioTransport,
+} from "@/types/studio";
+
+interface Step4TransferReportProps {
+  transport: StudioTransport;
+  runId: string;
+  targetConnId: string;
+  targetProtocol: string;
+  targetExportFormat: "xlsx" | "csv";
+  events: RunEvent[];
+  wsStatus: string;
+  initialRunSummary: RunSummary | null;
+  onBack: () => void;
+  onRunSummaryChange: (summary: RunSummary) => void;
+}
+
+function formatPlainEvent(ev: RunEvent): string {
+  const p = ev.payload ?? {};
+  switch (ev.event_type) {
+    case "PHASE_STARTED":
+      return "Started preparing your transfer";
+    case "SCHEMA_DISCOVERED":
+      return "Checked table columns and transfer order";
+    case "GATE_PAUSED":
+      return "Waiting for confirmation before continuing";
+    case "BATCH_PROGRESS":
+      return `Transferred ${String(p.succeeded ?? 0)} of ${String(p.total ?? 0)} records into ${String(p.entity ?? "destination")}`;
+    case "CYCLE_PATCH_APPLIED":
+      return `Linked circular references on ${String(p.entity ?? "table")}`;
+    case "ROW_QUARANTINED":
+      return `Paused ${String(p.entity ?? "record")} #${String(p.source_id ?? "")} for review`;
+    case "SELF_HEAL_PROPOSED":
+      return "Prepared an automatic fix for paused records";
+    case "PARITY_VERIFIED":
+      return p.passed
+        ? "Accuracy check verified — 100% match"
+        : "Accuracy check completed — review paused records";
+    case "ROLLBACK_COMPLETED":
+      return "Transfer undone and destination restored";
+    default:
+      return ev.event_type;
+  }
+}
+
+export function Step4TransferReport({
+  transport,
+  runId,
+  targetConnId,
+  targetProtocol,
+  targetExportFormat,
+  events,
+  wsStatus,
+  initialRunSummary,
+  onBack,
+  onRunSummaryChange,
+}: Step4TransferReportProps) {
+  const [runSummary, setRunSummary] = useState<RunSummary | null>(initialRunSummary);
+  const [duplicatesCleaned, setDuplicatesCleaned] = useState(() =>
+    (initialRunSummary?.reconciliation?.entities ?? []).reduce(
+      (sum, e) => sum + (e.merged_duplicates_count ?? 0),
+      0
+    )
+  );
+  const [quarantine, setQuarantine] = useState<QuarantineSnapshot | null>(null);
+  const [healPlan, setHealPlan] = useState<SelfHealPlan | null>(null);
+  const [rollbackPre, setRollbackPre] = useState<RollbackPreflight | null>(null);
+  const [certData, setCertData] = useState<{
+    json: AuditCertificatePayload;
+    html: string;
+  } | null>(null);
+
+  const [showRawLog, setShowRawLog] = useState(false);
+  const [showFixTech, setShowFixTech] = useState(false);
+  const [fixing, setFixing] = useState(false);
+  const [fixMessage, setFixMessage] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const [undoModalOpen, setUndoModalOpen] = useState(false);
+  const [ackSeqGap, setAckSeqGap] = useState(false);
+  const [undoing, setUndoing] = useState(false);
+  const [downloadingFile, setDownloadingFile] = useState(false);
+
+  const refreshAll = useCallback(async () => {
+    if (!runId) return;
+    const [summary, q, pre, cert, hygieneGate] = await Promise.all([
+      transport.getRunSummary(runId).catch(() => null),
+      transport.getQuarantine(runId).catch(() => null),
+      transport.getRollbackPreflight(runId).catch(() => null),
+      transport.getCertificate(runId).catch(() => null),
+      transport.getGateArtifact(runId, "hygiene_approval").catch(() => null),
+    ]);
+
+    if (summary) {
+      setRunSummary(summary);
+      onRunSummaryChange(summary);
+    }
+    setQuarantine(q);
+    setRollbackPre(pre);
+    setCertData(cert);
+
+    // Compute duplicates cleaned from reconciliation or hygiene gate artifact
+    const reconMerged = (summary?.reconciliation?.entities ?? []).reduce(
+      (sum, e) => sum + (e.merged_duplicates_count ?? 0),
+      0
+    );
+    const gateMergedMap =
+      (hygieneGate?.payload?.merged_duplicates as Record<string, number> | undefined) ?? {};
+    const gateMerged = Object.values(gateMergedMap).reduce((sum, n) => sum + (n ?? 0), 0);
+    setDuplicatesCleaned(reconMerged || gateMerged);
+
+    if (q && (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)) {
+      const plan = await transport.proposeSelfHeal(runId).catch(() => null);
+      setHealPlan(plan);
+    } else {
+      setHealPlan(null);
+    }
+  }, [transport, runId, onRunSummaryChange]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  const handleApplyFixAndRetry = async () => {
+    if (!runId) return;
+    setFixing(true);
+    setFixMessage(null);
+    setActionError(null);
+    try {
+      const activePlan = healPlan ?? (await transport.proposeSelfHeal(runId));
+      await transport.approveGate(runId, {
+        gate: "quarantine_resolution",
+        approver: "studio-operator",
+        expected_artifact_hash: activePlan.artifact_hash,
+      });
+      const res = await transport.applySelfHeal(runId);
+      const unblocked = res.unblocked_succeeded ?? 0;
+      setFixMessage(
+        `Applied fix: ${res.repaired_succeeded} record${res.repaired_succeeded === 1 ? "" : "s"} fixed${
+          unblocked > 0 ? ` and ${unblocked} related record${unblocked === 1 ? "" : "s"} replayed` : ""
+        }.`
+      );
+      await refreshAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not apply fix.");
+    } finally {
+      setFixing(false);
+    }
+  };
+
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadCleanedFile = async () => {
+    setDownloadingFile(true);
+    setActionError(null);
+    try {
+      const { blob, filename } = await transport.downloadExportFile(
+        targetConnId,
+        targetExportFormat
+      );
+      triggerBlobDownload(blob, filename);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Could not download cleaned file."
+      );
+    } finally {
+      setDownloadingFile(false);
+    }
+  };
+
+  const handleDownloadReport = (format: "html" | "json") => {
+    if (!certData) return;
+    if (format === "html") {
+      const blob = new Blob([certData.html], { type: "text/html" });
+      triggerBlobDownload(blob, `${runId}-final-report.html`);
+    } else {
+      const blob = new Blob([JSON.stringify(certData.json, null, 2)], {
+        type: "application/json",
+      });
+      triggerBlobDownload(blob, `${runId}-final-report.json`);
+    }
+  };
+
+  const handleOpenUndoModal = async () => {
+    setActionError(null);
+    try {
+      const pre = await transport.getRollbackPreflight(runId);
+      setRollbackPre(pre);
+      setAckSeqGap(!pre.requires_sequence_confirmation);
+      setUndoModalOpen(true);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Could not check undo requirements."
+      );
+    }
+  };
+
+  const handleConfirmUndo = async () => {
+    setUndoing(true);
+    setActionError(null);
+    try {
+      const res = await transport.rollbackRun(runId, ackSeqGap);
+      setUndoModalOpen(false);
+      setFixMessage(
+        `Transfer undone (${res.compensated_count} destination change${res.compensated_count === 1 ? "" : "s"} reversed).`
+      );
+      await refreshAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not undo transfer.");
+    } finally {
+      setUndoing(false);
+    }
+  };
+
+  const transferredCount = runSummary?.record_counts?.SUCCEEDED ?? 0;
+  const pausedCount =
+    (runSummary?.record_counts?.QUARANTINED ?? 0) +
+    (runSummary?.record_counts?.BLOCKED_ON_PARENT ?? 0);
+
+  const accuracyLabel =
+    runSummary?.state === "ROLLED_BACK"
+      ? "Undone"
+      : runSummary?.reconciliation?.passed && pausedCount === 0
+        ? "100% Match"
+        : pausedCount > 0
+          ? "Paused"
+          : "Pending";
+
+  const hasPausedRecords =
+    (quarantine?.quarantined.length ?? 0) > 0 ||
+    (quarantine?.blocked_on_parent.length ?? 0) > 0;
+
+  return (
+    <div className="space-y-8">
+      {/* Page Title */}
+      <div className="space-y-1.5">
+        <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">
+          Transfer &amp; report
+        </h1>
+        <p className="text-sm text-gt-slate">
+          Monitor your transfer results, fix any paused records, and download your cleaned file or
+          final report.
+        </p>
+      </div>
+
+      {/* 4 Airy Top Summary Numbers */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4" data-testid="summary-metrics-grid">
+        <div className="bg-white border border-gt-border rounded-lg p-5">
+          <div className="text-xs font-medium text-gt-slate">Transferred</div>
+          <div
+            data-testid="metric-transferred"
+            className="text-2xl font-semibold text-gt-ink mt-1"
+          >
+            {transferredCount.toLocaleString()}
+          </div>
+        </div>
+        <div className="bg-white border border-gt-border rounded-lg p-5">
+          <div className="text-xs font-medium text-gt-slate">Duplicates Cleaned</div>
+          <div
+            data-testid="metric-duplicates-cleaned"
+            className="text-2xl font-semibold text-gt-ink mt-1"
+          >
+            {duplicatesCleaned.toLocaleString()}
+          </div>
+        </div>
+        <div className="bg-white border border-gt-border rounded-lg p-5">
+          <div className="text-xs font-medium text-gt-slate">Paused for Review</div>
+          <div
+            data-testid="metric-paused-review"
+            className={`text-2xl font-semibold mt-1 ${
+              pausedCount > 0 ? "text-gt-amber" : "text-gt-ink"
+            }`}
+          >
+            {pausedCount.toLocaleString()}
+          </div>
+        </div>
+        <div className="bg-white border border-gt-border rounded-lg p-5">
+          <div className="text-xs font-medium text-gt-slate">Accuracy Check</div>
+          <div
+            data-testid="metric-accuracy-check"
+            className={`text-2xl font-semibold mt-1 ${
+              accuracyLabel === "100% Match"
+                ? "text-gt-teal"
+                : accuracyLabel === "Paused"
+                  ? "text-gt-amber"
+                  : "text-gt-ink"
+            }`}
+          >
+            {accuracyLabel}
+          </div>
+        </div>
+      </div>
+
+      {fixMessage && (
+        <div
+          data-testid="step4-status-banner"
+          className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+          <span>{fixMessage}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          data-testid="step4-error-banner"
+          className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {/* Fix Paused Records Card */}
+      {hasPausedRecords && (
+        <section
+          data-testid="fix-paused-records-card"
+          className="bg-white border border-gt-amber rounded-lg p-6 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-gt-ink flex items-center gap-2">
+                <AlertOctagon className="w-4 h-4 text-gt-amber" strokeWidth={1.75} />
+                <span>Fix Paused Records</span>
+              </h2>
+              <p className="text-sm text-gt-slate">
+                Some records were paused by destination validation rules. Review the suggested fix
+                and retry in one click.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={fixing}
+              onClick={() => void handleApplyFixAndRetry()}
+              data-testid="apply-fix-retry-btn"
+              className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+            >
+              {fixing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
+              ) : (
+                <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
+              )}
+              <span>{fixing ? "Applying..." : "Apply Fix & Retry"}</span>
+            </button>
+          </div>
+
+          <div className="space-y-2.5 text-xs">
+            {quarantine?.quarantined.map((q) => (
+              <div
+                key={`${q.entity}-${q.source_id}`}
+                className="border border-gt-coral/50 bg-red-50/40 rounded-md p-3 space-y-1.5"
+              >
+                <div className="font-semibold text-gt-ink">
+                  {q.entity} #{q.source_id}
+                </div>
+                <div className="text-gt-slate">
+                  {q.error_message ?? "Destination validation rule paused this record."}
+                </div>
+              </div>
+            ))}
+
+            {(quarantine?.blocked_on_parent.length ?? 0) > 0 && (
+              <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/40 space-y-1.5">
+                <div className="font-semibold text-gt-ink">
+                  Related records waiting on parent fix ({quarantine?.blocked_on_parent.length})
+                </div>
+                {quarantine?.blocked_on_parent.map((child) => (
+                  <div key={`${child.entity}-${child.source_id}`} className="text-gt-slate">
+                    {child.entity} #{child.source_id} — Waiting on related record
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {healPlan && healPlan.proposals.length > 0 && (
+            <div className="border border-gt-border rounded-md p-4 bg-gt-canvas/50 space-y-2 text-xs">
+              <div className="font-semibold text-gt-ink">Suggested automatic fix</div>
+              {healPlan.proposals.map((p) => (
+                <div key={p.error_signature} className="space-y-1">
+                  <p className="text-gt-ink">{p.rationale}</p>
+                </div>
+              ))}
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowFixTech((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
+                >
+                  {showFixTech ? (
+                    <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  )}
+                  <span>Show technical details</span>
+                </button>
+                {showFixTech && (
+                  <pre className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
+                    {healPlan.proposals
+                      .map((p) => `SET ${p.target_field} = ${p.repair_sql}`)
+                      .join("\n")}
+                  </pre>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Transfer Timeline */}
+      <section
+        data-testid="transfer-timeline-card"
+        className="bg-white border border-gt-border rounded-lg p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-gt-ink">Transfer Timeline</h2>
+            <p className="text-xs text-gt-slate">
+              Live activity log ({wsStatus === "connected" ? "Live updates active" : "Synced"})
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowRawLog((p) => !p)}
+            data-testid="toggle-raw-log-btn"
+            className="inline-flex items-center gap-1 text-xs font-medium text-gt-slate hover:text-gt-ink"
+          >
+            {showRawLog ? (
+              <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+            )}
+            <span>View raw log</span>
+          </button>
+        </div>
+
+        <div className="divide-y divide-gt-border border border-gt-border rounded-md">
+          {events.length === 0 ? (
+            <div className="px-4 py-3 text-xs text-gt-slate">No activity events recorded yet.</div>
+          ) : (
+            events.map((ev) => (
+              <div
+                key={ev.seq_no}
+                data-testid={`timeline-event-${ev.seq_no}`}
+                className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs bg-white"
+              >
+                <span className="text-gt-ink">{formatPlainEvent(ev)}</span>
+                <span className="text-[11px] text-gt-slate shrink-0">
+                  {new Date(ev.timestamp_utc).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  })}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+
+        {showRawLog && (
+          <pre
+            data-testid="raw-log-panel"
+            className="p-3 rounded-md bg-gt-canvas border border-gt-border font-mono text-[11px] text-gt-slate max-h-56 overflow-auto"
+          >
+            {events.map((ev) => JSON.stringify(ev)).join("\n")}
+          </pre>
+        )}
+      </section>
+
+      {/* Bottom Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-gt-border">
+        <button
+          type="button"
+          onClick={onBack}
+          data-testid="step4-back-btn"
+          className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
+        >
+          <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
+          <span>Back</span>
+        </button>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {targetProtocol === "file_export" && (
+            <button
+              type="button"
+              disabled={downloadingFile}
+              onClick={() => void handleDownloadCleanedFile()}
+              data-testid="download-cleaned-file-btn"
+              className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <FileSpreadsheet className="w-4 h-4" strokeWidth={1.5} />
+              <span>
+                {downloadingFile ? "Preparing file..." : "Download Cleaned File"}
+              </span>
+            </button>
+          )}
+
+          {certData && (
+            <div className="inline-flex items-center rounded-md border border-gt-border bg-white overflow-hidden">
+              <button
+                type="button"
+                onClick={() => handleDownloadReport("html")}
+                data-testid="download-report-html-btn"
+                className="px-3.5 py-2 text-xs font-semibold text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5 border-r border-gt-border"
+              >
+                <Download className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
+                <span>Download Final Report (HTML)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadReport("json")}
+                data-testid="download-report-json-btn"
+                className="px-3 py-2 text-xs font-medium text-gt-slate hover:bg-gt-canvas"
+              >
+                JSON
+              </button>
+            </div>
+          )}
+
+          {/* Visually separated Coral Undo Transfer button */}
+          <div className="pl-2 border-l border-gt-border">
+            <button
+              type="button"
+              disabled={
+                undoing ||
+                runSummary?.state === "ROLLED_BACK" ||
+                (rollbackPre?.applied_wal_count ?? 0) === 0
+              }
+              onClick={() => void handleOpenUndoModal()}
+              data-testid="undo-transfer-btn"
+              className="px-4 py-2 rounded-md border border-gt-coral text-gt-coral hover:bg-red-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>Undo Transfer</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Undo Transfer Confirmation Dialog */}
+      {undoModalOpen && rollbackPre && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm undo transfer"
+          data-testid="undo-transfer-modal"
+          className="fixed inset-0 z-50 bg-gt-purpleDark/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white border border-gt-border rounded-lg max-w-md w-full p-6 space-y-4">
+            <h3 className="text-base font-semibold text-gt-ink">Undo this transfer?</h3>
+            <p className="text-sm text-gt-slate">
+              This will safely remove {rollbackPre.applied_wal_count} transferred record
+              {rollbackPre.applied_wal_count === 1 ? "" : "s"} from your destination in reverse
+              dependency order.
+            </p>
+
+            {rollbackPre.sequence_gap_warnings.map((w) => (
+              <div
+                key={w}
+                className="p-3 rounded-md border border-gt-amber bg-amber-50/70 text-xs text-gt-ink"
+              >
+                {w}
+              </div>
+            ))}
+
+            {rollbackPre.requires_sequence_confirmation && (
+              <label className="flex items-start gap-2 text-xs text-gt-ink cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={ackSeqGap}
+                  onChange={(e) => setAckSeqGap(e.target.checked)}
+                  data-testid="ack-seq-gap-checkbox"
+                />
+                <span>
+                  I understand that destination auto-number sequences may keep a numbering gap
+                  after undoing these records.
+                </span>
+              </label>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setUndoModalOpen(false)}
+                className="px-4 py-2 rounded-md border border-gt-border text-xs font-medium text-gt-ink"
+              >
+                Keep Transfer
+              </button>
+              <button
+                type="button"
+                disabled={undoing || !ackSeqGap}
+                onClick={() => void handleConfirmUndo()}
+                data-testid="confirm-undo-btn"
+                className="px-4 py-2 rounded-md bg-gt-coral text-white text-xs font-semibold disabled:opacity-40"
+              >
+                {undoing ? "Undoing..." : "Yes, Undo Transfer"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import re
+import socket
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
+from urllib.parse import urlparse
 
 import httpx
 import pyarrow as pa
+import sqlalchemy as sa
 
 from gtadx.api.models import (
     AddFieldRequest,
@@ -22,12 +28,17 @@ from gtadx.api.models import (
     MappingPreviewRequest,
     MappingPreviewResponse,
     PaginatedEntitiesResponse,
+    ProbeConnectionRequest,
+    ProbeConnectionResponse,
+    ProbeErrorDetail,
+    ProbeStep,
     PromoteFKRequest,
     PromoteFKResponse,
     RegisterConnectionRequest,
     RemoveRuleResponse,
     RuleCompilePreviewRequest,
     RuleCompilePreviewResponse,
+    SafetyPreviewResponse,
     UpdateMappingRequest,
     UpdateMappingResponse,
 )
@@ -39,6 +50,7 @@ from gtadx.auth.vault import (
     SecretVault,
 )
 from gtadx.connectors.base import ProtocolConnector, WriteOperationResult
+from gtadx.connectors.file_export import FileExportConnector
 from gtadx.connectors.file_upload import FileUploadConnector, FileUploadOptions
 from gtadx.connectors.graphql import GraphQLConnector
 from gtadx.connectors.odata import ODataConnector
@@ -61,14 +73,41 @@ from gtadx.hygiene.rule_compiler import (
 )
 from gtadx.preflight.blast_radius import BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
-from gtadx.profiles.loader import load_yaml_profile_spec
-from gtadx.schema.ai_mapper import AIMetadataCompiler, CompiledMappingProposal
+from gtadx.profiles.loader import load_profile_template
+from gtadx.schema.ai_mapper import (
+    AIMetadataCompiler,
+    CompiledMappingProposal,
+    FieldMappingProposal,
+)
 from gtadx.schema.ddl_export import generate_target_field_snippets
 from gtadx.schema.fk_forensics import ProposedForeignKeyEdge, RelationshipForensicsAnalyzer
-from gtadx.schema.ir import EntitySchema, FieldSchema, ForeignKeyEdge, MappingSpec, SchemaCatalog
+from gtadx.schema.ir import (
+    EntitySchema,
+    FieldMapping,
+    FieldSchema,
+    ForeignKeyEdge,
+    MappingSpec,
+    SchemaCatalog,
+)
 from gtadx.schema.llm_provider import LLMConfig, UniversalLLMClient
-from gtadx.security.redactor import redact_url
-from gtadx.security.ssrf import validate_url
+from gtadx.security.redactor import redact_text, redact_url
+from gtadx.security.ssrf import (
+    ResolverFn,
+    SSRFBlockedError,
+    SSRFGuardedTransport,
+    SSRFResolutionError,
+    create_guarded_async_client,
+    skip_base_url_validation,
+    use_ssrf_resolver,
+    validate_sql_uri,
+    validate_sql_uri_async,
+    validate_url,
+    validate_url_async,
+)
+
+_PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
+_PROBE_OVERALL_SECONDS = 5.5
+_SQL_SCHEMES = ("sqlite", "postgresql", "postgres", "mysql", "mariadb", "mssql", "oracle")
 
 
 class RunConflictError(RuntimeError):
@@ -77,6 +116,130 @@ class RunConflictError(RuntimeError):
 
 class DuplicateSchemaError(RuntimeError):
     """Raised when a user adds a virtual entity or custom field that already exists."""
+
+
+class ConnectionProbeError(RuntimeError):
+    """Structured plain-English probe/registration error with HTTP status code."""
+
+    def __init__(self, status_code: int, error_detail: ProbeErrorDetail) -> None:
+        self.status_code = status_code
+        self.error_detail = error_detail
+        super().__init__(error_detail.plain_english_reason)
+
+
+class _ExactEndpointAsyncClient(httpx.AsyncClient):
+    """AsyncClient preserving exact endpoint paths (without httpx trailing-slash rewrite)."""
+
+    def __init__(self, *args: Any, exact_path: str = "", **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._exact_path = exact_path
+
+    def build_request(self, method: str, url: Any, **kwargs: Any) -> httpx.Request:
+        if url == "" and self._exact_path:
+            url = self._exact_path
+        return super().build_request(method, url, **kwargs)
+
+
+def _build_exact_graphql_client(
+    endpoint_url: str,
+    *,
+    allow_private_network: bool,
+    inner_transport: httpx.AsyncBaseTransport | None,
+    resolver: ResolverFn,
+    timeout: float | httpx.Timeout,
+) -> httpx.AsyncClient | None:
+    parsed = urlparse(endpoint_url)
+    path = parsed.path or ""
+    if not path or path == "/":
+        return None
+    root_url = f"{parsed.scheme}://{parsed.netloc}"
+    exact_path = f"{path}?{parsed.query}" if parsed.query else path
+    transport = SSRFGuardedTransport(
+        allow_private_network=allow_private_network,
+        inner=inner_transport,
+        resolver=resolver,
+    )
+    return _ExactEndpointAsyncClient(
+        base_url=root_url,
+        exact_path=exact_path,
+        transport=transport,
+        follow_redirects=True,
+        timeout=timeout,
+    )
+
+
+class _SQLiteAutoincrementProxy:
+    """Enriches SQLConnector discovery with SQLite AUTOINCREMENT sequence metadata."""
+
+    def __init__(self, inner: SQLConnector) -> None:
+        self._inner = inner
+
+    @property
+    def supports_atomic_graph(self) -> bool:
+        return bool(getattr(self._inner, "supports_atomic_graph", False))
+
+    async def discover_schema(self) -> SchemaCatalog:
+        catalog = await self._inner.discover_schema()
+        return _enrich_sqlite_autonumber(self._inner, catalog)
+
+    async def inspect_side_effects(self):
+        return await self._inner.inspect_side_effects()
+
+    def read_batches(self, entity: str, *, batch_size: int = 1000) -> AsyncIterator[pa.Table]:
+        return self._inner.read_batches(entity, batch_size=batch_size)
+
+    async def write_batch(
+        self,
+        entity: str,
+        batch: pa.Table,
+        *,
+        mode: Literal["insert", "patch"],
+        id_field: str = "id",
+        source_id_field: str = "__source_id",
+    ) -> list[WriteOperationResult]:
+        return await self._inner.write_batch(
+            entity,
+            batch,
+            mode=mode,
+            id_field=id_field,
+            source_id_field=source_id_field,
+        )
+
+    async def compensate(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_id: str,
+        patch_fields: dict[str, Any] | None = None,
+    ) -> None:
+        await self._inner.compensate(
+            entity, action=action, target_id=target_id, patch_fields=patch_fields
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _enrich_sqlite_autonumber(sql_conn: SQLConnector, catalog: SchemaCatalog) -> SchemaCatalog:
+    if sql_conn._engine.dialect.name != "sqlite":
+        return catalog
+    with sql_conn._engine.connect() as conn:
+        rows = conn.execute(
+            sa.text("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")
+        ).fetchall()
+    ddl_by_table = {str(name): str(ddl) for name, ddl in rows}
+    enriched = catalog.model_copy(deep=True)
+    for table_name, ent in enriched.entities.items():
+        ddl = ddl_by_table.get(table_name, "")
+        if not re.search(r"\bAUTOINCREMENT\b", ddl, re.IGNORECASE):
+            continue
+        for fld in ent.fields:
+            if fld.is_primary_key:
+                fld.is_auto_number = True
+                fld.read_only = True
+                fld.sequence_name = fld.sequence_name or f"{table_name}_{fld.name}_seq"
+    return enriched
 
 
 class _OverlayConnectorProxy:
@@ -177,8 +340,7 @@ class StaleArtifactHashError(RuntimeError):
         self.expected_hash = expected_hash
         self.latest_hash = latest_hash
         super().__init__(
-            f"Stale artifact hash: expected={expected_hash[:12]}..., "
-            f"latest={latest_hash[:12]}..."
+            f"Stale artifact hash: expected={expected_hash[:12]}..., latest={latest_hash[:12]}..."
         )
 
 
@@ -192,12 +354,14 @@ class ControlPlaneManager:
         vault: SecretVault | None = None,
         compiler: AIMetadataCompiler | None = None,
         transport_override: httpx.AsyncBaseTransport | None = None,
+        resolver: ResolverFn = socket.getaddrinfo,
     ) -> None:
         self.state = StateStore(state_db_path)
         self.event_bus = EventBus()
         self.runner = MigrationRunner(self.state, event_bus=self.event_bus)
         self.cert_gen = AuditCertificateGenerator()
         self._transport_override = transport_override
+        self._resolver = resolver
 
         resolved_vault: SecretVault
         if vault is not None:
@@ -224,6 +388,7 @@ class ControlPlaneManager:
         self._connections: dict[str, RegisterConnectionRequest] = {}
         self._injected_connectors: dict[str, ProtocolConnector] = {}
         self._file_connectors: dict[str, FileUploadConnector] = {}
+        self._export_connectors: dict[str, FileExportConnector] = {}
         self._custom_entities: dict[str, dict[str, EntitySchema]] = {}
         self._custom_fields: dict[str, dict[str, list[FieldSchema]]] = {}
         self._custom_fks: dict[str, dict[str, list[ForeignKeyEdge]]] = {}
@@ -260,15 +425,79 @@ class ControlPlaneManager:
         self._catalog_cache.pop(conn_id, None)
         return summary
 
+    def _resolve_sql_uri(self, endpoint_url: str, auth_profile: str | None) -> str:
+        db_uri = endpoint_url
+        if auth_profile:
+            cred = self.broker.vault.get(auth_profile)
+            if cred and cred.db_uri:
+                db_uri = cred.db_uri
+        return db_uri
+
     def register_connection(self, req: RegisterConnectionRequest) -> ConnectionSummary:
-        """Validate SSRF rules on HTTP endpoints and register a connection profile."""
-        if req.protocol not in {"sql", "file_upload"}:
-            validate_url(req.endpoint_url, allow_private_network=req.allow_private_network)
+        """Validate SSRF rules / SQL URIs and register a connection profile."""
+        if req.protocol == "file_export":
+            old_exp = self._export_connectors.pop(req.conn_id, None)
+            if old_exp is not None:
+                old_exp.close()
+            old_file = self._file_connectors.pop(req.conn_id, None)
+            if old_file is not None:
+                old_file.close()
+            self._injected_connectors.pop(req.conn_id, None)
+
+            exp_conn = FileExportConnector(
+                system_name=req.conn_id,
+                export_format=req.export_format,
+            )
+            if req.target_mirror_conn_id:
+                mirror_id = req.target_mirror_conn_id
+                if mirror_id in self._file_connectors:
+                    exp_conn.configure_from_source(self._file_connectors[mirror_id]._catalog)
+                elif mirror_id in self._catalog_cache:
+                    exp_conn.configure_from_source(self._catalog_cache[mirror_id])
+            self._export_connectors[req.conn_id] = exp_conn
+            stored_req = req.model_copy(
+                update={
+                    "endpoint_url": req.endpoint_url
+                    or f"export://{req.conn_id}.{req.export_format}",
+                    "role": req.role or "target",
+                }
+            )
+            self._connections[req.conn_id] = stored_req
+            self._catalog_cache.pop(req.conn_id, None)
+            return ConnectionSummary(
+                conn_id=req.conn_id,
+                protocol=req.protocol,
+                endpoint_url=redact_url(stored_req.endpoint_url),
+                auth_profile=req.auth_profile,
+                profile_template=req.profile_template,
+                allow_private_network=req.allow_private_network,
+                sync_mode=req.sync_mode,
+                watermark_column=req.watermark_column,
+            )
+
+        if req.protocol == "sql":
+            db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
+            validate_sql_uri(
+                db_uri,
+                allow_private_network=req.allow_private_network,
+                must_exist_sqlite=(req.role == "source"),
+                resolver=self._resolver,
+            )
+        elif req.protocol != "file_upload":
+            validate_url(
+                req.endpoint_url,
+                allow_private_network=req.allow_private_network,
+                resolver=self._resolver,
+            )
+
         self._connections[req.conn_id] = req
         self._injected_connectors.pop(req.conn_id, None)
         old_file = self._file_connectors.pop(req.conn_id, None)
         if old_file is not None:
             old_file.close()
+        old_exp = self._export_connectors.pop(req.conn_id, None)
+        if old_exp is not None:
+            old_exp.close()
         self._catalog_cache.pop(req.conn_id, None)
         return ConnectionSummary(
             conn_id=req.conn_id,
@@ -280,6 +509,53 @@ class ControlPlaneManager:
             sync_mode=req.sync_mode,
             watermark_column=req.watermark_column,
         )
+
+    async def configure_file_export_from_source(
+        self,
+        target_conn_id: str,
+        source_conn_id: str,
+        *,
+        export_format: Literal["xlsx", "csv"] = "xlsx",
+    ) -> ConnectionSummary:
+        """Register or update a FileExportConnector initialized from source_conn_id's schema."""
+        source_catalog = await self.get_catalog(source_conn_id)
+        exp_conn = self._export_connectors.get(target_conn_id)
+        if exp_conn is None:
+            exp_conn = FileExportConnector(
+                system_name=target_conn_id,
+                export_format=export_format,
+            )
+            self._export_connectors[target_conn_id] = exp_conn
+        else:
+            exp_conn.export_format = export_format
+        exp_conn.configure_from_source(source_catalog)
+
+        endpoint = f"export://{target_conn_id}.{export_format}"
+        self._connections[target_conn_id] = RegisterConnectionRequest(
+            conn_id=target_conn_id,
+            protocol="file_export",
+            endpoint_url=endpoint,
+            role="target",
+            export_format=export_format,
+            target_mirror_conn_id=source_conn_id,
+        )
+        self._injected_connectors.pop(target_conn_id, None)
+        self._catalog_cache.pop(target_conn_id, None)
+        return ConnectionSummary(
+            conn_id=target_conn_id,
+            protocol="file_export",
+            endpoint_url=endpoint,
+        )
+
+    def _sync_mirroring_exports(self, source_conn_id: str, source_catalog: SchemaCatalog) -> None:
+        for tgt_cid, tgt_req in list(self._connections.items()):
+            if (
+                tgt_req.protocol == "file_export"
+                and tgt_req.target_mirror_conn_id == source_conn_id
+                and tgt_cid in self._export_connectors
+            ):
+                self._export_connectors[tgt_cid].configure_from_source(source_catalog)
+                self._catalog_cache.pop(tgt_cid, None)
 
     def register_file_upload(
         self,
@@ -306,10 +582,12 @@ class ControlPlaneManager:
             conn_id=conn_id,
             protocol="file_upload",
             endpoint_url=f"upload://{filename}",
+            role="source",
             sync_mode=opts.sync_mode,
             watermark_column=opts.watermark_column,
         )
         self._catalog_cache.pop(conn_id, None)
+        self._sync_mirroring_exports(conn_id, connector._catalog)
         return ConnectionSummary(
             conn_id=conn_id,
             protocol="file_upload",
@@ -349,76 +627,138 @@ class ControlPlaneManager:
 
     def build_connector(self, conn_id: str) -> ProtocolConnector:
         """Instantiate the protocol connector for conn_id on demand (with custom overlays)."""
+        if conn_id in self._export_connectors:
+            return self._wrap_overlays(conn_id, self._export_connectors[conn_id])
         if conn_id in self._injected_connectors:
             return self._wrap_overlays(conn_id, self._injected_connectors[conn_id])
         req = self._connections.get(conn_id)
         if req is None:
             raise KeyError(f"Unknown connection id: {conn_id!r}")
 
-        conn: ProtocolConnector
-        if req.protocol == "sql":
-            db_uri = req.endpoint_url
-            if req.auth_profile:
-                cred = self.broker.vault.get(req.auth_profile)
-                if cred and cred.db_uri:
-                    db_uri = cred.db_uri
-            conn = SQLConnector(db_uri, system_name=conn_id)
-        elif req.protocol == "openapi3":
-            conn = OpenAPIConnector(
-                req.endpoint_url,
-                system_name=conn_id,
-                allow_private_network=req.allow_private_network,
-                auth_profile=req.auth_profile,
-                broker=self.broker,
-                inner_transport=self._transport_override,
-            )
-        elif req.protocol == "odata":
-            conn = ODataConnector(
-                req.endpoint_url,
-                system_name=conn_id,
-                allow_private_network=req.allow_private_network,
-                auth_profile=req.auth_profile,
-                broker=self.broker,
-                inner_transport=self._transport_override,
-            )
-        elif req.protocol == "graphql":
-            conn = GraphQLConnector(
-                req.endpoint_url,
-                system_name=conn_id,
-                sdl_text=req.sdl_text,
-                allow_private_network=req.allow_private_network,
-                auth_profile=req.auth_profile,
-                broker=self.broker,
-                inner_transport=self._transport_override,
-            )
-        elif req.protocol == "yaml_profile":
-            if not req.profile_template:
-                raise ValueError("yaml_profile connection requires profile_template")
-            spec = load_yaml_profile_spec(
-                req.profile_template,
-                base_url=req.endpoint_url,
-                auth_profile=req.auth_profile,
-                api_version=req.api_version,
-                allow_private_network=req.allow_private_network,
-                extra_vars=req.extra_vars,
-            )
-            conn = YAMLSpecConnector(
-                spec,
-                broker=self.broker,
-                inner_transport=self._transport_override,
-            )
-        elif req.protocol == "yaml_spec":
-            if not req.yaml_spec_text:
-                raise ValueError("yaml_spec connection requires yaml_spec_text")
-            spec = YAMLConnectorSpec.from_yaml(req.yaml_spec_text)
-            conn = YAMLSpecConnector(
-                spec,
-                broker=self.broker,
-                inner_transport=self._transport_override,
-            )
-        else:
-            raise ValueError(f"Unsupported protocol: {req.protocol!r}")
+        with use_ssrf_resolver(self._resolver):
+            conn: ProtocolConnector
+            if req.protocol == "sql":
+                db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
+                sql_conn = SQLConnector(db_uri, system_name=conn_id)
+                conn = (
+                    _SQLiteAutoincrementProxy(sql_conn)
+                    if sql_conn._engine.dialect.name == "sqlite"
+                    else sql_conn
+                )
+            elif req.protocol == "openapi3":
+                openapi_path = req.extra_vars.get("_openapi_path", "/openapi.json")
+                conn = OpenAPIConnector(
+                    req.endpoint_url,
+                    openapi_path=openapi_path,
+                    system_name=conn_id,
+                    allow_private_network=req.allow_private_network,
+                    auth_profile=req.auth_profile,
+                    broker=self.broker,
+                    inner_transport=self._transport_override,
+                )
+            elif req.protocol == "odata":
+                conn = ODataConnector(
+                    req.endpoint_url,
+                    system_name=conn_id,
+                    allow_private_network=req.allow_private_network,
+                    auth_profile=req.auth_profile,
+                    broker=self.broker,
+                    inner_transport=self._transport_override,
+                )
+            elif req.protocol == "graphql":
+                conn = GraphQLConnector(
+                    req.endpoint_url,
+                    system_name=conn_id,
+                    sdl_text=req.sdl_text,
+                    allow_private_network=req.allow_private_network,
+                    auth_profile=req.auth_profile,
+                    broker=self.broker,
+                    inner_transport=self._transport_override,
+                )
+                exact_client = _build_exact_graphql_client(
+                    req.endpoint_url,
+                    allow_private_network=req.allow_private_network,
+                    inner_transport=self._transport_override,
+                    resolver=self._resolver,
+                    timeout=30.0,
+                )
+                if exact_client is not None:
+                    conn._client = exact_client
+            elif req.protocol == "yaml_profile":
+                if not req.profile_template:
+                    raise ValueError("yaml_profile connection requires profile_template")
+                rendered = load_profile_template(
+                    req.profile_template,
+                    base_url=req.endpoint_url,
+                    auth_profile=req.auth_profile,
+                    api_version=req.api_version,
+                    allow_private_network=req.allow_private_network,
+                    extra_vars=req.extra_vars,
+                )
+                if rendered.get("protocol") == "odata":
+                    odata_cfg = rendered.get("odata") or {}
+                    conn = ODataConnector(
+                        req.endpoint_url,
+                        system_name=conn_id,
+                        allow_private_network=req.allow_private_network,
+                        auth_profile=req.auth_profile,
+                        broker=self.broker,
+                        inner_transport=self._transport_override,
+                        batch_format=odata_cfg.get("batch_format", "multipart"),
+                        enable_csrf_handshake=bool(odata_cfg.get("enable_csrf_handshake", True)),
+                    )
+                else:
+                    spec = YAMLConnectorSpec.model_validate(rendered)
+                    conn = YAMLSpecConnector(
+                        spec,
+                        broker=self.broker,
+                        inner_transport=self._transport_override,
+                    )
+            elif req.protocol == "yaml_spec":
+                if not req.yaml_spec_text:
+                    raise ValueError("yaml_spec connection requires yaml_spec_text")
+                spec = YAMLConnectorSpec.from_yaml(req.yaml_spec_text)
+                conn = YAMLSpecConnector(
+                    spec,
+                    broker=self.broker,
+                    inner_transport=self._transport_override,
+                )
+            else:
+                raise ValueError(f"Unsupported protocol: {req.protocol!r}")
         return self._wrap_overlays(conn_id, conn)
+
+    def _entity_row_counts(self, conn_id: str, entity_names: list[str]) -> dict[str, int | None]:
+        counts: dict[str, int | None] = {}
+        if conn_id in self._file_connectors:
+            sheets = self._file_connectors[conn_id].diagnostics().get("sheets", {})
+            for name in entity_names:
+                info = sheets.get(name)
+                counts[name] = int(info["row_count"]) if info and "row_count" in info else None
+            return counts
+        if conn_id in self._export_connectors:
+            exp = self._export_connectors[conn_id]
+            for name in entity_names:
+                counts[name] = exp.row_count(name)
+            return counts
+        req = self._connections.get(conn_id)
+        if req is not None and req.protocol == "sql" and conn_id not in self._injected_connectors:
+            db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
+            sql_conn = SQLConnector(db_uri, system_name=conn_id)
+            try:
+                with sql_conn._engine.connect() as conn:
+                    for name in entity_names:
+                        try:
+                            safe_tbl = name.replace('"', '""')
+                            row = conn.execute(
+                                sa.text(f'SELECT COUNT(*) FROM "{safe_tbl}"')
+                            ).fetchone()
+                            counts[name] = int(row[0]) if row else None
+                        except Exception:
+                            counts[name] = None
+            finally:
+                sql_conn.close()
+            return counts
+        return counts
 
     async def get_catalog(self, conn_id: str) -> SchemaCatalog:
         if conn_id not in self._catalog_cache:
@@ -442,6 +782,7 @@ class ControlPlaneManager:
             if not needle or needle in name.lower()
         ]
         sliced = matching[offset : offset + limit]
+        row_counts = self._entity_row_counts(conn_id, [e.name for e in sliced])
         return PaginatedEntitiesResponse(
             conn_id=conn_id,
             total=len(matching),
@@ -454,6 +795,7 @@ class ControlPlaneManager:
                     field_count=len(ent.fields),
                     fk_count=len(ent.foreign_keys),
                     side_effect_count=len(ent.side_effects),
+                    row_count=row_counts.get(ent.name),
                 )
                 for ent in sliced
             ],
@@ -480,11 +822,47 @@ class ControlPlaneManager:
             entities={tgt_ent.name: tgt_ent},
         )
         samples = {req.source_entity: req.sample_rows} if req.sample_rows else {}
-        return await self.compiler.compile_mapping(
+        compiled = await self.compiler.compile_mapping(
             source_catalog=src_sub,
             target_catalog=tgt_sub,
             sample_rows_by_entity=samples,
         )
+
+        tgt_req = self._connections.get(req.target_conn_id)
+        is_file_export = req.target_conn_id in self._export_connectors or (
+            tgt_req is not None and tgt_req.protocol == "file_export"
+        )
+        if is_file_export and compiled.mapping_spec.entities:
+            em = compiled.mapping_spec.entities[0]
+            mapped_targets = {fm.target_field for fm in em.field_mappings}
+            mapped_sources = {fm.source_field for fm in em.field_mappings if fm.source_field}
+            tgt_field_names = {f.name for f in tgt_ent.fields}
+            proposals = compiled.field_proposals.setdefault(em.source_entity, [])
+            for sf in src_ent.fields:
+                if sf.name == "__row_id":
+                    continue
+                if (
+                    sf.name in tgt_field_names
+                    and sf.name not in mapped_targets
+                    and sf.name not in mapped_sources
+                ):
+                    em.field_mappings.append(
+                        FieldMapping(
+                            source_field=sf.name,
+                            target_field=sf.name,
+                            mapping_kind="direct",
+                        )
+                    )
+                    proposals.append(
+                        FieldMappingProposal(
+                            source_field=sf.name,
+                            target_field=sf.name,
+                            confidence=1.0,
+                            rationale=f"Direct 1:1 file-export column mapping for {sf.name!r}",
+                            needs_review=False,
+                        )
+                    )
+        return compiled
 
     async def start_or_resume_run(
         self,
@@ -548,13 +926,9 @@ class ControlPlaneManager:
         if expected_artifact_hash is not None:
             artifact = self.runner.ledger.get_gate_artifact(run_id, gate)
             if artifact is None:
-                raise KeyError(
-                    f"No pending artifact found for run={run_id!r}, gate={gate.value!r}"
-                )
+                raise KeyError(f"No pending artifact found for run={run_id!r}, gate={gate.value!r}")
             if artifact["artifact_hash"] != expected_artifact_hash:
-                raise StaleArtifactHashError(
-                    expected_artifact_hash, artifact["artifact_hash"]
-                )
+                raise StaleArtifactHashError(expected_artifact_hash, artifact["artifact_hash"])
         self.runner.approve_gate(
             run_id=run_id,
             gate=gate,
@@ -588,12 +962,8 @@ class ControlPlaneManager:
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         records = self.state.list_record_states(run_id)
-        quarantined = [
-            r for r in records if r["status"] == RecordStatus.QUARANTINED.value
-        ]
-        blocked = [
-            r for r in records if r["status"] == RecordStatus.BLOCKED_ON_PARENT.value
-        ]
+        quarantined = [r for r in records if r["status"] == RecordStatus.QUARANTINED.value]
+        blocked = [r for r in records if r["status"] == RecordStatus.BLOCKED_ON_PARENT.value]
         return {
             "run_id": run_id,
             "quarantined": quarantined,
@@ -603,9 +973,7 @@ class ControlPlaneManager:
     def get_rollback_preflight(self, run_id: str) -> dict[str, Any]:
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
-        blast_artifact = self.runner.ledger.get_gate_artifact(
-            run_id, GateName.EXECUTION_APPROVAL
-        )
+        blast_artifact = self.runner.ledger.get_gate_artifact(run_id, GateName.EXECUTION_APPROVAL)
         seq_warnings: list[str] = []
         if blast_artifact is not None:
             report = BlastRadiusReport.model_validate(blast_artifact["payload"])
@@ -718,9 +1086,7 @@ class ControlPlaneManager:
             target_entities,
             supports_atomic_graph=bool(getattr(target_conn, "supports_atomic_graph", False)),
         )
-        schema_artifact = build_schema_gate_artifact(
-            source_catalog, target_catalog, mapping, plan
-        )
+        schema_artifact = build_schema_gate_artifact(source_catalog, target_catalog, mapping, plan)
         new_hash = compute_artifact_hash(schema_artifact)
         self.runner.ledger.save_gate_artifact(
             run_id=run_id,
@@ -901,9 +1267,7 @@ class ControlPlaneManager:
                 tables[ent_name] = tbl
         return self.forensics.analyze(catalog=catalog, tables_by_entity=tables)
 
-    async def promote_foreign_key(
-        self, conn_id: str, req: PromoteFKRequest
-    ) -> PromoteFKResponse:
+    async def promote_foreign_key(self, conn_id: str, req: PromoteFKRequest) -> PromoteFKResponse:
         src_ent = await self.get_entity_detail(conn_id, req.source_entity)
         tgt_ent = await self.get_entity_detail(conn_id, req.target_entity)
         if src_ent.get_field(req.source_col) is None:
@@ -1011,9 +1375,7 @@ class ControlPlaneManager:
             "excluded_by_rule": excluded_counts,
             "merged_duplicates": merged_counts,
             "applied_rules": {
-                em.source_entity: em.business_rules
-                for em in mapping.entities
-                if em.business_rules
+                em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
             },
             "proposals": [p.model_dump(mode="json") for p in proposals],
         }
@@ -1075,9 +1437,9 @@ class ControlPlaneManager:
         em = mapping.by_source(req.entity)
         if em is None:
             raise KeyError(f"Entity {req.entity!r} not in mapping for run_id={req.run_id!r}")
-        em.business_rules = [
-            r for r in em.business_rules if r.get("rule_id") != rule.rule_id
-        ] + [rule.model_dump(mode="json")]
+        em.business_rules = [r for r in em.business_rules if r.get("rule_id") != rule.rule_id] + [
+            rule.model_dump(mode="json")
+        ]
 
         gate2_hash = await self._rehash_gate2_for_run(req.run_id)
         active = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
@@ -1100,9 +1462,7 @@ class ControlPlaneManager:
                 rules.append(BusinessRuleSpec.model_validate(raw))
         return rules
 
-    async def remove_business_rule(
-        self, run_id: str, rule_id: str
-    ) -> RemoveRuleResponse:
+    async def remove_business_rule(self, run_id: str, rule_id: str) -> RemoveRuleResponse:
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1110,9 +1470,7 @@ class ControlPlaneManager:
         removed = False
         for em in mapping.entities:
             before_len = len(em.business_rules)
-            em.business_rules = [
-                r for r in em.business_rules if r.get("rule_id") != rule_id
-            ]
+            em.business_rules = [r for r in em.business_rules if r.get("rule_id") != rule_id]
             if len(em.business_rules) != before_len:
                 removed = True
         if not removed:
@@ -1125,8 +1483,1634 @@ class ControlPlaneManager:
             remaining_rules=self.list_run_rules(run_id),
         )
 
+    def export_connection_data(
+        self,
+        conn_id: str,
+        *,
+        fmt: Literal["xlsx", "csv"] = "xlsx",
+        entity: str | None = None,
+    ) -> tuple[bytes, str, str]:
+        """Serialize staged target data from a file_export connection."""
+        if conn_id not in self._connections and conn_id not in self._export_connectors:
+            raise KeyError(f"Unknown connection id: {conn_id!r}")
+        exp_conn = self._export_connectors.get(conn_id)
+        if exp_conn is None:
+            raise ValueError(f"Connection {conn_id!r} is not a file_export connection")
+        return exp_conn.export_bytes(fmt=fmt, entity=entity)
+
+    async def get_safety_preview(self, run_id: str) -> SafetyPreviewResponse:
+        """Compute live SequenceGuard + target side effects + BlastRadiusReport on demand."""
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        source_conn_id: str = cfg["source_conn_id"]
+        target_conn_id: str = cfg["target_conn_id"]
+        mapping: MappingSpec = cfg["mapping"]
+
+        target_catalog = await self.get_catalog(target_conn_id)
+        target = self.build_connector(target_conn_id)
+        side_effects = await target.inspect_side_effects()
+
+        estimated_row_counts: dict[str, int] = {}
+        hygiene_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+        if hygiene_art is not None:
+            payload = hygiene_art["payload"]
+            raw_counts = payload.get("raw_counts", {})
+            excl_counts = payload.get("excluded_by_rule", {})
+            merged_counts = payload.get("merged_duplicates", {})
+            for em in mapping.entities:
+                src = em.source_entity
+                raw_n = int(raw_counts.get(src, 0))
+                excl_n = int(excl_counts.get(src, 0))
+                merged_n = int(merged_counts.get(src, 0))
+                estimated_row_counts[src] = max(0, raw_n - excl_n - merged_n)
+        else:
+            src_counts = self._entity_row_counts(
+                source_conn_id, [em.source_entity for em in mapping.entities]
+            )
+            for em in mapping.entities:
+                cnt = src_counts.get(em.source_entity)
+                if cnt is None:
+                    tbl = await self._sample_entity_table(
+                        source_conn_id, em.source_entity, limit=5000
+                    )
+                    cnt = tbl.num_rows if tbl is not None else 0
+                estimated_row_counts[em.source_entity] = cnt
+
+        report = self.runner.blast_analyzer.analyze(
+            target_catalog=target_catalog,
+            mapping=mapping,
+            estimated_row_counts=estimated_row_counts,
+            extra_side_effects=side_effects,
+        )
+
+        total_writes = sum(report.estimated_inserts.values())
+        summary_items: list[str] = [
+            f"Estimated {total_writes} record(s) will be written across "
+            f"{len(report.affected_entities)} destination table(s)."
+        ]
+        if report.side_effects:
+            summary_items.append(
+                f"{len(report.side_effects)} destination rule(s) or automation(s) "
+                "may run during transfer."
+            )
+        if any(f.irreversible_on_rollback for f in report.sequence_findings):
+            summary_items.append(
+                "Destination uses auto-numbered IDs; undoing this transfer deletes "
+                "new records without resetting numbering counters."
+            )
+        if not report.side_effects and not report.sequence_findings:
+            summary_items.append("No destination automations or numbering conflicts detected.")
+
+        return SafetyPreviewResponse(
+            run_id=run_id,
+            plain_english_summary=summary_items,
+            **report.model_dump(),
+        )
+
+    @staticmethod
+    def _fail_probe(
+        status_code: int,
+        *,
+        title: str,
+        reason: str,
+        fix: str,
+        technical: str,
+        code: str,
+        steps: list[ProbeStep],
+    ) -> NoReturn:
+        raise ConnectionProbeError(
+            status_code,
+            ProbeErrorDetail(
+                error_title=title,
+                plain_english_reason=redact_text(reason),
+                suggested_fix=fix,
+                technical_detail=redact_text(technical),
+                code=code,
+                steps=steps,
+            ),
+        )
+
+    @staticmethod
+    def _is_html_login_response(resp: httpx.Response) -> bool:
+        ctype = resp.headers.get("content-type", "").lower()
+        body_head = resp.text[:2048].lower() if resp.content else ""
+        if "text/html" in ctype:
+            return True
+        return "<html" in body_head or "<!doctype html" in body_head
+
+    async def probe_connection(self, req: ProbeConnectionRequest) -> ProbeConnectionResponse:
+        """Execute 3-step live handshake (Reachability -> Protocol -> Auth & Discovery)."""
+        conn_id = req.conn_id or f"conn_{uuid.uuid4().hex[:8]}"
+
+        if req.protocol == "file_export":
+            if req.target_mirror_conn_id and req.target_mirror_conn_id in self._connections:
+                summary = await self.configure_file_export_from_source(
+                    conn_id,
+                    req.target_mirror_conn_id,
+                    export_format=req.export_format,
+                )
+            else:
+                summary = self.register_connection(
+                    RegisterConnectionRequest(
+                        conn_id=conn_id,
+                        protocol="file_export",
+                        endpoint_url=req.endpoint_url or f"export://{conn_id}.{req.export_format}",
+                        role=req.role,
+                        export_format=req.export_format,
+                        target_mirror_conn_id=req.target_mirror_conn_id,
+                    )
+                )
+            catalog = await self.get_catalog(conn_id)
+            row_counts = self._entity_row_counts(conn_id, list(catalog.entities.keys()))
+            entities = [
+                EntityListItem(
+                    name=ent.name,
+                    primary_key=ent.primary_key,
+                    field_count=len(ent.fields),
+                    fk_count=len(ent.foreign_keys),
+                    side_effect_count=len(ent.side_effects),
+                    row_count=row_counts.get(ent.name),
+                )
+                for _, ent in sorted(catalog.entities.items())
+            ]
+            steps = [
+                ProbeStep(
+                    step=1,
+                    name="Network Reachability",
+                    status="passed",
+                    detail="Local file export workspace initialized.",
+                ),
+                ProbeStep(
+                    step=2,
+                    name="Protocol Detection",
+                    status="passed",
+                    detail=f"Export format set to {req.export_format.upper()}.",
+                ),
+                ProbeStep(
+                    step=3,
+                    name="Auth & Discovery",
+                    status="passed",
+                    detail=f"Prepared {len(entities)} destination table(s).",
+                ),
+            ]
+            return ProbeConnectionResponse(
+                status="connected",
+                conn_id=conn_id,
+                detected_protocol="file_export",
+                endpoint_url=summary.endpoint_url,
+                steps=steps,
+                entity_count=len(entities),
+                total_rows=0,
+                entities=entities,
+                summary=summary,
+            )
+
+        if req.protocol == "file_upload":
+            if conn_id not in self._file_connectors:
+                self._fail_probe(
+                    400,
+                    title="No file uploaded yet",
+                    reason="Please upload an Excel or CSV file before connecting.",
+                    fix="Drag and drop your spreadsheet or CSV file into the upload box.",
+                    technical=f"Unknown file_upload conn_id={conn_id!r}",
+                    code="FILE_NOT_UPLOADED",
+                    steps=[
+                        ProbeStep(
+                            step=1,
+                            name="Network Reachability",
+                            status="failed",
+                            detail="No uploaded file found.",
+                        ),
+                        ProbeStep(
+                            step=2,
+                            name="Protocol Detection",
+                            status="skipped",
+                            detail="Skipped.",
+                        ),
+                        ProbeStep(
+                            step=3,
+                            name="Auth & Discovery",
+                            status="skipped",
+                            detail="Skipped.",
+                        ),
+                    ],
+                )
+            catalog = await self.get_catalog(conn_id)
+            row_counts = self._entity_row_counts(conn_id, list(catalog.entities.keys()))
+            entities = [
+                EntityListItem(
+                    name=ent.name,
+                    primary_key=ent.primary_key,
+                    field_count=len(ent.fields),
+                    fk_count=len(ent.foreign_keys),
+                    side_effect_count=len(ent.side_effects),
+                    row_count=row_counts.get(ent.name),
+                )
+                for _, ent in sorted(catalog.entities.items())
+            ]
+            known_counts = [c for c in row_counts.values() if c is not None]
+            total_rows = sum(known_counts) if known_counts else None
+            summary = ConnectionSummary(
+                conn_id=conn_id,
+                protocol="file_upload",
+                endpoint_url=self._connections[conn_id].endpoint_url,
+                upload_diagnostics=self._file_connectors[conn_id].diagnostics(),
+            )
+            return ProbeConnectionResponse(
+                status="connected",
+                conn_id=conn_id,
+                detected_protocol="file_upload",
+                endpoint_url=summary.endpoint_url,
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="passed",
+                        detail="Uploaded file ready in workspace.",
+                    ),
+                    ProbeStep(
+                        step=2,
+                        name="Protocol Detection",
+                        status="passed",
+                        detail="Spreadsheet/CSV structure verified.",
+                    ),
+                    ProbeStep(
+                        step=3,
+                        name="Auth & Discovery",
+                        status="passed",
+                        detail=f"Found {len(entities)} table(s)/sheet(s).",
+                    ),
+                ],
+                entity_count=len(entities),
+                total_rows=total_rows,
+                entities=entities,
+                summary=summary,
+            )
+
+        lower_url = req.endpoint_url.strip().lower()
+        is_sql = req.protocol == "sql" or (
+            req.protocol == "auto"
+            and any(
+                lower_url.startswith(f"{scheme}://") or lower_url.startswith(f"{scheme}+")
+                for scheme in _SQL_SCHEMES
+            )
+        )
+
+        if is_sql:
+            return await self._probe_sql_connection(conn_id, req)
+
+        return await self._probe_http_connection(conn_id, req)
+
+    async def _probe_sql_connection(
+        self, conn_id: str, req: ProbeConnectionRequest
+    ) -> ProbeConnectionResponse:
+        db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
+        try:
+            await asyncio.wait_for(
+                validate_sql_uri_async(
+                    db_uri,
+                    allow_private_network=req.allow_private_network,
+                    must_exist_sqlite=(req.role == "source"),
+                    resolver=self._resolver,
+                ),
+                timeout=_PROBE_OVERALL_SECONDS,
+            )
+        except TimeoutError as exc:
+            self._fail_probe(
+                504,
+                title="Database connection timed out",
+                reason="Looking up the database server address took longer than 5 seconds.",
+                fix="Check the server address and network connectivity, then try again.",
+                technical=str(exc) or "DNS/validation timeout after 5.5s",
+                code="PROBE_TIMEOUT",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail="Timed out resolving database address.",
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        except SSRFResolutionError as exc:
+            self._fail_probe(
+                502,
+                title="We couldn't reach that database server",
+                reason="The database hostname could not be resolved on the network.",
+                fix="Check the server address for typos and ensure the database is reachable.",
+                technical=str(exc),
+                code="DNS_RESOLUTION_FAILED",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        except SSRFBlockedError as exc:
+            self._fail_probe(
+                400,
+                title="Database address blocked by security policy",
+                reason="Private or internal network addresses are blocked by default.",
+                fix=(
+                    "Enable private network access if this database runs on your local "
+                    "machine or internal network."
+                ),
+                technical=str(exc),
+                code="SSRF_BLOCKED",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        except FileNotFoundError as exc:
+            self._fail_probe(
+                400,
+                title="Database file not found",
+                reason="We couldn't find a SQLite database file at that location.",
+                fix="Verify the file path exists on disk and try connecting again.",
+                technical=str(exc),
+                code="SQLITE_FILE_NOT_FOUND",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        except ValueError as exc:
+            self._fail_probe(
+                400,
+                title="Invalid database connection string",
+                reason="The database connection string is missing or formatted incorrectly.",
+                fix="Provide a valid connection string such as sqlite:///path/to/file.db or postgresql://host/db.",
+                technical=str(exc),
+                code="INVALID_URI",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+
+        step1 = ProbeStep(
+            step=1,
+            name="Network Reachability",
+            status="passed",
+            detail="Database location verified.",
+        )
+        step2 = ProbeStep(
+            step=2,
+            name="Protocol Detection",
+            status="passed",
+            detail="SQL database driver selected.",
+        )
+
+        sql_conn = SQLConnector(db_uri, system_name=conn_id)
+        try:
+            catalog = await asyncio.wait_for(
+                sql_conn.discover_schema(), timeout=_PROBE_OVERALL_SECONDS
+            )
+            catalog = _enrich_sqlite_autonumber(sql_conn, catalog)
+            row_counts: dict[str, int | None] = {}
+            with sql_conn._engine.connect() as conn:
+                for ent_name in catalog.entities:
+                    try:
+                        safe_tbl = ent_name.replace('"', '""')
+                        r = conn.execute(sa.text(f'SELECT COUNT(*) FROM "{safe_tbl}"')).fetchone()
+                        row_counts[ent_name] = int(r[0]) if r else None
+                    except Exception:
+                        row_counts[ent_name] = None
+        except TimeoutError as exc:
+            self._fail_probe(
+                504,
+                title="Database connection timed out",
+                reason="The database did not respond within 5 seconds.",
+                fix="Check that the database service is running and accepting connections.",
+                technical=str(exc),
+                code="TIMEOUT",
+                steps=[
+                    step1,
+                    step2,
+                    ProbeStep(
+                        step=3, name="Auth & Discovery", status="failed", detail="Timed out."
+                    ),
+                ],
+            )
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_auth = any(
+                k in msg for k in ("password", "authentication", "access denied", "login failed")
+            )
+            status = 401 if is_auth else 502
+            self._fail_probe(
+                status,
+                title="Database sign-in failed" if is_auth else "Unable to open database",
+                reason=(
+                    "The database rejected the supplied credentials."
+                    if is_auth
+                    else "We reached the database address, but could not inspect its tables."
+                ),
+                fix="Verify your username, password, and database name, then try again.",
+                technical=str(exc),
+                code="AUTH_REQUIRED" if is_auth else "CONNECTION_FAILED",
+                steps=[
+                    step1,
+                    step2,
+                    ProbeStep(
+                        step=3,
+                        name="Auth & Discovery",
+                        status="action_required" if is_auth else "failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                ],
+            )
+        finally:
+            sql_conn.close()
+
+        reg_req = RegisterConnectionRequest(
+            conn_id=conn_id,
+            protocol="sql",
+            endpoint_url=req.endpoint_url,
+            role=req.role,
+            auth_profile=req.auth_profile,
+            allow_private_network=req.allow_private_network,
+        )
+        if req.register_on_success:
+            self._connections[conn_id] = reg_req
+            self._injected_connectors.pop(conn_id, None)
+            self._catalog_cache[conn_id] = catalog
+            self._sync_mirroring_exports(conn_id, catalog)
+
+        entities = [
+            EntityListItem(
+                name=ent.name,
+                primary_key=ent.primary_key,
+                field_count=len(ent.fields),
+                fk_count=len(ent.foreign_keys),
+                side_effect_count=len(ent.side_effects),
+                row_count=row_counts.get(ent.name),
+            )
+            for _, ent in sorted(catalog.entities.items())
+        ]
+        known_counts = [c for c in row_counts.values() if c is not None]
+        total_rows = sum(known_counts) if known_counts else None
+        step3 = ProbeStep(
+            step=3,
+            name="Auth & Discovery",
+            status="passed",
+            detail=f"Discovered {len(entities)} table(s).",
+        )
+        summary = ConnectionSummary(
+            conn_id=conn_id,
+            protocol="sql",
+            endpoint_url=redact_url(req.endpoint_url),
+            auth_profile=req.auth_profile,
+            allow_private_network=req.allow_private_network,
+        )
+        return ProbeConnectionResponse(
+            status="connected",
+            conn_id=conn_id,
+            detected_protocol="sql",
+            endpoint_url=redact_url(req.endpoint_url),
+            steps=[step1, step2, step3],
+            entity_count=len(entities),
+            total_rows=total_rows,
+            entities=entities,
+            summary=summary,
+        )
+
+    async def _probe_http_connection(
+        self, conn_id: str, req: ProbeConnectionRequest
+    ) -> ProbeConnectionResponse:
+        try:
+            await asyncio.wait_for(
+                validate_url_async(
+                    req.endpoint_url,
+                    allow_private_network=req.allow_private_network,
+                    resolver=self._resolver,
+                ),
+                timeout=_PROBE_OVERALL_SECONDS,
+            )
+        except TimeoutError as exc:
+            self._fail_probe(
+                504,
+                title="Connection timed out",
+                reason="Looking up the server address took longer than 5 seconds.",
+                fix="Check the server address and network connectivity, then try again.",
+                technical=str(exc) or "DNS/validation timeout after 5.5s",
+                code="PROBE_TIMEOUT",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail="Timed out resolving server address.",
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        except SSRFResolutionError as exc:
+            self._fail_probe(
+                502,
+                title="We couldn't reach that server address",
+                reason="The web address could not be resolved on the network.",
+                fix="Check the spelling of the address and confirm the service is online.",
+                technical=str(exc),
+                code="DNS_RESOLUTION_FAILED",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        except SSRFBlockedError as exc:
+            self._fail_probe(
+                400,
+                title="Connection blocked by security policy",
+                reason="Private, local, or restricted network addresses are blocked by default.",
+                fix=(
+                    "Use a public HTTPS address, or enable private network access "
+                    "for local testing."
+                ),
+                technical=str(exc),
+                code="SSRF_BLOCKED",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        except (ValueError, httpx.InvalidURL) as exc:
+            self._fail_probe(
+                400,
+                title="Invalid web address",
+                reason="The web address format or port number is not valid.",
+                fix="Check the URL format (for example https://api.example.com) and try again.",
+                technical=str(exc),
+                code="INVALID_URI",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+
+        step1 = ProbeStep(
+            step=1,
+            name="Network Reachability",
+            status="passed",
+            detail="Address verified and reachable.",
+        )
+
+        last_responses: list[httpx.Response] = []
+
+        async def _capture_response(response: httpx.Response) -> None:
+            last_responses.append(response)
+
+        base_url = req.endpoint_url.rstrip("/")
+        try:
+            probe_client = create_guarded_async_client(
+                base_url=base_url,
+                allow_private_network=req.allow_private_network,
+                inner_transport=self._transport_override,
+                resolver=self._resolver,
+                timeout=_PROBE_TIMEOUT,
+                validate_base_url=False,
+            )
+        except (ValueError, httpx.InvalidURL) as exc:
+            self._fail_probe(
+                400,
+                title="Invalid web address",
+                reason="The web address format or port number is not valid.",
+                fix="Check the URL format (for example https://api.example.com) and try again.",
+                technical=str(exc),
+                code="INVALID_URI",
+                steps=[
+                    ProbeStep(
+                        step=1,
+                        name="Network Reachability",
+                        status="failed",
+                        detail=redact_text(str(exc)),
+                    ),
+                    ProbeStep(
+                        step=2, name="Protocol Detection", status="skipped", detail="Skipped."
+                    ),
+                    ProbeStep(step=3, name="Auth & Discovery", status="skipped", detail="Skipped."),
+                ],
+            )
+        probe_client.event_hooks["response"] = [_capture_response]
+
+        def _raise_auth_failure(
+            status: int, *, step2_detail: str, technical: str, title: str | None = None
+        ) -> NoReturn:
+            if status == 401:
+                self._fail_probe(
+                    401,
+                    title=title or "Sign-in required",
+                    reason=(
+                        "We reached the service, but it requires credentials before "
+                        "sharing its structure."
+                    ),
+                    fix="Provide an API key, bearer token, or sign-in credentials and try again.",
+                    technical=technical,
+                    code="AUTH_REQUIRED",
+                    steps=[
+                        step1,
+                        ProbeStep(
+                            step=2,
+                            name="Protocol Detection",
+                            status="passed",
+                            detail=step2_detail,
+                        ),
+                        ProbeStep(
+                            step=3,
+                            name="Auth & Discovery",
+                            status="action_required",
+                            detail="Authentication required (HTTP 401).",
+                        ),
+                    ],
+                )
+            self._fail_probe(
+                403,
+                title=title or "Access denied",
+                reason="The server rejected access to this endpoint with the current credentials.",
+                fix="Confirm your account has API metadata read permissions and try again.",
+                technical=technical,
+                code="AUTH_REQUIRED",
+                steps=[
+                    step1,
+                    ProbeStep(
+                        step=2,
+                        name="Protocol Detection",
+                        status="passed",
+                        detail=step2_detail,
+                    ),
+                    ProbeStep(
+                        step=3,
+                        name="Auth & Discovery",
+                        status="failed",
+                        detail="Access forbidden (HTTP 403).",
+                    ),
+                ],
+            )
+
+        detected_protocol = req.protocol
+        resolved_endpoint_url = req.endpoint_url
+        extra_vars = dict(req.extra_vars)
+        step2_detail = f"Using {req.protocol} protocol."
+
+        try:
+            auth_headers: dict[str, str] = {}
+            if req.auth_profile:
+                try:
+                    auth_headers = await asyncio.wait_for(
+                        self.broker.get_auth_headers(req.auth_profile, probe_client),
+                        timeout=_PROBE_OVERALL_SECONDS,
+                    )
+                except KeyError as exc:
+                    self._fail_probe(
+                        400,
+                        title="Saved credentials not found",
+                        reason="The referenced credential profile could not be found.",
+                        fix="Re-enter your API key or sign-in credentials and try again.",
+                        technical=str(exc),
+                        code="MISSING_AUTH_PROFILE",
+                        steps=[
+                            step1,
+                            ProbeStep(
+                                step=2,
+                                name="Protocol Detection",
+                                status="skipped",
+                                detail="Skipped.",
+                            ),
+                            ProbeStep(
+                                step=3,
+                                name="Auth & Discovery",
+                                status="failed",
+                                detail=redact_text(str(exc)),
+                            ),
+                        ],
+                    )
+
+            if req.protocol == "auto":
+
+                async def _run_auto_probes() -> list[tuple[str, Any]]:
+                    candidates: list[tuple[str, Any]] = [
+                        (
+                            "openapi3:/openapi.json",
+                            probe_client.get("/openapi.json", headers=auth_headers),
+                        ),
+                        (
+                            "openapi3:/swagger.json",
+                            probe_client.get("/swagger.json", headers=auth_headers),
+                        ),
+                        (
+                            "openapi3:/v3/api-docs",
+                            probe_client.get("/v3/api-docs", headers=auth_headers),
+                        ),
+                        ("odata:/$metadata", probe_client.get("/$metadata", headers=auth_headers)),
+                        (
+                            "graphql:",
+                            probe_client.post(
+                                "",
+                                json={"query": "{ __schema { queryType { name } } }"},
+                                headers=auth_headers,
+                            ),
+                        ),
+                    ]
+                    if not base_url.endswith("/graphql"):
+                        candidates.append(
+                            (
+                                "graphql:/graphql",
+                                probe_client.post(
+                                    "/graphql",
+                                    json={"query": "{ __schema { queryType { name } } }"},
+                                    headers=auth_headers,
+                                ),
+                            )
+                        )
+                    candidates.append(("base:/", probe_client.get("", headers=auth_headers)))
+                    raw_res = await asyncio.gather(
+                        *(coro for _, coro in candidates), return_exceptions=True
+                    )
+                    return [
+                        (label, res) for (label, _), res in zip(candidates, raw_res, strict=True)
+                    ]
+
+                try:
+                    probe_outcomes = await asyncio.wait_for(
+                        _run_auto_probes(), timeout=_PROBE_OVERALL_SECONDS
+                    )
+                except (TimeoutError, httpx.TimeoutException) as exc:
+                    self._fail_probe(
+                        504,
+                        title="Connection timed out",
+                        reason="The server did not finish responding within 5 seconds.",
+                        fix=(
+                            "Verify the server is healthy and accessible from this network, "
+                            "then retry."
+                        ),
+                        technical=str(exc) or "Timeout after 5.5s",
+                        code="TIMEOUT",
+                        steps=[
+                            step1,
+                            ProbeStep(
+                                step=2,
+                                name="Protocol Detection",
+                                status="failed",
+                                detail="Timed out.",
+                            ),
+                            ProbeStep(
+                                step=3, name="Auth & Discovery", status="skipped", detail="Skipped."
+                            ),
+                        ],
+                    )
+
+                for _, outcome in probe_outcomes:
+                    if isinstance(outcome, SSRFResolutionError):
+                        self._fail_probe(
+                            502,
+                            title="We couldn't reach that server address",
+                            reason="A target or redirect host could not be resolved.",
+                            fix="Check the server address and DNS configuration.",
+                            technical=str(outcome),
+                            code="DNS_RESOLUTION_FAILED",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail=redact_text(str(outcome)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    if isinstance(outcome, SSRFBlockedError):
+                        self._fail_probe(
+                            400,
+                            title="Redirect blocked by security policy",
+                            reason=(
+                                "The server redirected to a restricted or internal "
+                                "network address."
+                            ),
+                            fix=(
+                                "Ensure the endpoint does not redirect to private or "
+                                "metadata IP addresses."
+                            ),
+                            technical=str(outcome),
+                            code="SSRF_BLOCKED",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail=redact_text(str(outcome)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+
+                matched = False
+                for label, outcome in probe_outcomes:
+                    if not isinstance(outcome, httpx.Response):
+                        continue
+                    if outcome.status_code != 200:
+                        continue
+                    if label.startswith("openapi3:"):
+                        try:
+                            data = outcome.json()
+                            if isinstance(data, dict) and (
+                                ("openapi" in data or "swagger" in data) and "paths" in data
+                            ):
+                                detected_protocol = "openapi3"
+                                matched_path = label.split(":", 1)[1]
+                                extra_vars["_openapi_path"] = matched_path
+                                step2_detail = f"Detected OpenAPI schema at {matched_path}."
+                                matched = True
+                                break
+                        except Exception:
+                            pass
+                    elif label.startswith("odata:"):
+                        hdrs_low = {k.lower(): v for k, v in outcome.headers.items()}
+                        body_low = outcome.text[:1024].lower()
+                        if (
+                            "odata-version" in hdrs_low
+                            or "<edmx:edmx" in body_low
+                            or "<edmx" in body_low
+                        ):
+                            detected_protocol = "odata"
+                            step2_detail = "Detected OData service metadata."
+                            matched = True
+                            break
+                    elif label.startswith("graphql:"):
+                        try:
+                            data = outcome.json()
+                            if (
+                                isinstance(data, dict)
+                                and isinstance(data.get("data"), dict)
+                                and "__schema" in data["data"]
+                            ):
+                                detected_protocol = "graphql"
+                                matched_path = label.split(":", 1)[1]
+                                if matched_path:
+                                    resolved_endpoint_url = f"{base_url}{matched_path}"
+                                step2_detail = "Detected GraphQL API schema."
+                                matched = True
+                                break
+                        except Exception:
+                            pass
+
+                if not matched:
+                    responses = [o for _, o in probe_outcomes if isinstance(o, httpx.Response)]
+                    auth_401 = next((r for r in responses if r.status_code == 401), None)
+                    auth_403 = next((r for r in responses if r.status_code == 403), None)
+                    www_auth_resp = next(
+                        (
+                            r
+                            for r in responses
+                            if "www-authenticate" in {k.lower() for k in r.headers}
+                        ),
+                        None,
+                    )
+                    if auth_401 is not None or (auth_403 is None and www_auth_resp is not None):
+                        target_r = auth_401 or www_auth_resp
+                        assert target_r is not None
+                        hdrs_low = {k.lower(): v for k, v in target_r.headers.items()}
+                        hint = "Authentication challenge detected."
+                        if any(k.startswith("sforce-") for k in hdrs_low):
+                            hint = "Detected Salesforce API endpoint requiring sign-in."
+                        elif "odata-version" in hdrs_low:
+                            hint = "Detected OData service requiring sign-in."
+                        www_hdr = target_r.headers.get("www-authenticate", "")
+                        _raise_auth_failure(
+                            401,
+                            step2_detail=hint,
+                            technical=f"HTTP {target_r.status_code} {www_hdr}".strip(),
+                        )
+                    if auth_403 is not None:
+                        hdrs_low = {k.lower(): v for k, v in auth_403.headers.items()}
+                        hint = "Endpoint returned HTTP 403 Forbidden."
+                        if any(k.startswith("sforce-") for k in hdrs_low):
+                            hint = "Detected Salesforce API endpoint (access forbidden)."
+                        elif "odata-version" in hdrs_low:
+                            hint = "Detected OData service (access forbidden)."
+                        www_hdr = auth_403.headers.get("www-authenticate", "")
+                        _raise_auth_failure(
+                            403,
+                            step2_detail=hint,
+                            technical=f"HTTP 403 {www_hdr}".strip(),
+                        )
+                    html_resp = next(
+                        (
+                            r
+                            for r in responses
+                            if r.status_code == 200 and self._is_html_login_response(r)
+                        ),
+                        None,
+                    )
+                    if html_resp is not None:
+                        _raise_auth_failure(
+                            401,
+                            step2_detail="Web sign-in page returned instead of API metadata.",
+                            technical="HTTP 200 text/html login page",
+                            title="Sign-in page detected",
+                        )
+
+                    exceptions = [o for _, o in probe_outcomes if isinstance(o, BaseException)]
+                    if not responses and any(
+                        isinstance(e, httpx.TimeoutException) for e in exceptions
+                    ):
+                        self._fail_probe(
+                            504,
+                            title="Connection timed out",
+                            reason="The server did not respond within 5 seconds.",
+                            fix="Verify the server is online and reachable from this network.",
+                            technical="; ".join(str(e) for e in exceptions[:2]),
+                            code="TIMEOUT",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail="Timed out.",
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    if not responses and exceptions:
+                        self._fail_probe(
+                            502,
+                            title="Unable to reach server",
+                            reason="We couldn't establish a connection to that address.",
+                            fix="Check the server URL, port, and firewall rules, then try again.",
+                            technical=str(exceptions[0]),
+                            code="CONNECTION_FAILED",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail="Connection refused or unreachable.",
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    self._fail_probe(
+                        502,
+                        title="No compatible data service found",
+                        reason=(
+                            "The server responded, but no supported REST, OData, or "
+                            "GraphQL metadata was found."
+                        ),
+                        fix="Check the endpoint URL or select the specific system type manually.",
+                        technical=f"Probe statuses: {[r.status_code for r in responses]}",
+                        code="UNSUPPORTED_PROTOCOL",
+                        steps=[
+                            step1,
+                            ProbeStep(
+                                step=2,
+                                name="Protocol Detection",
+                                status="failed",
+                                detail="No matching API schema endpoint.",
+                            ),
+                            ProbeStep(
+                                step=3, name="Auth & Discovery", status="skipped", detail="Skipped."
+                            ),
+                        ],
+                    )
+
+            elif req.protocol in {"yaml_profile", "yaml_spec"}:
+                if req.protocol == "yaml_profile":
+                    if not req.profile_template:
+                        self._fail_probe(
+                            400,
+                            title="Missing system template",
+                            reason="Please select a cloud application template before connecting.",
+                            fix="Choose a template such as Salesforce or SAP S/4HANA.",
+                            technical="yaml_profile requires profile_template",
+                            code="INVALID_CONFIG",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail="Missing profile_template.",
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    try:
+                        rendered = load_profile_template(
+                            req.profile_template,
+                            base_url=req.endpoint_url,
+                            auth_profile=req.auth_profile,
+                            api_version=req.api_version,
+                            allow_private_network=req.allow_private_network,
+                            extra_vars=extra_vars,
+                        )
+                    except (KeyError, ValueError) as exc:
+                        self._fail_probe(
+                            400,
+                            title="Invalid system template",
+                            reason="The selected system template could not be loaded.",
+                            fix="Choose a valid system template and address.",
+                            technical=str(exc),
+                            code="INVALID_CONFIG",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail=redact_text(str(exc)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    if rendered.get("protocol") == "odata":
+                        detected_protocol = "odata"
+                        step2_detail = f"Matched {req.profile_template} (OData)."
+                    else:
+                        step2_detail = f"Matched {req.profile_template} profile."
+                else:
+                    if not req.yaml_spec_text:
+                        self._fail_probe(
+                            400,
+                            title="Missing API specification",
+                            reason="Please provide a YAML connector specification.",
+                            fix="Paste a valid connector YAML spec and retry.",
+                            technical="yaml_spec requires yaml_spec_text",
+                            code="INVALID_CONFIG",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail="Missing yaml_spec_text.",
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    try:
+                        YAMLConnectorSpec.from_yaml(req.yaml_spec_text)
+                    except Exception as exc:
+                        self._fail_probe(
+                            400,
+                            title="Invalid connector specification",
+                            reason="The supplied YAML specification has a syntax or schema error.",
+                            fix="Review the YAML specification formatting and try again.",
+                            technical=str(exc),
+                            code="INVALID_SPEC",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail=redact_text(str(exc)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    step2_detail = "Validated declarative connector specification."
+
+                # Live HTTP reachability & auth check for yaml_profile (non-odata) and yaml_spec
+                if detected_protocol in {"yaml_profile", "yaml_spec"}:
+                    try:
+                        live_resp = await asyncio.wait_for(
+                            probe_client.get("", headers=auth_headers),
+                            timeout=_PROBE_OVERALL_SECONDS,
+                        )
+                        if (
+                            live_resp.status_code == 404
+                            and req.profile_template
+                            and req.profile_template.startswith("salesforce")
+                        ):
+                            live_resp = await asyncio.wait_for(
+                                probe_client.get(
+                                    f"/services/data/{req.api_version}", headers=auth_headers
+                                ),
+                                timeout=_PROBE_OVERALL_SECONDS,
+                            )
+                    except SSRFResolutionError as exc:
+                        self._fail_probe(
+                            502,
+                            title="We couldn't reach that server address",
+                            reason="The address or redirect target could not be resolved.",
+                            fix="Check the URL and try again.",
+                            technical=str(exc),
+                            code="DNS_RESOLUTION_FAILED",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail=redact_text(str(exc)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    except SSRFBlockedError as exc:
+                        self._fail_probe(
+                            400,
+                            title="Connection blocked by security policy",
+                            reason="The server redirected to a restricted or internal address.",
+                            fix=(
+                                "Ensure the URL does not redirect to private or "
+                                "metadata IP addresses."
+                            ),
+                            technical=str(exc),
+                            code="SSRF_BLOCKED",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail=redact_text(str(exc)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    except (TimeoutError, httpx.TimeoutException) as exc:
+                        self._fail_probe(
+                            504,
+                            title="Connection timed out",
+                            reason="The server did not respond within 5 seconds.",
+                            fix="Check that the server is reachable and try again.",
+                            technical=str(exc) or "Timeout",
+                            code="TIMEOUT",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="passed",
+                                    detail=step2_detail,
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="failed",
+                                    detail="Timed out.",
+                                ),
+                            ],
+                        )
+                    except httpx.ConnectError as exc:
+                        self._fail_probe(
+                            502,
+                            title="Unable to reach server",
+                            reason="We couldn't establish a connection to that address.",
+                            fix="Verify the server URL and network access, then retry.",
+                            technical=str(exc),
+                            code="CONNECTION_FAILED",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail=redact_text(str(exc)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+
+                    if live_resp.status_code in {401, 403}:
+                        _raise_auth_failure(
+                            live_resp.status_code,
+                            step2_detail=step2_detail,
+                            technical=f"HTTP {live_resp.status_code}",
+                        )
+                    if live_resp.status_code == 200 and self._is_html_login_response(live_resp):
+                        _raise_auth_failure(
+                            401,
+                            step2_detail=step2_detail,
+                            technical="HTTP 200 text/html login page",
+                            title="Sign-in page detected",
+                        )
+                    if live_resp.status_code >= 400:
+                        self._fail_probe(
+                            502,
+                            title="Server returned an error",
+                            reason=f"The service responded with status {live_resp.status_code}.",
+                            fix="Verify the endpoint URL and service availability.",
+                            technical=f"HTTP {live_resp.status_code}",
+                            code="UPSTREAM_ERROR",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="passed",
+                                    detail=step2_detail,
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="failed",
+                                    detail=f"HTTP {live_resp.status_code}",
+                                ),
+                            ],
+                        )
+
+            step2 = ProbeStep(
+                step=2,
+                name="Protocol Detection",
+                status="passed",
+                detail=step2_detail,
+            )
+
+            # Build connector for Step 3 discovery (preserving sap_s4hana_odata_v4 via yaml_profile)
+            reg_protocol: Literal[
+                "sql",
+                "openapi3",
+                "odata",
+                "graphql",
+                "yaml_profile",
+                "yaml_spec",
+                "file_upload",
+                "file_export",
+            ]
+            reg_protocol = (
+                "yaml_profile"
+                if req.protocol == "yaml_profile"
+                else detected_protocol  # type: ignore[assignment]
+            )
+
+            temp_req = RegisterConnectionRequest(
+                conn_id=conn_id,
+                protocol=reg_protocol,
+                endpoint_url=resolved_endpoint_url,
+                role=req.role,
+                auth_profile=req.auth_profile,
+                profile_template=req.profile_template,
+                api_version=req.api_version,
+                allow_private_network=req.allow_private_network,
+                sdl_text=req.sdl_text,
+                yaml_spec_text=req.yaml_spec_text,
+                extra_vars=extra_vars,
+            )
+
+            prev_req = self._connections.get(conn_id)
+            self._connections[conn_id] = temp_req
+            discovery_client = probe_client
+            extra_discovery_client: httpx.AsyncClient | None = None
+            if reg_protocol == "graphql":
+                exact_gql_client = _build_exact_graphql_client(
+                    resolved_endpoint_url,
+                    allow_private_network=req.allow_private_network,
+                    inner_transport=self._transport_override,
+                    resolver=self._resolver,
+                    timeout=_PROBE_TIMEOUT,
+                )
+                if exact_gql_client is not None:
+                    exact_gql_client.event_hooks["response"] = [_capture_response]
+                    extra_discovery_client = exact_gql_client
+                    discovery_client = exact_gql_client
+            elif resolved_endpoint_url.rstrip("/") != base_url:
+                extra_discovery_client = create_guarded_async_client(
+                    base_url=resolved_endpoint_url.rstrip("/"),
+                    allow_private_network=req.allow_private_network,
+                    inner_transport=self._transport_override,
+                    resolver=self._resolver,
+                    timeout=_PROBE_TIMEOUT,
+                    validate_base_url=False,
+                )
+                extra_discovery_client.event_hooks["response"] = [_capture_response]
+                discovery_client = extra_discovery_client
+
+            probe_succeeded = False
+            try:
+                with skip_base_url_validation():
+                    connector = self.build_connector(conn_id)
+                inner_conn = getattr(connector, "_inner", connector)
+                if hasattr(inner_conn, "_client"):
+                    old_inner_client = inner_conn._client
+                    inner_conn._client = discovery_client
+                    with contextlib.suppress(Exception):
+                        await old_inner_client.aclose()
+                catalog = await asyncio.wait_for(
+                    connector.discover_schema(), timeout=_PROBE_OVERALL_SECONDS
+                )
+                if any(
+                    r.status_code == 200 and self._is_html_login_response(r)
+                    for r in last_responses
+                ):
+                    _raise_auth_failure(
+                        401,
+                        step2_detail=step2_detail,
+                        technical="HTML login page returned during discovery",
+                        title="Sign-in page detected",
+                    )
+                probe_succeeded = True
+            except SSRFResolutionError as exc:
+                self._fail_probe(
+                    502,
+                    title="We couldn't reach that server address",
+                    reason="A server address or redirect could not be resolved.",
+                    fix="Verify the server address and DNS settings.",
+                    technical=str(exc),
+                    code="DNS_RESOLUTION_FAILED",
+                    steps=[
+                        step1,
+                        step2,
+                        ProbeStep(
+                            step=3,
+                            name="Auth & Discovery",
+                            status="failed",
+                            detail=redact_text(str(exc)),
+                        ),
+                    ],
+                )
+            except SSRFBlockedError as exc:
+                self._fail_probe(
+                    400,
+                    title="Connection blocked by security policy",
+                    reason="The server redirected to a restricted or internal network address.",
+                    fix=(
+                        "Ensure the endpoint does not redirect to private or "
+                        "metadata IP addresses."
+                    ),
+                    technical=str(exc),
+                    code="SSRF_BLOCKED",
+                    steps=[
+                        step1,
+                        step2,
+                        ProbeStep(
+                            step=3,
+                            name="Auth & Discovery",
+                            status="failed",
+                            detail=redact_text(str(exc)),
+                        ),
+                    ],
+                )
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                self._fail_probe(
+                    504,
+                    title="Discovery timed out",
+                    reason="Reading the service metadata took longer than 5 seconds.",
+                    fix="Check server responsiveness and try again.",
+                    technical=str(exc) or "Timeout",
+                    code="TIMEOUT",
+                    steps=[
+                        step1,
+                        step2,
+                        ProbeStep(
+                            step=3, name="Auth & Discovery", status="failed", detail="Timed out."
+                        ),
+                    ],
+                )
+            except httpx.HTTPStatusError as exc:
+                sc = exc.response.status_code
+                if sc in {401, 403}:
+                    _raise_auth_failure(sc, step2_detail=step2_detail, technical=str(exc))
+                self._fail_probe(
+                    502,
+                    title="Service returned an error",
+                    reason=f"We could not read metadata because the server returned HTTP {sc}.",
+                    fix="Verify the endpoint URL and service health.",
+                    technical=str(exc),
+                    code="UPSTREAM_ERROR",
+                    steps=[
+                        step1,
+                        step2,
+                        ProbeStep(
+                            step=3, name="Auth & Discovery", status="failed", detail=f"HTTP {sc}"
+                        ),
+                    ],
+                )
+            except httpx.ConnectError as exc:
+                self._fail_probe(
+                    502,
+                    title="Unable to reach server",
+                    reason="We couldn't establish a connection to that address.",
+                    fix="Check the server URL, port, and network connectivity.",
+                    technical=str(exc),
+                    code="CONNECTION_FAILED",
+                    steps=[
+                        step1,
+                        step2,
+                        ProbeStep(
+                            step=3,
+                            name="Auth & Discovery",
+                            status="failed",
+                            detail=redact_text(str(exc)),
+                        ),
+                    ],
+                )
+            except ConnectionProbeError:
+                raise
+            except Exception as exc:
+                html_seen = any(
+                    r.status_code == 200 and self._is_html_login_response(r) for r in last_responses
+                )
+                if html_seen:
+                    _raise_auth_failure(
+                        401,
+                        step2_detail=step2_detail,
+                        technical=f"HTML login page returned during discovery: {exc}",
+                        title="Sign-in page detected",
+                    )
+                self._fail_probe(
+                    502,
+                    title="Could not read service metadata",
+                    reason=(
+                        "The server responded, but its metadata format was invalid "
+                        "or incomplete."
+                    ),
+                    fix="Confirm the URL points to a valid API metadata endpoint.",
+                    technical=str(exc),
+                    code="DISCOVERY_FAILED",
+                    steps=[
+                        step1,
+                        step2,
+                        ProbeStep(
+                            step=3,
+                            name="Auth & Discovery",
+                            status="failed",
+                            detail=redact_text(str(exc)),
+                        ),
+                    ],
+                )
+            finally:
+                if extra_discovery_client is not None:
+                    with contextlib.suppress(Exception):
+                        await extra_discovery_client.aclose()
+                if not probe_succeeded or not req.register_on_success:
+                    if prev_req is None:
+                        self._connections.pop(conn_id, None)
+                    else:
+                        self._connections[conn_id] = prev_req
+
+            if req.register_on_success:
+                self._connections[conn_id] = temp_req
+                self._injected_connectors.pop(conn_id, None)
+                self._catalog_cache[conn_id] = catalog
+                self._sync_mirroring_exports(conn_id, catalog)
+
+            entities = [
+                EntityListItem(
+                    name=ent.name,
+                    primary_key=ent.primary_key,
+                    field_count=len(ent.fields),
+                    fk_count=len(ent.foreign_keys),
+                    side_effect_count=len(ent.side_effects),
+                    row_count=None,
+                )
+                for _, ent in sorted(catalog.entities.items())
+            ]
+            step3 = ProbeStep(
+                step=3,
+                name="Auth & Discovery",
+                status="passed",
+                detail=f"Discovered {len(entities)} table(s)/object(s).",
+            )
+            summary = ConnectionSummary(
+                conn_id=conn_id,
+                protocol=reg_protocol,
+                endpoint_url=redact_url(resolved_endpoint_url),
+                auth_profile=req.auth_profile,
+                profile_template=req.profile_template,
+                allow_private_network=req.allow_private_network,
+            )
+            return ProbeConnectionResponse(
+                status="connected",
+                conn_id=conn_id,
+                detected_protocol=detected_protocol,
+                endpoint_url=redact_url(resolved_endpoint_url),
+                steps=[step1, step2, step3],
+                entity_count=len(entities),
+                total_rows=None,
+                entities=entities,
+                summary=summary,
+            )
+        finally:
+            await probe_client.aclose()
+
     def close(self) -> None:
         for fc in self._file_connectors.values():
             fc.close()
+        for ec in self._export_connectors.values():
+            ec.close()
         self.broker.close()
         self.state.close()

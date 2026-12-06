@@ -1,0 +1,656 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  Eye,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import {
+  BlastRadiusReport,
+  BusinessRuleSpec,
+  MergeProposal,
+  RuleCompilePreviewResponse,
+  RunSummary,
+  StaleArtifactHashError,
+  StudioTransport,
+} from "@/types/studio";
+
+interface Step3CleanReviewProps {
+  transport: StudioTransport;
+  runId: string;
+  sourceConnId: string;
+  entityNames: string[];
+  onBack: () => void;
+  onCompleteStep3: (runSummary: RunSummary) => void;
+}
+
+export function Step3CleanReview({
+  transport,
+  runId,
+  sourceConnId,
+  entityNames,
+  onBack,
+  onCompleteStep3,
+}: Step3CleanReviewProps) {
+  const [selectedEntity, setSelectedEntity] = useState(entityNames[0] ?? "");
+  const [merges, setMerges] = useState<MergeProposal[]>([]);
+  const [safety, setSafety] = useState<BlastRadiusReport | null>(null);
+  const [activeRules, setActiveRules] = useState<BusinessRuleSpec[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // Filter & cleanup rule state
+  const [ruleText, setRuleText] = useState("");
+  const [rulePreview, setRulePreview] = useState<RuleCompilePreviewResponse | null>(null);
+  const [ruleBusy, setRuleBusy] = useState(false);
+  const [ruleStatus, setRuleStatus] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<string | null>(null);
+
+  // Approve & start transfer
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (entityNames.length > 0 && !entityNames.includes(selectedEntity)) {
+      setSelectedEntity(entityNames[0]);
+    }
+  }, [entityNames, selectedEntity]);
+
+  const loadStep3Data = useCallback(async () => {
+    if (!runId) return;
+    setLoading(true);
+    try {
+      const [hygieneGate, safetyPreview, rules] = await Promise.all([
+        transport.getGateArtifact(runId, "hygiene_approval").catch(() => null),
+        transport.getSafetyPreview(runId).catch(() => null),
+        transport.listRunRules(runId).catch(() => []),
+      ]);
+      const proposals =
+        (hygieneGate?.payload?.proposals as MergeProposal[] | undefined) ?? [];
+      setMerges(proposals);
+      setSafety(safetyPreview);
+      setActiveRules(rules);
+    } finally {
+      setLoading(false);
+    }
+  }, [transport, runId]);
+
+  useEffect(() => {
+    void loadStep3Data();
+  }, [loadStep3Data]);
+
+  const handlePreviewImpact = async () => {
+    if (!ruleText.trim() || !selectedEntity) return;
+    setRuleBusy(true);
+    setRuleError(null);
+    setRuleStatus(null);
+    try {
+      const res = await transport.compilePreviewRule({
+        source_conn_id: sourceConnId,
+        entity: selectedEntity,
+        rule_text: ruleText.trim(),
+        redact_pii: true,
+      });
+      setRulePreview(res);
+    } catch (err) {
+      setRulePreview(null);
+      setRuleError(
+        err instanceof Error ? err.message : "Could not preview that cleanup rule."
+      );
+    } finally {
+      setRuleBusy(false);
+    }
+  };
+
+  const handleApplyRule = async () => {
+    if (!runId || !ruleText.trim() || !selectedEntity) return;
+    setRuleBusy(true);
+    setRuleError(null);
+    setRuleStatus(null);
+    try {
+      const res = await transport.applyRule({
+        run_id: runId,
+        source_conn_id: sourceConnId,
+        entity: selectedEntity,
+        rule_text: ruleText.trim(),
+        rule: rulePreview?.rule ?? null,
+      });
+      setActiveRules(res.active_rules);
+      setRuleStatus("Cleanup rule applied. Transfer counts and safety check updated.");
+      setRuleText("");
+      setRulePreview(null);
+      const updatedSafety = await transport.getSafetyPreview(runId).catch(() => null);
+      if (updatedSafety) setSafety(updatedSafety);
+      const hygieneGate = await transport.getGateArtifact(runId, "hygiene_approval").catch(() => null);
+      if (hygieneGate?.payload?.proposals) {
+        setMerges(hygieneGate.payload.proposals as MergeProposal[]);
+      }
+    } catch (err) {
+      setRuleError(err instanceof Error ? err.message : "Could not apply rule.");
+    } finally {
+      setRuleBusy(false);
+    }
+  };
+
+  const handleRemoveRule = async (ruleId: string) => {
+    if (!runId) return;
+    setRuleBusy(true);
+    setRuleError(null);
+    setRuleStatus(null);
+    try {
+      const res = await transport.removeRule(runId, ruleId);
+      setActiveRules(res.remaining_rules);
+      setRuleStatus("Rule removed. Safety check refreshed.");
+      const updatedSafety = await transport.getSafetyPreview(runId).catch(() => null);
+      if (updatedSafety) setSafety(updatedSafety);
+    } catch (err) {
+      setRuleError(err instanceof Error ? err.message : "Could not remove rule.");
+    } finally {
+      setRuleBusy(false);
+    }
+  };
+
+  const approveWithFreshHash = async (gate: "hygiene_approval" | "execution_approval") => {
+    const latest = await transport.getGateArtifact(runId, gate);
+    try {
+      await transport.approveGate(runId, {
+        gate,
+        approver: "studio-operator",
+        expected_artifact_hash: latest.artifact_hash,
+      });
+    } catch (err) {
+      if (err instanceof StaleArtifactHashError) {
+        const refreshed = await transport.getGateArtifact(runId, gate);
+        await transport.approveGate(runId, {
+          gate,
+          approver: "studio-operator",
+          expected_artifact_hash: refreshed.artifact_hash,
+        });
+      } else {
+        throw err;
+      }
+    }
+  };
+
+  const handleApproveAndStart = async () => {
+    setStarting(true);
+    setStartError(null);
+    try {
+      let current = await transport.getRunSummary(runId);
+
+      if (current.state === "AWAITING_SCHEMA_APPROVAL") {
+        throw new Error(
+          "Field matches need to be confirmed again because a connection changed. Go back to Step 2 and click Continue."
+        );
+      }
+
+      if (current.state === "AWAITING_HYGIENE_APPROVAL") {
+        await approveWithFreshHash("hygiene_approval");
+        current = await transport.resumeRun(runId);
+      }
+
+      if (current.state === "AWAITING_EXECUTION_APPROVAL") {
+        await approveWithFreshHash("execution_approval");
+        current = await transport.resumeRun(runId);
+      }
+
+      onCompleteStep3(current);
+    } catch (err) {
+      setStartError(
+        err instanceof Error ? err.message : "Could not start the data transfer."
+      );
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const totalEstimatedWrites = Object.values(safety?.estimated_inserts ?? {}).reduce(
+    (sum, n) => sum + n,
+    0
+  );
+
+  const riskBadge =
+    (safety?.irreversible_risk_score ?? 0) >= 60
+      ? { label: "Needs review", cls: "bg-amber-50 border-gt-amber text-amber-900" }
+      : (safety?.irreversible_risk_score ?? 0) >= 30
+        ? { label: "Moderate impact", cls: "bg-purple-50 border-gt-purple/30 text-gt-purpleDark" }
+        : { label: "Safe to proceed", cls: "bg-teal-50 border-gt-teal/50 text-gt-teal" };
+
+  return (
+    <div className="space-y-8">
+      {/* Page Title */}
+      <div className="space-y-1.5">
+        <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">Clean and review</h1>
+        <p className="text-sm text-gt-slate">
+          Check for duplicate records, add optional filter or cleanup rules, and review the final
+          safety check before transferring.
+        </p>
+      </div>
+
+      {/* Card 1: Duplicate Cleanup */}
+      <section
+        data-testid="card-duplicate-cleanup"
+        className="bg-white border border-gt-border rounded-lg p-6 space-y-4"
+      >
+        <div className="space-y-1">
+          <h2 className="text-base font-semibold text-gt-ink">Duplicate Cleanup</h2>
+          <p className="text-sm text-gt-slate">
+            Similar records found in your source data are combined so your destination stays clean.
+          </p>
+        </div>
+
+        {loading ? (
+          <div className="text-xs text-gt-slate flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />
+            <span>Checking for duplicate records...</span>
+          </div>
+        ) : merges.length === 0 ? (
+          <div
+            data-testid="no-duplicates-banner"
+            className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-3.5 flex items-center gap-2 text-sm text-gt-ink"
+          >
+            <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+            <span>No duplicates found</span>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {merges.map((m) => (
+              <div
+                key={`${m.entity}-${m.golden_source_id}`}
+                data-testid={`duplicate-merge-${m.golden_source_id}`}
+                className="border border-gt-border rounded-md p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-gt-ink">
+                    {m.entity}: Combining {m.merged_source_ids.length} matching records into{" "}
+                    {m.golden_source_id}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-teal-50 border border-gt-teal/40 text-gt-teal font-medium">
+                    {Math.round(m.match_score * 100)}% match
+                  </span>
+                </div>
+
+                {m.before_records && m.golden_record && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-2">
+                      <div className="font-semibold text-gt-slate">Before (Duplicate rows)</div>
+                      {m.before_records.map((rec, idx) => (
+                        <div
+                          key={idx}
+                          className="bg-white border border-gt-border rounded p-2 space-y-1"
+                        >
+                          {Object.entries(rec).map(([k, v]) => (
+                            <div key={k} className="flex justify-between gap-2">
+                              <span className="text-gt-slate">{k}</span>
+                              <span className="text-gt-ink font-medium">
+                                {v === null ? "Empty" : String(v)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="border border-gt-teal/60 rounded-md p-3 bg-teal-50/30 space-y-2">
+                      <div className="font-semibold text-gt-teal">After (Combined record)</div>
+                      <div className="bg-white border border-gt-border rounded p-2 space-y-1">
+                        {Object.entries(m.golden_record).map(([k, v]) => (
+                          <div key={k} className="flex justify-between gap-2">
+                            <span className="text-gt-slate">{k}</span>
+                            <span className="text-gt-ink font-semibold">
+                              {v === null ? "Empty" : String(v)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-gt-slate">{m.reason}</p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Card 2: Optional Filter & Cleanup Rules */}
+      <section
+        data-testid="card-filter-rules"
+        className="bg-white border border-gt-border rounded-lg p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-gt-ink">
+              Optional Filter &amp; Cleanup Rules
+            </h2>
+            <p className="text-sm text-gt-slate">
+              Describe records to skip or standardize in plain English before transferring.
+            </p>
+          </div>
+
+          {entityNames.length >= 2 && (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-gt-slate">Table:</span>
+              <select
+                value={selectedEntity}
+                onChange={(e) => setSelectedEntity(e.target.value)}
+                data-testid="rule-entity-select"
+                aria-label="Choose table for rule"
+                className="border border-gt-border rounded-md px-2.5 py-1.5 bg-white text-xs text-gt-ink"
+              >
+                {entityNames.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-3">
+          <input
+            type="text"
+            value={ruleText}
+            onChange={(e) => setRuleText(e.target.value)}
+            data-testid="rule-input"
+            placeholder="e.g. Exclude records where STATUS = 'Archived'"
+            className="w-full border border-gt-border rounded-md px-3.5 py-2.5 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+          />
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={ruleBusy || !ruleText.trim()}
+              onClick={() => void handlePreviewImpact()}
+              data-testid="rule-preview-btn"
+              className="px-3.5 py-2 rounded-md border border-gt-purple text-gt-purple bg-white hover:bg-purple-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+            >
+              <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>Preview Impact</span>
+            </button>
+            <button
+              type="button"
+              disabled={ruleBusy || !ruleText.trim()}
+              onClick={() => void handleApplyRule()}
+              data-testid="rule-apply-btn"
+              className="px-3.5 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+            >
+              <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>Apply</span>
+            </button>
+          </div>
+        </div>
+
+        {ruleError && (
+          <div className="border border-gt-coral/60 bg-red-50/60 rounded-md p-3 text-xs text-gt-ink flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
+            <span>{ruleError}</span>
+          </div>
+        )}
+
+        {ruleStatus && (
+          <div
+            data-testid="rule-status-msg"
+            className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-3 text-xs text-gt-ink flex items-center gap-2"
+          >
+            <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+            <span>{ruleStatus}</span>
+          </div>
+        )}
+
+        {rulePreview && (
+          <div
+            data-testid="rule-impact-preview"
+            className="border border-gt-border rounded-md p-4 bg-gt-canvas/50 space-y-3"
+          >
+            <div className="grid grid-cols-3 gap-3 text-center">
+              <div className="bg-white border border-gt-border rounded-md p-3">
+                <div className="text-[11px] text-gt-slate">Rows checked</div>
+                <div
+                  data-testid="rule-rows-before"
+                  className="text-lg font-semibold text-gt-ink mt-0.5"
+                >
+                  {rulePreview.rows_before}
+                </div>
+              </div>
+              <div className="bg-white border border-gt-border rounded-md p-3">
+                <div className="text-[11px] text-gt-slate">Rows skipped</div>
+                <div
+                  data-testid="rule-rows-excluded"
+                  className="text-lg font-semibold text-gt-coral mt-0.5"
+                >
+                  {rulePreview.rows_excluded}
+                </div>
+              </div>
+              <div className="bg-white border border-gt-border rounded-md p-3">
+                <div className="text-[11px] text-gt-slate">Rows updated</div>
+                <div
+                  data-testid="rule-rows-modified"
+                  className="text-lg font-semibold text-gt-teal mt-0.5"
+                >
+                  {rulePreview.rows_modified}
+                </div>
+              </div>
+            </div>
+
+            {rulePreview.sample_diffs.length > 0 && (
+              <div className="border border-gt-border rounded-md overflow-x-auto bg-white">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-gt-canvas/70 border-b border-gt-border text-[11px] text-gt-slate">
+                    <tr>
+                      <th className="px-3 py-2">Row</th>
+                      <th className="px-3 py-2">Result</th>
+                      <th className="px-3 py-2">Before</th>
+                      <th className="px-3 py-2">After</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gt-border">
+                    {rulePreview.sample_diffs.slice(0, 6).map((diff) => (
+                      <tr key={diff.row_index}>
+                        <td className="px-3 py-2 text-gt-slate">#{diff.row_index}</td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                              diff.status === "EXCLUDED"
+                                ? "bg-red-50 text-gt-coral"
+                                : diff.status === "MODIFIED"
+                                  ? "bg-teal-50 text-gt-teal"
+                                  : "bg-gt-canvas text-gt-slate"
+                            }`}
+                          >
+                            {diff.status === "EXCLUDED"
+                              ? "Skipped"
+                              : diff.status === "MODIFIED"
+                                ? "Updated"
+                                : "Unchanged"}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-[11px] text-gt-slate max-w-[220px] truncate">
+                          {JSON.stringify(diff.before_row)}
+                        </td>
+                        <td className="px-3 py-2 text-[11px] text-gt-ink max-w-[220px] truncate">
+                          {diff.status === "EXCLUDED"
+                            ? "Excluded from transfer"
+                            : JSON.stringify(diff.after_row)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeRules.length > 0 && (
+          <div className="space-y-2 pt-2 border-t border-gt-border" data-testid="active-rules-list">
+            <div className="text-xs font-semibold text-gt-slate">
+              Active Rules ({activeRules.length})
+            </div>
+            {activeRules.map((r) => (
+              <div
+                key={r.rule_id}
+                data-testid={`active-rule-${r.rule_id}`}
+                className="flex items-center justify-between gap-3 bg-gt-canvas/60 border border-gt-border rounded-md px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0">
+                  <span className="font-semibold text-gt-purple mr-1.5">[{r.entity}]</span>
+                  <span className="text-gt-ink">{r.rule_text}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={ruleBusy}
+                  onClick={() => void handleRemoveRule(r.rule_id)}
+                  data-testid={`remove-rule-btn-${r.rule_id}`}
+                  className="px-2.5 py-1 rounded border border-gt-coral/40 text-gt-coral hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1 shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  <span>Remove</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Card 3: Pre-Transfer Safety Check */}
+      <section
+        data-testid="card-safety-check"
+        className="bg-white border border-gt-border rounded-lg p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-gt-ink flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-gt-teal" strokeWidth={1.75} />
+              <span>Pre-Transfer Safety Check</span>
+            </h2>
+            <p className="text-sm text-gt-slate">
+              Live check of destination automations, auto-numbering fields, and record counts.
+            </p>
+          </div>
+          {safety && (
+            <span
+              data-testid="safety-risk-badge"
+              className={`px-3 py-1 rounded-full border text-xs font-medium ${riskBadge.cls}`}
+            >
+              {riskBadge.label}
+            </span>
+          )}
+        </div>
+
+        {safety ? (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40">
+                <div className="text-gt-slate">Records to transfer</div>
+                <div className="text-xl font-semibold text-gt-ink mt-1">
+                  {totalEstimatedWrites.toLocaleString()}
+                </div>
+              </div>
+              <div className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40">
+                <div className="text-gt-slate">Destination tables</div>
+                <div className="text-xl font-semibold text-gt-ink mt-1">
+                  {safety.affected_entities.length}
+                </div>
+              </div>
+              <div className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40">
+                <div className="text-gt-slate">Active rules &amp; triggers</div>
+                <div className="text-xl font-semibold text-gt-ink mt-1">
+                  {safety.side_effects.length}
+                </div>
+              </div>
+            </div>
+
+            {safety.sequence_findings.length > 0 && (
+              <div className="space-y-2">
+                <div className="font-semibold text-gt-ink">Auto-number notes</div>
+                {safety.sequence_findings.map((sf) => (
+                  <div
+                    key={`${sf.entity}.${sf.field}`}
+                    className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3 space-y-1"
+                  >
+                    <div className="font-semibold text-gt-ink">
+                      {sf.entity} ({sf.field})
+                    </div>
+                    <p className="text-gt-slate">{sf.warning}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {safety.side_effects.length > 0 && (
+              <div className="space-y-2">
+                <div className="font-semibold text-gt-ink">Destination automations detected</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {safety.side_effects.map((eff) => (
+                    <div
+                      key={`${eff.entity}-${eff.name}`}
+                      className="border border-gt-border rounded-md p-3 bg-gt-canvas/30 space-y-1"
+                    >
+                      <div className="font-semibold text-gt-ink">{eff.name}</div>
+                      <div className="text-gt-slate">{eff.description}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {safety.warnings.length > 0 && (
+              <div className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3.5 space-y-1">
+                {safety.warnings.map((w) => (
+                  <div key={w} className="flex items-start gap-2 text-gt-ink">
+                    <AlertTriangle className="w-4 h-4 text-gt-amber shrink-0 mt-0.5" strokeWidth={1.75} />
+                    <span>{w}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="text-xs text-gt-slate">Loading safety check...</div>
+        )}
+      </section>
+
+      {startError && (
+        <div
+          data-testid="step3-error"
+          className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
+          <span>{startError}</span>
+        </div>
+      )}
+
+      {/* Bottom Action Bar */}
+      <div className="flex items-center justify-between pt-2 border-t border-gt-border">
+        <button
+          type="button"
+          onClick={onBack}
+          data-testid="step3-back-btn"
+          className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
+        >
+          <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
+          <span>Back</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={starting}
+          onClick={() => void handleApproveAndStart()}
+          data-testid="approve-start-transfer-btn"
+          className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+        >
+          {starting && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
+          <span>Approve &amp; Start Transfer →</span>
+        </button>
+      </div>
+    </div>
+  );
+}

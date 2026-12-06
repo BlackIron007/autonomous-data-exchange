@@ -1,6 +1,4 @@
-export type StudioMode = "live" | "sandbox";
-
-export type DrawerTab = "connect" | "schema" | "preflight" | "cutover" | null;
+export type StudioStep = 1 | 2 | 3 | 4;
 
 export type GateName =
   | "schema_approval"
@@ -33,6 +31,72 @@ export type RunEventType =
   | "PARITY_VERIFIED"
   | "ROLLBACK_COMPLETED";
 
+export type ConnectorProtocol =
+  | "auto"
+  | "sql"
+  | "openapi3"
+  | "odata"
+  | "graphql"
+  | "yaml_profile"
+  | "yaml_spec"
+  | "file_upload"
+  | "file_export";
+
+export interface ProbeStep {
+  step: number;
+  name: "Network Reachability" | "Protocol Detection" | "Auth & Discovery";
+  status: "passed" | "failed" | "action_required" | "skipped";
+  detail: string;
+}
+
+export interface ProbeErrorDetail {
+  error_title: string;
+  plain_english_reason: string;
+  suggested_fix: string;
+  technical_detail: string;
+  code: string;
+  steps: ProbeStep[];
+}
+
+export class ProbeError extends Error {
+  readonly status: number;
+  readonly detail: ProbeErrorDetail;
+
+  constructor(status: number, detail: ProbeErrorDetail) {
+    super(detail.plain_english_reason || detail.error_title);
+    this.name = "ProbeError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export interface ProbeConnectionRequest {
+  conn_id?: string;
+  role: "source" | "target";
+  protocol?: ConnectorProtocol;
+  endpoint_url: string;
+  auth_profile?: string;
+  profile_template?: string;
+  api_version?: string;
+  allow_private_network?: boolean;
+  sdl_text?: string;
+  yaml_spec_text?: string;
+  register_on_success?: boolean;
+  extra_vars?: Record<string, string>;
+}
+
+export interface ProbeConnectionResponse {
+  status: "connected";
+  conn_id: string;
+  detected_protocol: string;
+  endpoint_url: string;
+  steps: ProbeStep[];
+  entity_count: number;
+  total_rows?: number | null;
+  entities: EntityListItem[];
+  summary: ConnectionSummary;
+}
+
 export interface ConnectionSummary {
   conn_id: string;
   protocol: string;
@@ -47,6 +111,7 @@ export interface ConnectionSummary {
 
 export interface RegisterConnectionInput {
   conn_id: string;
+  role?: "source" | "target";
   protocol:
     | "sql"
     | "openapi3"
@@ -54,7 +119,8 @@ export interface RegisterConnectionInput {
     | "graphql"
     | "yaml_profile"
     | "yaml_spec"
-    | "file_upload";
+    | "file_upload"
+    | "file_export";
   endpoint_url: string;
   auth_profile?: string;
   profile_template?: string;
@@ -64,6 +130,8 @@ export interface RegisterConnectionInput {
   yaml_spec_text?: string;
   sync_mode?: "full" | "incremental";
   watermark_column?: string;
+  export_format?: "xlsx" | "csv";
+  target_mirror_conn_id?: string;
 }
 
 export interface StaticAuthInput {
@@ -80,6 +148,7 @@ export interface EntityListItem {
   field_count: number;
   fk_count: number;
   side_effect_count: number;
+  row_count?: number | null;
 }
 
 export interface PaginatedEntitiesResponse {
@@ -331,11 +400,36 @@ export interface CompiledMappingProposal {
       match_keys: string[];
       fuzzy_match_fields: string[];
       numeric_reconcile_fields: string[];
+      business_rules?: Array<Record<string, unknown>>;
     }>;
   };
   field_proposals: Record<string, FieldMappingProposal[]>;
   requires_hitl_review: boolean;
   llm_tokens_at_runtime: number;
+}
+
+export interface CreateRunInput {
+  run_id?: string;
+  source_conn_id: string;
+  target_conn_id: string;
+  mapping: CompiledMappingProposal["mapping_spec"];
+  auto_approve?: boolean;
+}
+
+export interface MigrationResult {
+  run_id: string;
+  state: RunState;
+  paused_gate?: GateName | null;
+  paused_artifact_hash?: string | null;
+  plan?: MigrationPlan | null;
+  merge_proposals?: MergeProposal[];
+  blast_radius?: BlastRadiusReport | null;
+  reconciliation?: RunSummary["reconciliation"];
+  quarantined_count?: number;
+  blocked_count?: number;
+  succeeded_count?: number;
+  compensated_count?: number;
+  sequence_gap_warnings?: string[];
 }
 
 export interface WritePhase {
@@ -494,21 +588,13 @@ export class StaleArtifactHashError extends Error {
 }
 
 export interface StudioTransport {
-  readonly mode: StudioMode;
   checkHealth(): Promise<StudioHealthStatus>;
   listProfiles(): Promise<Array<{ name: string; protocol: string; description: string }>>;
   registerStaticAuth(input: StaticAuthInput): Promise<{ profile_name: string }>;
-  startPkce(input: {
-    profile_name: string;
-    auth_url: string;
-    token_url: string;
-    client_id: string;
-    redirect_uri: string;
-    scopes: string[];
-  }): Promise<{ session_id: string; authorization_url: string; state: string }>;
   listConnections(): Promise<ConnectionSummary[]>;
   listRuns(): Promise<RunSummary[]>;
   registerConnection(input: RegisterConnectionInput): Promise<ConnectionSummary>;
+  probeConnection(input: ProbeConnectionRequest): Promise<ProbeConnectionResponse>;
   listEntities(
     connId: string,
     params: { search?: string; limit?: number; offset?: number }
@@ -520,8 +606,10 @@ export interface StudioTransport {
     target_conn_id: string;
     target_entity: string;
   }): Promise<CompiledMappingProposal>;
+  createRun(input: CreateRunInput): Promise<MigrationResult>;
   getRunSummary(runId: string): Promise<RunSummary>;
   getGateArtifact(runId: string, gate: GateName): Promise<GateArtifactSnapshot>;
+  getSafetyPreview(runId: string): Promise<BlastRadiusReport>;
   approveGate(
     runId: string,
     input: { gate: GateName; approver: string; expected_artifact_hash?: string; notes?: string }
@@ -529,9 +617,14 @@ export interface StudioTransport {
   resumeRun(runId: string): Promise<RunSummary>;
   getQuarantine(runId: string): Promise<QuarantineSnapshot>;
   proposeSelfHeal(runId: string): Promise<SelfHealPlan>;
-  applySelfHeal(runId: string): Promise<{ repaired_succeeded: number; still_quarantined: number }>;
+  applySelfHeal(
+    runId: string
+  ): Promise<{ repaired_succeeded: number; still_quarantined: number; unblocked_succeeded?: number }>;
   getRollbackPreflight(runId: string): Promise<RollbackPreflight>;
-  rollbackRun(runId: string, confirmSequenceGaps: boolean): Promise<{ state: RunState; compensated_count: number }>;
+  rollbackRun(
+    runId: string,
+    confirmSequenceGaps: boolean
+  ): Promise<{ state: RunState; compensated_count: number }>;
   getRunEvents(runId: string, sinceSeq?: number): Promise<RunEvent[]>;
   getCertificate(runId: string): Promise<{ json: AuditCertificatePayload; html: string }>;
   analyzeForensics(connId: string): Promise<ForensicsResponse>;
@@ -554,6 +647,10 @@ export interface StudioTransport {
     sync_mode: "full" | "incremental";
     watermark_column?: string;
   }): Promise<ConnectionSummary>;
+  downloadExportFile(
+    connId: string,
+    format: "xlsx" | "csv"
+  ): Promise<{ blob: Blob; filename: string }>;
   addVirtualEntity(connId: string, input: CreateVirtualEntityInput): Promise<EntitySchema>;
   addEntityField(connId: string, entityName: string, input: AddFieldInput): Promise<AddFieldResponse>;
   updateMapping(
@@ -567,5 +664,5 @@ export interface StudioTransport {
     sample_rows?: Array<Record<string, unknown>>;
     redact_pii?: boolean;
   }): Promise<MappingPreviewResponse>;
-  simulateArtifactDrift?(runId: string, gate: GateName): Promise<string>;
+  subscribeEvents?: (runId: string, onEvent: (ev: RunEvent) => void) => () => void;
 }

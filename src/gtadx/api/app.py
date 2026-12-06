@@ -21,9 +21,10 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from gtadx.api.manager import (
+    ConnectionProbeError,
     ControlPlaneManager,
     DuplicateSchemaError,
     RunConflictError,
@@ -47,6 +48,9 @@ from gtadx.api.models import (
     PaginatedEntitiesResponse,
     PKCECompleteRequest,
     PKCEStartRequest,
+    ProbeConnectionRequest,
+    ProbeConnectionResponse,
+    ProbeErrorDetail,
     PromoteFKRequest,
     PromoteFKResponse,
     RegisterConnectionRequest,
@@ -55,6 +59,7 @@ from gtadx.api.models import (
     RollbackRequest,
     RuleCompilePreviewRequest,
     RuleCompilePreviewResponse,
+    SafetyPreviewResponse,
     SFCliImportRequest,
     StaticAuthRequest,
     UpdateMappingRequest,
@@ -91,6 +96,14 @@ def create_control_plane_app(
     mgr = manager or ControlPlaneManager()
     app = FastAPI(title="GT-ADX Control Plane API", version="0.1.0")
     app.state.manager = mgr
+
+    @app.exception_handler(ConnectionProbeError)
+    async def _handle_probe_error(_request: Any, exc: ConnectionProbeError) -> JSONResponse:
+        payload = exc.error_detail.model_dump(mode="json")
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.error_detail.plain_english_reason, **payload},
+        )
 
     origins = cors_origins or [
         o.strip()
@@ -177,8 +190,70 @@ def create_control_plane_app(
     @app.post("/connections", response_model=ConnectionSummary, dependencies=auth_dep)
     async def create_connection(req: RegisterConnectionRequest) -> ConnectionSummary:
         try:
-            return mgr.register_connection(req)
+            summary = mgr.register_connection(req)
+            if (
+                req.protocol == "file_export"
+                and req.target_mirror_conn_id
+                and req.target_mirror_conn_id in mgr._connections
+            ):
+                summary = await mgr.configure_file_export_from_source(
+                    req.conn_id,
+                    req.target_mirror_conn_id,
+                    export_format=req.export_format,
+                )
+            return summary
         except SSRFBlockedError as exc:
+            err = ProbeErrorDetail(
+                error_title="Connection blocked by security policy",
+                plain_english_reason=(
+                    "Private, local, or restricted network addresses are blocked by default."
+                ),
+                suggested_fix=(
+                    "Use a public address or enable private network access for local servers."
+                ),
+                technical_detail=redact_text(str(exc)),
+                code="SSRF_BLOCKED",
+            )
+            raise ConnectionProbeError(400, err) from exc
+        except FileNotFoundError as exc:
+            err = ProbeErrorDetail(
+                error_title="Database file not found",
+                plain_english_reason="We couldn't find a SQLite database file at that location.",
+                suggested_fix="Check the file path and confirm the file exists on disk.",
+                technical_detail=redact_text(str(exc)),
+                code="SQLITE_FILE_NOT_FOUND",
+            )
+            raise ConnectionProbeError(400, err) from exc
+        except ValueError as exc:
+            err = ProbeErrorDetail(
+                error_title="Invalid connection details",
+                plain_english_reason=redact_text(str(exc)),
+                suggested_fix="Review the connection settings and try again.",
+                technical_detail=redact_text(str(exc)),
+                code="INVALID_URI",
+            )
+            raise ConnectionProbeError(400, err) from exc
+
+    @app.post("/connections/probe", response_model=ProbeConnectionResponse, dependencies=auth_dep)
+    async def probe_connection(req: ProbeConnectionRequest) -> ProbeConnectionResponse:
+        return await mgr.probe_connection(req)
+
+    @app.get("/connections/{conn_id}/export", dependencies=auth_dep)
+    async def export_connection(
+        conn_id: str,
+        format: Literal["xlsx", "csv"] = Query(default="xlsx"),
+        entity: str | None = Query(default=None),
+    ) -> Response:
+        try:
+            data, mime, fname = mgr.export_connection_data(conn_id, fmt=format, entity=entity)
+            return Response(
+                content=data,
+                media_type=mime,
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.post("/connections/upload", response_model=ConnectionSummary, dependencies=auth_dep)
@@ -244,9 +319,7 @@ def create_control_plane_app(
         response_model=EntitySchema,
         dependencies=auth_dep,
     )
-    async def create_virtual_entity(
-        conn_id: str, req: CreateVirtualEntityRequest
-    ) -> EntitySchema:
+    async def create_virtual_entity(conn_id: str, req: CreateVirtualEntityRequest) -> EntitySchema:
         try:
             return await mgr.add_virtual_entity(conn_id, req)
         except KeyError as exc:
@@ -286,9 +359,7 @@ def create_control_plane_app(
         response_model=PromoteFKResponse,
         dependencies=auth_dep,
     )
-    async def promote_connection_fk(
-        conn_id: str, req: PromoteFKRequest
-    ) -> PromoteFKResponse:
+    async def promote_connection_fk(conn_id: str, req: PromoteFKRequest) -> PromoteFKResponse:
         try:
             return await mgr.promote_foreign_key(conn_id, req)
         except KeyError as exc:
@@ -349,9 +420,7 @@ def create_control_plane_app(
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.put("/mappings/{mapping_id}", response_model=UpdateMappingResponse, dependencies=auth_dep)
-    async def update_mapping(
-        mapping_id: str, req: UpdateMappingRequest
-    ) -> UpdateMappingResponse:
+    async def update_mapping(mapping_id: str, req: UpdateMappingRequest) -> UpdateMappingResponse:
         try:
             return await mgr.update_mapping(mapping_id, req)
         except ValueError as exc:
@@ -415,6 +484,17 @@ def create_control_plane_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get(
+        "/runs/{run_id}/safety-preview",
+        response_model=SafetyPreviewResponse,
+        dependencies=auth_dep,
+    )
+    async def get_safety_preview(run_id: str) -> SafetyPreviewResponse:
+        try:
+            return await mgr.get_safety_preview(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/runs/{run_id}/events", dependencies=auth_dep)
     async def get_run_events(
         run_id: str, since_seq: int = Query(default=0, ge=0)
@@ -475,9 +555,7 @@ def create_control_plane_app(
     @app.post("/runs/{run_id}/rollback", dependencies=auth_dep)
     async def rollback_run(run_id: str, req: RollbackRequest) -> dict[str, Any]:
         try:
-            res = await mgr.rollback_run(
-                run_id, confirm_sequence_gaps=req.confirm_sequence_gaps
-            )
+            res = await mgr.rollback_run(run_id, confirm_sequence_gaps=req.confirm_sequence_gaps)
             return res.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

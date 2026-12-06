@@ -24,6 +24,7 @@ _SENSITIVE_KEYS = frozenset(
 )
 
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_CREDENTIAL_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^\s@]+)@")
 
 
 def redact_url(url: str) -> str:
@@ -42,7 +43,8 @@ def redact_url(url: str) -> str:
 
 def redact_text(text: str) -> str:
     """Redact inline Bearer tokens and credentialed URLs from text."""
-    return _BEARER_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    return _CREDENTIAL_URL_RE.sub(r"\1***:***@", cleaned)
 
 
 def redact_dict(payload: dict[str, Any]) -> dict[str, Any]:
