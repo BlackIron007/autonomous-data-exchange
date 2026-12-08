@@ -19,6 +19,7 @@ from gtadx.schema.ir import (
     SchemaCatalog,
     SideEffectDescriptor,
 )
+from gtadx.security.ssrf import normalize_sql_uri
 
 
 def _sa_type_to_field_type(col_type: Any) -> FieldType:
@@ -43,9 +44,10 @@ class SQLConnector:
     """Universal SQL connector using SQLAlchemy reflection and Arrow streaming."""
 
     def __init__(self, db_uri: str, *, system_name: str = "sql_db") -> None:
-        self.db_uri = db_uri
+        normalized = normalize_sql_uri(db_uri)
+        self.db_uri = normalized
         self.system_name = system_name
-        self._engine = create_engine(db_uri, future=True)
+        self._engine = create_engine(normalized, future=True)
         self._catalog: SchemaCatalog | None = None
 
     async def discover_schema(self) -> SchemaCatalog:

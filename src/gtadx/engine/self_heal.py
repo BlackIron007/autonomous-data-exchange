@@ -23,6 +23,61 @@ from gtadx.security.redactor import redact_dict, redact_text
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SINGLE_QUOTED_RE = re.compile(r"'[^']*'")
 _DIGITS_RE = re.compile(r"\b\d+\b")
+_SA_NOISE_RE = re.compile(
+    r"\s*(?:\[(?:SQL|parameters):.*?\]|\(Background on this error at:.*?\))\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+_SA_EXC_PREFIX_RE = re.compile(r"^\([a-z0-9_.]+\)\s*", re.IGNORECASE)
+
+
+def humanize_quarantine_error(error_message: str | None) -> str:
+    """Translate raw DB/API validation exceptions into concise plain-English messages."""
+    if not error_message:
+        return "Destination validation rule paused this record."
+    raw = str(error_message)
+    low = raw.lower()
+
+    neg_num_match = re.search(r"(-\d+(?:\.\d+)?)", raw)
+    neg_val = neg_num_match.group(1) if neg_num_match else None
+
+    if "check constraint failed" in low:
+        col_match = re.search(
+            r"check constraint failed:\s*([a-zA-Z0-9_\" ]+?)(?:\s*(?:>=|>|<=|<|=|!=|is|in)|\[|$)",
+            raw,
+            re.IGNORECASE,
+        )
+        col_raw = col_match.group(1).replace('"', "").strip() if col_match else ""
+        label = col_raw.replace("_", " ").capitalize() if col_raw else "Record value"
+        if ">=" in raw and "0" in raw:
+            val_part = f" ({neg_val})" if neg_val else ""
+            return f"{label} value{val_part} violates destination rule (must be 0 or higher)"
+        return f"{label} fails a destination validation rule"
+
+    if "not null constraint failed" in low:
+        col_match = re.search(r"not null constraint failed:\s*([^\s\[]+)", raw, re.IGNORECASE)
+        col_name = col_match.group(1).split(".")[-1] if col_match else "required field"
+        return f"Missing required value for {col_name.replace('_', ' ')}."
+
+    if "unique constraint failed" in low:
+        return "A record with this unique identifier already exists in the destination."
+
+    cleaned = _SA_NOISE_RE.sub(" ", raw)
+    cleaned = _SA_EXC_PREFIX_RE.sub("", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return redact_text(cleaned) or "Destination validation rule paused this record."
+
+
+def humanize_repair_summary(target_field: str, repair_sql: str, raw_rationale: str = "") -> str:
+    """Translate a DuckDB scalar repair expression into plain English for Step 4 UI."""
+    field_label = target_field.replace("_", " ")
+    upper_sql = repair_sql.upper()
+    if upper_sql.startswith("ABS("):
+        return f"Convert negative {field_label} values to positive numbers"
+    if "UPPER(" in upper_sql and "TRIM(" in upper_sql:
+        return f"Standardize {field_label} spacing and capitalization"
+    if "REGEXP_REPLACE" in upper_sql:
+        return f"Remove disallowed keywords from {field_label}"
+    return raw_rationale or f"Automatically clean {field_label} values before retrying"
 
 
 def normalize_error_signature(error_message: str | None) -> str:
@@ -58,6 +113,8 @@ class SelfHealProposal(BaseModel):
     repair_sql: str
     confidence: float = Field(ge=0.0, le=1.0)
     rationale: str
+    human_summary: str = ""
+    human_fix_summary: str = ""
 
 
 class SelfHealPlan(BaseModel):
@@ -128,6 +185,12 @@ class QuarantineSelfHealer:
                     repair_sql=repair_sql,
                     confidence=float(raw_fix.get("confidence", 0.85)),
                     rationale=str(raw_fix.get("rationale", "")),
+                    human_summary=humanize_quarantine_error(
+                        str(recs[0].get("error_message") or "")
+                    ),
+                    human_fix_summary=humanize_repair_summary(
+                        target_field, repair_sql, str(raw_fix.get("rationale", ""))
+                    ),
                 )
             )
 

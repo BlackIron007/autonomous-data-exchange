@@ -37,10 +37,14 @@ interface Step2MatchFieldsProps {
   runId: string;
   sourceConnId: string;
   targetConnId: string;
+  sourceProtocol?: string;
+  targetProtocol?: string;
+  targetProfileTemplate?: string | null;
   initialMappingSpec: CompiledMappingProposal["mapping_spec"];
   proposalsByEntity: Record<string, Record<string, FieldMappingProposal[]>>;
   initialPlan: MigrationPlan | null;
   onBack: () => void;
+  onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep2: (result: {
     mappingSpec: CompiledMappingProposal["mapping_spec"];
     runSummary: RunSummary;
@@ -105,10 +109,14 @@ export function Step2MatchFields({
   runId,
   sourceConnId,
   targetConnId,
+  sourceProtocol,
+  targetProtocol,
+  targetProfileTemplate,
   initialMappingSpec,
   proposalsByEntity,
   initialPlan,
   onBack,
+  onToast,
   onCompleteStep2,
 }: Step2MatchFieldsProps) {
   const [activeTab, setActiveTab] = useState<Step2Tab>("match");
@@ -143,11 +151,13 @@ export function Step2MatchFields({
 
   // + Add Field modal/panel
   const [addFieldOpen, setAddFieldOpen] = useState(false);
+  const [addFieldSide, setAddFieldSide] = useState<"target" | "source">("target");
   const [newFieldName, setNewFieldName] = useState("");
   const [newFieldType, setNewFieldType] = useState("string");
   const [newFieldDefault, setNewFieldDefault] = useState("");
   const [addingField, setAddingField] = useState(false);
   const [addFieldSnippets, setAddFieldSnippets] = useState<AddFieldResponse | null>(null);
+  const [addFieldSnippetsSide, setAddFieldSnippetsSide] = useState<"target" | "source">("target");
   const [showAddFieldTech, setShowAddFieldTech] = useState(false);
   const [addFieldError, setAddFieldError] = useState<string | null>(null);
 
@@ -258,21 +268,33 @@ export function Step2MatchFields({
 
   const handleAddTargetField = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeTargetName || !newFieldName.trim()) return;
+    const targetEntityName = addFieldSide === "source" ? activeSourceName : activeTargetName;
+    const targetConnection = addFieldSide === "source" ? sourceConnId : targetConnId;
+    const fieldLabel = newFieldName.trim();
+    if (!targetEntityName || !fieldLabel) return;
     setAddingField(true);
     setAddFieldError(null);
     try {
-      const res = await transport.addEntityField(targetConnId, activeTargetName, {
-        name: newFieldName.trim(),
+      const res = await transport.addEntityField(targetConnection, targetEntityName, {
+        name: fieldLabel,
         field_type: newFieldType,
         nullable: true,
         default_value: newFieldDefault.trim() ? newFieldDefault.trim() : null,
         run_id: runId || null,
       });
       setAddFieldSnippets(res);
-      setTargetSchema(res.entity);
+      setAddFieldSnippetsSide(addFieldSide);
+      if (addFieldSide === "source") {
+        setSourceSchema(res.entity);
+      } else {
+        setTargetSchema(res.entity);
+      }
       setNewFieldName("");
       setNewFieldDefault("");
+      onToast?.(
+        `Added column "${fieldLabel}" to ${addFieldSide === "source" ? "Source" : "Destination"}`,
+        "success"
+      );
     } catch (err) {
       setAddFieldError(err instanceof Error ? err.message : "Could not add field.");
     } finally {
@@ -430,6 +452,33 @@ export function Step2MatchFields({
     return hasCycles || hasPatch || hasFks;
   }, [plan, sourceSchema, targetSchema]);
 
+  const targetCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of activeMappings) {
+      if (!m.target_field) continue;
+      counts.set(m.target_field, (counts.get(m.target_field) ?? 0) + 1);
+    }
+    return counts;
+  }, [activeMappings]);
+
+  const mappingByTarget = useMemo(() => {
+    const map = new Map<string, EditableFieldMapping>();
+    for (const m of activeMappings) {
+      if (m.target_field) map.set(m.target_field, m);
+    }
+    return map;
+  }, [activeMappings]);
+
+  const effectiveAddFieldProtocol =
+    addFieldSnippetsSide === "source" ? sourceProtocol : targetProtocol;
+  const showDatabaseScript =
+    effectiveAddFieldProtocol === "sql" ||
+    (!effectiveAddFieldProtocol && addFieldSnippetsSide === "target");
+  const showSalesforceScript =
+    (addFieldSnippetsSide === "target" &&
+      Boolean(targetProfileTemplate?.includes("salesforce"))) ||
+    (!effectiveAddFieldProtocol && addFieldSnippetsSide === "target");
+
   const srcFieldNames = sourceSchema?.fields.map((f) => f.name) ?? [];
   const tgtFieldNames = targetSchema?.fields.map((f) => f.name) ?? [];
 
@@ -584,8 +633,37 @@ export function Step2MatchFields({
             data-testid="add-field-panel"
             className="border border-gt-border rounded-md p-4 bg-gt-canvas/50 space-y-3"
           >
-            <div className="text-xs font-semibold text-gt-ink">
-              Add a new column to {activeTargetName}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-gt-ink">
+                Add a new column to{" "}
+                {addFieldSide === "source" ? activeSourceName : activeTargetName}
+              </div>
+              <div className="inline-flex rounded-md border border-gt-border bg-white p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setAddFieldSide("target")}
+                  data-testid="add-field-side-target"
+                  className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                    addFieldSide === "target"
+                      ? "bg-gt-purple text-white"
+                      : "text-gt-slate hover:text-gt-ink"
+                  }`}
+                >
+                  Destination
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddFieldSide("source")}
+                  data-testid="add-field-side-source"
+                  className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                    addFieldSide === "source"
+                      ? "bg-gt-purple text-white"
+                      : "text-gt-slate hover:text-gt-ink"
+                  }`}
+                >
+                  Source
+                </button>
+              </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
@@ -642,27 +720,39 @@ export function Step2MatchFields({
               </button>
             </div>
 
-            {addFieldSnippets && (
-              <div className="pt-2 border-t border-gt-border">
-                <button
-                  type="button"
-                  onClick={() => setShowAddFieldTech((p) => !p)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
-                >
-                  {showAddFieldTech ? (
-                    <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+            {addFieldSnippets &&
+              (showDatabaseScript || showSalesforceScript) && (
+                <div className="pt-2 border-t border-gt-border">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddFieldTech((p) => !p)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
+                  >
+                    {showAddFieldTech ? (
+                      <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    )}
+                    <span>
+                      {showDatabaseScript && !showSalesforceScript
+                        ? "Show database script"
+                        : showSalesforceScript && !showDatabaseScript
+                          ? "Show Salesforce metadata"
+                          : "Show technical details"}
+                    </span>
+                  </button>
+                  {showAddFieldTech && (
+                    <pre className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
+                      {[
+                        showDatabaseScript ? addFieldSnippets.sql_ddl : "",
+                        showSalesforceScript ? addFieldSnippets.salesforce_xml : "",
+                      ]
+                        .filter(Boolean)
+                        .join("\n\n")}
+                    </pre>
                   )}
-                  <span>Show technical details</span>
-                </button>
-                {showAddFieldTech && (
-                  <pre className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
-                    {`${addFieldSnippets.sql_ddl}\n\n${addFieldSnippets.salesforce_xml}`}
-                  </pre>
-                )}
-              </div>
-            )}
+                </div>
+              )}
           </form>
         )}
 
@@ -680,11 +770,39 @@ export function Step2MatchFields({
               {activeMappings.map((row, idx) => {
                 const kind = row.mapping_kind ?? "direct";
                 const confidence = row.confidence ?? 1.0;
-                const badge = row.needs_review
-                  ? { label: "Needs review", cls: "bg-amber-50 border-gt-amber text-amber-800" }
-                  : confidence >= 0.98
-                    ? { label: "Exact match", cls: "bg-teal-50 border-gt-teal/50 text-gt-teal" }
-                    : { label: "Suggested", cls: "bg-purple-50 border-gt-purple/30 text-gt-purple" };
+                const isDuplicateTarget = Boolean(
+                  row.target_field && (targetCounts.get(row.target_field) ?? 0) > 1
+                );
+                const badge = isDuplicateTarget
+                  ? {
+                      label: "Duplicate target",
+                      cls: "bg-red-50 border-gt-coral text-gt-coral",
+                      title:
+                        "Multiple source columns map to this destination column. Choose a distinct destination column or remove one row.",
+                    }
+                  : row.editedManually
+                    ? {
+                        label: "Custom match",
+                        cls: "bg-teal-50/70 border-gt-teal/60 text-gt-teal",
+                        title: "Manually adjusted field mapping.",
+                      }
+                    : row.needs_review
+                      ? {
+                          label: "Needs review",
+                          cls: "bg-amber-50 border-gt-amber text-amber-800",
+                          title: "Confidence below auto-approval threshold; verify this match.",
+                        }
+                      : confidence >= 0.98
+                        ? {
+                            label: "Exact match",
+                            cls: "bg-teal-50 border-gt-teal/50 text-gt-teal",
+                            title: "Direct exact column match.",
+                          }
+                        : {
+                            label: "Suggested",
+                            cls: "bg-purple-50 border-gt-purple/30 text-gt-purple",
+                            title: "Suggested match based on schema names and types.",
+                          };
 
                 return (
                   <div
@@ -718,6 +836,7 @@ export function Step2MatchFields({
                                 source_field: e.target.value,
                                 source_fields: [e.target.value],
                                 needs_review: false,
+                                editedManually: true,
                               })
                             }
                             aria-label={`Source column for ${row.target_field}`}
@@ -744,7 +863,11 @@ export function Step2MatchFields({
                         <select
                           value={row.target_field}
                           onChange={(e) =>
-                            updateRow(idx, { target_field: e.target.value, needs_review: false })
+                            updateRow(idx, {
+                              target_field: e.target.value,
+                              needs_review: false,
+                              editedManually: true,
+                            })
                           }
                           data-testid={`target-col-select-${idx}`}
                           aria-label={`Destination column for row ${idx + 1}`}
@@ -764,6 +887,10 @@ export function Step2MatchFields({
                       {/* Status badge */}
                       <div className="sm:col-span-2">
                         <span
+                          title={badge.title}
+                          data-testid={
+                            isDuplicateTarget ? `duplicate-target-badge-${idx}` : `row-badge-${idx}`
+                          }
                           className={`inline-block px-2 py-0.5 rounded-full border text-[11px] font-medium ${badge.cls}`}
                         >
                           {badge.label}
@@ -1018,17 +1145,24 @@ export function Step2MatchFields({
             <div className="border border-gt-border rounded-md overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs" data-testid="preview-data-table">
                 <thead>
-                  <tr className="bg-gt-canvas/70 border-b border-gt-border text-[11px] font-semibold text-gt-slate">
-                    <th className="px-3 py-2 border-r border-gt-border">#</th>
+                  <tr className="border-b border-gt-border text-[11px] font-semibold">
+                    <th className="px-3 py-2 border-r border-gt-border bg-[#f5f3f0] text-gt-slate">
+                      #
+                    </th>
                     {previewSourceCols.map((sc) => (
-                      <th key={`s-${sc}`} className="px-3 py-2 border-r border-gt-border">
+                      <th
+                        key={`s-${sc}`}
+                        className="px-3 py-2 border-r border-gt-border bg-[#f5f3f0] text-gt-slate whitespace-nowrap"
+                      >
                         Source: {sc}
                       </th>
                     ))}
                     {previewTargetCols.map((tc, i) => (
                       <th
                         key={`t-${i}-${tc}`}
-                        className="px-3 py-2 border-r border-gt-border text-gt-purpleDark"
+                        className={`px-3 py-2 border-r border-gt-border bg-[#f4f1f9] text-gt-purpleDark whitespace-nowrap ${
+                          i === 0 ? "border-l-2 border-l-gt-purple/30" : ""
+                        }`}
                       >
                         Destination: {tc}
                       </th>
@@ -1042,7 +1176,10 @@ export function Step2MatchFields({
                         {row.row_index}
                       </td>
                       {previewSourceCols.map((sc) => (
-                        <td key={`sv-${row.row_index}-${sc}`} className="px-3 py-2 border-r border-gt-border">
+                        <td
+                          key={`sv-${row.row_index}-${sc}`}
+                          className="px-3 py-2 border-r border-gt-border text-gt-ink"
+                        >
                           {row.source_row[sc] == null ? (
                             <span className="text-gt-slate/60">Empty</span>
                           ) : (
@@ -1053,12 +1190,32 @@ export function Step2MatchFields({
                       {previewTargetCols.map((tc, i) => {
                         const warns = row.cell_warnings[tc] ?? [];
                         const hasIssue = warns.length > 0;
+                        const mappedSpec = mappingByTarget.get(tc);
+                        const rawSrc =
+                          mappedSpec?.source_field && row.source_row[mappedSpec.source_field] != null
+                            ? String(row.source_row[mappedSpec.source_field])
+                            : null;
+                        const rawTgt = row.target_row[tc] != null ? String(row.target_row[tc]) : null;
+                        const isChanged =
+                          !hasIssue &&
+                          rawTgt !== null &&
+                          (mappedSpec?.mapping_kind === "merge" ||
+                            mappedSpec?.mapping_kind === "constant" ||
+                            mappedSpec?.mapping_kind === "split" ||
+                            mappedSpec?.mapping_kind === "picklist" ||
+                            (rawSrc !== null && rawSrc !== rawTgt));
                         return (
                           <td
                             key={`tv-${row.row_index}-${i}-${tc}`}
                             title={warns.map((w) => w.message).join("; ")}
                             className={`px-3 py-2 border-r border-gt-border ${
-                              hasIssue ? "bg-amber-50 text-amber-900 font-medium" : "text-gt-ink"
+                              i === 0 ? "border-l-2 border-l-gt-purple/30" : ""
+                            } ${
+                              hasIssue
+                                ? "bg-amber-50 text-amber-900 font-medium"
+                                : isChanged
+                                  ? "bg-[#eefafb] text-gt-ink font-medium"
+                                  : "text-gt-ink"
                             }`}
                           >
                             <div>

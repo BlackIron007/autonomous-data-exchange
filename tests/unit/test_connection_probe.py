@@ -96,7 +96,8 @@ def test_validate_sql_uri_blocks_private_ip_and_missing_source_sqlite(tmp_path: 
     assert not missing_db.exists()
 
     existing_uri = _seed_sqlite(tmp_path / "valid.sqlite")
-    assert validate_sql_uri(existing_uri, must_exist_sqlite=True) == existing_uri
+    expected_posix_uri = f"sqlite:///{(tmp_path / 'valid.sqlite').as_posix()}"
+    assert validate_sql_uri(existing_uri, must_exist_sqlite=True) == expected_posix_uri
     assert validate_sql_uri("sqlite:///:memory:", must_exist_sqlite=True) == "sqlite:///:memory:"
 
 

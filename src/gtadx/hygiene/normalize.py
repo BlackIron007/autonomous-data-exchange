@@ -13,6 +13,10 @@ import pycountry
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
+_ORG_SUFFIX_RE = re.compile(
+    r"(?:\b(?:corporation|corp|incorporated|inc|private\s+limited|pvt\s+ltd|pvt|limited|ltd|llc|llp|gmbh|plc|co|company)\s*)+$",
+    re.IGNORECASE,
+)
 
 
 def normalize_whitespace_unicode(value: str | None) -> str | None:
@@ -30,6 +34,26 @@ def canonical_match_key(value: str | None) -> str:
         return ""
     no_punct = _PUNCT_RE.sub(" ", cleaned.casefold())
     return _WHITESPACE_RE.sub(" ", no_punct).strip()
+
+
+def canonical_entity_match_key(value: str | None, field_name: str = "") -> str:
+    """Normalize company/person/email/phone values for duplicate clustering."""
+    raw = normalize_whitespace_unicode(value)
+    if not raw:
+        return ""
+    low_col = field_name.lower()
+    if "email" in low_col or "e_mail" in low_col or low_col == "mail" or "@" in raw:
+        return raw.casefold()
+    if "phone" in low_col or "mobile" in low_col or "tel" in low_col:
+        digits = re.sub(r"\D+", "", raw)
+        return digits[-10:] if len(digits) >= 7 else canonical_match_key(raw)
+    base = canonical_match_key(raw)
+    stripped = _ORG_SUFFIX_RE.sub("", base).strip()
+    candidate = stripped if stripped else base
+    tokens = candidate.split()
+    if len(tokens) > 1 and tokens[0] == "the":
+        candidate = " ".join(tokens[1:])
+    return _WHITESPACE_RE.sub(" ", candidate).strip()
 
 
 def normalize_phone_e164(value: str | None, default_region: str = "US") -> str | None:

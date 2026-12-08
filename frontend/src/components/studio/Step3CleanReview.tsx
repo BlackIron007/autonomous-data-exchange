@@ -5,11 +5,11 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
   Eye,
   Loader2,
   ShieldCheck,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
@@ -28,7 +28,41 @@ interface Step3CleanReviewProps {
   sourceConnId: string;
   entityNames: string[];
   onBack: () => void;
+  onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep3: (runSummary: RunSummary) => void;
+}
+
+function renderDiffPills(
+  row: Record<string, unknown>,
+  compareWith?: Record<string, unknown>
+) {
+  const entries = Object.entries(row);
+  if (entries.length === 0) {
+    return <span className="text-gt-slate italic">None</span>;
+  }
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {entries.map(([k, v]) => {
+        const valText = v == null ? "Empty" : String(v);
+        const changed =
+          compareWith != null &&
+          String(compareWith[k] ?? "") !== String(v ?? "");
+        return (
+          <span
+            key={k}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] ${
+              changed
+                ? "border-gt-teal/60 bg-teal-50/70 text-gt-ink font-semibold"
+                : "border-gt-border bg-gt-canvas/50 text-gt-slate"
+            }`}
+          >
+            <span className="opacity-80">{k}:</span>
+            <span className="text-gt-ink">{valText}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
 }
 
 export function Step3CleanReview({
@@ -37,6 +71,7 @@ export function Step3CleanReview({
   sourceConnId,
   entityNames,
   onBack,
+  onToast,
   onCompleteStep3,
 }: Step3CleanReviewProps) {
   const [selectedEntity, setSelectedEntity] = useState(entityNames[0] ?? "");
@@ -123,6 +158,7 @@ export function Step3CleanReview({
       });
       setActiveRules(res.active_rules);
       setRuleStatus("Cleanup rule applied. Transfer counts and safety check updated.");
+      onToast?.("Cleanup rule applied", "success");
       setRuleText("");
       setRulePreview(null);
       const updatedSafety = await transport.getSafetyPreview(runId).catch(() => null);
@@ -147,6 +183,7 @@ export function Step3CleanReview({
       const res = await transport.removeRule(runId, ruleId);
       setActiveRules(res.remaining_rules);
       setRuleStatus("Rule removed. Safety check refreshed.");
+      onToast?.("Rule removed", "info");
       const updatedSafety = await transport.getSafetyPreview(runId).catch(() => null);
       if (updatedSafety) setSafety(updatedSafety);
     } catch (err) {
@@ -382,7 +419,7 @@ export function Step3CleanReview({
               data-testid="rule-apply-btn"
               className="px-3.5 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
             >
-              <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <Check className="w-3.5 h-3.5" strokeWidth={1.75} />
               <span>Apply</span>
             </button>
           </div>
@@ -472,13 +509,17 @@ export function Step3CleanReview({
                                 : "Unchanged"}
                           </span>
                         </td>
-                        <td className="px-3 py-2 text-[11px] text-gt-slate max-w-[220px] truncate">
-                          {JSON.stringify(diff.before_row)}
+                        <td className="px-3 py-2 text-[11px] align-top">
+                          {renderDiffPills(diff.before_row)}
                         </td>
-                        <td className="px-3 py-2 text-[11px] text-gt-ink max-w-[220px] truncate">
-                          {diff.status === "EXCLUDED"
-                            ? "Excluded from transfer"
-                            : JSON.stringify(diff.after_row)}
+                        <td className="px-3 py-2 text-[11px] align-top">
+                          {diff.status === "EXCLUDED" ? (
+                            <span className="inline-block px-2 py-0.5 rounded bg-red-50 border border-gt-coral/40 text-gt-coral font-medium">
+                              Excluded from transfer
+                            </span>
+                          ) : (
+                            renderDiffPills(diff.after_row, diff.before_row)
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -579,7 +620,10 @@ export function Step3CleanReview({
                     <div className="font-semibold text-gt-ink">
                       {sf.entity} ({sf.field})
                     </div>
-                    <p className="text-gt-slate">{sf.warning}</p>
+                    <p className="text-gt-slate">
+                      Destination IDs on {sf.entity} increment automatically; undoing a transfer
+                      removes the created rows without resetting future ID numbers.
+                    </p>
                   </div>
                 ))}
               </div>
@@ -602,16 +646,26 @@ export function Step3CleanReview({
               </div>
             )}
 
-            {safety.warnings.length > 0 && (
-              <div className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3.5 space-y-1">
-                {safety.warnings.map((w) => (
-                  <div key={w} className="flex items-start gap-2 text-gt-ink">
-                    <AlertTriangle className="w-4 h-4 text-gt-amber shrink-0 mt-0.5" strokeWidth={1.75} />
-                    <span>{w}</span>
-                  </div>
-                ))}
-              </div>
-            )}
+            {(() => {
+              const filteredWarnings =
+                safety.sequence_findings.length > 0
+                  ? safety.warnings.filter(
+                      (w) =>
+                        !/auto.?number|sequence/i.test(w)
+                    )
+                  : safety.warnings;
+              if (filteredWarnings.length === 0) return null;
+              return (
+                <div className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3.5 space-y-1">
+                  {filteredWarnings.map((w) => (
+                    <div key={w} className="flex items-start gap-2 text-gt-ink">
+                      <AlertTriangle className="w-4 h-4 text-gt-amber shrink-0 mt-0.5" strokeWidth={1.75} />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         ) : (
           <div className="text-xs text-gt-slate">Loading safety check...</div>

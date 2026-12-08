@@ -16,6 +16,7 @@ from gtadx.schema.ir import (
     EntityMapping,
     EntitySchema,
     FieldMapping,
+    FieldType,
     MappingSpec,
     SchemaCatalog,
 )
@@ -369,6 +370,63 @@ def validate_safe_scalar_sql(expr: str) -> None:
         raise ValueError(f"Unterminated quote or parentheses in SQL expression: {expr!r}")
 
 
+_ID_COLUMN_TOKENS = frozenset({"id", "pk", "key", "uuid", "guid", "row_id", "__row_id"})
+
+
+def infer_identity_fields(entity: EntitySchema) -> dict[str, Any]:
+    """Infer business-identity columns (name/company/email/phone) excluding surrogate IDs."""
+    name_cols: list[str] = []
+    email_cols: list[str] = []
+    phone_cols: list[str] = []
+
+    for fld in entity.fields:
+        low = fld.name.lower()
+        if (
+            fld.is_primary_key
+            or fld.is_auto_number
+            or fld.name == "__row_id"
+            or low in _ID_COLUMN_TOKENS
+            or low.endswith(("_id", "_pk", "_key", "_uuid", "_guid", "__c_id"))
+        ):
+            continue
+        if fld.field_type not in {FieldType.STRING}:
+            continue
+        if fld.semantic_hint == "email" or any(
+            tok in low for tok in ("email", "e_mail", "mail")
+        ):
+            email_cols.append(fld.name)
+        elif fld.semantic_hint == "phone" or any(
+            tok in low for tok in ("phone", "mobile", "tel")
+        ):
+            phone_cols.append(fld.name)
+        elif any(
+            tok in low
+            for tok in (
+                "full_name",
+                "account_name",
+                "company_name",
+                "client_name",
+                "customer_name",
+                "org_name",
+                "organization",
+                "company",
+                "account",
+                "client",
+                "first_name",
+                "last_name",
+                "name",
+            )
+        ):
+            name_cols.append(fld.name)
+
+    ordered: list[str] = []
+    for col in [*name_cols, *email_cols, *phone_cols]:
+        if col not in ordered:
+            ordered.append(col)
+    blocking_key = email_cols[0] if email_cols else (phone_cols[0] if phone_cols else None)
+    return {"fuzzy_match_fields": ordered, "blocking_key": blocking_key}
+
+
 class AIMetadataCompiler:
     """Compile-once metadata-only AI mapper enforcing <=3 redacted samples and safety checks."""
 
@@ -482,12 +540,15 @@ class AIMetadataCompiler:
                     )
                 )
 
+            inferred_identity = infer_identity_fields(tgt_ent)
             entity_mappings.append(
                 EntityMapping(
                     source_entity=src_name,
                     target_entity=tgt_name,
                     field_mappings=fms,
                     match_keys=list(tgt_ent.natural_keys),
+                    fuzzy_match_fields=inferred_identity["fuzzy_match_fields"],
+                    fuzzy_blocking_key=inferred_identity["blocking_key"],
                 )
             )
             field_proposals_by_entity[src_name] = proposals

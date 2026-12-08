@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import contextvars
 import ipaddress
+import re
 import socket
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -14,6 +15,9 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 from sqlalchemy.engine.url import make_url
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_SQLITE_EXT_RE = re.compile(r"\.(?:sqlite|sqlite3|db)$", re.IGNORECASE)
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _IPV6_UNIQUE_LOCAL = ipaddress.ip_network("fc00::/7")
@@ -170,6 +174,47 @@ async def validate_url_async(
     )
 
 
+def normalize_sql_uri(uri: str) -> str:
+    """Normalize quotes, Windows drive slashes, and bare SQLite file paths cleanly."""
+    cleaned = (uri or "").strip()
+    if len(cleaned) >= 2 and (
+        (cleaned.startswith('"') and cleaned.endswith('"'))
+        or (cleaned.startswith("'") and cleaned.endswith("'"))
+    ):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return cleaned
+
+    lower = cleaned.lower()
+    if lower.startswith("sqlite:"):
+        rest = cleaned[len("sqlite:") :]
+        if rest == ":memory:":
+            return "sqlite:///:memory:"
+        if rest.startswith("////"):
+            tail = rest[4:].replace("\\", "/")
+            if len(tail) >= 2 and tail[1] == ":":
+                return f"sqlite:///{tail}"
+            return f"sqlite:///{tail.lstrip('/')}"
+        if rest.startswith("///"):
+            tail = rest[3:].replace("\\", "/")
+            if len(tail) >= 3 and tail[0] == "/" and tail[2] == ":":
+                tail = tail[1:]
+            return f"sqlite:///{tail}"
+        if rest.startswith("//") and len(rest) >= 4 and rest[3] == ":":
+            return f"sqlite:///{rest[2:].replace('\\', '/')}"
+        return cleaned
+
+    if "://" not in cleaned and (
+        _WIN_DRIVE_RE.match(cleaned)
+        or _SQLITE_EXT_RE.search(cleaned)
+        or cleaned.startswith(("/", "./", "../", "~/", ".\\", "..\\"))
+    ):
+        path_norm = cleaned.replace("\\", "/")
+        return f"sqlite:///{path_norm}"
+
+    return cleaned
+
+
 def validate_sql_uri(
     uri: str,
     *,
@@ -180,8 +225,11 @@ def validate_sql_uri(
     """Validate SQL URI syntax, SSRF host safety, and optional source SQLite file existence."""
     if not uri or not uri.strip():
         raise ValueError("Database connection string cannot be empty")
+    normalized_uri = normalize_sql_uri(uri)
+    if not normalized_uri:
+        raise ValueError("Database connection string cannot be empty")
     try:
-        parsed_url = make_url(uri.strip())
+        parsed_url = make_url(normalized_uri)
     except Exception as exc:
         raise ValueError(f"Invalid database connection string: {exc}") from exc
 
@@ -192,26 +240,28 @@ def validate_sql_uri(
         if db_raw in {None, "", ":memory:"} or mode == "memory":
             if db_raw in {None, ""} and mode != "memory":
                 raise ValueError("SQLite connection string must specify a database file path")
-            return uri
+            return normalized_uri
         if db_raw.startswith("file::memory:"):
-            return uri
+            return normalized_uri
         db_str = unquote(db_raw)
         if db_str.startswith("file:"):
             db_str = db_str[5:]
+        if len(db_str) >= 3 and db_str[0] in {"/", "\\"} and db_str[2] == ":":
+            db_str = db_str[1:]
         db_path = Path(db_str)
         if must_exist_sqlite and not db_path.is_file():
             raise FileNotFoundError(f"SQLite database file not found: {db_path}")
-        return uri
+        return normalized_uri
 
     if allow_private_network:
-        return uri
+        return normalized_uri
 
     host = parsed_url.host
     if not host:
         raise SSRFBlockedError(f"Database URI for {backend!r} has no hostname")
     port = parsed_url.port or _SQL_DEFAULT_PORTS.get(backend, 5432)
     _validate_host_against_ssrf(host, port, resolver=resolver)
-    return uri
+    return normalized_uri
 
 
 async def validate_sql_uri_async(

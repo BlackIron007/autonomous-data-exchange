@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,7 +11,9 @@ import networkx as nx
 import pyarrow as pa
 from pydantic import BaseModel
 
-from gtadx.hygiene.normalize import canonical_match_key
+from gtadx.hygiene.normalize import canonical_entity_match_key, canonical_match_key
+
+_DIGITS_TOKEN_RE = re.compile(r"\d+")
 
 
 class MergeProposal(BaseModel):
@@ -22,6 +25,8 @@ class MergeProposal(BaseModel):
     match_score: float
     blocking_key: str
     reason: str
+    before_records: list[dict[str, Any]] | None = None
+    golden_record: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -71,49 +76,93 @@ class GoldenRecordDeduplicator:
             )
 
         rows = table.to_pylist()
-        # Ensure __match_<field> canonical lowercase/trimmed/punctuation-stripped keys exist.
+        email_cols = [
+            f for f in fuzzy_fields if any(tok in f.lower() for tok in ("email", "e_mail", "mail"))
+        ]
+        phone_cols = [
+            f for f in fuzzy_fields if any(tok in f.lower() for tok in ("phone", "mobile", "tel"))
+        ]
+        text_cols = [f for f in fuzzy_fields if f not in email_cols and f not in phone_cols]
+
+        # Build canonical entity match keys (stripping legal suffixes on org/name cols)
+        # while preserving __match_<col> keys when already created by cleanse_table().
         for row in rows:
             for field in fuzzy_fields:
+                raw_val = str(row[field]) if row.get(field) is not None else ""
                 match_col = f"__match_{field}"
                 if match_col not in row:
-                    row[match_col] = canonical_match_key(
-                        str(row[field]) if row.get(field) is not None else ""
-                    )
-            if blocking_field and f"__match_{blocking_field}" not in row:
-                row[f"__match_{blocking_field}"] = canonical_match_key(
-                    str(row[blocking_field]) if row.get(blocking_field) is not None else ""
+                    row[match_col] = canonical_match_key(raw_val)
+                row[f"__ent_{field}"] = canonical_entity_match_key(raw_val, field)
+
+            if blocking_field and f"__ent_{blocking_field}" not in row:
+                raw_blk = str(row[blocking_field]) if row.get(blocking_field) is not None else ""
+                row[f"__ent_{blocking_field}"] = canonical_entity_match_key(raw_blk, blocking_field)
+                row["__match_" + blocking_field] = row.get(
+                    f"__match_{blocking_field}", canonical_match_key(raw_blk)
                 )
-            # Short prefix block fallback if no explicit blocking field is provided.
-            primary_match = row.get(f"__match_{fuzzy_fields[0]}", "") or ""
-            row["__block_key"] = (
-                str(row.get(f"__match_{blocking_field}") or "")
-                if blocking_field
-                else primary_match[:3]
-            )
+
+            primary_text = (
+                row.get(f"__ent_{text_cols[0]}")
+                if text_cols
+                else row.get(f"__ent_{fuzzy_fields[0]}")
+            ) or ""
+            primary_email = row.get(f"__ent_{email_cols[0]}", "") if email_cols else ""
+            primary_phone = row.get(f"__ent_{phone_cols[0]}", "") if phone_cols else ""
+
+            if blocking_field:
+                blk = str(row.get(f"__ent_{blocking_field}") or "")
+                row["__block_key"] = blk or str(primary_text)[:3]
+            else:
+                row["__block_key"] = str(primary_text)[:3]
+            row["__block_email"] = str(primary_email or "")
+            row["__block_phone"] = str(primary_phone or "")
 
         enriched_table = pa.Table.from_pylist(rows)
         con = duckdb.connect(":memory:")
         try:
             con.register("src_rows", enriched_table)
+            sim_cols = text_cols or fuzzy_fields
             sim_terms = [
-                f"jaro_winkler_similarity(a.\"__match_{f}\", b.\"__match_{f}\")"
-                for f in fuzzy_fields
+                f'jaro_winkler_similarity(a."__ent_{f}", b."__ent_{f}")'
+                for f in sim_cols
             ]
             avg_sim_expr = f"({' + '.join(sim_terms)}) / {float(len(sim_terms))}"
+            if blocking_field:
+                block_cond = (
+                    "(a.\"__block_key\" <> '' AND a.\"__block_key\" = b.\"__block_key\")"
+                    " OR (a.\"__block_email\" <> '' AND a.\"__block_email\" = b.\"__block_email\")"
+                    " OR (a.\"__block_phone\" <> '' AND a.\"__block_phone\" = b.\"__block_phone\")"
+                )
+            else:
+                block_cond = (
+                    "(a.\"__block_key\" <> '' AND a.\"__block_key\" = b.\"__block_key\")"
+                    " OR (a.\"__block_email\" <> '' AND a.\"__block_email\" = b.\"__block_email\")"
+                    " OR (a.\"__block_phone\" <> '' AND a.\"__block_phone\" = b.\"__block_phone\")"
+                )
             query = f"""
                 SELECT
                     CAST(a."{primary_key}" AS VARCHAR) AS id_a,
                     CAST(b."{primary_key}" AS VARCHAR) AS id_b,
-                    a."__block_key" AS block_key,
-                    {avg_sim_expr} AS score
+                    COALESCE(
+                        NULLIF(a."__block_email", ''),
+                        NULLIF(a."__block_phone", ''),
+                        a."__block_key"
+                    ) AS block_key,
+                    {avg_sim_expr} AS text_score,
+                    CASE
+                        WHEN a."__block_email" <> '' AND a."__block_email" = b."__block_email"
+                        THEN 1 ELSE 0
+                    END AS email_exact,
+                    CASE
+                        WHEN a."__block_phone" <> '' AND a."__block_phone" = b."__block_phone"
+                        THEN 1 ELSE 0
+                    END AS phone_exact
                 FROM src_rows a
                 JOIN src_rows b
-                  ON a."__block_key" = b."__block_key"
+                  ON ({block_cond})
                  AND CAST(a."{primary_key}" AS VARCHAR) < CAST(b."{primary_key}" AS VARCHAR)
-                WHERE a."__block_key" <> ''
-                  AND {avg_sim_expr} >= ?
             """
-            pairs = con.execute(query, [threshold]).fetchall()
+            raw_pairs = con.execute(query).fetchall()
         finally:
             con.close()
 
@@ -125,9 +174,43 @@ class GoldenRecordDeduplicator:
             graph.add_node(sid)
 
         pair_scores: dict[tuple[str, str], tuple[str, float]] = {}
-        for id_a, id_b, block_key, score in pairs:
-            graph.add_edge(id_a, id_b)
-            pair_scores[(id_a, id_b)] = (str(block_key), float(score))
+        for id_a, id_b, block_key, text_score, email_exact, phone_exact in raw_pairs:
+            row_a = row_by_id[str(id_a)]
+            row_b = row_by_id[str(id_b)]
+
+            # Veto pairs with conflicting non-empty emails or non-empty phones
+            if any(
+                row_a.get(f"__ent_{ec}")
+                and row_b.get(f"__ent_{ec}")
+                and row_a[f"__ent_{ec}"] != row_b[f"__ent_{ec}"]
+                for ec in email_cols
+            ):
+                continue
+            if not email_exact and any(
+                row_a.get(f"__ent_{pc}")
+                and row_b.get(f"__ent_{pc}")
+                and row_a[f"__ent_{pc}"] != row_b[f"__ent_{pc}"]
+                for pc in phone_cols
+            ):
+                continue
+
+            # Never false-merge numbered sequences (User1 vs User10) unless shared email matches
+            if not email_exact and any(
+                _DIGITS_TOKEN_RE.findall(str(row_a.get(f"__ent_{tc}") or ""))
+                != _DIGITS_TOKEN_RE.findall(str(row_b.get(f"__ent_{tc}") or ""))
+                for tc in sim_cols
+            ):
+                continue
+
+            score = float(text_score or 0.0)
+            if email_exact and score >= 0.72:
+                score = max(score, 0.94)
+            elif phone_exact and score >= 0.80:
+                score = max(score, 0.92)
+
+            if score >= threshold:
+                graph.add_edge(str(id_a), str(id_b))
+                pair_scores[(str(id_a), str(id_b))] = (str(block_key or ""), score)
 
         proposals: list[MergeProposal] = []
         source_to_golden: dict[str, str] = {}
@@ -180,6 +263,12 @@ class GoldenRecordDeduplicator:
             golden_to_merged[golden_id] = member_ids
             surviving_rows.append(_strip_internal_match_cols(golden_row))
 
+            clean_before = [
+                {k: v for k, v in _strip_internal_match_cols(row_by_id[sid]).items()}
+                for sid in ordered
+            ]
+            clean_golden = _strip_internal_match_cols(golden_row)
+
             proposals.append(
                 MergeProposal(
                     entity=entity,
@@ -188,9 +277,11 @@ class GoldenRecordDeduplicator:
                     match_score=round(best_score, 4),
                     blocking_key=block_key,
                     reason=(
-                        f"Merged {len(member_ids)} fuzzy duplicates on {fuzzy_fields} "
-                        f"(score={best_score:.3f}, golden={golden_id})"
+                        f"Combined {len(member_ids)} similar records matching on "
+                        f"{', '.join(fuzzy_fields)} into record {golden_id}"
                     ),
+                    before_records=clean_before,
+                    golden_record=clean_golden,
                 )
             )
 

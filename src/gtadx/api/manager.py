@@ -60,7 +60,7 @@ from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
 from gtadx.engine.events import EventBus, RunEvent
 from gtadx.engine.runner import MigrationResult, MigrationRunner, build_schema_gate_artifact
-from gtadx.engine.self_heal import SelfHealPlan
+from gtadx.engine.self_heal import SelfHealPlan, humanize_quarantine_error
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import build_field_projection_sql
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
@@ -78,6 +78,7 @@ from gtadx.schema.ai_mapper import (
     AIMetadataCompiler,
     CompiledMappingProposal,
     FieldMappingProposal,
+    infer_identity_fields,
 )
 from gtadx.schema.ddl_export import generate_target_field_snippets
 from gtadx.schema.fk_forensics import ProposedForeignKeyEdge, RelationshipForensicsAnalyzer
@@ -97,6 +98,7 @@ from gtadx.security.ssrf import (
     SSRFGuardedTransport,
     SSRFResolutionError,
     create_guarded_async_client,
+    normalize_sql_uri,
     skip_base_url_validation,
     use_ssrf_resolver,
     validate_sql_uri,
@@ -429,9 +431,9 @@ class ControlPlaneManager:
         db_uri = endpoint_url
         if auth_profile:
             cred = self.broker.vault.get(auth_profile)
-            if cred and cred.db_uri:
+            if cred and cred.db_uri and "://" in cred.db_uri:
                 db_uri = cred.db_uri
-        return db_uri
+        return normalize_sql_uri(db_uri)
 
     def register_connection(self, req: RegisterConnectionRequest) -> ConnectionSummary:
         """Validate SSRF rules / SQL URIs and register a connection profile."""
@@ -477,12 +479,13 @@ class ControlPlaneManager:
 
         if req.protocol == "sql":
             db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
-            validate_sql_uri(
+            normalized_uri = validate_sql_uri(
                 db_uri,
                 allow_private_network=req.allow_private_network,
                 must_exist_sqlite=(req.role == "source"),
                 resolver=self._resolver,
             )
+            req = req.model_copy(update={"endpoint_url": normalized_uri})
         elif req.protocol != "file_upload":
             validate_url(
                 req.endpoint_url,
@@ -962,7 +965,14 @@ class ControlPlaneManager:
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         records = self.state.list_record_states(run_id)
-        quarantined = [r for r in records if r["status"] == RecordStatus.QUARANTINED.value]
+        quarantined = [
+            {
+                **r,
+                "human_summary": humanize_quarantine_error(r.get("error_message")),
+            }
+            for r in records
+            if r["status"] == RecordStatus.QUARANTINED.value
+        ]
         blocked = [r for r in records if r["status"] == RecordStatus.BLOCKED_ON_PARENT.value]
         return {
             "run_id": run_id,
@@ -1259,13 +1269,47 @@ class ControlPlaneManager:
     async def analyze_forensics(
         self, conn_id: str, *, max_scan_rows: int = 5000
     ) -> list[ProposedForeignKeyEdge]:
+        proposals, _note, _sampled, _skipped = await self.run_relationship_forensics(
+            conn_id, max_scan_rows=max_scan_rows
+        )
+        return proposals
+
+    async def run_relationship_forensics(
+        self, conn_id: str, *, max_scan_rows: int = 5000
+    ) -> tuple[list[ProposedForeignKeyEdge], str | None, int, list[str]]:
         catalog = await self.get_catalog(conn_id)
         tables: dict[str, pa.Table] = {}
+        skipped_entities: list[str] = []
+
         for ent_name in catalog.entities:
-            tbl = await self._sample_entity_table(conn_id, ent_name, limit=max_scan_rows)
+            try:
+                tbl = await asyncio.wait_for(
+                    self._sample_entity_table(conn_id, ent_name, limit=max_scan_rows),
+                    timeout=5.0,
+                )
+            except Exception:
+                skipped_entities.append(ent_name)
+                continue
             if tbl is not None and tbl.num_rows > 0:
                 tables[ent_name] = tbl
-        return self.forensics.analyze(catalog=catalog, tables_by_entity=tables)
+
+        proposals = (
+            self.forensics.analyze(catalog=catalog, tables_by_entity=tables)
+            if len(tables) > 0
+            else []
+        )
+        note: str | None = None
+        if len(tables) == 0 and len(catalog.entities) > 0:
+            note = (
+                "Could not sample rows from this endpoint to infer hidden links; "
+                "existing declared relationships are preserved."
+            )
+        elif skipped_entities and not proposals:
+            note = (
+                "Some endpoints could not be sampled automatically; "
+                "existing declared relationships are preserved."
+            )
+        return proposals, note, len(tables), skipped_entities
 
     async def promote_foreign_key(self, conn_id: str, req: PromoteFKRequest) -> PromoteFKResponse:
         src_ent = await self.get_entity_detail(conn_id, req.source_entity)
@@ -1345,12 +1389,27 @@ class ControlPlaneManager:
             excluded_counts[src_name] = excl_cnt
 
             target_to_source = {fm.target_field: fm.source_field for fm in em.field_mappings}
-            fuzzy_fields = [target_to_source.get(f, f) for f in em.fuzzy_match_fields]
-            blocking = (
-                target_to_source.get(em.fuzzy_blocking_key, em.fuzzy_blocking_key)
-                if em.fuzzy_blocking_key
-                else None
-            )
+            if em.fuzzy_match_fields:
+                fuzzy_fields = [
+                    target_to_source.get(f, f)
+                    for f in em.fuzzy_match_fields
+                    if target_to_source.get(f, f) in raw_tbl.column_names
+                ]
+                blocking = (
+                    target_to_source.get(em.fuzzy_blocking_key, em.fuzzy_blocking_key)
+                    if em.fuzzy_blocking_key
+                    else None
+                )
+            else:
+                inferred = infer_identity_fields(src_schema)
+                fuzzy_fields = [
+                    f for f in inferred["fuzzy_match_fields"] if f in raw_tbl.column_names
+                ]
+                blocking = (
+                    inferred["blocking_key"]
+                    if inferred["blocking_key"] in raw_tbl.column_names
+                    else None
+                )
             hints = {
                 f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
             }
@@ -1748,11 +1807,14 @@ class ControlPlaneManager:
                 summary=summary,
             )
 
-        lower_url = req.endpoint_url.strip().lower()
+        normalized_sql = normalize_sql_uri(req.endpoint_url)
+        lower_url = normalized_sql.lower()
         is_sql = req.protocol == "sql" or (
             req.protocol == "auto"
             and any(
-                lower_url.startswith(f"{scheme}://") or lower_url.startswith(f"{scheme}+")
+                lower_url.startswith(f"{scheme}://")
+                or lower_url.startswith(f"{scheme}+")
+                or lower_url.startswith("sqlite:")
                 for scheme in _SQL_SCHEMES
             )
         )
@@ -1767,7 +1829,7 @@ class ControlPlaneManager:
     ) -> ProbeConnectionResponse:
         db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
         try:
-            await asyncio.wait_for(
+            db_uri = await asyncio.wait_for(
                 validate_sql_uri_async(
                     db_uri,
                     allow_private_network=req.allow_private_network,
@@ -1963,7 +2025,7 @@ class ControlPlaneManager:
         reg_req = RegisterConnectionRequest(
             conn_id=conn_id,
             protocol="sql",
-            endpoint_url=req.endpoint_url,
+            endpoint_url=db_uri,
             role=req.role,
             auth_profile=req.auth_profile,
             allow_private_network=req.allow_private_network,

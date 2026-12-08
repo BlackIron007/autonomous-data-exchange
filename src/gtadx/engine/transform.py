@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 import duckdb
@@ -12,12 +13,13 @@ from gtadx.schema.ai_mapper import validate_safe_scalar_sql
 from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, FieldType, SequenceStrategy
 from gtadx.security.redactor import redact_dict
 
-_PII_HINT_TOKENS = {
+_PII_SENSITIVE_TAIL_TOKENS = (
     "ssn",
     "tax_id",
     "tin",
     "pan",
     "aadhaar",
+    "gstin",
     "passport",
     "credit_card",
     "card_number",
@@ -26,7 +28,14 @@ _PII_HINT_TOKENS = {
     "secret",
     "token",
     "salary",
-}
+)
+_EMAIL_VALUE_RE = re.compile(
+    r"^([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})$"
+)
+_INLINE_EMAIL_RE = re.compile(
+    r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+)
+_PHONE_VALUE_RE = re.compile(r"^\+?[0-9][0-9\s().-]{6,}[0-9]$")
 
 
 class XRayCellWarning(BaseModel):
@@ -124,15 +133,59 @@ def build_field_projection_sql(fm: FieldMapping) -> str:
     return f"{_quote_ident(sources[0])} AS {target_ident}"
 
 
+def _mask_email_literal(text: str) -> str:
+    m = _EMAIL_VALUE_RE.match(text.strip())
+    if m:
+        local, domain = m.group(1), m.group(2)
+        return f"{local[0]}***@{domain}"
+    return _INLINE_EMAIL_RE.sub(lambda mm: f"{mm.group(1)[0]}***@{mm.group(2)}", text)
+
+
+def _mask_phone_literal(text: str) -> str:
+    digits = re.sub(r"\D+", "", text)
+    if len(digits) >= 4:
+        return f"***-***-{digits[-4:]}"
+    return "***"
+
+
 def _mask_pii_fields(row: dict[str, Any]) -> dict[str, Any]:
     cleaned = redact_dict(row)
     out: dict[str, Any] = {}
     for key, val in cleaned.items():
+        if val is None:
+            out[key] = None
+            continue
         low = key.lower()
-        if val is not None and any(tok in low for tok in _PII_HINT_TOKENS):
-            text = str(val)
+        text = str(val)
+        if not text.strip():
+            out[key] = val
+            continue
+        if any(tok in low for tok in _PII_SENSITIVE_TAIL_TOKENS):
             tail = text[-4:] if len(text) > 4 else ""
             out[key] = f"***{tail}"
+        elif (
+            "email" in low
+            or "e_mail" in low
+            or low == "mail"
+            or _EMAIL_VALUE_RE.match(text.strip())
+        ):
+            out[key] = _mask_email_literal(text)
+        elif "dob" in low or "birth" in low:
+            out[key] = "****-**-**"
+        elif any(tok in low for tok in ("address", "street")):
+            out[key] = "*** (redacted)"
+        elif (
+            "phone" in low
+            or "mobile" in low
+            or "tel" in low
+            or (
+                _PHONE_VALUE_RE.match(text.strip())
+                and not re.match(r"^\d{4}-\d{2}-\d{2}$", text.strip())
+            )
+        ):
+            out[key] = _mask_phone_literal(text)
+        elif isinstance(val, str) and _INLINE_EMAIL_RE.search(val):
+            out[key] = _mask_email_literal(val)
         else:
             out[key] = val
     return out

@@ -370,4 +370,96 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       URL.revokeObjectURL = originalRevokeObjectUrl;
     }
   });
+
+  it("verifies Milestone 5.1 card collapse, DB autofill guard, context strip, duplicate target detection, pill diffs, and coalesced timeline", async () => {
+    const transport = new MockStudioTransport();
+    const { container } = render(<StudioWorkspace transport={transport} />);
+
+    // Guard: Chrome password autofill on Database tile must NOT register bad db_uri without "://"
+    fireEvent.click(screen.getByTestId("source-tile-database"));
+    const credInput = screen.getByTestId("source-credential-input");
+    expect(credInput).toHaveAttribute("autocomplete", "new-password");
+    fireEvent.change(screen.getByTestId("source-endpoint-input"), {
+      target: { value: "sqlite:///C:/temp/uat.sqlite" },
+    });
+    fireEvent.change(credInput, { target: { value: "autofilled-password-without-scheme" } });
+    fireEvent.click(screen.getByTestId("source-connect-btn"));
+    await screen.findByTestId("source-connected-banner");
+    expect(transport.savedAuthProfiles.size).toBe(0);
+
+    // Target auto-synced, collapsing both cards; click Change to re-expand source and switch back to File upload
+    fireEvent.click(await screen.findByTestId("source-change-btn"));
+    fireEvent.click(screen.getByTestId("source-tile-file"));
+    const csvFile = new File(["ID,DEPT_CODE,DEPT_NAME\n1,FIN,Finance\n"], "company.csv", {
+      type: "text/csv",
+    });
+    fireEvent.change(screen.getByTestId("source-file-input"), {
+      target: { files: [csvFile] },
+    });
+    await screen.findByTestId("source-connected-banner");
+    await screen.findByTestId("target-connected-banner");
+    expect(await screen.findByTestId("source-change-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("target-change-btn")).toBeInTheDocument();
+    // Clicking Change re-expands card without unconnecting
+    fireEvent.click(screen.getByTestId("source-change-btn"));
+    expect(screen.getByTestId("source-tile-database")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+
+    // Step 2: Transfer Context Strip + Add Field Source toggle + Duplicate Target + Custom Match badge
+    const strip = await screen.findByTestId("transfer-context-strip");
+    expect(strip).toHaveTextContent("company.csv");
+    expect(strip).toHaveTextContent("Cleaned XLSX export");
+
+    fireEvent.click(screen.getByTestId("open-add-field-btn"));
+    fireEvent.click(screen.getByTestId("add-field-side-source"));
+    fireEvent.change(screen.getByTestId("new-field-name-input"), {
+      target: { value: "Source_Tag" },
+    });
+    fireEvent.click(screen.getByTestId("submit-add-field-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("studio-toast")).toHaveTextContent('Added column "Source_Tag"');
+    });
+
+    // Changing added mapping row to collide with row 0's target triggers Coral "Duplicate target" badge
+    fireEvent.click(screen.getByTestId("add-mapping-row-btn"));
+    const allSelects = screen.getAllByTestId(/^target-col-select-/);
+    fireEvent.change(allSelects[allSelects.length - 1], {
+      target: { value: "DEPT_CODE" },
+    });
+    const dupBadges = await screen.findAllByTestId(/^duplicate-target-badge-/);
+    expect(dupBadges.length).toBeGreaterThanOrEqual(2);
+    expect(dupBadges[0]).toHaveTextContent("Duplicate target");
+    fireEvent.click(screen.getByTestId("undo-mapping-btn"));
+    fireEvent.click(screen.getByTestId("undo-mapping-btn"));
+
+    // Editing source column on row 1 (DEPT_CODE) without colliding targets marks "Custom match"
+    fireEvent.change(screen.getByLabelText("Source column for DEPT_CODE"), {
+      target: { value: "DEPT_NAME" },
+    });
+    expect(screen.getByTestId("row-badge-1")).toHaveTextContent("Custom match");
+    fireEvent.click(screen.getByTestId("undo-mapping-btn"));
+
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+
+    // Step 3: Rule preview renders pills instead of raw JSON.stringify
+    await screen.findByTestId("card-duplicate-cleanup");
+    fireEvent.change(screen.getByTestId("rule-input"), {
+      target: { value: "Exclude records where STATUS = 'Archived'" },
+    });
+    fireEvent.click(screen.getByTestId("rule-preview-btn"));
+    const previewPanel = await screen.findByTestId("rule-impact-preview");
+    expect(previewPanel).toHaveTextContent("Excluded from transfer");
+    expect(previewPanel).not.toHaveTextContent('{"EMP_NAME"');
+
+    // Coalesced timeline check in Step 4 + humanized fix summary
+    fireEvent.click(screen.getByTestId("approve-start-transfer-btn"));
+    expect(await screen.findByTestId("fix-paused-records-card")).toHaveTextContent(
+      "Budget must be zero or positive"
+    );
+    expect(screen.getByTestId("fix-paused-records-card")).toHaveTextContent(
+      "Change negative budget values to positive numbers and retry."
+    );
+    assertNoBannedJargonInPrimaryUI(container, "Milestone 5.1 complete flow");
+  });
 });

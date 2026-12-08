@@ -48,6 +48,7 @@ export interface Step1ConnectState {
 interface Step1ConnectProps {
   transport: StudioTransport;
   initialState: Step1ConnectState;
+  onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep1: (result: {
     state: Step1ConnectState;
     runResult: MigrationResult;
@@ -65,6 +66,7 @@ interface SidePanelState {
   headerRow: number;
   exportFormat: "xlsx" | "csv";
   probing: boolean;
+  expanded: boolean;
   steps: ProbeStep[];
   conn: ConnectionSummary | null;
   entities: EntityListItem[];
@@ -135,6 +137,7 @@ function makeInitialSide(
     headerRow: 1,
     exportFormat,
     probing: false,
+    expanded: !existingConn,
     steps: existingConn
       ? [
           { step: 1, name: "Network Reachability", status: "passed", detail: "Reachable" },
@@ -153,6 +156,66 @@ function makeInitialSide(
   };
 }
 
+function summarizeSideLabel(side: SidePanelState, isSource: boolean): string {
+  if (side.tile === "file") {
+    if (isSource) {
+      return (
+        side.selectedFile?.name ||
+        side.conn?.endpoint_url.replace(/^upload:\/\//, "") ||
+        "Spreadsheet upload"
+      );
+    }
+    return `Cleaned ${side.exportFormat.toUpperCase()} export`;
+  }
+  const raw = (side.conn?.endpoint_url || side.endpointUrl || "")
+    .trim()
+    .replace(/^['"]+|['"]+$/g, "");
+  if (raw.startsWith("sqlite:")) {
+    const clean = raw.split("?")[0];
+    const parts = clean.split(/[\\/]/);
+    return parts[parts.length - 1] || "SQLite database";
+  }
+  return raw.replace(/^https?:\/\//, "").slice(0, 48) || "Connected system";
+}
+
+function formatStepDisplay(
+  st: ProbeStep,
+  tile: ConnectorTile,
+  isSource: boolean,
+  exportFormat: "xlsx" | "csv"
+): { label: string; pill: string } {
+  let label = `${st.step}. ${st.name}`;
+  if (tile === "file") {
+    if (isSource) {
+      if (st.step === 1) label = "1. File received";
+      else if (st.step === 2) label = "2. Format verified";
+      else if (st.step === 3) label = "3. Sheets & columns ready";
+    } else {
+      if (st.step === 1) label = "1. Output ready";
+      else if (st.step === 2) label = "2. Format prepared";
+      else if (st.step === 3) label = "3. Columns mirrored";
+    }
+  }
+  let pill = "Skipped";
+  if (st.status === "passed") {
+    if (tile === "file") {
+      if (st.step === 2 && !isSource) pill = exportFormat.toUpperCase();
+      else pill = st.step === 3 ? "Ready" : "Verified";
+    } else if (st.step === 1) {
+      pill = "Reachable";
+    } else {
+      pill = "Verified";
+    }
+  } else if (st.status === "failed") {
+    pill = st.step === 1 ? "Unreachable" : "Blocked";
+  } else if (st.status === "action_required") {
+    pill = "Action Needed";
+  } else if (st.status === "skipped") {
+    pill = st.detail.toLowerCase().includes("wait") ? "Checking" : "Skipped";
+  }
+  return { label, pill };
+}
+
 function defaultTargetMatch(sourceName: string, targetEntities: EntityListItem[]): string {
   if (targetEntities.length === 0) return sourceName;
   const lower = sourceName.toLowerCase();
@@ -168,6 +231,7 @@ function defaultTargetMatch(sourceName: string, targetEntities: EntityListItem[]
 export function Step1Connect({
   transport,
   initialState,
+  onToast,
   onCompleteStep1,
 }: Step1ConnectProps) {
   const [source, setSource] = useState<SidePanelState>(() =>
@@ -273,6 +337,7 @@ export function Step1Connect({
           return {
             ...prev,
             probing: false,
+            expanded: false,
             conn: created,
             entities: ents,
             exportFormat: format,
@@ -282,22 +347,19 @@ export function Step1Connect({
                 step: 1,
                 name: "Network Reachability",
                 status: "passed",
-                detail: "Local export ready",
+                detail: "Ready",
               },
               {
                 step: 2,
                 name: "Protocol Detection",
                 status: "passed",
-                detail: `${format.toUpperCase()} workbook formatter`,
+                detail: `${format.toUpperCase()}`,
               },
               {
                 step: 3,
                 name: "Auth & Discovery",
                 status: "passed",
-                detail:
-                  ents.length > 0
-                    ? `Mirrored ${ents.length} table${ents.length === 1 ? "" : "s"} from source`
-                    : "Will match your source columns once source connects",
+                detail: ents.length > 0 ? "Synced" : "Pending source",
               },
             ],
           };
@@ -330,9 +392,9 @@ export function Step1Connect({
       probing: true,
       errorDetail: null,
       steps: [
-        { step: 1, name: "Network Reachability", status: "passed", detail: "File received" },
-        { step: 2, name: "Protocol Detection", status: "passed", detail: "Spreadsheet / CSV" },
-        { step: 3, name: "Auth & Discovery", status: "passed", detail: "Reading sheets and columns" },
+        { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
+        { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
+        { step: 3, name: "Auth & Discovery", status: "passed", detail: "Ready" },
       ],
     }));
     try {
@@ -352,11 +414,13 @@ export function Step1Connect({
       setSource((prev) => ({
         ...prev,
         probing: false,
+        expanded: false,
         conn: summary,
         entities: listed.entities,
         totalRows: hasRowCounts ? totalRows : null,
         errorDetail: null,
       }));
+      onToast?.(`File ready: ${file.name}`, "success");
       if (targetTileRef.current === "file") {
         await syncFileExportTarget(summary.conn_id, target.exportFormat, target.conn?.conn_id);
       }
@@ -416,14 +480,19 @@ export function Step1Connect({
 
     try {
       let authProfile: string | undefined = side.conn?.auth_profile ?? undefined;
-      if (secretToSave) {
+      // Guard against browser password autofill accidentally overwriting database endpoint URIs
+      const shouldSaveDbUri =
+        (side.tile === "database" || side.credentialType === "db_uri") &&
+        secretToSave.includes("://");
+      if (secretToSave && (side.tile !== "database" || shouldSaveDbUri)) {
         const profileName = randomId("auth");
         await transport.registerStaticAuth({
           profile_name: profileName,
           auth_type: side.tile === "database" ? "db_uri" : side.credentialType,
-          api_key: side.credentialType === "api_key" ? secretToSave : undefined,
-          access_token: side.credentialType === "bearer" ? secretToSave : undefined,
-          db_uri: side.tile === "database" || side.credentialType === "db_uri" ? secretToSave : undefined,
+          api_key: side.credentialType === "api_key" && !shouldSaveDbUri ? secretToSave : undefined,
+          access_token:
+            side.credentialType === "bearer" && !shouldSaveDbUri ? secretToSave : undefined,
+          db_uri: shouldSaveDbUri ? secretToSave : undefined,
         });
         authProfile = profileName;
       }
@@ -466,6 +535,7 @@ export function Step1Connect({
       setSide((prev) => ({
         ...prev,
         probing: false,
+        expanded: false,
         conn: res.summary,
         entities,
         totalRows,
@@ -474,6 +544,10 @@ export function Step1Connect({
         needsAuthRetry: false,
         retryToken: "",
       }));
+      onToast?.(
+        `${role === "source" ? "Source" : "Destination"} connected (${entities.length} table${entities.length === 1 ? "" : "s"})`,
+        "success"
+      );
 
       if (role === "source" && targetTileRef.current === "file") {
         await syncFileExportTarget(res.conn_id, target.exportFormat, target.conn?.conn_id);
@@ -527,7 +601,9 @@ export function Step1Connect({
     try {
       const res = await transport.analyzeForensics(source.conn.conn_id);
       setLinkProposals(res.proposals);
-      if (res.proposals.length === 0) {
+      if (res.note) {
+        setLinksMessage(res.note);
+      } else if (res.proposals.length === 0) {
         setLinksMessage("No additional hidden links were found between these tables.");
       }
     } catch (err) {
@@ -641,21 +717,82 @@ export function Step1Connect({
     const isSource = role === "source";
     const side = isSource ? source : target;
     const setSide = isSource ? setSource : setTarget;
+    const isCollapsed = Boolean(
+      bothConnected && side.conn && !side.errorDetail && !side.probing && !side.expanded
+    );
+
+    if (isCollapsed) {
+      return (
+        <section
+          data-testid={`${role}-connect-card`}
+          className="bg-white border border-gt-border rounded-lg p-5 space-y-3"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-gt-slate">
+                {isSource ? "Source" : "Destination"}
+              </div>
+              <h2 className="text-sm font-semibold text-gt-ink truncate mt-0.5">
+                {summarizeSideLabel(side, isSource)}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSide((prev) => ({ ...prev, expanded: true }))}
+              data-testid={`${role}-change-btn`}
+              className="px-2.5 py-1 rounded border border-gt-border text-xs font-medium text-gt-ink hover:border-gt-purple shrink-0"
+            >
+              Change
+            </button>
+          </div>
+
+          <div
+            data-testid={`${role}-connected-banner`}
+            className="border border-gt-teal/50 bg-teal-50/50 rounded-md px-3 py-2 flex items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2 text-gt-ink font-medium min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+              <span className="truncate">
+                Connected
+                {side.entities.length > 0
+                  ? ` — ${side.entities.length} table${side.entities.length === 1 ? "" : "s"}${
+                      side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
+                    }`
+                  : side.tile === "file" && !isSource
+                    ? ` — ${side.exportFormat.toUpperCase()} export ready`
+                    : ""}
+              </span>
+            </div>
+          </div>
+        </section>
+      );
+    }
 
     return (
       <section
         data-testid={`${role}-connect-card`}
         className="bg-white border border-gt-border rounded-lg p-6 space-y-5"
       >
-        <div className="space-y-1">
-          <h2 className="text-base font-semibold text-gt-ink">
-            {isSource ? "Where is your data coming from?" : "Where should it go?"}
-          </h2>
-          <p className="text-sm text-gt-slate">
-            {isSource
-              ? "Upload a spreadsheet or connect to the system holding your source records."
-              : "Export a cleaned file or send records directly to a destination system."}
-          </p>
+        <div className="flex items-start justify-between gap-2">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-gt-ink">
+              {isSource ? "Where is your data coming from?" : "Where should it go?"}
+            </h2>
+            <p className="text-sm text-gt-slate">
+              {isSource
+                ? "Upload a spreadsheet or connect to the system holding your source records."
+                : "Export a cleaned file or send records directly to a destination system."}
+            </p>
+          </div>
+          {bothConnected && side.conn && side.expanded && (
+            <button
+              type="button"
+              onClick={() => setSide((prev) => ({ ...prev, expanded: false }))}
+              className="text-xs text-gt-purple font-medium hover:underline shrink-0"
+            >
+              Done
+            </button>
+          )}
         </div>
 
         {/* Tile Picker */}
@@ -680,6 +817,7 @@ export function Step1Connect({
                     errorDetail: null,
                     needsAuthRetry: false,
                     probing: false,
+                    expanded: true,
                     steps: [],
                     conn: null,
                     entities: [],
@@ -835,6 +973,8 @@ export function Step1Connect({
               </label>
               <input
                 type="text"
+                name={`gtadx-${role}-endpoint`}
+                autoComplete="off"
                 value={side.endpointUrl}
                 onChange={(e) =>
                   setSide((prev) => ({ ...prev, endpointUrl: e.target.value }))
@@ -876,12 +1016,18 @@ export function Step1Connect({
                 </label>
                 <input
                   type="password"
+                  name={`gtadx-${role}-credential`}
+                  autoComplete="new-password"
                   value={side.credentialValue}
                   onChange={(e) =>
                     setSide((prev) => ({ ...prev, credentialValue: e.target.value }))
                   }
                   data-testid={`${role}-credential-input`}
-                  placeholder="Stored securely; never shown again"
+                  placeholder={
+                    side.tile === "database"
+                      ? "Leave blank for SQLite or local files"
+                      : "Stored securely; never shown again"
+                  }
                   className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
                 />
               </div>
@@ -905,9 +1051,14 @@ export function Step1Connect({
                 disabled={side.probing}
                 onClick={() => void handleProbeSide(role)}
                 data-testid={`${role}-connect-btn`}
-                className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50"
               >
-                {side.probing && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />}
+                {side.probing && (
+                  <span className="relative flex h-2.5 w-2.5">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-gt-teal opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-gt-teal" />
+                  </span>
+                )}
                 <span>{side.probing ? "Checking..." : "Connect"}</span>
               </button>
             </div>
@@ -920,23 +1071,39 @@ export function Step1Connect({
             data-testid={`${role}-probe-steps`}
             className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-1.5"
           >
-            {side.steps.map((st) => (
-              <div key={st.step} className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
-                  {st.status === "passed" ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-gt-teal shrink-0" strokeWidth={1.75} />
-                  ) : st.status === "failed" || st.status === "action_required" ? (
-                    <AlertCircle className="w-3.5 h-3.5 text-gt-coral shrink-0" strokeWidth={1.75} />
-                  ) : (
-                    <span className="w-3.5 h-3.5 rounded-full border border-gt-border inline-block shrink-0" />
-                  )}
-                  <span className="font-medium text-gt-ink">
-                    {st.step}. {st.name}
+            {side.steps.map((st) => {
+              const { label, pill } = formatStepDisplay(
+                st,
+                side.tile,
+                isSource,
+                side.exportFormat
+              );
+              const badgeColor =
+                st.status === "passed"
+                  ? "text-gt-teal bg-teal-50 border-gt-teal/30"
+                  : st.status === "failed" || st.status === "action_required"
+                    ? "text-gt-coral bg-red-50 border-gt-coral/30"
+                    : "text-gt-slate bg-white border-gt-border";
+              return (
+                <div key={st.step} className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {st.status === "passed" ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-gt-teal shrink-0" strokeWidth={1.75} />
+                    ) : st.status === "failed" || st.status === "action_required" ? (
+                      <AlertCircle className="w-3.5 h-3.5 text-gt-coral shrink-0" strokeWidth={1.75} />
+                    ) : (
+                      <span className="w-3.5 h-3.5 rounded-full border border-gt-border inline-block shrink-0" />
+                    )}
+                    <span className="font-medium text-gt-ink whitespace-nowrap">{label}</span>
+                  </div>
+                  <span
+                    className={`text-[11px] font-medium px-2 py-0.5 rounded-full border whitespace-nowrap shrink-0 ${badgeColor}`}
+                  >
+                    {pill}
                   </span>
                 </div>
-                <span className="text-gt-slate truncate">{st.detail}</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -985,6 +1152,8 @@ export function Step1Connect({
                 <KeyRound className="w-3.5 h-3.5 text-gt-purple shrink-0" strokeWidth={1.5} />
                 <input
                   type="password"
+                  name={`gtadx-${role}-retry-credential`}
+                  autoComplete="new-password"
                   value={side.retryToken}
                   onChange={(e) =>
                     setSide((prev) => ({ ...prev, retryToken: e.target.value }))

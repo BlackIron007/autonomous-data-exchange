@@ -34,7 +34,24 @@ interface Step4TransferReportProps {
   wsStatus: string;
   initialRunSummary: RunSummary | null;
   onBack: () => void;
+  onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onRunSummaryChange: (summary: RunSummary) => void;
+}
+
+const PREP_EVENT_TYPES = new Set(["PHASE_STARTED", "SCHEMA_DISCOVERED", "GATE_PAUSED"]);
+
+function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
+  const seenPrep = new Set<string>();
+  const out: RunEvent[] = [];
+  for (const ev of events) {
+    if (PREP_EVENT_TYPES.has(ev.event_type)) {
+      const label = formatPlainEvent(ev);
+      if (seenPrep.has(label)) continue;
+      seenPrep.add(label);
+    }
+    out.push(ev);
+  }
+  return out;
 }
 
 function formatPlainEvent(ev: RunEvent): string {
@@ -75,6 +92,7 @@ export function Step4TransferReport({
   wsStatus,
   initialRunSummary,
   onBack,
+  onToast,
   onRunSummaryChange,
 }: Step4TransferReportProps) {
   const [runSummary, setRunSummary] = useState<RunSummary | null>(initialRunSummary);
@@ -273,51 +291,80 @@ export function Step4TransferReport({
       </div>
 
       {/* 4 Airy Top Summary Numbers */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4" data-testid="summary-metrics-grid">
-        <div className="bg-white border border-gt-border rounded-lg p-5">
-          <div className="text-xs font-medium text-gt-slate">Transferred</div>
-          <div
-            data-testid="metric-transferred"
-            className="text-2xl font-semibold text-gt-ink mt-1"
-          >
-            {transferredCount.toLocaleString()}
+      <div className="space-y-3">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4" data-testid="summary-metrics-grid">
+          <div className="bg-white border border-gt-border rounded-lg p-5">
+            <div className="text-xs font-medium text-gt-slate">Transferred</div>
+            <div
+              data-testid="metric-transferred"
+              className="text-2xl font-semibold text-gt-ink mt-1"
+            >
+              {transferredCount.toLocaleString()}
+            </div>
+          </div>
+          <div className="bg-white border border-gt-border rounded-lg p-5">
+            <div className="text-xs font-medium text-gt-slate">Duplicates Cleaned</div>
+            <div
+              data-testid="metric-duplicates-cleaned"
+              className="text-2xl font-semibold text-gt-ink mt-1"
+            >
+              {duplicatesCleaned.toLocaleString()}
+            </div>
+          </div>
+          <div className="bg-white border border-gt-border rounded-lg p-5">
+            <div className="text-xs font-medium text-gt-slate">Paused for Review</div>
+            <div
+              data-testid="metric-paused-review"
+              className={`text-2xl font-semibold mt-1 ${
+                pausedCount > 0 ? "text-gt-amber" : "text-gt-ink"
+              }`}
+            >
+              {pausedCount.toLocaleString()}
+            </div>
+          </div>
+          <div className="bg-white border border-gt-border rounded-lg p-5">
+            <div className="text-xs font-medium text-gt-slate">Accuracy Check</div>
+            <div
+              data-testid="metric-accuracy-check"
+              className={`text-2xl font-semibold mt-1 ${
+                accuracyLabel === "100% Match"
+                  ? "text-gt-teal"
+                  : accuracyLabel === "Paused"
+                    ? "text-gt-amber"
+                    : "text-gt-ink"
+              }`}
+            >
+              {accuracyLabel}
+            </div>
           </div>
         </div>
-        <div className="bg-white border border-gt-border rounded-lg p-5">
-          <div className="text-xs font-medium text-gt-slate">Duplicates Cleaned</div>
-          <div
-            data-testid="metric-duplicates-cleaned"
-            className="text-2xl font-semibold text-gt-ink mt-1"
-          >
-            {duplicatesCleaned.toLocaleString()}
-          </div>
-        </div>
-        <div className="bg-white border border-gt-border rounded-lg p-5">
-          <div className="text-xs font-medium text-gt-slate">Paused for Review</div>
-          <div
-            data-testid="metric-paused-review"
-            className={`text-2xl font-semibold mt-1 ${
-              pausedCount > 0 ? "text-gt-amber" : "text-gt-ink"
-            }`}
-          >
-            {pausedCount.toLocaleString()}
-          </div>
-        </div>
-        <div className="bg-white border border-gt-border rounded-lg p-5">
-          <div className="text-xs font-medium text-gt-slate">Accuracy Check</div>
-          <div
-            data-testid="metric-accuracy-check"
-            className={`text-2xl font-semibold mt-1 ${
-              accuracyLabel === "100% Match"
-                ? "text-gt-teal"
-                : accuracyLabel === "Paused"
-                  ? "text-gt-amber"
-                  : "text-gt-ink"
-            }`}
-          >
-            {accuracyLabel}
-          </div>
-        </div>
+
+        {/* Sleek Completion Progress Bar */}
+        {(() => {
+          const denom = Math.max(1, transferredCount + pausedCount);
+          const pct = Math.round((transferredCount / denom) * 100);
+          return (
+            <div className="bg-white border border-gt-border rounded-md px-4 py-2.5 flex items-center gap-3 text-xs">
+              <div className="flex-1 h-1.5 rounded-full bg-gt-canvas overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    runSummary?.state === "ROLLED_BACK"
+                      ? "bg-gt-coral"
+                      : pausedCount > 0
+                        ? "bg-gt-amber"
+                        : "bg-gt-teal"
+                  }`}
+                  style={{ width: `${runSummary?.state === "ROLLED_BACK" ? 100 : pct}%` }}
+                />
+              </div>
+              <span className="text-gt-slate font-medium whitespace-nowrap">
+                {runSummary?.state === "ROLLED_BACK"
+                  ? "Transfer undone"
+                  : `${pct}% transferred cleanly`}
+              </span>
+            </div>
+          );
+        })()}
       </div>
 
       {fixMessage && (
@@ -377,14 +424,21 @@ export function Step4TransferReport({
             {quarantine?.quarantined.map((q) => (
               <div
                 key={`${q.entity}-${q.source_id}`}
-                className="border border-gt-coral/50 bg-red-50/40 rounded-md p-3 space-y-1.5"
+                className="border border-gt-coral/50 bg-red-50/40 rounded-md p-3 space-y-1"
               >
                 <div className="font-semibold text-gt-ink">
                   {q.entity} #{q.source_id}
                 </div>
-                <div className="text-gt-slate">
-                  {q.error_message ?? "Destination validation rule paused this record."}
+                <div className="text-gt-ink">
+                  {q.human_summary ??
+                    q.error_message ??
+                    "Destination validation rule paused this record."}
                 </div>
+                {showFixTech && q.error_message && q.human_summary && (
+                  <div className="font-mono text-[11px] text-gt-slate pt-1">
+                    {q.error_message}
+                  </div>
+                )}
               </div>
             ))}
 
@@ -407,7 +461,7 @@ export function Step4TransferReport({
               <div className="font-semibold text-gt-ink">Suggested automatic fix</div>
               {healPlan.proposals.map((p) => (
                 <div key={p.error_signature} className="space-y-1">
-                  <p className="text-gt-ink">{p.rationale}</p>
+                  <p className="text-gt-ink">{p.human_fix_summary ?? p.rationale}</p>
                 </div>
               ))}
 
@@ -427,8 +481,8 @@ export function Step4TransferReport({
                 {showFixTech && (
                   <pre className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
                     {healPlan.proposals
-                      .map((p) => `SET ${p.target_field} = ${p.repair_sql}`)
-                      .join("\n")}
+                      .map((p) => `${p.rationale}\nSET ${p.target_field} = ${p.repair_sql}`)
+                      .join("\n\n")}
                   </pre>
                 )}
               </div>
@@ -464,28 +518,57 @@ export function Step4TransferReport({
           </button>
         </div>
 
-        <div className="divide-y divide-gt-border border border-gt-border rounded-md">
-          {events.length === 0 ? (
-            <div className="px-4 py-3 text-xs text-gt-slate">No activity events recorded yet.</div>
-          ) : (
-            events.map((ev) => (
-              <div
-                key={ev.seq_no}
-                data-testid={`timeline-event-${ev.seq_no}`}
-                className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs bg-white"
-              >
-                <span className="text-gt-ink">{formatPlainEvent(ev)}</span>
-                <span className="text-[11px] text-gt-slate shrink-0">
-                  {new Date(ev.timestamp_utc).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    second: "2-digit",
-                  })}
-                </span>
+        {(() => {
+          const displayEvents = coalesceTimelineEvents(events);
+          if (displayEvents.length === 0) {
+            return (
+              <div className="border border-gt-border rounded-md px-4 py-3 text-xs text-gt-slate">
+                No activity events recorded yet.
               </div>
-            ))
-          )}
-        </div>
+            );
+          }
+          return (
+            <div className="relative pl-6 border border-gt-border rounded-md p-4 bg-gt-canvas/30 space-y-3">
+              <div
+                aria-hidden="true"
+                className="absolute left-[22px] top-5 bottom-5 w-px bg-gt-border"
+              />
+              {displayEvents.map((ev) => {
+                const isWarn = ev.event_type === "ROW_QUARANTINED" || ev.event_type === "GATE_PAUSED";
+                const isUndo = ev.event_type === "ROLLBACK_COMPLETED";
+                const Icon = isUndo
+                  ? RotateCcw
+                  : isWarn
+                    ? AlertOctagon
+                    : CheckCircle2;
+                const iconColor = isUndo
+                  ? "text-gt-coral"
+                  : isWarn
+                    ? "text-gt-amber"
+                    : "text-gt-teal";
+                return (
+                  <div
+                    key={ev.seq_no}
+                    data-testid={`timeline-event-${ev.seq_no}`}
+                    className="relative flex items-center justify-between gap-3 text-xs bg-white border border-gt-border rounded-md px-3.5 py-2.5"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} strokeWidth={1.75} />
+                      <span className="text-gt-ink truncate">{formatPlainEvent(ev)}</span>
+                    </div>
+                    <span className="text-[11px] text-gt-slate shrink-0">
+                      {new Date(ev.timestamp_utc).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        second: "2-digit",
+                      })}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {showRawLog && (
           <pre

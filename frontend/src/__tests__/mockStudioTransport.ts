@@ -648,6 +648,8 @@ export class MockStudioTransport implements StudioTransport {
           source_id: "D003",
           status: "QUARANTINED",
           error_message: "Budget value must be positive",
+          human_summary:
+            "Budget must be zero or positive — record 'D003' had a negative value that failed destination rules.",
         },
       ],
       blocked_on_parent: [
@@ -676,6 +678,8 @@ export class MockStudioTransport implements StudioTransport {
           repair_sql: "ABS(BUDGET)",
           confidence: 0.95,
           rationale: "Convert negative budget amount to positive before retrying.",
+          human_summary: "1 record paused due to a negative budget value.",
+          human_fix_summary: "Change negative budget values to positive numbers and retry.",
         },
       ],
       artifact_hash: "hash_g4_plan",

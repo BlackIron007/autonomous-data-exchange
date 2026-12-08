@@ -349,8 +349,14 @@ def create_control_plane_app(
     )
     async def analyze_connection_forensics(conn_id: str) -> ForensicsResponse:
         try:
-            proposals = await mgr.analyze_forensics(conn_id)
-            return ForensicsResponse(conn_id=conn_id, proposals=proposals)
+            proposals, note, sampled, skipped = await mgr.run_relationship_forensics(conn_id)
+            return ForensicsResponse(
+                conn_id=conn_id,
+                proposals=proposals,
+                note=note,
+                sampled_entities=sampled,
+                skipped_entities=skipped,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

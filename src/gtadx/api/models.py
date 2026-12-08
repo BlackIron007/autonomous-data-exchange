@@ -293,6 +293,9 @@ class PromoteFKResponse(BaseModel):
 class ForensicsResponse(BaseModel):
     conn_id: str
     proposals: list[ProposedForeignKeyEdge] = Field(default_factory=list)
+    note: str | None = None
+    sampled_entities: int = 0
+    skipped_entities: list[str] = Field(default_factory=list)
 
 
 class RuleCompilePreviewRequest(BaseModel):

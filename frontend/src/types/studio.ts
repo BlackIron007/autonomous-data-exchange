@@ -238,6 +238,7 @@ export interface EditableFieldMapping {
   confidence?: number;
   rationale?: string;
   needs_review?: boolean;
+  editedManually?: boolean;
 }
 
 export interface StudioHealthStatus {
@@ -262,6 +263,9 @@ export interface ProposedForeignKeyEdge {
 export interface ForensicsResponse {
   conn_id: string;
   proposals: ProposedForeignKeyEdge[];
+  note?: string | null;
+  sampled_entities?: number;
+  skipped_entities?: string[];
 }
 
 export interface PromoteFKInput {
@@ -485,6 +489,7 @@ export interface QuarantinedRecord {
   source_id: string;
   status: string;
   error_message: string | null;
+  human_summary?: string | null;
   payload?: Record<string, unknown>;
   heal_attempt?: number;
 }
@@ -504,6 +509,8 @@ export interface SelfHealProposal {
   repair_sql: string;
   confidence: number;
   rationale: string;
+  human_summary?: string | null;
+  human_fix_summary?: string | null;
 }
 
 export interface SelfHealPlan {

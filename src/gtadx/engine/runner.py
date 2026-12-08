@@ -29,6 +29,7 @@ from gtadx.hygiene.normalize import cleanse_table
 from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
+from gtadx.schema.ai_mapper import infer_identity_fields
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
 
 
@@ -111,6 +112,24 @@ class MigrationRunner:
         self.event_bus.publish(event)
         return event
 
+    def _emit_once(
+        self,
+        run_id: str,
+        event_type: RunEventType,
+        payload: dict[str, Any] | None = None,
+        *,
+        match_keys: tuple[str, ...] = (),
+    ) -> RunEvent | None:
+        target_payload = payload or {}
+        for existing in self.state.list_events(run_id):
+            if existing.event_type != event_type:
+                continue
+            if not match_keys:
+                return None
+            if all(existing.payload.get(k) == target_payload.get(k) for k in match_keys):
+                return None
+        return self._emit(run_id, event_type, target_payload)
+
     def approve_gate(
         self,
         *,
@@ -180,7 +199,7 @@ class MigrationRunner:
             source_name="source",
             target_name="target",
         )
-        self._emit(
+        self._emit_once(
             run_id,
             RunEventType.GATE_PAUSED,
             {
@@ -188,6 +207,7 @@ class MigrationRunner:
                 "gate": gate.value,
                 "artifact_hash": artifact_hash,
             },
+            match_keys=("gate", "artifact_hash"),
         )
         return MigrationResult(
             run_id=run_id,
@@ -215,7 +235,12 @@ class MigrationRunner:
             source_name="source",
             target_name="target",
         )
-        self._emit(active_run_id, RunEventType.PHASE_STARTED, {"stage": "DISCOVERING"})
+        self._emit_once(
+            active_run_id,
+            RunEventType.PHASE_STARTED,
+            {"stage": "DISCOVERING"},
+            match_keys=("stage",),
+        )
         source_catalog = await source.discover_schema()
         target_catalog = await target.discover_schema()
         side_effects = await target.inspect_side_effects()
@@ -225,7 +250,7 @@ class MigrationRunner:
             target_entities,
             supports_atomic_graph=bool(getattr(target, "supports_atomic_graph", False)),
         )
-        self._emit(
+        self._emit_once(
             active_run_id,
             RunEventType.SCHEMA_DISCOVERED,
             {
@@ -234,6 +259,7 @@ class MigrationRunner:
                 "sccs": plan.sccs,
                 "blocking_warnings": plan.blocking_warnings,
             },
+            match_keys=("source_entities", "target_entities"),
         )
 
         schema_artifact = build_schema_gate_artifact(source_catalog, target_catalog, mapping, plan)
@@ -284,14 +310,29 @@ class MigrationRunner:
             target_to_source = {
                 fm.target_field: fm.source_field for fm in entity_map.field_mappings
             }
-            resolved_fuzzy_fields = [
-                target_to_source.get(f, f) for f in entity_map.fuzzy_match_fields
-            ]
-            resolved_blocking = (
-                target_to_source.get(entity_map.fuzzy_blocking_key, entity_map.fuzzy_blocking_key)
-                if entity_map.fuzzy_blocking_key
-                else None
-            )
+            if entity_map.fuzzy_match_fields:
+                resolved_fuzzy_fields = [
+                    target_to_source.get(f, f)
+                    for f in entity_map.fuzzy_match_fields
+                    if target_to_source.get(f, f) in raw_tbl.column_names
+                ]
+                resolved_blocking = (
+                    target_to_source.get(
+                        entity_map.fuzzy_blocking_key, entity_map.fuzzy_blocking_key
+                    )
+                    if entity_map.fuzzy_blocking_key
+                    else None
+                )
+            else:
+                inferred = infer_identity_fields(src_schema)
+                resolved_fuzzy_fields = [
+                    f for f in inferred["fuzzy_match_fields"] if f in raw_tbl.column_names
+                ]
+                resolved_blocking = (
+                    inferred["blocking_key"]
+                    if inferred["blocking_key"] in raw_tbl.column_names
+                    else None
+                )
             hints = {
                 f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
             }
@@ -754,7 +795,10 @@ class MigrationRunner:
         self._emit(
             active_run_id,
             RunEventType.PARITY_VERIFIED,
-            {"passed": reconcile_report.passed, "state": final_state.value},
+            {
+                "passed": bool(reconcile_report.passed and final_state == RunState.COMPLETED),
+                "state": final_state.value,
+            },
         )
 
         return MigrationResult(
