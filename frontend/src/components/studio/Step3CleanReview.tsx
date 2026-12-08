@@ -76,6 +76,9 @@ export function Step3CleanReview({
 }: Step3CleanReviewProps) {
   const [selectedEntity, setSelectedEntity] = useState(entityNames[0] ?? "");
   const [merges, setMerges] = useState<MergeProposal[]>([]);
+  const [excludedClusterIds, setExcludedClusterIds] = useState<string[]>([]);
+  const [autoCleanSummary, setAutoCleanSummary] = useState<string>("");
+  const [mergeBusy, setMergeBusy] = useState(false);
   const [safety, setSafety] = useState<BlastRadiusReport | null>(null);
   const [activeRules, setActiveRules] = useState<BusinessRuleSpec[]>([]);
   const [loading, setLoading] = useState(true);
@@ -108,7 +111,13 @@ export function Step3CleanReview({
       ]);
       const proposals =
         (hygieneGate?.payload?.proposals as MergeProposal[] | undefined) ?? [];
+      const excl =
+        (hygieneGate?.payload?.excluded_cluster_ids as string[] | undefined) ?? [];
+      const summaryText =
+        (hygieneGate?.payload?.auto_clean_summary as string | undefined) ?? "";
       setMerges(proposals);
+      setExcludedClusterIds(excl);
+      setAutoCleanSummary(summaryText);
       setSafety(safetyPreview);
       setActiveRules(rules);
     } finally {
@@ -167,10 +176,44 @@ export function Step3CleanReview({
       if (hygieneGate?.payload?.proposals) {
         setMerges(hygieneGate.payload.proposals as MergeProposal[]);
       }
+      if (typeof hygieneGate?.payload?.auto_clean_summary === "string") {
+        setAutoCleanSummary(hygieneGate.payload.auto_clean_summary);
+      }
     } catch (err) {
       setRuleError(err instanceof Error ? err.message : "Could not apply rule.");
     } finally {
       setRuleBusy(false);
+    }
+  };
+
+  const handleToggleMergeCluster = async (clusterId: string) => {
+    if (!runId || mergeBusy) return;
+    const isCurrentlyExcluded = excludedClusterIds.includes(clusterId);
+    const nextExcluded = isCurrentlyExcluded
+      ? excludedClusterIds.filter((c) => c !== clusterId)
+      : [...excludedClusterIds, clusterId];
+    setExcludedClusterIds(nextExcluded);
+    setMergeBusy(true);
+    try {
+      const res = await transport.updateMergeVetoes(runId, nextExcluded);
+      setExcludedClusterIds(res.excluded_cluster_ids);
+      setMerges(res.proposals);
+      if (typeof res.auto_clean_summary === "string") {
+        setAutoCleanSummary(res.auto_clean_summary);
+      }
+      const updatedSafety = await transport.getSafetyPreview(runId).catch(() => null);
+      if (updatedSafety) setSafety(updatedSafety);
+      onToast?.(
+        isCurrentlyExcluded
+          ? "Records scheduled to merge"
+          : "Records kept separate",
+        "info"
+      );
+    } catch (err) {
+      setExcludedClusterIds(excludedClusterIds);
+      setRuleError(err instanceof Error ? err.message : "Could not update duplicate selection.");
+    } finally {
+      setMergeBusy(false);
     }
   };
 
@@ -287,71 +330,114 @@ export function Step3CleanReview({
             <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />
             <span>Checking for duplicate records...</span>
           </div>
-        ) : merges.length === 0 ? (
-          <div
-            data-testid="no-duplicates-banner"
-            className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-3.5 flex items-center gap-2 text-sm text-gt-ink"
-          >
-            <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
-            <span>No duplicates found</span>
-          </div>
         ) : (
           <div className="space-y-4">
-            {merges.map((m) => (
+            {autoCleanSummary && (
               <div
-                key={`${m.entity}-${m.golden_source_id}`}
-                data-testid={`duplicate-merge-${m.golden_source_id}`}
-                className="border border-gt-border rounded-md p-4 space-y-3"
+                data-testid="auto-clean-summary-banner"
+                className="border border-gt-teal/50 bg-teal-50/40 rounded-md px-3.5 py-2.5 flex items-center gap-2 text-xs text-gt-ink"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-gt-ink">
-                    {m.entity}: Combining {m.merged_source_ids.length} matching records into{" "}
-                    {m.golden_source_id}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full bg-teal-50 border border-gt-teal/40 text-gt-teal font-medium">
-                    {Math.round(m.match_score * 100)}% match
-                  </span>
-                </div>
-
-                {m.before_records && m.golden_record && (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                    <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-2">
-                      <div className="font-semibold text-gt-slate">Before (Duplicate rows)</div>
-                      {m.before_records.map((rec, idx) => (
-                        <div
-                          key={idx}
-                          className="bg-white border border-gt-border rounded p-2 space-y-1"
-                        >
-                          {Object.entries(rec).map(([k, v]) => (
-                            <div key={k} className="flex justify-between gap-2">
-                              <span className="text-gt-slate">{k}</span>
-                              <span className="text-gt-ink font-medium">
-                                {v === null ? "Empty" : String(v)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="border border-gt-teal/60 rounded-md p-3 bg-teal-50/30 space-y-2">
-                      <div className="font-semibold text-gt-teal">After (Combined record)</div>
-                      <div className="bg-white border border-gt-border rounded p-2 space-y-1">
-                        {Object.entries(m.golden_record).map(([k, v]) => (
-                          <div key={k} className="flex justify-between gap-2">
-                            <span className="text-gt-slate">{k}</span>
-                            <span className="text-gt-ink font-semibold">
-                              {v === null ? "Empty" : String(v)}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                      <p className="text-gt-slate">{m.reason}</p>
-                    </div>
-                  </div>
-                )}
+                <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+                <span>{autoCleanSummary}</span>
               </div>
-            ))}
+            )}
+
+            {merges.length === 0 ? (
+              <div
+                data-testid="no-duplicates-banner"
+                className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-3.5 flex items-center gap-2 text-sm text-gt-ink"
+              >
+                <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+                <span>No duplicates found</span>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {merges.map((m) => {
+                  const cid = m.cluster_id || `${m.entity}:${m.golden_source_id}`;
+                  const willMerge = !m.excluded && !excludedClusterIds.includes(cid);
+                  return (
+                    <div
+                      key={`${m.entity}-${m.golden_source_id}`}
+                      data-testid={`duplicate-merge-${m.golden_source_id}`}
+                      className={`border rounded-md p-4 space-y-3 transition-colors ${
+                        willMerge
+                          ? "border-gt-border bg-white"
+                          : "border-gt-border bg-gt-canvas/40"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-gt-ink">
+                            {m.entity}: Combining {m.merged_source_ids.length} matching records into{" "}
+                            {m.golden_source_id}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full border font-medium ${
+                              willMerge
+                                ? "bg-teal-50 border-gt-teal/40 text-gt-teal"
+                                : "bg-white border-gt-border text-gt-slate"
+                            }`}
+                          >
+                            {willMerge
+                              ? `${Math.round(m.match_score * 100)}% match`
+                              : "Kept separate"}
+                          </span>
+                        </div>
+                        <label className="inline-flex items-center gap-2 text-xs font-medium text-gt-ink cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={willMerge}
+                            disabled={mergeBusy}
+                            onChange={() => void handleToggleMergeCluster(cid)}
+                            data-testid={`merge-toggle-${m.golden_source_id}`}
+                            className="rounded border-gt-border text-gt-purple focus:ring-gt-purple"
+                          />
+                          <span>Merge these records</span>
+                        </label>
+                      </div>
+
+                      {willMerge && m.before_records && m.golden_record && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                          <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-2">
+                            <div className="font-semibold text-gt-slate">Before (Duplicate rows)</div>
+                            {m.before_records.map((rec, idx) => (
+                              <div
+                                key={idx}
+                                className="bg-white border border-gt-border rounded p-2 space-y-1"
+                              >
+                                {Object.entries(rec).map(([k, v]) => (
+                                  <div key={k} className="flex justify-between gap-2">
+                                    <span className="text-gt-slate">{k}</span>
+                                    <span className="text-gt-ink font-medium">
+                                      {v === null ? "Empty" : String(v)}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="border border-gt-teal/60 rounded-md p-3 bg-teal-50/30 space-y-2">
+                            <div className="font-semibold text-gt-teal">After (Combined record)</div>
+                            <div className="bg-white border border-gt-border rounded p-2 space-y-1">
+                              {Object.entries(m.golden_record).map(([k, v]) => (
+                                <div key={k} className="flex justify-between gap-2">
+                                  <span className="text-gt-slate">{k}</span>
+                                  <span className="text-gt-ink font-semibold">
+                                    {v === null ? "Empty" : String(v)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                            <p className="text-gt-slate">{m.reason}</p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </section>

@@ -62,8 +62,14 @@ describe("GT-ADX Adversarial Jargon & Attribute Audit", () => {
     assertNoBannedJargonInTextOrAttributes(container, "Help modal");
     fireEvent.click(screen.getByLabelText("Close help"));
 
-    // Check Database / SAP / Salesforce / API tiles on Step 1
-    for (const tile of ["database", "salesforce", "sap", "api"] as const) {
+    // Check Database (all 3 tabs: upload, server details, connection string) / SAP / Salesforce / API tiles on Step 1
+    fireEvent.click(screen.getByTestId("source-tile-database"));
+    assertNoBannedJargonInTextOrAttributes(container, "Step 1 tile database (default tab)");
+    for (const dbTab of ["upload", "server", "uri"] as const) {
+      fireEvent.click(screen.getByTestId(`source-db-tab-${dbTab}`));
+      assertNoBannedJargonInTextOrAttributes(container, `Step 1 database tab ${dbTab}`);
+    }
+    for (const tile of ["salesforce", "sap", "api"] as const) {
       fireEvent.click(screen.getByTestId(`source-tile-${tile}`));
       assertNoBannedJargonInTextOrAttributes(container, `Step 1 tile ${tile}`);
     }

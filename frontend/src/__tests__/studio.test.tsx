@@ -462,4 +462,140 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     );
     assertNoBannedJargonInPrimaryUI(container, "Milestone 5.1 complete flow");
   });
+
+  it("verifies Milestone 5.2 SQLite upload, Server Details password hygiene, messy CSV banner, empty relationships calm card, auto-clean summary, and HITL merge veto", async () => {
+    const transport = new MockStudioTransport();
+    const origUpload = transport.uploadConnectionFile.bind(transport);
+    let uploadedSrcConnId = "";
+    const uploadSpy = vi
+      .spyOn(transport, "uploadConnectionFile")
+      .mockImplementationOnce(async (input) => {
+        const res = await origUpload(input);
+        uploadedSrcConnId = res.conn_id;
+        return {
+          ...res,
+          detected_header_row: 3,
+          detected_delimiter: ";",
+          detected_encoding: "utf-8-sig",
+        };
+      });
+
+    const { container } = render(<StudioWorkspace transport={transport} />);
+
+    // 1. Database tile -> Upload SQLite File tab
+    fireEvent.click(screen.getByTestId("source-tile-database"));
+    fireEvent.click(screen.getByTestId("source-db-tab-upload"));
+    const sqliteInput = screen.getByTestId("source-sqlite-input");
+    const fakeSqlite = new File(["SQLite format 3\0"], "legacy_accounts.sqlite", {
+      type: "application/x-sqlite3",
+    });
+    fireEvent.change(sqliteInput, { target: { files: [fakeSqlite] } });
+    expect(await screen.findByTestId("source-connected-banner")).toHaveTextContent("Connected");
+    expect(transport.calls.some((c) => c.method === "uploadSqliteFile")).toBe(true);
+
+    // 2. Database tile -> Server Details tab must keep raw password OUT of endpoint_url
+    fireEvent.click(await screen.findByTestId("source-change-btn"));
+    fireEvent.click(screen.getByTestId("source-tile-database"));
+    fireEvent.click(screen.getByTestId("source-db-tab-server"));
+    fireEvent.change(screen.getByTestId("source-db-dialect"), { target: { value: "postgresql" } });
+    fireEvent.change(screen.getByTestId("source-db-host"), { target: { value: "db.internal" } });
+    fireEvent.change(screen.getByTestId("source-db-port"), { target: { value: "5432" } });
+    fireEvent.change(screen.getByTestId("source-db-name"), { target: { value: "erp_prod" } });
+    fireEvent.change(screen.getByTestId("source-db-user"), { target: { value: "svc_etl" } });
+    fireEvent.change(screen.getByTestId("source-db-pass"), {
+      target: { value: "TopSecretDbPass99!" },
+    });
+    fireEvent.click(screen.getByTestId("source-connect-btn"));
+    await screen.findByTestId("source-connected-banner");
+    const serverProbe = transport.calls.filter((c) => c.method === "probeConnection").pop();
+    const probePayloadJson = JSON.stringify(serverProbe?.args ?? []);
+    expect(probePayloadJson).toContain("postgresql://db.internal:5432/erp_prod");
+    expect(probePayloadJson).not.toContain("TopSecretDbPass99!");
+    expect(probePayloadJson).not.toContain("svc_etl");
+    expect(
+      Array.from(transport.savedAuthProfiles.values()).some(
+        (a) =>
+          (a.db_uri ?? "").includes("svc_etl") &&
+          (a.db_uri ?? "").includes("TopSecretDbPass99!")
+      )
+    ).toBe(true);
+
+    // 3. Messy CSV upload -> shows auto-detected banner row + delimiter note
+    fireEvent.click(await screen.findByTestId("source-change-btn"));
+    fireEvent.click(screen.getByTestId("source-tile-file"));
+    const messyFile = new File(["Export Banner\nGenerated\nID;NAME\n1;Acme\n"], "messy.csv", {
+      type: "text/csv",
+    });
+    fireEvent.change(screen.getByTestId("source-file-input"), {
+      target: { files: [messyFile] },
+    });
+    await screen.findByTestId("source-connected-banner");
+    expect(uploadSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ file: messyFile, auto_detect_header: true })
+    );
+    expect(await screen.findByTestId("source-upload-autodetect-note")).toHaveTextContent(
+      /Detected headers on row 3/i
+    );
+    expect(screen.getByTestId("source-upload-autodetect-note")).toHaveTextContent(
+      /Semicolon separated/i
+    );
+
+    // 4. Advance to Step 2 and check calm empty Relationships state when no conflicts/links exist
+    expect(uploadedSrcConnId).toBeTruthy();
+    const origDetail = transport.getEntityDetail.bind(transport);
+    vi.spyOn(transport, "getEntityDetail").mockImplementation(async (cid, entName) => {
+      const detail = await origDetail(cid, entName);
+      return { ...detail, foreign_keys: [] };
+    });
+    const origGate = transport.getGateArtifact.bind(transport);
+    vi.spyOn(transport, "getGateArtifact").mockImplementation(async (rid, gate) => {
+      const res = await origGate(rid, gate);
+      if (gate === "schema_approval") {
+        return {
+          ...res,
+          payload: {
+            ...res.payload,
+            plan: {
+              sccs: [],
+              phases: [],
+              rollback_order: [],
+              blocking_warnings: [],
+            },
+          },
+        };
+      }
+      return res;
+    });
+    vi.spyOn(transport, "analyzeForensics").mockResolvedValue({
+      conn_id: uploadedSrcConnId,
+      proposals: [],
+    });
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+    await screen.findByTestId("entity-switcher");
+    fireEvent.click(screen.getByTestId("tab-relationships"));
+    expect(await screen.findByTestId("relationships-empty-safe-card")).toHaveTextContent(
+      "No conflicting links found — your tables will transfer in safe order."
+    );
+
+    // 5. Advance to Step 3: verify auto-clean summary banner & HITL Merge Veto toggle
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    const autoCleanBanner = await screen.findByTestId("auto-clean-summary-banner");
+    expect(autoCleanBanner).toHaveTextContent("Standardized 2 country values");
+
+    const vetoToggle = await screen.findByTestId("merge-toggle-D001");
+    expect(vetoToggle).toBeChecked();
+    fireEvent.click(vetoToggle);
+    await waitFor(() => {
+      expect(
+        transport.calls.some(
+          (c) =>
+            c.method === "updateMergeVetoes" &&
+            Array.isArray(c.args[1]) &&
+            (c.args[1] as string[]).includes("Departments:D001")
+        )
+      ).toBe(true);
+    });
+    expect(await screen.findByTestId("duplicate-merge-D001")).toHaveTextContent("Kept separate");
+    assertNoBannedJargonInPrimaryUI(container, "Milestone 5.2 flow");
+  });
 });

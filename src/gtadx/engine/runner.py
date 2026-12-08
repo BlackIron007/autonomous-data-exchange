@@ -25,7 +25,11 @@ from gtadx.hitl.gates import (
 )
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.hygiene.dedup import GoldenRecordDeduplicator, HygieneOutput, MergeProposal
-from gtadx.hygiene.normalize import cleanse_table
+from gtadx.hygiene.normalize import (
+    cleanse_table,
+    format_auto_clean_summary,
+    standardize_table_for_mapping,
+)
 from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
@@ -67,11 +71,12 @@ def build_schema_gate_artifact(
     mapping: MappingSpec,
     plan: MigrationPlan,
 ) -> dict[str, Any]:
-    """Build Gate 1 SCHEMA_APPROVAL payload isolated from Gate 2 business_rules."""
+    """Build Gate 1 SCHEMA_APPROVAL payload isolated from Gate 2 rules and merge vetoes."""
     mapping_payload = mapping.model_dump(mode="json")
     for entity_mapping in mapping_payload.get("entities", []):
         if isinstance(entity_mapping, dict):
             entity_mapping.pop("business_rules", None)
+            entity_mapping.pop("excluded_cluster_ids", None)
     return {
         "source_catalog": source_catalog.model_dump(mode="json"),
         "target_catalog": target_catalog.model_dump(mode="json"),
@@ -285,15 +290,23 @@ class MigrationRunner:
             target_name=target_catalog.system_name,
         )
         hygiene_by_source: dict[str, HygieneOutput] = {}
+        cleansed_by_source: dict[str, pa.Table] = {}
+        fuzzy_cfg_by_source: dict[str, tuple[list[str], str | None, float, str]] = {}
         raw_source_counts: dict[str, int] = {}
         excluded_by_rule_counts: dict[str, int] = {}
         merged_duplicate_counts: dict[str, int] = {}
+        total_clean_counts = {
+            "country_standardized": 0,
+            "numeric_cleaned": 0,
+            "dates_standardized": 0,
+        }
         all_proposals: list[MergeProposal] = []
         rule_engine = BusinessRuleEngine()
 
         for entity_map in mapping.entities:
             src_name = entity_map.source_entity
             src_schema = source_catalog.entities[src_name]
+            tgt_schema = target_catalog.entities.get(entity_map.target_entity)
             raw_tbl = await _read_all_batches(source, src_name)
             if raw_tbl is None:
                 raw_source_counts[src_name] = 0
@@ -307,6 +320,15 @@ class MigrationRunner:
                 rules = [BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules]
                 raw_tbl, excluded_cnt = rule_engine.apply_rules(table=raw_tbl, rules=rules)
             excluded_by_rule_counts[src_name] = excluded_cnt
+            if tgt_schema is not None:
+                raw_tbl, ent_clean_counts = standardize_table_for_mapping(
+                    raw_tbl,
+                    mapping=entity_map,
+                    target_schema=tgt_schema,
+                    source_schema=src_schema,
+                )
+                for k, v in ent_clean_counts.items():
+                    total_clean_counts[k] = total_clean_counts.get(k, 0) + v
             target_to_source = {
                 fm.target_field: fm.source_field for fm in entity_map.field_mappings
             }
@@ -341,6 +363,14 @@ class MigrationRunner:
                 semantic_hints=hints,
                 match_columns=resolved_fuzzy_fields or None,
             )
+            cleansed_by_source[src_name] = cleansed
+            fuzzy_cfg_by_source[src_name] = (
+                resolved_fuzzy_fields,
+                resolved_blocking,
+                entity_map.fuzzy_threshold,
+                src_schema.primary_key,
+            )
+            excluded_set = set(entity_map.excluded_cluster_ids)
             dedup_out = self.deduplicator.deduplicate(
                 entity=src_name,
                 table=cleansed,
@@ -348,6 +378,7 @@ class MigrationRunner:
                 fuzzy_fields=resolved_fuzzy_fields,
                 blocking_field=resolved_blocking,
                 threshold=entity_map.fuzzy_threshold,
+                excluded_cluster_ids=excluded_set or None,
             )
             hygiene_by_source[src_name] = dedup_out
             merged_duplicate_counts[src_name] = (
@@ -360,10 +391,19 @@ class MigrationRunner:
                 golden_to_merged=dedup_out.golden_to_merged,
             )
 
+        active_proposal_count = sum(1 for p in all_proposals if not p.excluded)
+        auto_clean_summary = format_auto_clean_summary(
+            total_clean_counts, duplicate_groups=active_proposal_count
+        )
         hygiene_artifact = {
             "raw_counts": raw_source_counts,
             "excluded_by_rule": excluded_by_rule_counts,
             "merged_duplicates": merged_duplicate_counts,
+            "excluded_cluster_ids": sorted(
+                {cid for em in mapping.entities for cid in em.excluded_cluster_ids}
+            ),
+            "auto_clean_counts": total_clean_counts,
+            "auto_clean_summary": auto_clean_summary,
             "applied_rules": {
                 em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
             },
@@ -380,6 +420,44 @@ class MigrationRunner:
             paused.plan = plan
             paused.merge_proposals = all_proposals
             return paused
+
+        # Also honor any excluded_cluster_ids passed via Gate 2 approve policy_overrides
+        g2_hash = compute_artifact_hash(hygiene_artifact)
+        g2_decision = self.ledger.has_valid_approval(
+            run_id=active_run_id,
+            gate=GateName.HYGIENE_APPROVAL,
+            expected_hash=g2_hash,
+        )
+        override_excluded = set(
+            (g2_decision.policy_overrides or {}).get("excluded_cluster_ids", [])
+            if g2_decision is not None
+            else []
+        )
+        if override_excluded:
+            for em in mapping.entities:
+                src_name = em.source_entity
+                if src_name not in cleansed_by_source:
+                    continue
+                combined_excl = set(em.excluded_cluster_ids) | override_excluded
+                f_fields, blk, thresh, src_pk = fuzzy_cfg_by_source[src_name]
+                re_dedup = self.deduplicator.deduplicate(
+                    entity=src_name,
+                    table=cleansed_by_source[src_name],
+                    primary_key=src_pk,
+                    fuzzy_fields=f_fields,
+                    blocking_field=blk,
+                    threshold=thresh,
+                    excluded_cluster_ids=combined_excl,
+                )
+                hygiene_by_source[src_name] = re_dedup
+                merged_duplicate_counts[src_name] = (
+                    re_dedup.input_row_count - re_dedup.output_row_count
+                )
+                self.state.record_hygiene_lineage(
+                    run_id=active_run_id,
+                    entity=src_name,
+                    golden_to_merged=re_dedup.golden_to_merged,
+                )
 
         # --- Stage 3: SIMULATING (Pre-Flight Blast Radius & Sequence Guard) -> Gate 3 ---
         self.state.upsert_run(

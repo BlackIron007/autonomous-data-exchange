@@ -15,6 +15,7 @@ import {
   GateArtifactSnapshot,
   GateName,
   MappingPreviewResponse,
+  MergeVetoResponse,
   MigrationResult,
   PaginatedEntitiesResponse,
   ProbeConnectionRequest,
@@ -401,7 +402,9 @@ export class LiveEngineTransport implements StudioTransport {
   async uploadConnectionFile(input: {
     file: File;
     conn_id: string;
+    role?: "source" | "target";
     header_row: number;
+    auto_detect_header?: boolean;
     skip_footer_rows: number;
     sync_mode: "full" | "incremental";
     watermark_column?: string;
@@ -409,7 +412,14 @@ export class LiveEngineTransport implements StudioTransport {
     const form = new FormData();
     form.append("file", input.file);
     form.append("conn_id", input.conn_id);
+    if (input.role) {
+      form.append("role", input.role);
+    }
     form.append("header_row", String(input.header_row));
+    form.append(
+      "auto_detect_header",
+      String(input.auto_detect_header ?? true)
+    );
     form.append("skip_footer_rows", String(input.skip_footer_rows));
     form.append("sync_mode", input.sync_mode);
     if (input.watermark_column) {
@@ -436,6 +446,48 @@ export class LiveEngineTransport implements StudioTransport {
       throw new Error(msg);
     }
     return (await resp.json()) as ConnectionSummary;
+  }
+
+  async uploadSqliteFile(input: {
+    file: File;
+    conn_id: string;
+    role?: "source" | "target";
+  }): Promise<ConnectionSummary> {
+    const form = new FormData();
+    form.append("file", input.file);
+    form.append("conn_id", input.conn_id);
+    form.append("role", input.role ?? "source");
+    const headers: Record<string, string> = {};
+    if (this.apiToken) {
+      headers.Authorization = `Bearer ${this.apiToken}`;
+    }
+    const resp = await fetch(`${this.baseUrl}/connections/upload-sqlite`, {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    if (!resp.ok) {
+      let msg = resp.statusText;
+      try {
+        const parsed = (await resp.json()) as { detail?: string; plain_english_reason?: string };
+        msg = parsed.plain_english_reason ?? parsed.detail ?? msg;
+      } catch {
+        const text = await resp.text().catch(() => "");
+        if (text) msg = text;
+      }
+      throw new Error(msg);
+    }
+    return (await resp.json()) as ConnectionSummary;
+  }
+
+  updateMergeVetoes(runId: string, excludedClusterIds: string[]) {
+    return this.request<MergeVetoResponse>(
+      `/runs/${encodeURIComponent(runId)}/merge-vetoes`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ excluded_cluster_ids: excludedClusterIds }),
+      }
+    );
   }
 
   async downloadExportFile(

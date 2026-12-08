@@ -59,11 +59,20 @@ interface Step1ConnectProps {
 
 interface SidePanelState {
   tile: ConnectorTile;
+  dbMode: "connection_string" | "sqlite_upload" | "server_form";
+  dbDialect: "postgresql" | "mysql+pymysql" | "mssql+pyodbc";
+  dbHost: string;
+  dbPort: string;
+  dbName: string;
+  dbUser: string;
+  dbPass: string;
   endpointUrl: string;
   credentialValue: string;
   credentialType: "bearer" | "api_key" | "db_uri";
   allowPrivate: boolean;
   headerRow: number;
+  manualHeaderOverride: boolean;
+  uploadNote: string | null;
   exportFormat: "xlsx" | "csv";
   probing: boolean;
   expanded: boolean;
@@ -125,6 +134,13 @@ function makeInitialSide(
   const hasAnyRowCount = existingEntities.some((e) => typeof e.row_count === "number");
   return {
     tile,
+    dbMode: "connection_string",
+    dbDialect: "postgresql",
+    dbHost: "",
+    dbPort: "5432",
+    dbName: "",
+    dbUser: "",
+    dbPass: "",
     endpointUrl:
       existingConn &&
       !existingConn.endpoint_url.startsWith("upload://") &&
@@ -135,6 +151,8 @@ function makeInitialSide(
     credentialType: tile === "database" ? "db_uri" : "bearer",
     allowPrivate: existingConn?.allow_private_network ?? false,
     headerRow: 1,
+    manualHeaderOverride: false,
+    uploadNote: null,
     exportFormat,
     probing: false,
     expanded: !existingConn,
@@ -384,13 +402,18 @@ export function Step1Connect({
     [transport]
   );
 
-  const handleSourceFileUpload = async (file: File, headerRow: number) => {
+  const handleSourceFileUpload = async (
+    file: File,
+    headerRow: number,
+    autoDetectHeader = !source.manualHeaderOverride
+  ) => {
     const connId = source.conn?.conn_id ?? randomId("conn_src");
     setSource((prev) => ({
       ...prev,
       selectedFile: file,
       probing: true,
       errorDetail: null,
+      uploadNote: null,
       steps: [
         { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
         { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
@@ -401,7 +424,9 @@ export function Step1Connect({
       const summary = await transport.uploadConnectionFile({
         file,
         conn_id: connId,
+        role: "source",
         header_row: headerRow,
+        auto_detect_header: autoDetectHeader,
         skip_footer_rows: 0,
         sync_mode: "full",
       });
@@ -411,16 +436,35 @@ export function Step1Connect({
         0
       );
       const hasRowCounts = listed.entities.some((e) => typeof e.row_count === "number");
+      const diag = summary.upload_diagnostics ?? {};
+      const detectedRow =
+        typeof diag.detected_header_row === "number" ? diag.detected_header_row : headerRow;
+      const detectedDelim =
+        typeof diag.detected_delimiter === "string" ? diag.detected_delimiter : "";
+      const noteParts: string[] = [];
+      if (detectedRow > 1) {
+        noteParts.push(`Detected headers on row ${detectedRow}`);
+      }
+      if (detectedDelim === ";") noteParts.push("Semicolon separated");
+      else if (detectedDelim === "|") noteParts.push("Pipe separated");
+      else if (detectedDelim === "\t") noteParts.push("Tab separated");
+      const noteText = noteParts.length > 0 ? noteParts.join(" • ") : null;
+
       setSource((prev) => ({
         ...prev,
         probing: false,
         expanded: false,
         conn: summary,
+        headerRow: detectedRow,
+        uploadNote: noteText,
         entities: listed.entities,
         totalRows: hasRowCounts ? totalRows : null,
         errorDetail: null,
       }));
-      onToast?.(`File ready: ${file.name}`, "success");
+      onToast?.(
+        noteText ? `File ready: ${file.name} (${noteText})` : `File ready: ${file.name}`,
+        "success"
+      );
       if (targetTileRef.current === "file") {
         await syncFileExportTarget(summary.conn_id, target.exportFormat, target.conn?.conn_id);
       }
@@ -443,11 +487,108 @@ export function Step1Connect({
     }
   };
 
+  const handleSqliteFileUpload = async (role: "source" | "target", file: File) => {
+    const isSource = role === "source";
+    const side = isSource ? source : target;
+    const setSide = isSource ? setSource : setTarget;
+    const targetGen = !isSource ? ++targetOpGenRef.current : 0;
+    const connId = side.conn?.conn_id ?? randomId(isSource ? "conn_src" : "conn_tgt");
+
+    setSide((prev) => ({
+      ...prev,
+      selectedFile: file,
+      probing: true,
+      errorDetail: null,
+      uploadNote: null,
+      steps: [
+        { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
+        { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
+        { step: 3, name: "Auth & Discovery", status: "passed", detail: "Ready" },
+      ],
+    }));
+
+    try {
+      const summary = await transport.uploadSqliteFile({ file, conn_id: connId, role });
+      const listed = await transport.listEntities(summary.conn_id, { limit: 100, offset: 0 });
+      if (!isSource && targetOpGenRef.current !== targetGen) return;
+      const totalRows = listed.entities.reduce(
+        (sum, e) => (typeof e.row_count === "number" ? sum + e.row_count : sum),
+        0
+      );
+      const hasRowCounts = listed.entities.some((e) => typeof e.row_count === "number");
+      setSide((prev) => ({
+        ...prev,
+        probing: false,
+        expanded: false,
+        conn: summary,
+        entities: listed.entities,
+        totalRows: hasRowCounts ? totalRows : null,
+        uploadNote: `Loaded ${file.name}`,
+        errorDetail: null,
+      }));
+      onToast?.(
+        `SQLite ready: ${file.name} (${listed.entities.length} table${listed.entities.length === 1 ? "" : "s"})`,
+        "success"
+      );
+      if (isSource && targetTileRef.current === "file") {
+        await syncFileExportTarget(summary.conn_id, target.exportFormat, target.conn?.conn_id);
+      }
+    } catch (err) {
+      if (!isSource && targetOpGenRef.current !== targetGen) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setSide((prev) => ({
+        ...prev,
+        probing: false,
+        conn: null,
+        entities: [],
+        totalRows: null,
+        errorDetail: {
+          status: 400,
+          errorTitle: "Could not open SQLite database file",
+          reason: msg,
+          suggestedFix: "Confirm the file is a valid .sqlite, .sqlite3, or .db database.",
+          technicalDetail: msg,
+          code: "SQLITE_UPLOAD_FAILED",
+        },
+      }));
+    }
+  };
+
   const handleProbeSide = async (role: "source" | "target", overrideCredential?: string) => {
     const side = role === "source" ? source : target;
     const setSide = role === "source" ? setSource : setTarget;
 
-    if (!side.endpointUrl.trim()) {
+    const isServerForm = side.tile === "database" && side.dbMode === "server_form";
+    let resolvedEndpoint = side.endpointUrl.trim();
+    let formSecretUri: string | null = null;
+
+    if (isServerForm) {
+      const host = side.dbHost.trim();
+      const port = side.dbPort.trim() || (side.dbDialect === "postgresql" ? "5432" : side.dbDialect.startsWith("mysql") ? "3306" : "1433");
+      const dbName = side.dbName.trim();
+      if (!host || !dbName) {
+        setSide((prev) => ({
+          ...prev,
+          errorDetail: {
+            status: 400,
+            errorTitle: "Enter database host and name first",
+            reason: "Please provide the database server host and database name before connecting.",
+            suggestedFix: "Fill in Host and Database Name, then click Connect.",
+            technicalDetail: "Missing dbHost or dbName in server form",
+            code: "EMPTY_ENDPOINT",
+          },
+        }));
+        return;
+      }
+      const safeDb = encodeURIComponent(dbName);
+      resolvedEndpoint = `${side.dbDialect}://${host}:${port}/${safeDb}`;
+      const u = side.dbUser.trim();
+      const p = side.dbPass;
+      if (u || p) {
+        const authPrefix = `${encodeURIComponent(u)}${p ? `:${encodeURIComponent(p)}` : ""}@`;
+        formSecretUri = `${side.dbDialect}://${authPrefix}${host}:${port}/${safeDb}`;
+      }
+    } else if (!resolvedEndpoint) {
       setSide((prev) => ({
         ...prev,
         errorDetail: {
@@ -464,13 +605,14 @@ export function Step1Connect({
 
     const targetGen = role === "target" ? ++targetOpGenRef.current : 0;
     const connId = side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt");
-    const secretToSave = (overrideCredential ?? side.credentialValue).trim();
+    const secretToSave = (overrideCredential ?? formSecretUri ?? side.credentialValue).trim();
 
     setSide((prev) => ({
       ...prev,
       probing: true,
       errorDetail: null,
       needsAuthRetry: false,
+      uploadNote: null,
       steps: [
         { step: 1, name: "Network Reachability", status: "passed", detail: "Checking address..." },
         { step: 2, name: "Protocol Detection", status: "skipped", detail: "Waiting..." },
@@ -512,7 +654,7 @@ export function Step1Connect({
         conn_id: connId,
         role,
         protocol,
-        endpoint_url: side.endpointUrl.trim(),
+        endpoint_url: resolvedEndpoint,
         auth_profile: authProfile,
         profile_template: profileTemplate,
         api_version: "v61.0",
@@ -748,7 +890,7 @@ export function Step1Connect({
 
           <div
             data-testid={`${role}-connected-banner`}
-            className="border border-gt-teal/50 bg-teal-50/50 rounded-md px-3 py-2 flex items-center justify-between gap-2 text-xs"
+            className="border border-gt-teal/50 bg-teal-50/50 rounded-md px-3 py-2 space-y-1 text-xs"
           >
             <div className="flex items-center gap-2 text-gt-ink font-medium min-w-0">
               <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
@@ -763,6 +905,14 @@ export function Step1Connect({
                     : ""}
               </span>
             </div>
+            {side.uploadNote && (
+              <div
+                data-testid={`${role}-upload-autodetect-note`}
+                className="pl-6 text-[11px] text-gt-teal font-medium"
+              >
+                {side.uploadNote}
+              </div>
+            )}
           </div>
         </section>
       );
@@ -860,7 +1010,10 @@ export function Step1Connect({
                   e.preventDefault();
                   setDragOverSource(false);
                   const f = e.dataTransfer.files?.[0];
-                  if (f) void handleSourceFileUpload(f, side.headerRow);
+                  if (f) {
+                    setSource((prev) => ({ ...prev, manualHeaderOverride: false }));
+                    void handleSourceFileUpload(f, 1, true);
+                  }
                 }}
                 className={`border-2 border-dashed rounded-lg p-6 text-center transition-colors ${
                   dragOverSource
@@ -886,7 +1039,10 @@ export function Step1Connect({
                     className="sr-only"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
-                      if (f) void handleSourceFileUpload(f, side.headerRow);
+                      if (f) {
+                        setSource((prev) => ({ ...prev, manualHeaderOverride: false }));
+                        void handleSourceFileUpload(f, 1, true);
+                      }
                     }}
                   />
                 </label>
@@ -901,7 +1057,11 @@ export function Step1Connect({
                     value={side.headerRow}
                     onChange={(e) => {
                       const val = Math.max(1, Number(e.target.value) || 1);
-                      setSource((prev) => ({ ...prev, headerRow: val }));
+                      setSource((prev) => ({
+                        ...prev,
+                        headerRow: val,
+                        manualHeaderOverride: true,
+                      }));
                     }}
                     className="w-16 border border-gt-border rounded px-2 py-1 text-gt-ink bg-white"
                   />
@@ -911,7 +1071,8 @@ export function Step1Connect({
                     type="button"
                     disabled={side.probing}
                     onClick={() =>
-                      side.selectedFile && void handleSourceFileUpload(side.selectedFile, side.headerRow)
+                      side.selectedFile &&
+                      void handleSourceFileUpload(side.selectedFile, side.headerRow, false)
                     }
                     className="text-xs font-medium text-gt-purple hover:underline"
                   >
@@ -919,6 +1080,14 @@ export function Step1Connect({
                   </button>
                 )}
               </div>
+              {side.uploadNote && (
+                <div
+                  data-testid="source-upload-autodetect-note-inline"
+                  className="text-[11px] text-gt-teal font-medium"
+                >
+                  {side.uploadNote}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
@@ -967,101 +1136,309 @@ export function Step1Connect({
         ) : (
           /* Live URL / Database / Cloud */
           <div className="space-y-3">
-            <div>
-              <label className="block text-xs font-medium text-gt-slate mb-1">
-                {side.tile === "database" ? "Database address" : "Server or web address"}
-              </label>
-              <input
-                type="text"
-                name={`gtadx-${role}-endpoint`}
-                autoComplete="off"
-                value={side.endpointUrl}
-                onChange={(e) =>
-                  setSide((prev) => ({ ...prev, endpointUrl: e.target.value }))
-                }
-                data-testid={`${role}-endpoint-input`}
-                placeholder={
-                  side.tile === "database"
-                    ? "sqlite:///path/to/database.sqlite or postgresql://..."
-                    : "https://api.example.com"
-                }
-                className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div>
-                <label className="block text-xs font-medium text-gt-slate mb-1">
-                  Sign-in method
-                </label>
-                <select
-                  value={side.credentialType}
-                  onChange={(e) =>
-                    setSide((prev) => ({
-                      ...prev,
-                      credentialType: e.target.value as "bearer" | "api_key" | "db_uri",
-                    }))
-                  }
-                  aria-label={`${role} sign-in method`}
-                  className="w-full border border-gt-border rounded-md px-2.5 py-2 text-xs bg-white text-gt-ink"
-                >
-                  <option value="bearer">Access token</option>
-                  <option value="api_key">API key</option>
-                  <option value="db_uri">Database login</option>
-                </select>
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-gt-slate mb-1">
-                  Credentials (optional)
-                </label>
-                <input
-                  type="password"
-                  name={`gtadx-${role}-credential`}
-                  autoComplete="new-password"
-                  value={side.credentialValue}
-                  onChange={(e) =>
-                    setSide((prev) => ({ ...prev, credentialValue: e.target.value }))
-                  }
-                  data-testid={`${role}-credential-input`}
-                  placeholder={
-                    side.tile === "database"
-                      ? "Leave blank for SQLite or local files"
-                      : "Stored securely; never shown again"
-                  }
-                  className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={side.allowPrivate}
-                  onChange={(e) =>
-                    setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
-                  }
-                  data-testid={`${role}-private-net-checkbox`}
-                />
-                <span>Allow local or private network address</span>
-              </label>
-
-              <button
-                type="button"
-                disabled={side.probing}
-                onClick={() => void handleProbeSide(role)}
-                data-testid={`${role}-connect-btn`}
-                className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+            {side.tile === "database" && (
+              <div
+                className="inline-flex rounded-md border border-gt-border bg-gt-canvas/60 p-0.5 text-xs"
+                role="tablist"
+                aria-label={`${role} database setup mode`}
               >
-                {side.probing && (
-                  <span className="relative flex h-2.5 w-2.5">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-gt-teal opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-gt-teal" />
-                  </span>
-                )}
-                <span>{side.probing ? "Checking..." : "Connect"}</span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setSide((prev) => ({ ...prev, dbMode: "sqlite_upload" }))}
+                  data-testid={`${role}-db-tab-upload`}
+                  className={`px-3 py-1.5 rounded font-medium transition-colors ${
+                    side.dbMode === "sqlite_upload"
+                      ? "bg-white text-gt-purpleDark shadow-sm"
+                      : "text-gt-slate hover:text-gt-ink"
+                  }`}
+                >
+                  Upload SQLite File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSide((prev) => ({ ...prev, dbMode: "server_form" }))}
+                  data-testid={`${role}-db-tab-server`}
+                  className={`px-3 py-1.5 rounded font-medium transition-colors ${
+                    side.dbMode === "server_form"
+                      ? "bg-white text-gt-purpleDark shadow-sm"
+                      : "text-gt-slate hover:text-gt-ink"
+                  }`}
+                >
+                  Server Details
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSide((prev) => ({ ...prev, dbMode: "connection_string" }))}
+                  data-testid={`${role}-db-tab-uri`}
+                  className={`px-3 py-1.5 rounded font-medium transition-colors ${
+                    side.dbMode === "connection_string"
+                      ? "bg-white text-gt-purpleDark shadow-sm"
+                      : "text-gt-slate hover:text-gt-ink"
+                  }`}
+                >
+                  Connection String
+                </button>
+              </div>
+            )}
+
+            {side.tile === "database" && side.dbMode === "sqlite_upload" ? (
+              <div
+                data-testid={`${role}-sqlite-dropzone`}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) void handleSqliteFileUpload(role, f);
+                }}
+                className="border-2 border-dashed border-gt-border rounded-lg p-5 text-center bg-gt-canvas/50 hover:border-gt-purple/60 transition-colors"
+              >
+                <Database className="w-6 h-6 text-gt-purple mx-auto mb-2" strokeWidth={1.5} />
+                <div className="text-sm font-medium text-gt-ink">
+                  {side.selectedFile ? side.selectedFile.name : "Drop a SQLite database file here"}
+                </div>
+                <p className="text-xs text-gt-slate mt-1">
+                  Supports .sqlite, .sqlite3, and .db files directly — no file paths needed
+                </p>
+                <label className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md border border-gt-purple text-gt-purple bg-white hover:bg-purple-50 text-xs font-medium cursor-pointer">
+                  <span>{side.probing ? "Opening..." : "Choose SQLite file"}</span>
+                  <input
+                    type="file"
+                    accept=".sqlite,.sqlite3,.db"
+                    data-testid={`${role}-sqlite-input`}
+                    className="sr-only"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleSqliteFileUpload(role, f);
+                    }}
+                  />
+                </label>
+              </div>
+            ) : side.tile === "database" && side.dbMode === "server_form" ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-gt-slate mb-1">
+                      Database Type
+                    </label>
+                    <select
+                      value={side.dbDialect}
+                      aria-label={`${role} database engine`}
+                      data-testid={`${role}-db-dialect`}
+                      onChange={(e) => {
+                        const dialect = e.target.value as "postgresql" | "mysql+pymysql" | "mssql+pyodbc";
+                        const defPort = dialect === "postgresql" ? "5432" : dialect.startsWith("mysql") ? "3306" : "1433";
+                        setSide((prev) => ({ ...prev, dbDialect: dialect, dbPort: defPort }));
+                      }}
+                      className="w-full border border-gt-border rounded-md px-2.5 py-2 text-xs bg-white text-gt-ink"
+                    >
+                      <option value="postgresql">PostgreSQL</option>
+                      <option value="mysql+pymysql">MySQL</option>
+                      <option value="mssql+pyodbc">SQL Server</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-gt-slate mb-1">Host</label>
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={side.dbHost}
+                      onChange={(e) => setSide((prev) => ({ ...prev, dbHost: e.target.value }))}
+                      data-testid={`${role}-db-host`}
+                      placeholder="db.company.com"
+                      className="w-full border border-gt-border rounded-md px-3 py-2 text-xs bg-white text-gt-ink"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-gt-slate mb-1">Port</label>
+                    <input
+                      type="text"
+                      value={side.dbPort}
+                      onChange={(e) => setSide((prev) => ({ ...prev, dbPort: e.target.value }))}
+                      data-testid={`${role}-db-port`}
+                      className="w-full border border-gt-border rounded-md px-3 py-2 text-xs bg-white text-gt-ink"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-gt-slate mb-1">
+                      Database Name
+                    </label>
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={side.dbName}
+                      onChange={(e) => setSide((prev) => ({ ...prev, dbName: e.target.value }))}
+                      data-testid={`${role}-db-name`}
+                      placeholder="finance_prod"
+                      className="w-full border border-gt-border rounded-md px-3 py-2 text-xs bg-white text-gt-ink"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-gt-slate mb-1">
+                      Username (optional)
+                    </label>
+                    <input
+                      type="text"
+                      name={`gtadx-${role}-db-user`}
+                      autoComplete="off"
+                      value={side.dbUser}
+                      onChange={(e) => setSide((prev) => ({ ...prev, dbUser: e.target.value }))}
+                      data-testid={`${role}-db-user`}
+                      placeholder="readonly_user"
+                      className="w-full border border-gt-border rounded-md px-3 py-2 text-xs bg-white text-gt-ink"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gt-slate mb-1">
+                      Password (optional)
+                    </label>
+                    <input
+                      type="password"
+                      name={`gtadx-${role}-db-pass`}
+                      autoComplete="new-password"
+                      value={side.dbPass}
+                      onChange={(e) => setSide((prev) => ({ ...prev, dbPass: e.target.value }))}
+                      data-testid={`${role}-db-pass`}
+                      placeholder="Stored securely; never shown"
+                      className="w-full border border-gt-border rounded-md px-3 py-2 text-xs bg-white text-gt-ink"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={side.allowPrivate}
+                      onChange={(e) =>
+                        setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
+                      }
+                      data-testid={`${role}-private-net-checkbox`}
+                    />
+                    <span>Allow local or private network address</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={side.probing}
+                    onClick={() => void handleProbeSide(role)}
+                    data-testid={`${role}-connect-btn`}
+                    className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+                  >
+                    {side.probing && (
+                      <span className="relative flex h-2.5 w-2.5">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-gt-teal opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-gt-teal" />
+                      </span>
+                    )}
+                    <span>{side.probing ? "Checking..." : "Connect"}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-gt-slate mb-1">
+                    {side.tile === "database" ? "Database address" : "Server or web address"}
+                  </label>
+                  <input
+                    type="text"
+                    name={`gtadx-${role}-endpoint`}
+                    autoComplete="off"
+                    value={side.endpointUrl}
+                    onChange={(e) =>
+                      setSide((prev) => ({ ...prev, endpointUrl: e.target.value }))
+                    }
+                    data-testid={`${role}-endpoint-input`}
+                    placeholder={
+                      side.tile === "database"
+                        ? "sqlite:///C:/path/app.db, /Users/alice/app.sqlite, or postgresql://..."
+                        : "https://api.example.com"
+                    }
+                    className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-gt-slate mb-1">
+                      Sign-in method
+                    </label>
+                    <select
+                      value={side.credentialType}
+                      onChange={(e) =>
+                        setSide((prev) => ({
+                          ...prev,
+                          credentialType: e.target.value as "bearer" | "api_key" | "db_uri",
+                        }))
+                      }
+                      aria-label={`${role} sign-in method`}
+                      className="w-full border border-gt-border rounded-md px-2.5 py-2 text-xs bg-white text-gt-ink"
+                    >
+                      <option value="bearer">Access token</option>
+                      <option value="api_key">API key</option>
+                      <option value="db_uri">Database login</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-gt-slate mb-1">
+                      Credentials (optional)
+                    </label>
+                    <input
+                      type="password"
+                      name={`gtadx-${role}-credential`}
+                      autoComplete="new-password"
+                      value={side.credentialValue}
+                      onChange={(e) =>
+                        setSide((prev) => ({ ...prev, credentialValue: e.target.value }))
+                      }
+                      data-testid={`${role}-credential-input`}
+                      placeholder={
+                        side.tile === "database"
+                          ? "Leave blank for SQLite or local files"
+                          : "Stored securely; never shown again"
+                      }
+                      className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={side.allowPrivate}
+                      onChange={(e) =>
+                        setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
+                      }
+                      data-testid={`${role}-private-net-checkbox`}
+                    />
+                    <span>Allow local or private network address</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={side.probing}
+                    onClick={() => void handleProbeSide(role)}
+                    data-testid={`${role}-connect-btn`}
+                    className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+                  >
+                    {side.probing && (
+                      <span className="relative flex h-2.5 w-2.5">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-gt-teal opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-gt-teal" />
+                      </span>
+                    )}
+                    <span>{side.probing ? "Checking..." : "Connect"}</span>
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         )}
 

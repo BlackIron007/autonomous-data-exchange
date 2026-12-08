@@ -11,7 +11,7 @@ import socket
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 from sqlalchemy.engine.url import make_url
@@ -174,8 +174,30 @@ async def validate_url_async(
     )
 
 
+def _format_sqlite_path_uri(raw_path: str) -> str:
+    """Canonicalize Windows, macOS, and Linux SQLite paths into valid SQLAlchemy URIs."""
+    decoded = unquote(raw_path).replace("\\", "/").strip()
+    if decoded.startswith("file:"):
+        decoded = decoded[5:]
+    # Strip extra leading slashes in ///~ or //~ while preserving genuine POSIX /Users/...
+    if decoded.startswith("/~"):
+        decoded = decoded.lstrip("/")
+    if decoded.startswith("~"):
+        decoded = str(Path(decoded).expanduser()).replace("\\", "/")
+    # Normalize spurious leading slash before Windows drive letter (e.g., /C:/path -> C:/path)
+    if len(decoded) >= 3 and decoded[0] == "/" and decoded[2] == ":" and decoded[1].isalpha():
+        decoded = decoded[1:]
+    if len(decoded) >= 2 and decoded[1] == ":" and decoded[0].isalpha():
+        return f"sqlite:///{quote(decoded, safe='/:')}"
+    if decoded.startswith("/"):
+        # POSIX absolute path requires 4 slashes: sqlite:////Users/alice/My%20Data/app.sqlite
+        trimmed = "/" + decoded.lstrip("/")
+        return f"sqlite:///{quote(trimmed, safe='/:')}"
+    return f"sqlite:///{quote(decoded, safe='/:')}"
+
+
 def normalize_sql_uri(uri: str) -> str:
-    """Normalize quotes, Windows drive slashes, and bare SQLite file paths cleanly."""
+    """Normalize quotes, OS paths (Windows/macOS/Linux), tilde expansion & URL spacing."""
     cleaned = (uri or "").strip()
     if len(cleaned) >= 2 and (
         (cleaned.startswith('"') and cleaned.endswith('"'))
@@ -188,29 +210,27 @@ def normalize_sql_uri(uri: str) -> str:
     lower = cleaned.lower()
     if lower.startswith("sqlite:"):
         rest = cleaned[len("sqlite:") :]
-        if rest == ":memory:":
-            return "sqlite:///:memory:"
+        if rest == ":memory:" or rest == "///:memory:" or rest.startswith("///file::memory:"):
+            return "sqlite:///:memory:" if rest == ":memory:" else f"sqlite:///{rest.lstrip('/')}"
         if rest.startswith("////"):
-            tail = rest[4:].replace("\\", "/")
-            if len(tail) >= 2 and tail[1] == ":":
-                return f"sqlite:///{tail}"
-            return f"sqlite:///{tail.lstrip('/')}"
+            return _format_sqlite_path_uri("/" + rest[4:].lstrip("/"))
         if rest.startswith("///"):
-            tail = rest[3:].replace("\\", "/")
-            if len(tail) >= 3 and tail[0] == "/" and tail[2] == ":":
-                tail = tail[1:]
-            return f"sqlite:///{tail}"
+            tail = rest[3:]
+            # Keep / prefix only when POSIX path starts right after sqlite:/// (i.e. sqlite:////)
+            return _format_sqlite_path_uri(tail)
         if rest.startswith("//") and len(rest) >= 4 and rest[3] == ":":
-            return f"sqlite:///{rest[2:].replace('\\', '/')}"
+            return _format_sqlite_path_uri(rest[2:])
+        if rest.startswith("/") and not rest.startswith("//"):
+            return _format_sqlite_path_uri(rest)
         return cleaned
 
     if "://" not in cleaned and (
         _WIN_DRIVE_RE.match(cleaned)
         or _SQLITE_EXT_RE.search(cleaned)
-        or cleaned.startswith(("/", "./", "../", "~/", ".\\", "..\\"))
+        or cleaned == "~"
+        or cleaned.startswith(("/", "./", "../", "~/", "~\\", ".\\", "..\\"))
     ):
-        path_norm = cleaned.replace("\\", "/")
-        return f"sqlite:///{path_norm}"
+        return _format_sqlite_path_uri(cleaned)
 
     return cleaned
 
@@ -248,7 +268,7 @@ def validate_sql_uri(
             db_str = db_str[5:]
         if len(db_str) >= 3 and db_str[0] in {"/", "\\"} and db_str[2] == ":":
             db_str = db_str[1:]
-        db_path = Path(db_str)
+        db_path = Path(db_str).expanduser()
         if must_exist_sqlite and not db_path.is_file():
             raise FileNotFoundError(f"SQLite database file not found: {db_path}")
         return normalized_uri

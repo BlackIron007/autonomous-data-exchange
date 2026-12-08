@@ -53,10 +53,26 @@ def humanize_quarantine_error(error_message: str | None) -> str:
             return f"{label} value{val_part} violates destination rule (must be 0 or higher)"
         return f"{label} fails a destination validation rule"
 
-    if "not null constraint failed" in low:
-        col_match = re.search(r"not null constraint failed:\s*([^\s\[]+)", raw, re.IGNORECASE)
+    if "not null constraint" in low or "required_field_missing" in low or "cannot be null" in low:
+        col_match = re.search(
+            r"(?:not null constraint failed:|cannot be null:|"
+            r"missing required field:?)\s*([^\s\[]+)",
+            raw,
+            re.IGNORECASE,
+        )
         col_name = col_match.group(1).split(".")[-1] if col_match else "required field"
         return f"Missing required value for {col_name.replace('_', ' ')}."
+
+    if any(k in low for k in ("too long", "max length", "maximum length", "right_truncation")):
+        return "Text exceeds the destination column character limit."
+
+    if any(k in low for k in ("picklist", "restricted", "invalid choice", "enum")):
+        return "Value is not in the destination list of allowed choices."
+
+    if any(k in low for k in ("invalid input syntax for type", "could not convert")) and any(
+        k in low for k in ("numeric", "integer", "float", "decimal")
+    ):
+        return "Numeric column received currency symbols or extra text formatting."
 
     if "unique constraint failed" in low:
         return "A record with this unique identifier already exists in the destination."
@@ -73,6 +89,16 @@ def humanize_repair_summary(target_field: str, repair_sql: str, raw_rationale: s
     upper_sql = repair_sql.upper()
     if upper_sql.startswith("ABS("):
         return f"Convert negative {field_label} values to positive numbers"
+    if upper_sql.startswith("CASE WHEN") and " THEN '" in upper_sql:
+        m = re.search(r"=\s*'([^']*)'.*?THEN\s*'([^']*)'", repair_sql, re.IGNORECASE)
+        if m:
+            return f"Map '{m.group(1)}' to '{m.group(2)}' on {field_label}"
+    if upper_sql.startswith("SUBSTR("):
+        return f"Shorten {field_label} to fit the destination character limit"
+    if "REGEXP_REPLACE" in upper_sql and "[^0-9.-]" in repair_sql:
+        return f"Remove currency symbols and formatting from {field_label}"
+    if upper_sql.startswith("COALESCE("):
+        return f"Fill missing required values on {field_label}"
     if "UPPER(" in upper_sql and "TRIM(" in upper_sql:
         return f"Standardize {field_label} spacing and capitalization"
     if "REGEXP_REPLACE" in upper_sql:

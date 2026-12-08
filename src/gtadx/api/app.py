@@ -45,6 +45,8 @@ from gtadx.api.models import (
     ForensicsResponse,
     MappingPreviewRequest,
     MappingPreviewResponse,
+    MergeVetoRequest,
+    MergeVetoResponse,
     PaginatedEntitiesResponse,
     PKCECompleteRequest,
     PKCEStartRequest,
@@ -260,14 +262,29 @@ def create_control_plane_app(
     async def upload_connection_file(
         file: UploadFile = File(...),
         conn_id: str = Form(default="file_source"),
+        role: Literal["source", "target"] = Form(default="source"),
         header_row: int = Form(default=1),
+        auto_detect_header: bool = Form(default=True),
         skip_footer_rows: int = Form(default=0),
         sync_mode: Literal["full", "incremental"] = Form(default="full"),
         watermark_column: str | None = Form(default=None),
     ) -> ConnectionSummary:
         payload = await file.read()
+        fname = file.filename or "upload.csv"
+        if fname.lower().endswith((".sqlite", ".sqlite3", ".db")):
+            try:
+                return await mgr.register_sqlite_upload(
+                    conn_id=conn_id,
+                    filename=fname,
+                    payload=payload,
+                    role=role,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
         opts = FileUploadOptions(
             header_row=max(1, header_row),
+            auto_detect_header=auto_detect_header,
             skip_footer_rows=max(0, skip_footer_rows),
             sync_mode=sync_mode,
             watermark_column=watermark_column or None,
@@ -275,9 +292,26 @@ def create_control_plane_app(
         try:
             return mgr.register_file_upload(
                 conn_id=conn_id,
-                filename=file.filename or "upload.csv",
+                filename=fname,
                 payload=payload,
                 options=opts,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.post("/connections/upload-sqlite", response_model=ConnectionSummary, dependencies=auth_dep)
+    async def upload_sqlite_database(
+        file: UploadFile = File(...),
+        conn_id: str = Form(default="sqlite_upload"),
+        role: Literal["source", "target"] = Form(default="source"),
+    ) -> ConnectionSummary:
+        payload = await file.read()
+        try:
+            return await mgr.register_sqlite_upload(
+                conn_id=conn_id,
+                filename=file.filename or "database.sqlite",
+                payload=payload,
+                role=role,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
@@ -414,6 +448,19 @@ def create_control_plane_app(
     async def delete_run_rule(run_id: str, rule_id: str) -> RemoveRuleResponse:
         try:
             return await mgr.remove_business_rule(run_id, rule_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.put(
+        "/runs/{run_id}/merge-vetoes",
+        response_model=MergeVetoResponse,
+        dependencies=auth_dep,
+    )
+    async def update_run_merge_vetoes(
+        run_id: str, req: MergeVetoRequest
+    ) -> MergeVetoResponse:
+        try:
+            return await mgr.update_merge_vetoes(run_id, req.excluded_cluster_ids)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

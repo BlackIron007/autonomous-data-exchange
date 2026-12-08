@@ -16,6 +16,7 @@ import {
   GateArtifactSnapshot,
   GateName,
   MappingPreviewResponse,
+  MergeVetoResponse,
   MigrationResult,
   PaginatedEntitiesResponse,
   ProbeConnectionRequest,
@@ -52,6 +53,7 @@ export class MockStudioTransport implements StudioTransport {
   private runMappings = new Map<string, CompiledMappingProposal["mapping_spec"]>();
   private gateHashes = new Map<string, string>();
   private rulesByRun = new Map<string, BusinessRuleSpec[]>();
+  private excludedClustersByRun = new Map<string, string[]>();
   private quarantineCleared = new Set<string>();
   private rolledBackRuns = new Set<string>();
 
@@ -308,7 +310,9 @@ export class MockStudioTransport implements StudioTransport {
   async uploadConnectionFile(input: {
     file: File;
     conn_id: string;
+    role?: "source" | "target";
     header_row: number;
+    auto_detect_header?: boolean;
     skip_footer_rows: number;
     sync_mode: "full" | "incremental";
     watermark_column?: string;
@@ -321,6 +325,29 @@ export class MockStudioTransport implements StudioTransport {
       allow_private_network: false,
       sync_mode: input.sync_mode,
       watermark_column: input.watermark_column ?? null,
+      upload_diagnostics: input.file.name.includes("messy")
+        ? { detected_header_row: 3, detected_delimiter: ";" }
+        : { detected_header_row: input.header_row, detected_delimiter: "," },
+    };
+    this.connections.set(input.conn_id, summary);
+    this.seedDefaultTargetSchema(input.conn_id);
+    this.rowCountsByConnEntity.set(`${input.conn_id}:Departments`, 4);
+    this.rowCountsByConnEntity.set(`${input.conn_id}:Employees`, 6);
+    return summary;
+  }
+
+  async uploadSqliteFile(input: {
+    file: File;
+    conn_id: string;
+    role?: "source" | "target";
+  }): Promise<ConnectionSummary> {
+    this.record("uploadSqliteFile", { conn_id: input.conn_id, name: input.file.name, role: input.role });
+    const summary: ConnectionSummary = {
+      conn_id: input.conn_id,
+      protocol: "sql",
+      endpoint_url: `sqlite:///${input.file.name}`,
+      allow_private_network: true,
+      upload_diagnostics: { filename: input.file.name, sqlite_staged: true, entity_count: 2 },
     };
     this.connections.set(input.conn_id, summary);
     this.seedDefaultTargetSchema(input.conn_id);
@@ -499,21 +526,29 @@ export class MockStudioTransport implements StudioTransport {
 
     const hash = this.gateHashes.get(`${runId}:${gate}`) ?? `hash_${gate}`;
     if (gate === "hygiene_approval") {
+      const excl = this.excludedClustersByRun.get(runId) ?? [];
+      const isExcluded = excl.includes("Departments:D001");
       return {
         run_id: runId,
         gate,
         artifact_hash: hash,
         approved: false,
         payload: {
-          merged_duplicates: { Departments: 1 },
+          merged_duplicates: { Departments: isExcluded ? 0 : 1 },
+          excluded_cluster_ids: excl,
+          auto_clean_summary: isExcluded
+            ? "Standardized 2 country values"
+            : "Standardized 2 country values and proposed merging 1 duplicate group",
           proposals: [
             {
+              cluster_id: "Departments:D001",
               entity: "Departments",
               golden_source_id: "D001",
               merged_source_ids: ["D001", "D001_DUP"],
               match_score: 0.96,
               blocking_key: "FIN",
               reason: "Matching department code and name",
+              excluded: isExcluded,
               before_records: [
                 { ID: "D001", DEPT_CODE: "FIN", DEPT_NAME: "Finance" },
                 { ID: "D001_DUP", DEPT_CODE: "FIN", DEPT_NAME: "Finance Dept" },
@@ -856,6 +891,21 @@ export class MockStudioTransport implements StudioTransport {
       removed_rule_id: ruleId,
       gate2_artifact_hash: "hash_g2_after_remove",
       remaining_rules: remaining,
+    };
+  }
+
+  async updateMergeVetoes(runId: string, excludedClusterIds: string[]): Promise<MergeVetoResponse> {
+    this.record("updateMergeVetoes", runId, excludedClusterIds);
+    this.excludedClustersByRun.set(runId, excludedClusterIds);
+    this.gateHashes.set(`${runId}:hygiene_approval`, "hash_g2_after_veto");
+    const gate = await this.getGateArtifact(runId, "hygiene_approval");
+    return {
+      run_id: runId,
+      excluded_cluster_ids: excludedClusterIds,
+      gate2_artifact_hash: "hash_g2_after_veto",
+      merged_duplicates: (gate.payload.merged_duplicates as Record<string, number>) ?? {},
+      auto_clean_summary: String(gate.payload.auto_clean_summary ?? ""),
+      proposals: (gate.payload.proposals as MergeVetoResponse["proposals"]) ?? [],
     };
   }
 

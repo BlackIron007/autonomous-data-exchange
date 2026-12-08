@@ -9,6 +9,7 @@ import duckdb
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
+from gtadx.hygiene.normalize import standardize_table_for_mapping
 from gtadx.schema.ai_mapper import validate_safe_scalar_sql
 from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, FieldType, SequenceStrategy
 from gtadx.security.redactor import redact_dict
@@ -35,7 +36,13 @@ _EMAIL_VALUE_RE = re.compile(
 _INLINE_EMAIL_RE = re.compile(
     r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"
 )
-_PHONE_VALUE_RE = re.compile(r"^\+?[0-9][0-9\s().-]{6,}[0-9]$")
+_PHONE_VALUE_RE = re.compile(
+    r"^(?!\d{4}-\d{2}-\d{2}$)"
+    r"(?!\d{1,2}[.-]\d{1,2}[.-]\d{4}$)"
+    r"(?!\d+\.\d+$)"
+    r"(?!\d{1,9}$)"
+    r"\+?[0-9][0-9\s().-]{6,}[0-9]$"
+)
 
 
 class XRayCellWarning(BaseModel):
@@ -207,6 +214,10 @@ class DuckDBTransformer:
         if source_table.num_rows == 0:
             return source_table
 
+        source_table, _ = standardize_table_for_mapping(
+            source_table, mapping=mapping, target_schema=target_schema
+        )
+
         auto_readonly = {
             f.name
             for f in target_schema.fields
@@ -283,6 +294,10 @@ class DuckDBTransformer:
         if not raw_sources:
             return XRayPreviewResult(rows=[], warning_count=0, error_count=0)
 
+        standardized_sample, _ = standardize_table_for_mapping(
+            sample_table, mapping=mapping, target_schema=target_schema
+        )
+
         auto_readonly = {
             f.name
             for f in target_schema.fields
@@ -294,7 +309,7 @@ class DuckDBTransformer:
         col_outputs: dict[str, list[Any]] = {}
         col_errors: dict[str, str] = {}
         try:
-            con.register("xray_src", sample_table)
+            con.register("xray_src", standardized_sample)
             for fm in mapping.field_mappings:
                 if fm.target_field in auto_readonly:
                     continue

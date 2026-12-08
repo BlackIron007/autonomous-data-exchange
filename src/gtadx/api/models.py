@@ -298,6 +298,19 @@ class ForensicsResponse(BaseModel):
     skipped_entities: list[str] = Field(default_factory=list)
 
 
+class MergeVetoRequest(BaseModel):
+    excluded_cluster_ids: list[str] = Field(default_factory=list)
+
+
+class MergeVetoResponse(BaseModel):
+    run_id: str
+    excluded_cluster_ids: list[str]
+    gate2_artifact_hash: str | None = None
+    merged_duplicates: dict[str, int] = Field(default_factory=dict)
+    auto_clean_summary: str = ""
+    proposals: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class RuleCompilePreviewRequest(BaseModel):
     source_conn_id: str
     entity: str

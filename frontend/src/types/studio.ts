@@ -340,6 +340,15 @@ export interface RemoveRuleResponse {
   remaining_rules: BusinessRuleSpec[];
 }
 
+export interface MergeVetoResponse {
+  run_id: string;
+  excluded_cluster_ids: string[];
+  gate2_artifact_hash: string | null;
+  merged_duplicates: Record<string, number>;
+  auto_clean_summary: string;
+  proposals: MergeProposal[];
+}
+
 export interface CreateVirtualEntityInput {
   name: string;
   primary_key: string;
@@ -453,12 +462,14 @@ export interface MigrationPlan {
 }
 
 export interface MergeProposal {
+  cluster_id?: string;
   entity: string;
   golden_source_id: string;
   merged_source_ids: string[];
   match_score: number;
   blocking_key: string;
   reason: string;
+  excluded?: boolean;
   before_records?: Array<Record<string, string | number | null>>;
   golden_record?: Record<string, string | number | null>;
 }
@@ -649,11 +660,19 @@ export interface StudioTransport {
   uploadConnectionFile(input: {
     file: File;
     conn_id: string;
+    role?: "source" | "target";
     header_row: number;
+    auto_detect_header?: boolean;
     skip_footer_rows: number;
     sync_mode: "full" | "incremental";
     watermark_column?: string;
   }): Promise<ConnectionSummary>;
+  uploadSqliteFile(input: {
+    file: File;
+    conn_id: string;
+    role?: "source" | "target";
+  }): Promise<ConnectionSummary>;
+  updateMergeVetoes(runId: string, excludedClusterIds: string[]): Promise<MergeVetoResponse>;
   downloadExportFile(
     connId: string,
     format: "xlsx" | "csv"

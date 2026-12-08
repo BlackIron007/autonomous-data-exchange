@@ -48,12 +48,104 @@ class FileUploadOptions(BaseModel):
     """Ingestion configuration for uploaded spreadsheet/flat files."""
 
     header_row: int = 1
+    auto_detect_header: bool = True
     skip_footer_rows: int = 0
     sheet_names: list[str] | None = None
     delimiter: str | None = None
     sync_mode: Literal["full", "incremental"] = "full"
     watermark_column: str | None = None
     max_upload_bytes: int = 50 * 1024 * 1024
+
+
+def _decode_text_bytes(payload: bytes) -> tuple[str, str]:
+    """Decode text payload across UTF-8 BOM, UTF-16 BOM, UTF-8, cp1252, and Latin-1."""
+    if payload.startswith(b"\xef\xbb\xbf"):
+        return payload.decode("utf-8-sig").lstrip("\ufeff"), "utf-8-sig"
+    if payload.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return payload.decode("utf-16").lstrip("\ufeff"), "utf-16"
+    for enc in ("utf-8", "cp1252", "latin-1"):
+        try:
+            text = payload.decode(enc)
+            return text.lstrip("\ufeff"), enc
+        except UnicodeDecodeError:
+            continue
+    return payload.decode("latin-1", errors="replace").lstrip("\ufeff"), "latin-1"
+
+
+def _sniff_delimiter(text: str, ext: str, explicit_delim: str | None) -> str:
+    """Detect CSV/TSV delimiter (comma, semicolon, tab, pipe) reliably even with leading banners."""
+    if explicit_delim:
+        return explicit_delim
+    if ext == ".tsv":
+        return "\t"
+    non_empty_lines = [ln for ln in text.splitlines() if ln.strip()][:20]
+    if not non_empty_lines:
+        return ","
+
+    candidates = [",", ";", "\t", "|"]
+    best_delim = ","
+    best_score = -1.0
+    for delim in candidates:
+        counts = [ln.count(delim) for ln in non_empty_lines if delim in ln]
+        if not counts:
+            continue
+        # Count rows with consistent delimiter splits across body rows
+        freq: dict[int, int] = {}
+        for c in counts:
+            freq[c] = freq.get(c, 0) + 1
+        top_count, top_hits = max(freq.items(), key=lambda kv: (kv[1], kv[0]))
+        score = (top_hits * 10.0) + min(top_count, 20)
+        if score > best_score:
+            best_score = score
+            best_delim = delim
+
+    if best_score > 0:
+        return best_delim
+    try:
+        dialect = csv.Sniffer().sniff("\n".join(non_empty_lines), delimiters=",;\t|")
+        return dialect.delimiter
+    except csv.Error:
+        return ","
+
+
+def _looks_like_text_header_row(row: list[Any]) -> bool:
+    non_empty = [c for c in row if c is not None and str(c).strip() != ""]
+    if len(non_empty) < 2:
+        return False
+    text_cells = 0
+    for cell in non_empty:
+        if isinstance(cell, (datetime, date)):
+            continue
+        s = str(cell).strip()
+        if not _INT_RE.match(s) and not _FLOAT_RE.match(s):
+            text_cells += 1
+    return text_cells >= max(1, (len(non_empty) + 1) // 2)
+
+
+def _detect_header_row_idx(
+    rows: list[list[Any]], *, requested_header_row: int, auto_detect: bool
+) -> int:
+    """Find 0-based header row index, skipping blank lines and single-cell report banners."""
+    if not auto_detect or requested_header_row > 1 or not rows:
+        return max(0, requested_header_row - 1)
+    scan_limit = min(15, len(rows))
+    widths = [
+        len([c for c in rows[i] if c is not None and str(c).strip() != ""])
+        for i in range(scan_limit)
+    ]
+    max_width = max(widths) if widths else 0
+    if max_width <= 1:
+        return 0
+    # Preserve row 0 whenever row 0 is already a proper multi-column header table row
+    if widths[0] >= max(2, max_width - 1) and _looks_like_text_header_row(rows[0]):
+        return 0
+    for idx in range(scan_limit):
+        if widths[idx] >= max(2, max_width - 1) and _looks_like_text_header_row(rows[idx]):
+            return idx
+    for idx in range(scan_limit):
+        if widths[idx] >= 2:
+            return idx
+    return 0
 
 
 def _tokenize_name(name: str) -> list[str]:
@@ -204,6 +296,9 @@ class FileUploadConnector:
             "filename": filename,
             "formula_errors_coerced": 0,
             "sheets": {},
+            "detected_header_row": self.options.header_row,
+            "detected_delimiter": self.options.delimiter,
+            "detected_encoding": None,
             "sync_mode": self.options.sync_mode,
             "watermark_column": self.options.watermark_column,
         }
@@ -325,7 +420,6 @@ class FileUploadConnector:
     def _ingest(self, filename: str, payload: bytes) -> SchemaCatalog:
         ext = Path(filename).suffix.lower()
         entities: dict[str, EntitySchema] = {}
-        h_idx = max(0, self.options.header_row - 1)
         footer_skip = max(0, self.options.skip_footer_rows)
 
         if ext in {".xlsx", ".xlsm"}:
@@ -336,25 +430,34 @@ class FileUploadConnector:
                     if allowed is not None and sheet_name not in allowed:
                         continue
                     ws = wb[sheet_name]
-                    all_rows: list[list[Any]] = []
+                    raw_all_rows: list[list[Any]] = []
+                    raw_cells_rows: list[list[Any]] = []
+                    for row_cells in ws.iter_rows(values_only=False):
+                        cell_list = list(row_cells)
+                        raw_cells_rows.append(cell_list)
+                        raw_all_rows.append([cell.value for cell in cell_list])
+                    sheet_h_idx = _detect_header_row_idx(
+                        raw_all_rows,
+                        requested_header_row=self.options.header_row,
+                        auto_detect=self.options.auto_detect_header,
+                    )
+                    if s_idx == 1 or len(entities) == 0:
+                        self._diagnostics["detected_header_row"] = sheet_h_idx + 1
                     force_text_cols: set[int] = set()
-                    for r_num, row_cells in enumerate(ws.iter_rows(values_only=False)):
-                        row_vals: list[Any] = []
-                        for c_num, cell in enumerate(row_cells):
-                            if cell.number_format == "@" and r_num > h_idx:
+                    for r_num, cell_list in enumerate(raw_cells_rows):
+                        for c_num, cell in enumerate(cell_list):
+                            if cell.number_format == "@" and r_num > sheet_h_idx:
                                 force_text_cols.add(c_num)
                             if (
-                                r_num > h_idx
+                                r_num > sheet_h_idx
                                 and isinstance(cell.value, str)
                                 and _LEADING_ZERO_RE.match(cell.value.strip())
                             ):
                                 force_text_cols.add(c_num)
-                            row_vals.append(cell.value)
-                        all_rows.append(row_vals)
-                    if h_idx >= len(all_rows):
+                    if sheet_h_idx >= len(raw_all_rows):
                         continue
-                    headers = _sanitize_headers(all_rows[h_idx])
-                    body = all_rows[h_idx + 1 :]
+                    headers = _sanitize_headers(raw_all_rows[sheet_h_idx])
+                    body = raw_all_rows[sheet_h_idx + 1 :]
                     if footer_skip > 0:
                         body = body[:-footer_skip] if footer_skip < len(body) else []
                     body = [
@@ -367,6 +470,7 @@ class FileUploadConnector:
                         force_text_cols=force_text_cols,
                         idx=s_idx,
                     )
+                    self._diagnostics["sheets"][sheet_name]["header_row"] = sheet_h_idx + 1
             finally:
                 wb.close()
 
@@ -377,13 +481,21 @@ class FileUploadConnector:
                 sh = book.sheet_by_index(s_idx)
                 if allowed is not None and sh.name not in allowed:
                     continue
-                if h_idx >= sh.nrows:
+                xls_preview = [sh.row_values(r) for r in range(min(15, sh.nrows))]
+                sheet_h_idx = _detect_header_row_idx(
+                    xls_preview,
+                    requested_header_row=self.options.header_row,
+                    auto_detect=self.options.auto_detect_header,
+                )
+                if s_idx == 0 or len(entities) == 0:
+                    self._diagnostics["detected_header_row"] = sheet_h_idx + 1
+                if sheet_h_idx >= sh.nrows:
                     continue
-                headers = _sanitize_headers(sh.row_values(h_idx))
+                headers = _sanitize_headers(sh.row_values(sheet_h_idx))
                 end_row = sh.nrows - footer_skip if footer_skip > 0 else sh.nrows
                 body: list[list[Any]] = []
                 force_text_cols = set()
-                for r in range(h_idx + 1, max(h_idx + 1, end_row)):
+                for r in range(sheet_h_idx + 1, max(sheet_h_idx + 1, end_row)):
                     row_vals = []
                     for c in range(sh.ncols):
                         ctype = sh.cell_type(r, c)
@@ -407,17 +519,23 @@ class FileUploadConnector:
                     force_text_cols=force_text_cols,
                     idx=s_idx + 1,
                 )
+                self._diagnostics["sheets"][sh.name]["header_row"] = sheet_h_idx + 1
 
         elif ext in {".csv", ".tsv", ".txt"}:
-            delim = self.options.delimiter or ("\t" if ext == ".tsv" else ",")
-            try:
-                text = payload.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = payload.decode("latin-1")
+            text, encoding_used = _decode_text_bytes(payload)
+            delim = _sniff_delimiter(text, ext, self.options.delimiter)
+            self._diagnostics["detected_encoding"] = encoding_used
+            self._diagnostics["detected_delimiter"] = delim
             parsed_rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-            if h_idx < len(parsed_rows):
-                headers = _sanitize_headers(parsed_rows[h_idx])
-                body = parsed_rows[h_idx + 1 :]
+            csv_h_idx = _detect_header_row_idx(
+                parsed_rows,
+                requested_header_row=self.options.header_row,
+                auto_detect=self.options.auto_detect_header,
+            )
+            self._diagnostics["detected_header_row"] = csv_h_idx + 1
+            if csv_h_idx < len(parsed_rows):
+                headers = _sanitize_headers(parsed_rows[csv_h_idx])
+                body = parsed_rows[csv_h_idx + 1 :]
                 if footer_skip > 0:
                     body = body[:-footer_skip] if footer_skip < len(body) else []
                 body = [r for r in body if any(str(v).strip() != "" for v in r)]
@@ -428,6 +546,7 @@ class FileUploadConnector:
                     raw_rows=body,
                     idx=1,
                 )
+                self._diagnostics["sheets"][entity_name]["header_row"] = csv_h_idx + 1
 
         elif ext == ".parquet":
             table = pq.read_table(io.BytesIO(payload))

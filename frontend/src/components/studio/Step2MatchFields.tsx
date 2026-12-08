@@ -5,6 +5,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -1262,7 +1263,7 @@ export function Step2MatchFields({
               </p>
             </div>
 
-            {plan && plan.phases.length > 0 && (
+            {plan && plan.phases.length > 0 ? (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 {plan.phases.map((phase) => (
                   <div
@@ -1277,6 +1278,16 @@ export function Step2MatchFields({
                     <div className="font-semibold text-gt-ink mt-1">{phase.entity}</div>
                   </div>
                 ))}
+              </div>
+            ) : (
+              <div
+                data-testid="relationships-empty-safe-card"
+                className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-4 flex items-center gap-2.5 text-xs text-gt-ink"
+              >
+                <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+                <span>
+                  No conflicting links found — your tables will transfer in safe order.
+                </span>
               </div>
             )}
 

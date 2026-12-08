@@ -45,6 +45,8 @@ class FieldSchema(BaseModel):
     read_only: bool = False
     default: Any = None
     semantic_hint: str | None = None
+    picklist_values: list[str] = Field(default_factory=list)
+    max_length: int | None = None
 
 
 class ForeignKeyEdge(BaseModel):
@@ -165,6 +167,7 @@ class EntityMapping(BaseModel):
     numeric_reconcile_fields: list[str] = Field(default_factory=list)
     sequence_strategy: SequenceStrategy = SequenceStrategy.READ_ONLY_SKIP
     business_rules: list[dict[str, Any]] = Field(default_factory=list)
+    excluded_cluster_ids: list[str] = Field(default_factory=list)
 
 
 class MappingSpec(BaseModel):

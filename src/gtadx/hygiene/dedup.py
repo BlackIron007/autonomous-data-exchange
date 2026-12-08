@@ -19,12 +19,14 @@ _DIGITS_TOKEN_RE = re.compile(r"\d+")
 class MergeProposal(BaseModel):
     """Proposed or executed Golden Record merge grouping duplicate source IDs."""
 
+    cluster_id: str = ""
     entity: str
     golden_source_id: str
     merged_source_ids: list[str]
     match_score: float
     blocking_key: str
     reason: str
+    excluded: bool = False
     before_records: list[dict[str, Any]] | None = None
     golden_record: dict[str, Any] | None = None
 
@@ -53,6 +55,7 @@ class GoldenRecordDeduplicator:
         fuzzy_fields: list[str],
         blocking_field: str | None = None,
         threshold: float = 0.88,
+        excluded_cluster_ids: set[str] | None = None,
     ) -> HygieneOutput:
         """Merge duplicate rows into a Golden Record and return complete ID lineage."""
         input_count = table.num_rows
@@ -240,6 +243,15 @@ class GoldenRecordDeduplicator:
 
             ordered = sorted(member_ids, key=_completeness)
             golden_id = ordered[0]
+            cluster_id = f"{entity}:{golden_id}"
+            is_excluded = bool(
+                excluded_cluster_ids
+                and (
+                    cluster_id in excluded_cluster_ids
+                    or golden_id in excluded_cluster_ids
+                    or any(f"{entity}:{sid}" in excluded_cluster_ids for sid in member_ids)
+                )
+            )
             golden_row = dict(row_by_id[golden_id])
 
             # Fill missing attributes on the Golden Record from absorbed duplicates.
@@ -258,10 +270,16 @@ class GoldenRecordDeduplicator:
                     block_key = blk
                     best_score = max(best_score, sc)
 
-            for sid in member_ids:
-                source_to_golden[sid] = golden_id
-            golden_to_merged[golden_id] = member_ids
-            surviving_rows.append(_strip_internal_match_cols(golden_row))
+            if is_excluded:
+                for sid in member_ids:
+                    source_to_golden[sid] = sid
+                    golden_to_merged[sid] = [sid]
+                    surviving_rows.append(_strip_internal_match_cols(row_by_id[sid]))
+            else:
+                for sid in member_ids:
+                    source_to_golden[sid] = golden_id
+                golden_to_merged[golden_id] = member_ids
+                surviving_rows.append(_strip_internal_match_cols(golden_row))
 
             clean_before = [
                 {k: v for k, v in _strip_internal_match_cols(row_by_id[sid]).items()}
@@ -271,6 +289,7 @@ class GoldenRecordDeduplicator:
 
             proposals.append(
                 MergeProposal(
+                    cluster_id=cluster_id,
                     entity=entity,
                     golden_source_id=golden_id,
                     merged_source_ids=member_ids,
@@ -280,6 +299,7 @@ class GoldenRecordDeduplicator:
                         f"Combined {len(member_ids)} similar records matching on "
                         f"{', '.join(fuzzy_fields)} into record {golden_id}"
                     ),
+                    excluded=is_excluded,
                     before_records=clean_before,
                     golden_record=clean_golden,
                 )

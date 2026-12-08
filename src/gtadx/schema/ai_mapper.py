@@ -16,6 +16,7 @@ from gtadx.schema.ir import (
     EntityMapping,
     EntitySchema,
     FieldMapping,
+    FieldSchema,
     FieldType,
     MappingSpec,
     SchemaCatalog,
@@ -185,12 +186,15 @@ class DeterministicMetadataMapper:
         error_signature: str,
         redacted_samples: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
-        """Heuristically synthesize deterministic DuckDB repair SQL from error signature."""
+        """Heuristically synthesize deterministic DuckDB repair SQL across common failures."""
         sig_lower = error_signature.lower()
         sample = redacted_samples[0] if redacted_samples else {}
 
-        # Match negative numeric/budget rule (by keyword or negative value in failing sample)
-        if "negative" in sig_lower or "budget" in sig_lower or "validationrule" in sig_lower:
+        # 1. Negative numeric / CHECK constraint (>= 0) -> ABS("col")
+        if any(
+            k in sig_lower
+            for k in ("negative", "budget", "validationrule", "check constraint", ">= 0")
+        ):
             for fld in entity_schema.fields:
                 if fld.name in sample and fld.field_type.value in {"int64", "float64"}:
                     val = sample[fld.name]
@@ -198,22 +202,166 @@ class DeterministicMetadataMapper:
                         return {
                             "target_field": fld.name,
                             "repair_sql": f'ABS("{fld.name}")',
-                            "confidence": 0.90,
-                            "rationale": f"Coerce negative {fld.name} to ABS({fld.name})",
+                            "confidence": 0.92,
+                            "rationale": f"Convert negative {fld.name} values to positive numbers",
                         }
 
-        # Match picklist/enum or forbidden string prefix rule
-        if "picklist" in sig_lower or "status" in sig_lower or "country" in sig_lower:
+        # 2. Restricted picklist / enum mismatch -> fuzzy match picklist_values or normalize case
+        if any(
+            k in sig_lower
+            for k in (
+                "picklist",
+                "restricted",
+                "enum",
+                "allowed value",
+                "invalid choice",
+                "status",
+                "country",
+            )
+        ):
+            for fld in entity_schema.fields:
+                val = sample.get(fld.name)
+                if fld.field_type.value != "string" or val is None:
+                    continue
+                if fld.picklist_values and str(val) not in fld.picklist_values:
+                    raw_s = str(val).strip()
+                    low_s = raw_s.lower()
+                    best = max(
+                        fld.picklist_values,
+                        key=lambda opt: (
+                            1.0 if opt.lower().startswith(low_s) else 0.0,
+                            SequenceMatcher(None, low_s, opt.lower()).ratio(),
+                        ),
+                    )
+                    esc_src = raw_s.replace("'", "''")
+                    esc_dst = best.replace("'", "''")
+                    return {
+                        "target_field": fld.name,
+                        "repair_sql": (
+                            f"CASE WHEN TRIM(CAST(\"{fld.name}\" AS VARCHAR)) = '{esc_src}' "
+                            f"THEN '{esc_dst}' ELSE TRIM(CAST(\"{fld.name}\" AS VARCHAR)) END"
+                        ),
+                        "confidence": 0.89,
+                        "rationale": f"Map '{raw_s}' to '{best}' on {fld.name}",
+                    }
             for fld in entity_schema.fields:
                 if fld.name in sample and fld.field_type.value == "string":
                     return {
                         "target_field": fld.name,
                         "repair_sql": f'UPPER(TRIM("{fld.name}"))',
                         "confidence": 0.88,
-                        "rationale": f"Normalize picklist/string casing on {fld.name}",
+                        "rationale": f"Normalize picklist/string spacing and casing on {fld.name}",
                     }
 
-        # Fallback: strip offending marker or trim whitespace on first string field in sample
+        # 3. String length overflow / STRING_DATA_RIGHT_TRUNCATION -> SUBSTR(TRIM(col), 1, max_len)
+        if any(
+            k in sig_lower
+            for k in (
+                "too long",
+                "max length",
+                "maximum length",
+                "right_truncation",
+                "exceeds",
+                "characters",
+            )
+        ):
+            len_match = re.search(
+                r"(?:max(?:imum)?\s*length|limit|exceeds|length(?:\s*of)?|truncate(?:d)?\s*(?:to|at))\D*(\d+)",
+                sig_lower,
+            )
+            parsed_limit = int(len_match.group(1)) if len_match else None
+            string_fields = [
+                fld
+                for fld in entity_schema.fields
+                if fld.field_type.value == "string" and isinstance(sample.get(fld.name), str)
+            ]
+            # Prefer named field in error signature or one with max_length exceeded
+            chosen: FieldSchema | None = None
+            limit_val: int | None = None
+            for fld in string_fields:
+                sval = str(sample[fld.name])
+                if fld.max_length is not None and len(sval) > fld.max_length:
+                    chosen, limit_val = fld, fld.max_length
+                    break
+                if fld.name.lower() in sig_lower:
+                    chosen = fld
+                    limit_val = fld.max_length or parsed_limit
+                    break
+            if chosen is None and string_fields and parsed_limit:
+                chosen = max(string_fields, key=lambda f: len(str(sample.get(f.name) or "")))
+                limit_val = chosen.max_length or parsed_limit
+            if chosen is not None and limit_val and limit_val > 0:
+                return {
+                    "target_field": chosen.name,
+                    "repair_sql": f'SUBSTR(TRIM(CAST("{chosen.name}" AS VARCHAR)), 1, {limit_val})',
+                    "confidence": 0.87,
+                    "rationale": f"Shorten {chosen.name} to fit the {limit_val}-character limit",
+                }
+
+        # 4. Dirty numeric / currency string rejected by numeric column -> strip currency & commas
+        if any(
+            k in sig_lower
+            for k in (
+                "invalid input syntax for type",
+                "could not convert",
+                "numeric",
+                "integer",
+                "float",
+                "decimal",
+            )
+        ):
+            for fld in entity_schema.fields:
+                val = sample.get(fld.name)
+                if fld.field_type.value in {"int64", "float64"} and isinstance(val, str):
+                    cast_type = "BIGINT" if fld.field_type.value == "int64" else "DOUBLE"
+                    return {
+                        "target_field": fld.name,
+                        "repair_sql": (
+                            f"CAST(NULLIF(REGEXP_REPLACE(TRIM(CAST(\"{fld.name}\" AS VARCHAR)), "
+                            f"'[^0-9.-]', '', 'g'), '') AS {cast_type})"
+                        ),
+                        "confidence": 0.88,
+                        "rationale": f"Remove currency symbols and formatting from {fld.name}",
+                    }
+
+        # 5. Missing required (NOT NULL / REQUIRED_FIELD_MISSING) -> safe non-null fallback
+        if any(
+            k in sig_lower
+            for k in (
+                "not null constraint",
+                "required_field_missing",
+                "cannot be null",
+                "required field",
+            )
+        ):
+            for fld in entity_schema.fields:
+                val = sample.get(fld.name)
+                is_empty = val is None or (isinstance(val, str) and not val.strip())
+                if is_empty and (not fld.nullable or fld.name.lower() in sig_lower):
+                    if fld.field_type.value in {"int64", "float64"}:
+                        default_num = fld.default if isinstance(fld.default, (int, float)) else 0
+                        return {
+                            "target_field": fld.name,
+                            "repair_sql": f'COALESCE("{fld.name}", {default_num})',
+                            "confidence": 0.85,
+                            "rationale": (
+                                f"Fill missing required numeric value on {fld.name}"
+                                f" with {default_num}"
+                            ),
+                        }
+                    default_str = str(fld.default) if fld.default not in (None, "") else "Unknown"
+                    esc_def = default_str.replace("'", "''")
+                    return {
+                        "target_field": fld.name,
+                        "repair_sql": (
+                            f"COALESCE(NULLIF(TRIM(CAST(\"{fld.name}\" AS VARCHAR)), ''), "
+                            f"'{esc_def}')"
+                        ),
+                        "confidence": 0.85,
+                        "rationale": f"Fill missing required {fld.name} with '{default_str}'",
+                    }
+
+        # 6. Strip offending keyword marker if explicitly flagged
         if "forbidden" in sig_lower or "invalid" in sig_lower:
             for fld in entity_schema.fields:
                 val = sample.get(fld.name)

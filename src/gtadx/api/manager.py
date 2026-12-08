@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import shutil
 import socket
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -27,6 +29,7 @@ from gtadx.api.models import (
     EntityListItem,
     MappingPreviewRequest,
     MappingPreviewResponse,
+    MergeVetoResponse,
     PaginatedEntitiesResponse,
     ProbeConnectionRequest,
     ProbeConnectionResponse,
@@ -64,7 +67,11 @@ from gtadx.engine.self_heal import SelfHealPlan, humanize_quarantine_error
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import build_field_projection_sql
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
-from gtadx.hygiene.normalize import cleanse_table
+from gtadx.hygiene.normalize import (
+    cleanse_table,
+    format_auto_clean_summary,
+    standardize_table_for_mapping,
+)
 from gtadx.hygiene.rule_compiler import (
     BusinessRuleCompiler,
     BusinessRuleEngine,
@@ -391,6 +398,7 @@ class ControlPlaneManager:
         self._injected_connectors: dict[str, ProtocolConnector] = {}
         self._file_connectors: dict[str, FileUploadConnector] = {}
         self._export_connectors: dict[str, FileExportConnector] = {}
+        self._sqlite_staging_dirs: dict[str, Path] = {}
         self._custom_entities: dict[str, dict[str, EntitySchema]] = {}
         self._custom_fields: dict[str, dict[str, list[FieldSchema]]] = {}
         self._custom_fks: dict[str, dict[str, list[ForeignKeyEdge]]] = {}
@@ -600,6 +608,78 @@ class ControlPlaneManager:
             upload_diagnostics=connector.diagnostics(),
         )
 
+    async def register_sqlite_upload(
+        self,
+        *,
+        conn_id: str,
+        filename: str,
+        payload: bytes,
+        role: Literal["source", "target"] = "source",
+        max_upload_bytes: int = 50 * 1024 * 1024,
+    ) -> ConnectionSummary:
+        """Stage uploaded .sqlite/.db/.sqlite3 database safely into ZDR temp storage."""
+        if not payload:
+            raise ValueError("Uploaded SQLite database file is empty.")
+        if len(payload) > max_upload_bytes:
+            raise ValueError(
+                f"Upload {filename!r} ({len(payload)} bytes) exceeds limit ({max_upload_bytes})"
+            )
+        if not payload.startswith(b"SQLite format 3\x00"):
+            raise ValueError("Uploaded file is not a valid SQLite 3 database.")
+
+        raw_name = Path(filename or "uploaded.sqlite").name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name) or "uploaded.sqlite"
+        if not safe_name.lower().endswith((".sqlite", ".sqlite3", ".db")):
+            safe_name = f"{safe_name}.sqlite"
+
+        old_file = self._file_connectors.pop(conn_id, None)
+        if old_file is not None:
+            old_file.close()
+        self._injected_connectors.pop(conn_id, None)
+        old_dir = self._sqlite_staging_dirs.pop(conn_id, None)
+        if old_dir is not None:
+            shutil.rmtree(old_dir, ignore_errors=True)
+
+        staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_sqlite_"))
+        dest_path = staging_dir / safe_name
+        dest_path.write_bytes(payload)
+        db_uri = normalize_sql_uri(str(dest_path))
+
+        try:
+            validate_sql_uri(db_uri, allow_private_network=True, must_exist_sqlite=True)
+            req = RegisterConnectionRequest(
+                conn_id=conn_id,
+                role=role,
+                protocol="sql",
+                endpoint_url=db_uri,
+                allow_private_network=True,
+            )
+            self._connections[conn_id] = req
+            self._sqlite_staging_dirs[conn_id] = staging_dir
+            self._catalog_cache.pop(conn_id, None)
+            catalog = await self.get_catalog(conn_id)
+            row_counts = self._entity_row_counts(conn_id, sorted(catalog.entities.keys()))
+            if role == "source":
+                self._sync_mirroring_exports(conn_id, catalog)
+        except Exception:
+            self._connections.pop(conn_id, None)
+            self._sqlite_staging_dirs.pop(conn_id, None)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+        return ConnectionSummary(
+            conn_id=conn_id,
+            protocol="sql",
+            endpoint_url=db_uri,
+            allow_private_network=True,
+            upload_diagnostics={
+                "filename": safe_name,
+                "sqlite_staged": True,
+                "entity_count": len(catalog.entities),
+                "row_counts": row_counts,
+            },
+        )
+
     def list_connections(self) -> list[ConnectionSummary]:
         return [
             ConnectionSummary(
@@ -766,7 +846,16 @@ class ControlPlaneManager:
     async def get_catalog(self, conn_id: str) -> SchemaCatalog:
         if conn_id not in self._catalog_cache:
             conn = self.build_connector(conn_id)
-            self._catalog_cache[conn_id] = await conn.discover_schema()
+            ephemeral = (
+                conn_id not in self._file_connectors
+                and conn_id not in self._export_connectors
+                and conn_id not in self._injected_connectors
+            )
+            try:
+                self._catalog_cache[conn_id] = await conn.discover_schema()
+            finally:
+                if ephemeral and hasattr(conn, "close"):
+                    conn.close()
         return self._catalog_cache[conn_id]
 
     async def list_entities(
@@ -1258,12 +1347,21 @@ class ControlPlaneManager:
             rows = self._file_connectors[conn_id].sample_rows(entity_name, limit=limit)
             return pa.Table.from_pylist(rows) if rows else None
         conn = self.build_connector(conn_id)
+        ephemeral = (
+            conn_id not in self._file_connectors
+            and conn_id not in self._export_connectors
+            and conn_id not in self._injected_connectors
+        )
         rows: list[dict[str, Any]] = []
-        async for batch in conn.read_batches(entity_name, batch_size=min(limit, 1000)):
-            rows.extend(batch.to_pylist())
-            if len(rows) >= limit:
-                rows = rows[:limit]
-                break
+        try:
+            async for batch in conn.read_batches(entity_name, batch_size=min(limit, 1000)):
+                rows.extend(batch.to_pylist())
+                if len(rows) >= limit:
+                    rows = rows[:limit]
+                    break
+        finally:
+            if ephemeral and hasattr(conn, "close"):
+                conn.close()
         return pa.Table.from_pylist(rows) if rows else None
 
     async def analyze_forensics(
@@ -1364,16 +1462,24 @@ class ControlPlaneManager:
             return None
 
         source_conn_id: str = cfg["source_conn_id"]
+        target_conn_id: str = cfg["target_conn_id"]
         mapping: MappingSpec = cfg["mapping"]
         source_catalog = await self.get_catalog(source_conn_id)
+        target_catalog = await self.get_catalog(target_conn_id)
         raw_counts: dict[str, int] = {}
         excluded_counts: dict[str, int] = {}
         merged_counts: dict[str, int] = {}
+        total_clean_counts = {
+            "country_standardized": 0,
+            "numeric_cleaned": 0,
+            "dates_standardized": 0,
+        }
         proposals = []
 
         for em in mapping.entities:
             src_name = em.source_entity
             src_schema = source_catalog.entities[src_name]
+            tgt_schema = target_catalog.entities.get(em.target_entity)
             raw_tbl = await self._sample_entity_table(source_conn_id, src_name, limit=50000)
             if raw_tbl is None:
                 raw_counts[src_name] = 0
@@ -1387,6 +1493,15 @@ class ControlPlaneManager:
                 rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
                 raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
             excluded_counts[src_name] = excl_cnt
+            if tgt_schema is not None:
+                raw_tbl, ent_clean = standardize_table_for_mapping(
+                    raw_tbl,
+                    mapping=em,
+                    target_schema=tgt_schema,
+                    source_schema=src_schema,
+                )
+                for k, v in ent_clean.items():
+                    total_clean_counts[k] = total_clean_counts.get(k, 0) + v
 
             target_to_source = {fm.target_field: fm.source_field for fm in em.field_mappings}
             if em.fuzzy_match_fields:
@@ -1425,14 +1540,24 @@ class ControlPlaneManager:
                 fuzzy_fields=fuzzy_fields,
                 blocking_field=blocking,
                 threshold=em.fuzzy_threshold,
+                excluded_cluster_ids=set(em.excluded_cluster_ids) or None,
             )
             merged_counts[src_name] = dedup.input_row_count - dedup.output_row_count
             proposals.extend(dedup.proposals)
 
+        active_groups = sum(1 for p in proposals if not p.excluded)
+        auto_clean_summary = format_auto_clean_summary(
+            total_clean_counts, duplicate_groups=active_groups
+        )
         hygiene_artifact = {
             "raw_counts": raw_counts,
             "excluded_by_rule": excluded_counts,
             "merged_duplicates": merged_counts,
+            "excluded_cluster_ids": sorted(
+                {cid for em in mapping.entities for cid in em.excluded_cluster_ids}
+            ),
+            "auto_clean_counts": total_clean_counts,
+            "auto_clean_summary": auto_clean_summary,
             "applied_rules": {
                 em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
             },
@@ -1446,6 +1571,35 @@ class ControlPlaneManager:
             artifact_payload=hygiene_artifact,
         )
         return new_hash
+
+    async def update_merge_vetoes(
+        self, run_id: str, excluded_cluster_ids: list[str]
+    ) -> MergeVetoResponse:
+        """Persist human merge vetoes on EntityMapping and refresh Gate 2 safety/hash."""
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        mapping: MappingSpec = cfg["mapping"]
+        cleaned_ids = sorted({str(cid) for cid in excluded_cluster_ids if str(cid).strip()})
+        for em in mapping.entities:
+            entity_excl = [
+                cid
+                for cid in cleaned_ids
+                if cid.startswith(f"{em.source_entity}:") or ":" not in cid
+            ]
+            em.excluded_cluster_ids = entity_excl
+
+        gate2_hash = await self._rehash_gate2_for_run(run_id)
+        art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+        payload = art["payload"] if art else {}
+        return MergeVetoResponse(
+            run_id=run_id,
+            excluded_cluster_ids=cleaned_ids,
+            gate2_artifact_hash=gate2_hash,
+            merged_duplicates=dict(payload.get("merged_duplicates", {})),
+            auto_clean_summary=str(payload.get("auto_clean_summary", "")),
+            proposals=list(payload.get("proposals", [])),
+        )
 
     async def compile_preview_rule(
         self, req: RuleCompilePreviewRequest
@@ -3174,5 +3328,8 @@ class ControlPlaneManager:
             fc.close()
         for ec in self._export_connectors.values():
             ec.close()
+        for sdir in self._sqlite_staging_dirs.values():
+            shutil.rmtree(sdir, ignore_errors=True)
+        self._sqlite_staging_dirs.clear()
         self.broker.close()
         self.state.close()
