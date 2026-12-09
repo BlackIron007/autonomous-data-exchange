@@ -935,9 +935,13 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       expect(screen.getByTestId("engine-status-pill")).toHaveTextContent("Ready");
     });
 
-    // Wide container + hidden Header row prior to upload
+    // Wide container + pinned bottom footer + hidden Header row prior to upload
     const mainEl = container.querySelector("main");
     expect(mainEl?.className).toContain("max-w-[1600px]");
+    expect(mainEl?.className).toContain("flex-col");
+    expect(screen.getByTestId("step1-footer-bar").className).toContain("mt-auto");
+    expect(screen.getByTestId("step1-footer-bar").className).toContain("sticky");
+    expect(screen.getByTestId("step1-footer-bar").className).toContain("bottom-0");
     expect(screen.queryByTestId("header-row-input")).not.toBeInTheDocument();
     expect(screen.queryByText("Header row")).not.toBeInTheDocument();
     assertNoBannedJargonInPrimaryUI(container, "M5.4 Step 1 empty state");
@@ -962,8 +966,12 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     // Advance Step 1 -> Step 2 -> Step 3
     fireEvent.click(screen.getByTestId("continue-to-match-btn"));
     await screen.findByTestId("entity-switcher");
+    expect(screen.getByTestId("step2-footer-bar").className).toContain("mt-auto");
+    expect(screen.getByTestId("step2-footer-bar").className).toContain("sticky");
     fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
     await screen.findByTestId("card-filter-rules");
+    expect(screen.getByTestId("step3-footer-bar").className).toContain("mt-auto");
+    expect(screen.getByTestId("step3-footer-bar").className).toContain("sticky");
 
     expect(screen.getByTestId("rule-ai-disabled-note")).toHaveTextContent(
       "Plain-English rules require an AI model to be configured on the server."
@@ -995,6 +1003,13 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(screen.getByTestId("ai-repair-disabled-note")).toBeInTheDocument();
     expect(screen.queryByTestId("apply-fix-retry-btn")).not.toBeInTheDocument();
     expect(proposeHealSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId("step4-footer-bar").className).toContain("mt-auto");
+    expect(screen.getByTestId("step4-footer-bar").className).toContain("sticky");
+    const layoutSource = fs.readFileSync(
+      path.join(process.cwd(), "src", "app", "layout.tsx"),
+      "utf-8"
+    );
+    expect(layoutSource).toContain("suppressHydrationWarning");
     assertNoBannedJargonInPrimaryUI(container, "M5.4 Step 4 ai_enabled=false");
     unmount();
   });

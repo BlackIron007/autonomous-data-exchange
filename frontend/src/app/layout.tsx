@@ -24,8 +24,15 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`}>
-      <body className="font-sans bg-gt-canvas text-gt-ink min-h-screen overflow-y-auto">
+    <html
+      lang="en"
+      suppressHydrationWarning
+      className={`${inter.variable} ${jetbrainsMono.variable}`}
+    >
+      <body
+        suppressHydrationWarning
+        className="font-sans bg-gt-canvas text-gt-ink min-h-screen overflow-y-auto"
+      >
         {children}
       </body>
     </html>

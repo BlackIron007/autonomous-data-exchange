@@ -293,8 +293,9 @@ export function Step4TransferReport({
     (quarantine?.blocked_on_parent.length ?? 0) > 0;
 
   return (
-    <div className="space-y-8">
-      {/* Page Title */}
+    <div className="flex-1 flex flex-col gap-8">
+      <div className="flex-1 space-y-8">
+        {/* Page Title */}
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">
           Transfer &amp; report
@@ -602,18 +603,22 @@ export function Step4TransferReport({
           );
         })()}
 
-        {showRawLog && (
-          <pre
-            data-testid="raw-log-panel"
-            className="p-3 rounded-md bg-gt-canvas border border-gt-border font-mono text-[11px] text-gt-slate max-h-56 overflow-auto"
-          >
-            {events.map((ev) => JSON.stringify(ev)).join("\n")}
-          </pre>
-        )}
-      </section>
+          {showRawLog && (
+            <pre
+              data-testid="raw-log-panel"
+              className="p-3 rounded-md bg-gt-canvas border border-gt-border font-mono text-[11px] text-gt-slate max-h-56 overflow-auto"
+            >
+              {events.map((ev) => JSON.stringify(ev)).join("\n")}
+            </pre>
+          )}
+        </section>
+      </div>
 
       {/* Bottom Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-gt-border">
+      <div
+        data-testid="step4-footer-bar"
+        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex flex-wrap items-center justify-between gap-4"
+      >
         <button
           type="button"
           onClick={onBack}

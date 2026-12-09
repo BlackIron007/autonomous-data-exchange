@@ -424,7 +424,7 @@ export function StudioWorkspace({
           </div>
         </main>
       ) : (
-        <main className="flex-1 w-full max-w-[1600px] mx-auto px-6 lg:px-10 xl:px-12 py-8 space-y-6">
+        <main className="flex-1 flex flex-col w-full max-w-[1600px] mx-auto px-6 lg:px-10 xl:px-12 pt-8 pb-0 gap-6">
           {currentStep >= 2 && step1State.sourceConn && step1State.targetConn && (
             <div
               data-testid="transfer-context-strip"
@@ -478,7 +478,7 @@ export function StudioWorkspace({
             </div>
           )}
 
-          <div key={currentStep} className="gt-step-enter">
+          <div key={currentStep} className="gt-step-enter flex-1 flex flex-col">
             {currentStep === 1 && (
               <Step1Connect
                 transport={transport}

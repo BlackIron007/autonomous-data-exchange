@@ -305,8 +305,9 @@ export function Step3CleanReview({
         : { label: "Safe to proceed", cls: "bg-teal-50 border-gt-teal/50 text-gt-teal" };
 
   return (
-    <div className="space-y-8">
-      {/* Page Title */}
+    <div className="flex-1 flex flex-col gap-8">
+      <div className="flex-1 space-y-8">
+        {/* Page Title */}
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">Clean and review</h1>
         <p className="text-sm text-gt-slate">
@@ -770,18 +771,22 @@ export function Step3CleanReview({
         )}
       </section>
 
-      {startError && (
-        <div
-          data-testid="step3-error"
-          className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
-        >
-          <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
-          <span>{startError}</span>
-        </div>
-      )}
+        {startError && (
+          <div
+            data-testid="step3-error"
+            className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
+          >
+            <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
+            <span>{startError}</span>
+          </div>
+        )}
+      </div>
 
       {/* Bottom Action Bar */}
-      <div className="flex items-center justify-between pt-2 border-t border-gt-border">
+      <div
+        data-testid="step3-footer-bar"
+        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex items-center justify-between"
+      >
         <button
           type="button"
           onClick={onBack}

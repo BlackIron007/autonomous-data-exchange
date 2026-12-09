@@ -499,8 +499,9 @@ export function Step2MatchFields({
   );
 
   return (
-    <div className="space-y-8">
-      {/* Page Title */}
+    <div className="flex-1 flex flex-col gap-8">
+      <div className="flex-1 space-y-8">
+        {/* Page Title */}
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">Match fields</h1>
         <p className="text-sm text-gt-slate">
@@ -1341,22 +1342,26 @@ export function Step2MatchFields({
         </div>
       )}
 
-      {(hasDuplicateTargets || hasEmptyMappings) && (
-        <div
-          data-testid="mapping-continue-guard-hint"
-          className="border border-gt-coral/50 bg-red-50/50 rounded-md px-4 py-2.5 text-xs text-gt-coral font-medium flex items-center gap-2"
-        >
-          <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-          <span>
-            {hasDuplicateTargets
-              ? "Each destination column can only be mapped once. Resolve duplicate targets to continue."
-              : "Map at least one source column to a destination column before continuing."}
-          </span>
-        </div>
-      )}
+        {(hasDuplicateTargets || hasEmptyMappings) && (
+          <div
+            data-testid="mapping-continue-guard-hint"
+            className="border border-gt-coral/50 bg-red-50/50 rounded-md px-4 py-2.5 text-xs text-gt-coral font-medium flex items-center gap-2"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+            <span>
+              {hasDuplicateTargets
+                ? "Each destination column can only be mapped once. Resolve duplicate targets to continue."
+                : "Map at least one source column to a destination column before continuing."}
+            </span>
+          </div>
+        )}
+      </div>
 
       {/* Bottom Action Bar */}
-      <div className="flex items-center justify-between pt-2 border-t border-gt-border">
+      <div
+        data-testid="step2-footer-bar"
+        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex items-center justify-between"
+      >
         <button
           type="button"
           onClick={onBack}
