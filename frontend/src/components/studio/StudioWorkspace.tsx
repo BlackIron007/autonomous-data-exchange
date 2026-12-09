@@ -124,14 +124,96 @@ export function StudioWorkspace({
     };
   }, []);
 
-  const { events, wsStatus } = useRunEventStream(runId, transport);
-
   const storageKey = useMemo(() => {
     if (transport instanceof LiveEngineTransport) {
       return `gtadx_studio_state_${transport.sessionId}`;
     }
     return null;
   }, [transport]);
+
+  const handleRunExpired = useCallback(() => {
+    if (storageKey && typeof window !== "undefined") {
+      try {
+        window.sessionStorage.removeItem(storageKey);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setRunId("");
+    setRunSummary(null);
+    setStep1State(EMPTY_STEP1_STATE);
+    setMappingSpec({ entities: [] });
+    setProposalsByEntity({});
+    setPlan(null);
+    setCurrentStep(1);
+    setMaxReachedStep(1);
+    showToast("Your previous session expired — start a new transfer.", "info");
+  }, [storageKey, showToast]);
+
+  const handleStreamAuthError = useCallback(() => {
+    if (healthMeta?.passcode_required) {
+      setPasscodeLocked(true);
+    }
+  }, [healthMeta]);
+
+  const { events, wsStatus } = useRunEventStream(runId, transport, {
+    onRunExpired: handleRunExpired,
+    onAuthError: handleStreamAuthError,
+  });
+
+  const hydrateFromStorage = useCallback(
+    async (isActive: () => boolean) => {
+      if (!storageKey || typeof window === "undefined" || hydratedRef.current) return;
+      hydratedRef.current = true;
+      try {
+        const raw = window.sessionStorage.getItem(storageKey);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as PersistedWorkspaceSnapshot;
+        const conns = await transport.listConnections().catch(() => []);
+        const connIds = new Set(conns.map((c) => c.conn_id));
+        const srcOk =
+          !parsed.step1State.sourceConn || connIds.has(parsed.step1State.sourceConn.conn_id);
+        const tgtOk =
+          !parsed.step1State.targetConn || connIds.has(parsed.step1State.targetConn.conn_id);
+
+        let runOk = true;
+        let liveSummary = parsed.runSummary;
+        if (parsed.runId) {
+          try {
+            liveSummary = await transport.getRunSummary(parsed.runId);
+          } catch {
+            runOk = false;
+          }
+        }
+
+        if (!isActive()) return;
+        if (srcOk && tgtOk && runOk) {
+          setStep1State(parsed.step1State);
+          setRunId(parsed.runId);
+          setMappingSpec(parsed.mappingSpec);
+          setProposalsByEntity(parsed.proposalsByEntity);
+          setPlan(parsed.plan);
+          setRunSummary(liveSummary);
+          setCurrentStep(parsed.currentStep);
+          setMaxReachedStep(parsed.maxReachedStep);
+        } else {
+          window.sessionStorage.removeItem(storageKey);
+          setRunId("");
+          setRunSummary(null);
+          setStep1State(EMPTY_STEP1_STATE);
+          setMappingSpec({ entities: [] });
+          setProposalsByEntity({});
+          setPlan(null);
+          setCurrentStep(1);
+          setMaxReachedStep(1);
+          showToast("Your previous session expired — start a new transfer.", "info");
+        }
+      } catch {
+        window.sessionStorage.removeItem(storageKey);
+      }
+    },
+    [storageKey, transport, showToast]
+  );
 
   useEffect(() => {
     let active = true;
@@ -178,56 +260,19 @@ export function StudioWorkspace({
         }
       }
 
-      if (storageKey && typeof window !== "undefined" && !hydratedRef.current) {
-        hydratedRef.current = true;
-        try {
-          const raw = window.sessionStorage.getItem(storageKey);
-          if (raw) {
-            const parsed = JSON.parse(raw) as PersistedWorkspaceSnapshot;
-            const conns = await transport.listConnections().catch(() => []);
-            const connIds = new Set(conns.map((c) => c.conn_id));
-            const srcOk =
-              !parsed.step1State.sourceConn || connIds.has(parsed.step1State.sourceConn.conn_id);
-            const tgtOk =
-              !parsed.step1State.targetConn || connIds.has(parsed.step1State.targetConn.conn_id);
-
-            let runOk = true;
-            let liveSummary = parsed.runSummary;
-            if (parsed.runId) {
-              try {
-                liveSummary = await transport.getRunSummary(parsed.runId);
-              } catch {
-                runOk = false;
-              }
-            }
-
-            if (active && srcOk && tgtOk && runOk) {
-              setStep1State(parsed.step1State);
-              setRunId(parsed.runId);
-              setMappingSpec(parsed.mappingSpec);
-              setProposalsByEntity(parsed.proposalsByEntity);
-              setPlan(parsed.plan);
-              setRunSummary(liveSummary);
-              setCurrentStep(parsed.currentStep);
-              setMaxReachedStep(parsed.maxReachedStep);
-            } else if (active) {
-              window.sessionStorage.removeItem(storageKey);
-              setCurrentStep(1);
-              setMaxReachedStep(1);
-              showToast("Previous workspace expired; ready for a fresh connection.", "info");
-            }
-          }
-        } catch {
-          window.sessionStorage.removeItem(storageKey);
-        }
-      }
+      await hydrateFromStorage(() => active);
     };
 
     void bootstrap();
     return () => {
       active = false;
     };
-  }, [transport, storageKey, healthRetryIntervalMs, healthRetryMaxAttempts, showToast]);
+  }, [
+    transport,
+    healthRetryIntervalMs,
+    healthRetryMaxAttempts,
+    hydrateFromStorage,
+  ]);
 
   useEffect(() => {
     if (!storageKey || typeof window === "undefined") return;
@@ -277,6 +322,7 @@ export function StudioWorkspace({
       setPasscodeLocked(false);
       setPasscodeInput("");
       showToast("Workspace unlocked.", "success");
+      await hydrateFromStorage(() => true);
     } catch (err) {
       setPasscodeError(
         err instanceof Error ? err.message : "Could not verify workspace passcode."
@@ -378,7 +424,7 @@ export function StudioWorkspace({
           </div>
         </main>
       ) : (
-        <main className="flex-1 w-full max-w-7xl mx-auto px-6 lg:px-10 py-8 space-y-6">
+        <main className="flex-1 w-full max-w-[1600px] mx-auto px-6 lg:px-10 xl:px-12 py-8 space-y-6">
           {currentStep >= 2 && step1State.sourceConn && step1State.targetConn && (
             <div
               data-testid="transfer-context-strip"
@@ -485,6 +531,7 @@ export function StudioWorkspace({
                 runId={runId}
                 sourceConnId={step1State.sourceConn.conn_id}
                 entityNames={mappingSpec.entities.map((e) => e.source_entity)}
+                aiEnabled={Boolean(healthMeta?.ai_enabled)}
                 onBack={() => setCurrentStep(2)}
                 onToast={showToast}
                 onCompleteStep3={(summary) => {
@@ -504,6 +551,7 @@ export function StudioWorkspace({
                 events={events}
                 wsStatus={wsStatus}
                 initialRunSummary={runSummary}
+                aiEnabled={Boolean(healthMeta?.ai_enabled)}
                 onBack={() => setCurrentStep(3)}
                 onToast={showToast}
                 onRunSummaryChange={setRunSummary}

@@ -642,7 +642,10 @@ class _HierarchicalValidationTarget:
 
 
 @pytest.mark.asyncio
-async def test_blocked_on_parent_replay_safety_preview_and_parity_refresh(tmp_path: Path) -> None:
+async def test_blocked_on_parent_replay_safety_preview_and_parity_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     db_path = tmp_path / "src_hier.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(

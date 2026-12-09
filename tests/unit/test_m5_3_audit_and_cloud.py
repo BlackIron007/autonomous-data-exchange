@@ -543,8 +543,11 @@ def test_sqlite_state_and_ledger_concurrent_thread_safety(tmp_path: Path) -> Non
         store.close()
 
 
-def test_synthetic_row_id_e2e_file_to_file_with_dedup_and_currency_rule(tmp_path: Path) -> None:
+def test_synthetic_row_id_e2e_file_to_file_with_dedup_and_currency_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """CSV without *_id PK preserves __row_id through dedup + rules + file export."""
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     mgr = ControlPlaneManager(state_db_path=tmp_path / "state.sqlite")
     app = create_control_plane_app(mgr, cors_origins=["http://localhost:3000"])
     client = TestClient(app)

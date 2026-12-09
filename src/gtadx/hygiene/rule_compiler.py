@@ -13,7 +13,7 @@ from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.transform import _mask_pii_fields
 from gtadx.schema.ai_mapper import validate_safe_scalar_sql
 from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType
-from gtadx.schema.llm_provider import UniversalLLMClient
+from gtadx.schema.llm_provider import AINotConfiguredError, UniversalLLMClient
 from gtadx.security.redactor import redact_dict
 
 _PREDICATE_RE = re.compile(
@@ -302,7 +302,7 @@ def validate_business_rule_sql(rule: BusinessRuleSpec, schema: EntitySchema) -> 
 
 
 class BusinessRuleCompiler:
-    """Compiles plain-English rules using metadata-only LLM with deterministic fallback."""
+    """Compile plain-English rules using metadata LLM (1 retry) or explicit deterministic mode."""
 
     def __init__(self, llm_client: UniversalLLMClient | None = None) -> None:
         self.llm_client = llm_client
@@ -315,32 +315,64 @@ class BusinessRuleCompiler:
         rule_id: str | None = None,
     ) -> BusinessRuleSpec:
         """Compile rule_text strictly from EntitySchema metadata (zero bulk rows sent to LLM)."""
-        if self.llm_client is not None:
-            raw = await self.llm_client.compile_business_rule(
-                entity_schema=schema,
+        if self.llm_client is None:
+            return deterministic_compile_business_rule(
+                schema=schema,
                 rule_text=rule_text,
+                rule_id=rule_id,
             )
-            if raw is not None:
+
+        if self.llm_client.is_explicit_deterministic():
+            return deterministic_compile_business_rule(
+                schema=schema,
+                rule_text=rule_text,
+                rule_id=rule_id,
+            )
+
+        if not self.llm_client.is_ai_enabled():
+            raise AINotConfiguredError("AI features are not enabled on this server yet.")
+
+        feedback: str | None = None
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                raw = await self.llm_client.compile_business_rule(
+                    entity_schema=schema,
+                    rule_text=rule_text,
+                    repair_feedback=feedback,
+                )
+                if not isinstance(raw, dict):
+                    raise ValueError("LLM response was not a JSON object")
+                excl_sql = raw.get("exclude_where_sql")
+                col_updates = {
+                    str(k): str(v) for k, v in (raw.get("column_updates") or {}).items()
+                }
+                if (not excl_sql or not str(excl_sql).strip()) and not col_updates:
+                    raise ValueError(
+                        "LLM response must include exclude_where_sql or non-empty column_updates"
+                    )
                 rule = BusinessRuleSpec(
                     rule_id=rule_id or f"rule-{uuid.uuid4().hex[:8]}",
                     entity=schema.name,
                     rule_text=rule_text,
-                    exclude_where_sql=raw.get("exclude_where_sql"),
-                    column_updates={
-                        str(k): str(v) for k, v in (raw.get("column_updates") or {}).items()
-                    },
+                    exclude_where_sql=str(excl_sql).strip() if excl_sql else None,
+                    column_updates=col_updates,
                     rationale=str(raw.get("rationale", "Metadata-only AI rule compilation")),
-                    used_fallback=bool(self.llm_client.last_fallback_used),
+                    used_fallback=False,
                     llm_tokens_at_runtime=0,
                 )
                 validate_business_rule_sql(rule, schema)
                 return rule
+            except (ValueError, TypeError, KeyError) as exc:
+                last_err = exc
+                feedback = str(exc)
+                if attempt == 0:
+                    continue
+                raise ValueError(
+                    f"AI rule compilation failed after repair retry: {last_err}"
+                ) from exc
 
-        return deterministic_compile_business_rule(
-            schema=schema,
-            rule_text=rule_text,
-            rule_id=rule_id,
-        )
+        raise ValueError(f"AI rule compilation failed: {last_err}")
 
 
 class BusinessRuleEngine:

@@ -597,6 +597,35 @@ def infer_identity_fields(entity: EntitySchema) -> dict[str, Any]:
     return {"fuzzy_match_fields": ordered, "blocking_key": blocking_key}
 
 
+def validate_entity_scalar_sql(expressions: list[str], schema: EntitySchema) -> None:
+    """Validate scalar SQL expressions against a zero-row DuckDB table matching schema columns."""
+    if not expressions or not schema.fields:
+        return
+    from gtadx.engine.duckdb_config import open_duckdb
+
+    duck_types = {
+        FieldType.INT64: "BIGINT",
+        FieldType.FLOAT64: "DOUBLE",
+        FieldType.BOOLEAN: "BOOLEAN",
+        FieldType.DATE: "DATE",
+        FieldType.TIMESTAMP_UTC: "TIMESTAMP",
+    }
+    cols_def = ", ".join(
+        f"CAST(NULL AS {duck_types.get(f.field_type, 'VARCHAR')}) AS "
+        f'"{f.name.replace(chr(34), chr(34) * 2)}"'
+        for f in schema.fields
+    )
+    con = open_duckdb(":memory:")
+    try:
+        con.execute(f"CREATE TABLE _schema_probe AS SELECT {cols_def} WHERE FALSE")
+        for expr in expressions:
+            con.execute(f'SELECT ({expr}) AS "__probe_out" FROM _schema_probe')
+    except Exception as exc:
+        raise ValueError(f"Invalid DuckDB SQL expression against {schema.name!r}: {exc}") from exc
+    finally:
+        con.close()
+
+
 class AIMetadataCompiler:
     """Compile-once metadata-only AI mapper enforcing <=3 redacted samples and safety checks."""
 
@@ -745,12 +774,64 @@ class AIMetadataCompiler:
         if len(redacted_samples) > 3:
             raise ValueError("Metadata-only AI rule violated: maximum 3 failing samples allowed")
         scrubbed = [redact_dict(r) for r in redacted_samples]
-        proposal = await self.llm.propose_repair_rule(
-            entity_schema=entity_schema,
-            error_signature=error_signature,
-            redacted_samples=scrubbed,
+
+        is_ai_retry_capable = bool(
+            hasattr(self.llm, "is_ai_enabled")
+            and callable(self.llm.is_ai_enabled)
+            and self.llm.is_ai_enabled()
         )
-        if proposal is None:
-            return None
-        validate_safe_scalar_sql(str(proposal["repair_sql"]))
-        return proposal
+        max_attempts = 2 if is_ai_retry_capable else 1
+        feedback: str | None = None
+        last_err: Exception | None = None
+
+        for attempt in range(max_attempts):
+            try:
+                if is_ai_retry_capable:
+                    proposal = await self.llm.propose_repair_rule(  # type: ignore[call-arg]
+                        entity_schema=entity_schema,
+                        error_signature=error_signature,
+                        redacted_samples=scrubbed,
+                        repair_feedback=feedback,
+                    )
+                else:
+                    proposal = await self.llm.propose_repair_rule(
+                        entity_schema=entity_schema,
+                        error_signature=error_signature,
+                        redacted_samples=scrubbed,
+                    )
+                if proposal is None:
+                    return None
+                if not isinstance(proposal, dict):
+                    raise ValueError("Repair rule response was not a JSON object")
+                target_field = str(proposal.get("target_field") or "").strip()
+                repair_sql = str(proposal.get("repair_sql") or "").strip()
+                if not target_field or not repair_sql:
+                    raise ValueError(
+                        "Repair response must include non-empty target_field and repair_sql"
+                    )
+                fld = entity_schema.get_field(target_field)
+                if fld is None:
+                    raise ValueError(
+                        f"Repair target_field {target_field!r} not in {entity_schema.name!r}"
+                    )
+                if fld.is_primary_key:
+                    raise ValueError(
+                        f"Cannot repair PK column {target_field!r} on {entity_schema.name!r}"
+                    )
+                validate_safe_scalar_sql(repair_sql)
+                validate_entity_scalar_sql([repair_sql], entity_schema)
+                return {
+                    **proposal,
+                    "target_field": target_field,
+                    "repair_sql": repair_sql,
+                }
+            except (ValueError, TypeError, KeyError) as exc:
+                last_err = exc
+                feedback = str(exc)
+                if attempt + 1 < max_attempts:
+                    continue
+                raise ValueError(
+                    f"AI repair synthesis failed after retry: {last_err}"
+                ) from exc
+
+        raise ValueError(f"AI repair synthesis failed: {last_err}")

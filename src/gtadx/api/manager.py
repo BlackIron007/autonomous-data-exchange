@@ -66,7 +66,7 @@ from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
 from gtadx.engine.events import EventBus, RunEvent
 from gtadx.engine.runner import MigrationResult, MigrationRunner, build_schema_gate_artifact
-from gtadx.engine.self_heal import SelfHealPlan, humanize_quarantine_error
+from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan, humanize_quarantine_error
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import build_field_projection_sql
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
@@ -100,7 +100,7 @@ from gtadx.schema.ir import (
     MappingSpec,
     SchemaCatalog,
 )
-from gtadx.schema.llm_provider import LLMConfig, UniversalLLMClient
+from gtadx.schema.llm_provider import AINotConfiguredError, LLMConfig, UniversalLLMClient
 from gtadx.security.redactor import redact_text, redact_url
 from gtadx.security.ssrf import (
     ResolverFn,
@@ -381,7 +381,6 @@ class ControlPlaneManager:
         self.settings = settings or RuntimeSettings.from_env()
         self.state = StateStore(state_db_path)
         self.event_bus = EventBus()
-        self.runner = MigrationRunner(self.state, event_bus=self.event_bus)
         self.cert_gen = AuditCertificateGenerator()
         self._transport_override = transport_override
         self._resolver = resolver
@@ -414,6 +413,11 @@ class ControlPlaneManager:
         )
         self._compiler_overridden = compiler is not None
         self.compiler = compiler or AIMetadataCompiler(llm_client=self.llm_client)
+        self.runner = MigrationRunner(
+            self.state,
+            event_bus=self.event_bus,
+            self_healer=QuarantineSelfHealer(compiler=self.compiler),
+        )
 
         self._connections: dict[str, RegisterConnectionRequest] = {}
         self._injected_connectors: dict[str, ProtocolConnector] = {}
@@ -1348,6 +1352,7 @@ class ControlPlaneManager:
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
+        self._require_ai_configured()
         target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
         return await self.runner.propose_self_heal(
             run_id=run_id,
@@ -1407,13 +1412,18 @@ class ControlPlaneManager:
         self._assert_run_access(run_id, session_id)
         return self.state.get_run_state(run_id)
 
-    def get_ai_health_status(self) -> dict[str, str]:
+    def _require_ai_configured(self) -> None:
+        if self._compiler_overridden:
+            return
+        if self.llm_client.is_ai_enabled() or self.llm_client.is_explicit_deterministic():
+            return
+        raise AINotConfiguredError("AI features are not enabled on this server yet.")
+
+    def get_ai_health_status(self) -> dict[str, Any]:
         """Return strictly non-secret AI capability mode without exposing keys or vault refs."""
-        secret, _ = self.llm_client.resolve_secret()
-        is_metadata_ai = self.llm_config.provider != "deterministic" and (
-            bool(secret) or self.llm_config.provider in {"ollama", "vllm"}
-        )
+        is_metadata_ai = self.llm_client.is_ai_enabled()
         return {
+            "ai_enabled": is_metadata_ai,
             "ai_mode": "metadata_ai" if is_metadata_ai else "deterministic",
             "ai_status_label": (
                 "0 GPU \u00b7 Metadata AI Active"
@@ -1882,6 +1892,7 @@ class ControlPlaneManager:
         self, req: RuleCompilePreviewRequest, *, session_id: str = "default"
     ) -> RuleCompilePreviewResponse:
         sid = self._assert_conn_access(req.source_conn_id, session_id)
+        self._require_ai_configured()
         schema = await self.get_entity_detail(req.source_conn_id, req.entity, session_id=sid)
         rule = await self.rule_compiler.compile(schema=schema, rule_text=req.rule_text)
 
@@ -1919,6 +1930,7 @@ class ControlPlaneManager:
         cfg = self._run_configs.get(req.run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={req.run_id!r}")
+        self._require_ai_configured()
         source_conn_id = req.source_conn_id or cfg["source_conn_id"]
         self._assert_conn_access(source_conn_id, sid)
         schema = await self.get_entity_detail(source_conn_id, req.entity, session_id=sid)

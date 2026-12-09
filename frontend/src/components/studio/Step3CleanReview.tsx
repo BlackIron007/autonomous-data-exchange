@@ -27,6 +27,7 @@ interface Step3CleanReviewProps {
   runId: string;
   sourceConnId: string;
   entityNames: string[];
+  aiEnabled?: boolean;
   onBack: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep3: (runSummary: RunSummary) => void;
@@ -70,6 +71,7 @@ export function Step3CleanReview({
   runId,
   sourceConnId,
   entityNames,
+  aiEnabled = true,
   onBack,
   onToast,
   onCompleteStep3,
@@ -478,32 +480,42 @@ export function Step3CleanReview({
         </div>
 
         <div className="space-y-3">
+          {!aiEnabled && (
+            <div
+              data-testid="rule-ai-disabled-note"
+              className="border border-gt-border bg-gt-canvas/60 rounded-md px-3.5 py-2.5 text-xs text-gt-slate"
+            >
+              Plain-English rules require an AI model to be configured on the server.
+            </div>
+          )}
+
           <input
             type="text"
+            disabled={!aiEnabled || ruleBusy}
             value={ruleText}
             onChange={(e) => setRuleText(e.target.value)}
             data-testid="rule-input"
             placeholder="e.g. Exclude records where STATUS = 'Archived'"
-            className="w-full border border-gt-border rounded-md px-3.5 py-2.5 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+            className="w-full border border-gt-border rounded-md px-3.5 py-2.5 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple disabled:bg-gt-canvas/70 disabled:text-gt-slate disabled:cursor-not-allowed"
           />
 
           <div className="flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"
-              disabled={ruleBusy || !ruleText.trim()}
+              disabled={!aiEnabled || ruleBusy || !ruleText.trim()}
               onClick={() => void handlePreviewImpact()}
               data-testid="rule-preview-btn"
-              className="px-3.5 py-2 rounded-md border border-gt-purple text-gt-purple bg-white hover:bg-purple-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+              className="px-3.5 py-2 rounded-md border border-gt-purple text-gt-purple bg-white hover:bg-purple-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />
               <span>Preview Impact</span>
             </button>
             <button
               type="button"
-              disabled={ruleBusy || !ruleText.trim()}
+              disabled={!aiEnabled || ruleBusy || !ruleText.trim()}
               onClick={() => void handleApplyRule()}
               data-testid="rule-apply-btn"
-              className="px-3.5 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+              className="px-3.5 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Check className="w-3.5 h-3.5" strokeWidth={1.75} />
               <span>Apply</span>

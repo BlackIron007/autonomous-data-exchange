@@ -244,6 +244,7 @@ export interface EditableFieldMapping {
 export interface StudioHealthStatus {
   ok: boolean;
   service: string;
+  ai_enabled?: boolean;
   ai_mode: "metadata_ai" | "deterministic";
   ai_status_label: string;
   env?: string;

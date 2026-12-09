@@ -179,8 +179,13 @@ def test_m4_health_file_upload_forensics_schema_rules_and_xray(
         # Deterministic mode /health label when secret is absent
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         h_det = client.get("/health")
+        assert h_det.json()["ai_enabled"] is False
         assert h_det.json()["ai_mode"] == "deterministic"
         assert h_det.json()["ai_status_label"] == "0 GPU · Deterministic Mode"
+
+        # Explicitly enable offline deterministic provider for rule compilation tests below
+        monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
+        mgr.llm_config.provider = "deterministic"
 
         # 2. Device file upload (.xlsx with header banner & footer + incremental watermark)
         up = client.post(

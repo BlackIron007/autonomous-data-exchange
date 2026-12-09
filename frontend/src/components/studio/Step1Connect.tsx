@@ -75,6 +75,7 @@ interface SidePanelState {
   allowPrivate: boolean;
   headerRow: number;
   manualHeaderOverride: boolean;
+  adjustingHeaderRow: boolean;
   uploadNote: string | null;
   exportFormat: "xlsx" | "csv";
   probing: boolean;
@@ -157,6 +158,7 @@ function makeInitialSide(
     allowPrivate: existingConn?.allow_private_network ?? false,
     headerRow: 1,
     manualHeaderOverride: false,
+    adjustingHeaderRow: false,
     uploadNote: null,
     exportFormat,
     probing: false,
@@ -444,6 +446,7 @@ export function Step1Connect({
       probing: true,
       errorDetail: null,
       uploadNote: null,
+      adjustingHeaderRow: false,
       steps: [
         { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
         { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
@@ -968,6 +971,29 @@ export function Step1Connect({
                 {side.uploadNote}
               </div>
             )}
+            {isSource && side.tile === "file" && side.conn && (
+              <div
+                data-testid="source-header-row-summary"
+                className="pl-6 text-[11px] text-gt-slate flex items-center gap-1.5"
+              >
+                <span>Headers detected on row {side.headerRow}</span>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSource((prev) => ({
+                      ...prev,
+                      expanded: true,
+                      adjustingHeaderRow: true,
+                    }))
+                  }
+                  data-testid="adjust-header-row-banner-btn"
+                  className="text-gt-purple font-medium hover:underline"
+                >
+                  Adjust
+                </button>
+              </div>
+            )}
           </div>
         </section>
       );
@@ -1103,38 +1129,75 @@ export function Step1Connect({
                 </label>
               </div>
 
-              <div className="flex items-center justify-between gap-3 text-xs">
-                <label className="flex items-center gap-2 text-gt-slate">
-                  <span>Header row</span>
-                  <input
-                    type="number"
-                    min={1}
-                    value={side.headerRow}
-                    onChange={(e) => {
-                      const val = Math.max(1, Number(e.target.value) || 1);
-                      setSource((prev) => ({
-                        ...prev,
-                        headerRow: val,
-                        manualHeaderOverride: true,
-                      }));
-                    }}
-                    className="w-16 border border-gt-border rounded px-2 py-1 text-gt-ink bg-white"
-                  />
-                </label>
-                {side.selectedFile && (
-                  <button
-                    type="button"
-                    disabled={side.probing}
-                    onClick={() =>
-                      side.selectedFile &&
-                      void handleSourceFileUpload(side.selectedFile, side.headerRow, false)
-                    }
-                    className="text-xs font-medium text-gt-purple hover:underline"
-                  >
-                    Re-read file
-                  </button>
-                )}
-              </div>
+              {side.selectedFile && !side.adjustingHeaderRow && (
+                <div
+                  data-testid="header-row-status"
+                  className="flex flex-wrap items-center justify-between gap-2 text-xs text-gt-slate"
+                >
+                  <span>
+                    Headers detected on row {side.headerRow}
+                    {side.uploadNote && side.uploadNote.includes("separated")
+                      ? ` · ${side.uploadNote.split(" • ").find((p) => p.includes("separated")) ?? ""}`
+                      : ""}
+                    {" · "}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSource((prev) => ({ ...prev, adjustingHeaderRow: true }))
+                      }
+                      data-testid="adjust-header-row-btn"
+                      className="text-gt-purple font-medium hover:underline"
+                    >
+                      Adjust
+                    </button>
+                  </span>
+                </div>
+              )}
+              {side.selectedFile && side.adjustingHeaderRow && (
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <label className="flex items-center gap-2 text-gt-slate">
+                    <span>Header row</span>
+                    <input
+                      type="number"
+                      min={1}
+                      value={side.headerRow}
+                      data-testid="header-row-input"
+                      onChange={(e) => {
+                        const val = Math.max(1, Number(e.target.value) || 1);
+                        setSource((prev) => ({
+                          ...prev,
+                          headerRow: val,
+                          manualHeaderOverride: true,
+                        }));
+                      }}
+                      className="w-16 border border-gt-border rounded px-2 py-1 text-gt-ink bg-white"
+                    />
+                  </label>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={side.probing}
+                      data-testid="reread-file-btn"
+                      onClick={() =>
+                        side.selectedFile &&
+                        void handleSourceFileUpload(side.selectedFile, side.headerRow, false)
+                      }
+                      className="text-xs font-medium text-gt-purple hover:underline"
+                    >
+                      Re-read file
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSource((prev) => ({ ...prev, adjustingHeaderRow: false }))
+                      }
+                      className="text-xs text-gt-slate hover:text-gt-ink"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
               {side.uploadNote && (
                 <div
                   data-testid="source-upload-autodetect-note-inline"

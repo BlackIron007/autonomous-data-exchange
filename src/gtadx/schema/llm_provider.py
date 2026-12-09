@@ -73,8 +73,21 @@ PROVIDER_DEFAULTS: dict[LLMProviderType, dict[str, str]] = {
 }
 
 
+_DOTENV_LOADED = False
+
+
 def load_local_env() -> None:
-    """Load local .env file without overriding already-set process environment variables."""
+    """Load local .env file once on runtime startup (skipped during isolated pytest runs)."""
+    global _DOTENV_LOADED
+    if _DOTENV_LOADED:
+        return
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("GTADX_SKIP_DOTENV", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return
+    _DOTENV_LOADED = True
     load_dotenv(override=False)
 
 
@@ -174,6 +187,20 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     raise ValueError("Unterminated JSON object in LLM response")
 
 
+class AINotConfiguredError(RuntimeError):
+    """Raised when an AI capability is requested without an LLM or deterministic opt-in."""
+
+    def __init__(
+        self,
+        reason: str = "AI features are not enabled on this server yet.",
+        *,
+        code: str = "AI_NOT_CONFIGURED",
+    ) -> None:
+        self.code = code
+        self.plain_english_reason = reason
+        super().__init__(reason)
+
+
 class UniversalLLMClient:
     """Swappable MetadataLLMClient with OpenAI-compat, Anthropic, Gemini & offline fallback."""
 
@@ -194,17 +221,36 @@ class UniversalLLMClient:
         self.last_fallback_reason: str | None = None
 
     def resolve_secret(self) -> tuple[str | None, str | None]:
-        """Resolve secret_ref cleanly; return (secret_or_none, warning_or_none)."""
+        """Resolve secret_ref cleanly (or GTADX_LLM_API_KEY); return (secret, warning)."""
         ref = self.config.secret_ref.strip()
-        if not ref:
-            return None, None
-        try:
-            secret = self.secret_resolver.resolve(ref)
-            if not secret:
-                return None, f"Secret reference {ref!r} is currently unset"
-            return secret, None
-        except SecretResolutionError as exc:
-            return None, str(exc)
+        primary_err: str | None = None
+        if ref:
+            try:
+                secret = self.secret_resolver.resolve(ref)
+                if secret:
+                    return secret, None
+                primary_err = f"Secret reference {ref!r} is currently unset"
+            except SecretResolutionError as exc:
+                primary_err = str(exc)
+
+        if self.config.provider not in {"deterministic", "ollama", "vllm"}:
+            universal_key = os.environ.get("GTADX_LLM_API_KEY", "").strip()
+            if universal_key:
+                return universal_key, None
+        return None, primary_err
+
+    def is_explicit_deterministic(self) -> bool:
+        """Return True only when deterministic offline mode was explicitly configured."""
+        return self.config.provider == "deterministic"
+
+    def is_ai_enabled(self) -> bool:
+        """Return True only when a real external or local LLM provider + credentials exist."""
+        if self.config.provider == "deterministic":
+            return False
+        if self.config.provider in {"ollama", "vllm"}:
+            return bool(self.config.base_url.strip())
+        secret, _ = self.resolve_secret()
+        return bool(secret)
 
     def _validate_provider_url(self) -> str:
         if self.config.provider == "deterministic":
@@ -346,86 +392,131 @@ class UniversalLLMClient:
                 redacted_samples=bounded_samples,
             )
 
+    @staticmethod
+    def _compact_columns_spec(entity_schema: EntitySchema) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": f.name,
+                "type": f.field_type.value,
+                "nullable": f.nullable,
+                "is_primary_key": f.is_primary_key,
+                "max_length": f.max_length,
+                "picklist_values": f.picklist_values[:50],
+            }
+            for f in entity_schema.fields
+        ]
+
     async def propose_repair_rule(
         self,
         *,
         entity_schema: EntitySchema,
         error_signature: str,
         redacted_samples: list[dict[str, Any]],
+        repair_feedback: str | None = None,
     ) -> dict[str, Any] | None:
-        """Synthesize scalar repair expression via active dialect with deterministic fallback."""
+        """Synthesize scalar repair SQL via configured LLM (or explicit deterministic mode)."""
         self.last_fallback_used = False
         self.last_fallback_reason = None
 
-        if self.config.provider == "deterministic":
+        if self.is_explicit_deterministic():
             return await self._fallback.propose_repair_rule(
                 entity_schema=entity_schema,
                 error_signature=error_signature,
                 redacted_samples=redacted_samples[:3],
             )
+        if not self.is_ai_enabled():
+            raise AINotConfiguredError("AI features are not enabled on this server yet.")
 
+        allowed_cols = self._compact_columns_spec(entity_schema)
         system_prompt = (
-            "Synthesize ONE safe DuckDB scalar SQL repair expression for the failing target_field. "
-            "Return strict JSON {'target_field': str, 'repair_sql': str, "
-            "'confidence': float, 'rationale': str}."
+            "You are GT-ADX Data Quality Repair Engine. Synthesize ONE safe DuckDB scalar SQL "
+            "repair expression to fix the failing records described in error_signature.\n"
+            "STRICT RULES:\n"
+            "1. Output ONLY one valid JSON object matching this exact schema: "
+            '{"target_field": string, "repair_sql": string, '
+            '"confidence": float, "rationale": string}.\n'
+            "2. target_field MUST be an exact column name from allowed_columns and MUST NOT be "
+            "a primary key column.\n"
+            "3. Every column reference inside repair_sql MUST be double-quoted using an exact name "
+            'from allowed_columns (e.g. ABS("Budget"), UPPER(TRIM("Country"))).\n'
+            "4. Use ONLY safe DuckDB scalar SQL functions (ABS, CASE WHEN, COALESCE, TRIM, UPPER, "
+            "LOWER, SUBSTR, TRY_CAST, REGEXP_REPLACE). NEVER emit SELECT, FROM, JOIN, DML, DDL, "
+            "subqueries, semicolons, comments, or file/system functions."
         )
-        payload = {
+        payload: dict[str, Any] = {
+            "entity": entity_schema.name,
+            "allowed_columns": allowed_cols,
             "entity_schema": entity_schema.model_dump(mode="json"),
             "error_signature": error_signature,
             "redacted_samples": redacted_samples[:3],
         }
+        if repair_feedback:
+            payload["previous_validation_error"] = (
+                f"{repair_feedback}. Fix the JSON structure, column names, or SQL expression."
+            )
         try:
             return await self._invoke_dialect(
                 system_prompt=system_prompt, user_payload=payload, max_tokens=512
             )
-        except SSRFBlockedError:
+        except (SSRFBlockedError, AINotConfiguredError):
+            raise
+        except ValueError:
             raise
         except Exception as exc:
-            if not self.config.fallback_to_deterministic:
-                raise RuntimeError(redact_text(str(exc))) from exc
-            self.last_fallback_used = True
-            self.last_fallback_reason = redact_text(str(exc))
-            return await self._fallback.propose_repair_rule(
-                entity_schema=entity_schema,
-                error_signature=error_signature,
-                redacted_samples=redacted_samples[:3],
-            )
+            raise RuntimeError(redact_text(str(exc))) from exc
 
     async def compile_business_rule(
         self,
         *,
         entity_schema: EntitySchema,
         rule_text: str,
+        repair_feedback: str | None = None,
     ) -> dict[str, Any] | None:
         """Compile plain-English rule into DuckDB SQL from schema metadata only (zero rows)."""
         self.last_fallback_used = False
         self.last_fallback_reason = None
 
-        if self.config.provider == "deterministic":
+        if self.is_explicit_deterministic():
             return None
+        if not self.is_ai_enabled():
+            raise AINotConfiguredError("AI features are not enabled on this server yet.")
 
+        allowed_cols = self._compact_columns_spec(entity_schema)
         system_prompt = (
-            "Compile the natural-language business rule into safe DuckDB SQL using ONLY columns "
-            "present in entity_schema (zero data rows). Return strict JSON: "
-            "{'exclude_where_sql': str|null, 'column_updates': {col: expr_sql}, 'rationale': str}. "
-            "Never emit SELECT, DML, DDL, file I/O, or system functions."
+            "You are GT-ADX Business Rule Compiler. Convert rule_text into safe DuckDB scalar SQL "
+            "using ONLY exact column names present in allowed_columns (zero customer rows sent).\n"
+            "STRICT RULES:\n"
+            "1. Output ONLY one valid JSON object matching this exact schema: "
+            '{"exclude_where_sql": string|null, "column_updates": {<col_name>: <scalar_sql>}, '
+            '"rationale": string}.\n'
+            "2. Always double-quote exact column names from allowed_columns "
+            '(e.g. "Status" = \'Archived\'). If updating a string column containing formatted '
+            "currency/numbers via numeric comparison, strip non-numeric characters with "
+            "TRY_CAST(REGEXP_REPLACE(CAST(\"Col\" AS VARCHAR), '[^0-9.-]', '', 'g') AS DOUBLE).\n"
+            "3. NEVER overwrite a column marked is_primary_key=true inside column_updates.\n"
+            "4. NEVER emit SELECT, FROM, JOIN, DML, DDL, semicolons, comments, or file/system "
+            "functions. Preserve NULLs safely inside exclude_where_sql using COALESCE(..., FALSE)."
         )
-        payload = {
+        payload: dict[str, Any] = {
+            "entity": entity_schema.name,
+            "allowed_columns": allowed_cols,
             "entity_schema": entity_schema.model_dump(mode="json"),
             "rule_text": rule_text,
         }
+        if repair_feedback:
+            payload["previous_validation_error"] = (
+                f"{repair_feedback}. Fix the JSON shape, nonexistent columns, or DuckDB SQL error."
+            )
         try:
             return await self._invoke_dialect(
                 system_prompt=system_prompt, user_payload=payload, max_tokens=512
             )
-        except SSRFBlockedError:
+        except (SSRFBlockedError, AINotConfiguredError):
+            raise
+        except ValueError:
             raise
         except Exception as exc:
-            if not self.config.fallback_to_deterministic:
-                raise RuntimeError(redact_text(str(exc))) from exc
-            self.last_fallback_used = True
-            self.last_fallback_reason = redact_text(str(exc))
-            return None
+            raise RuntimeError(redact_text(str(exc))) from exc
 
     async def test_connection(self) -> dict[str, Any]:
         """Run a 1-token metadata-only connectivity probe against the active LLM provider."""

@@ -33,8 +33,11 @@ def _public_dns(host: str, port: int, type: int = 0) -> list[tuple[Any, ...]]:
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 
 
-def test_multihop_grandparent_parent_child_self_heal_and_parity(tmp_path: Path) -> None:
+def test_multihop_grandparent_parent_child_self_heal_and_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """3-level Grandparent -> Parent -> multiple Children unblocks all levels to 100% parity."""
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     src_db = tmp_path / "src_3hop.sqlite"
     tgt_db = tmp_path / "tgt_3hop.sqlite"
 
@@ -207,9 +210,10 @@ def test_multihop_grandparent_parent_child_self_heal_and_parity(tmp_path: Path) 
 
 
 def test_blocked_on_parent_with_deferred_self_fk_preserves_manager_on_self_heal(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """REGRESSION: Unblocking BLOCKED_ON_PARENT with deferred FKs must replay Phase 2 patch."""
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     src_db = tmp_path / "src_cc.sqlite"
     tgt_db = tmp_path / "tgt_cc.sqlite"
 

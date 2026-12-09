@@ -171,7 +171,8 @@ export class MockStudioTransport implements StudioTransport {
     return {
       ok: true,
       service: "gt-adx",
-      ai_mode: "deterministic",
+      ai_enabled: true,
+      ai_mode: "metadata_ai",
       ai_status_label: "Ready",
       ...this.healthOverrides,
     };

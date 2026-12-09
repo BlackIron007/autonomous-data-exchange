@@ -812,4 +812,190 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       errSpy.mockRestore();
     }
   });
+
+  it("halts 404 retry loops on stale runs, hides Header row pre-upload, and enforces honest ai_enabled=false UI", async () => {
+    window.sessionStorage.clear();
+
+    // 1. Live useRunEventStream halts immediately on 404 (<= 1 fetch call, no WS or polling loop)
+    vi.useFakeTimers();
+    try {
+      const fetchCalls: string[] = [];
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        fetchCalls.push(url);
+        return new Response(JSON.stringify({ detail: "Unknown run_id" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch;
+
+      try {
+        const live = new LiveEngineTransport("http://localhost:8000");
+        const onRunExpired = vi.fn();
+        const { unmount } = renderHook(() =>
+          useRunEventStream("run-stale-404", live, { onRunExpired })
+        );
+        await act(async () => {
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(6000);
+        });
+        expect(fetchCalls.length).toBeLessThanOrEqual(1);
+        expect(onRunExpired).toHaveBeenCalledTimes(1);
+        unmount();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Hydrating stale runId from sessionStorage clears snapshot and shows calm expiry toast
+    window.sessionStorage.clear();
+    const hydrateLive = new LiveEngineTransport("http://localhost:8000");
+    const snapKey = `gtadx_studio_state_${hydrateLive.sessionId}`;
+    window.sessionStorage.setItem(
+      snapKey,
+      JSON.stringify({
+        currentStep: 4,
+        maxReachedStep: 4,
+        step1State: {
+          sourceConn: { conn_id: "src_old", protocol: "file_upload", endpoint_url: "upload://old.csv" },
+          targetConn: { conn_id: "tgt_old", protocol: "file_export", endpoint_url: "export://old.xlsx" },
+          sourceEntities: [],
+          targetEntities: [],
+          targetExportFormat: "xlsx",
+          selectedPairs: [],
+        },
+        runId: "run-stale-404",
+        mappingSpec: { entities: [] },
+        proposalsByEntity: {},
+        plan: null,
+        runSummary: null,
+      })
+    );
+
+    const origFetch2 = globalThis.fetch;
+    const stalePolledUrls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      stalePolledUrls.push(url);
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            status: "ok",
+            service: "gt-adx",
+            ai_enabled: false,
+            ai_mode: "deterministic",
+            ai_status_label: "0 GPU · Deterministic Mode",
+            passcode_required: false,
+            private_network_allowed: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/connections")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ detail: "Not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const hMount = render(<StudioWorkspace transport={hydrateLive} />);
+      expect(await screen.findByTestId("studio-toast")).toHaveTextContent(
+        "Your previous session expired"
+      );
+      expect(window.sessionStorage.getItem(snapKey)).toBeNull();
+      expect(screen.getByTestId("step-nav-1")).toBeInTheDocument();
+      expect(stalePolledUrls.filter((u) => u.includes("/events")).length).toBe(0);
+      hMount.unmount();
+    } finally {
+      globalThis.fetch = origFetch2;
+      window.sessionStorage.clear();
+    }
+
+    // 3. Pre-upload Header row hidden -> Adjust reveals input after upload, and Honest AI disabled UX on Step 3 & Step 4
+    const noAiTransport = new MockStudioTransport();
+    noAiTransport.healthOverrides = {
+      ai_enabled: false,
+      ai_mode: "deterministic",
+      ai_status_label: "0 GPU · Deterministic Mode",
+    };
+    const proposeHealSpy = vi.spyOn(noAiTransport, "proposeSelfHeal");
+
+    const { container, unmount } = render(<StudioWorkspace transport={noAiTransport} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("engine-status-pill")).toHaveTextContent("Ready");
+    });
+
+    // Wide container + hidden Header row prior to upload
+    const mainEl = container.querySelector("main");
+    expect(mainEl?.className).toContain("max-w-[1600px]");
+    expect(screen.queryByTestId("header-row-input")).not.toBeInTheDocument();
+    expect(screen.queryByText("Header row")).not.toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(container, "M5.4 Step 1 empty state");
+
+    // Upload CSV -> reveals quiet Header row status + Adjust button
+    const file = new File(["ID,DEPT_CODE,DEPT_NAME\n1,FIN,Finance\n"], "clients.csv", {
+      type: "text/csv",
+    });
+    fireEvent.change(screen.getByTestId("source-file-input"), { target: { files: [file] } });
+    await screen.findByTestId("source-connected-banner");
+    expect(await screen.findByTestId("source-header-row-summary")).toHaveTextContent(
+      "Headers detected on row 1"
+    );
+    fireEvent.click(screen.getByTestId("adjust-header-row-banner-btn"));
+    expect(await screen.findByTestId("header-row-input")).toBeInTheDocument();
+    expect(screen.getByTestId("reread-file-btn")).toBeInTheDocument();
+    await screen.findByTestId("target-connected-banner");
+    await waitFor(() => {
+      expect(screen.getByTestId("continue-to-match-btn")).not.toBeDisabled();
+    });
+
+    // Advance Step 1 -> Step 2 -> Step 3
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+    await screen.findByTestId("entity-switcher");
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    await screen.findByTestId("card-filter-rules");
+
+    expect(screen.getByTestId("rule-ai-disabled-note")).toHaveTextContent(
+      "Plain-English rules require an AI model to be configured on the server."
+    );
+    expect(screen.getByTestId("rule-input")).toBeDisabled();
+    expect(screen.getByTestId("rule-preview-btn")).toBeDisabled();
+    expect(screen.getByTestId("rule-apply-btn")).toBeDisabled();
+    assertNoBannedJargonInPrimaryUI(container, "M5.4 Step 3 ai_enabled=false");
+
+    // Advance Step 3 -> Step 4 with quarantined record
+    vi.spyOn(noAiTransport, "getQuarantine").mockResolvedValue({
+      run_id: "run-mock-001",
+      quarantined: [
+        {
+          entity: "Departments",
+          source_id: "D002",
+          status: "QUARANTINED",
+          error_message: "CHECK constraint failed: budget >= 0",
+          human_summary: "Budget value (-50) violates destination rule (must be 0 or higher)",
+          payload: { budget: -50 },
+        },
+      ],
+      blocked_on_parent: [],
+    });
+    fireEvent.click(screen.getByTestId("approve-start-transfer-btn"));
+    expect(await screen.findByTestId("fix-paused-records-card")).toHaveTextContent(
+      "Budget value (-50) violates destination rule"
+    );
+    expect(screen.getByTestId("ai-repair-disabled-note")).toBeInTheDocument();
+    expect(screen.queryByTestId("apply-fix-retry-btn")).not.toBeInTheDocument();
+    expect(proposeHealSpy).not.toHaveBeenCalled();
+    assertNoBannedJargonInPrimaryUI(container, "M5.4 Step 4 ai_enabled=false");
+    unmount();
+  });
 });

@@ -35,6 +35,7 @@ interface Step4TransferReportProps {
   events: RunEvent[];
   wsStatus: string;
   initialRunSummary: RunSummary | null;
+  aiEnabled?: boolean;
   onBack: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onRunSummaryChange: (summary: RunSummary) => void;
@@ -93,6 +94,7 @@ export function Step4TransferReport({
   events,
   wsStatus,
   initialRunSummary,
+  aiEnabled = true,
   onBack,
   onToast,
   onRunSummaryChange,
@@ -151,13 +153,13 @@ export function Step4TransferReport({
     const gateMerged = Object.values(gateMergedMap).reduce((sum, n) => sum + (n ?? 0), 0);
     setDuplicatesCleaned(reconMerged || gateMerged);
 
-    if (q && (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)) {
+    if (aiEnabled && q && (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)) {
       const plan = await transport.proposeSelfHeal(runId).catch(() => null);
       setHealPlan(plan);
     } else {
       setHealPlan(null);
     }
-  }, [transport, runId, onRunSummaryChange]);
+  }, [transport, runId, aiEnabled, onRunSummaryChange]);
 
   useEffect(() => {
     void refreshAll();
@@ -418,25 +420,37 @@ export function Step4TransferReport({
                 <span>Fix Paused Records</span>
               </h2>
               <p className="text-sm text-gt-slate">
-                Some records were paused by destination validation rules. Review the suggested fix
-                and retry in one click.
+                {aiEnabled
+                  ? "Some records were paused by destination validation rules. Review the suggested fix and retry in one click."
+                  : "Some records were paused by destination validation rules. Review the details below to fix them in your source data."}
               </p>
             </div>
-            <button
-              type="button"
-              disabled={fixing}
-              onClick={() => void handleApplyFixAndRetry()}
-              data-testid="apply-fix-retry-btn"
-              className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
-            >
-              {fixing ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
-              ) : (
-                <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
-              )}
-              <span>{fixing ? "Applying..." : "Apply Fix & Retry"}</span>
-            </button>
+            {aiEnabled && (
+              <button
+                type="button"
+                disabled={fixing}
+                onClick={() => void handleApplyFixAndRetry()}
+                data-testid="apply-fix-retry-btn"
+                className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+              >
+                {fixing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
+                ) : (
+                  <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
+                )}
+                <span>{fixing ? "Applying..." : "Apply Fix & Retry"}</span>
+              </button>
+            )}
           </div>
+
+          {!aiEnabled && (
+            <div
+              data-testid="ai-repair-disabled-note"
+              className="border border-gt-border bg-gt-canvas/60 rounded-md px-3.5 py-2.5 text-xs text-gt-slate"
+            >
+              Automatic AI fix suggestions require an AI model to be configured on the server.
+            </div>
+          )}
 
           <div className="space-y-2.5 text-xs">
             {quarantine?.quarantined.map((q) => (
@@ -474,7 +488,7 @@ export function Step4TransferReport({
             )}
           </div>
 
-          {healPlan && healPlan.proposals.length > 0 && (
+          {aiEnabled && healPlan && healPlan.proposals.length > 0 && (
             <div className="border border-gt-border rounded-md p-4 bg-gt-canvas/50 space-y-2 text-xs">
               <div className="font-semibold text-gt-ink">Suggested automatic fix</div>
               {healPlan.proposals.map((p) => (

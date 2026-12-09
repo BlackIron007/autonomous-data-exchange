@@ -84,6 +84,7 @@ from gtadx.hitl.gates import GateName
 from gtadx.hygiene.rule_compiler import BusinessRuleSpec
 from gtadx.profiles.loader import list_profiles
 from gtadx.schema.ir import EntitySchema
+from gtadx.schema.llm_provider import AINotConfiguredError
 from gtadx.security.redactor import redact_text
 from gtadx.security.ssrf import SSRFBlockedError
 
@@ -221,6 +222,18 @@ def create_control_plane_app(
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail},
+        )
+
+    @app.exception_handler(AINotConfiguredError)
+    async def _handle_ai_not_configured(_request: Any, exc: AINotConfiguredError) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "code": exc.code,
+                "error_title": "AI Not Enabled",
+                "plain_english_reason": exc.plain_english_reason,
+                "detail": exc.plain_english_reason,
+            },
         )
 
     @app.middleware("http")

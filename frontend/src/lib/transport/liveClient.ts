@@ -60,6 +60,28 @@ function resolveOrCreateSessionId(): string {
   }
 }
 
+export class ApiHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiHttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function getErrorStatus(err: unknown): number | undefined {
+  if (err instanceof ProbeError) return err.status;
+  if (err instanceof ApiHttpError) return err.status;
+  if (typeof err === "object" && err !== null && "status" in err) {
+    const raw = (err as { status?: unknown }).status;
+    if (typeof raw === "number") return raw;
+  }
+  return undefined;
+}
+
 export class LiveEngineTransport implements StudioTransport {
   private readonly baseUrl: string;
   private readonly apiToken: string;
@@ -173,11 +195,10 @@ export class LiveEngineTransport implements StudioTransport {
           steps: Array.isArray(errDetail.steps) ? errDetail.steps : [],
         });
       }
-      const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail)) as Error & {
-        status?: number;
-      };
-      err.status = resp.status;
-      throw err;
+      const msg = typeof detail === "string" ? detail : JSON.stringify(detail);
+      const code =
+        parsed && typeof parsed.code === "string" ? parsed.code : undefined;
+      throw new ApiHttpError(msg, resp.status, code);
     }
     return (await resp.json()) as T;
   }
@@ -194,6 +215,7 @@ export class LiveEngineTransport implements StudioTransport {
         passcode_required?: boolean;
         private_network_allowed?: boolean;
         max_upload_mb?: number;
+        ai_enabled?: boolean;
         ai_mode?: "metadata_ai" | "deterministic";
         ai_status_label?: string;
       }>("/health", controller ? { signal: controller.signal } : undefined);
@@ -204,6 +226,7 @@ export class LiveEngineTransport implements StudioTransport {
         passcode_required: Boolean(data.passcode_required),
         private_network_allowed: data.private_network_allowed ?? true,
         max_upload_mb: data.max_upload_mb ?? 50,
+        ai_enabled: data.ai_enabled ?? data.ai_mode === "metadata_ai",
         ai_mode: data.ai_mode ?? "deterministic",
         ai_status_label: data.ai_status_label ?? "Standard Mode",
       };
@@ -211,6 +234,7 @@ export class LiveEngineTransport implements StudioTransport {
       return {
         ok: false,
         service: "unreachable",
+        ai_enabled: false,
         ai_mode: "deterministic",
         ai_status_label: "Offline",
       };
@@ -543,7 +567,7 @@ export class LiveEngineTransport implements StudioTransport {
         const text = await resp.text().catch(() => "");
         if (text) msg = text;
       }
-      throw new Error(msg);
+      throw new ApiHttpError(msg, resp.status);
     }
     return (await resp.json()) as ConnectionSummary;
   }
@@ -572,7 +596,7 @@ export class LiveEngineTransport implements StudioTransport {
         const text = await resp.text().catch(() => "");
         if (text) msg = text;
       }
-      throw new Error(msg);
+      throw new ApiHttpError(msg, resp.status);
     }
     return (await resp.json()) as ConnectionSummary;
   }
@@ -597,7 +621,7 @@ export class LiveEngineTransport implements StudioTransport {
       { headers }
     );
     if (!resp.ok) {
-      throw new Error(`Could not download exported file (${resp.statusText}).`);
+      throw new ApiHttpError(`Could not download exported file (${resp.statusText}).`, resp.status);
     }
     const disp = resp.headers.get("Content-Disposition") ?? "";
     const match = /filename="?([^";]+)"?/i.exec(disp);

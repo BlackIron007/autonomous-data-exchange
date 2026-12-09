@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import openpyxl
 import pyarrow as pa
+import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -29,7 +30,10 @@ from gtadx.schema.ir import (
 from gtadx.security.ssrf import validate_sql_uri
 
 
-def test_uat_auto_inferred_fuzzy_dedup_csv_to_xlsx_and_count(tmp_path: Path) -> None:
+def test_uat_auto_inferred_fuzzy_dedup_csv_to_xlsx_and_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     csv_bytes = (
         b"client_id,company_name,email,status,amount\n"
         b"00101,Acme Corp.,ops@acme.com,Active,15000\n"
@@ -368,7 +372,10 @@ def test_uat_windows_sqlite_uri_normalization_and_missing_guard(tmp_path: Path) 
     mgr.close()
 
 
-def test_uat_deduplicated_timeline_events_and_humanized_quarantine_copy(tmp_path: Path) -> None:
+def test_uat_deduplicated_timeline_events_and_humanized_quarantine_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     src_db = tmp_path / "tl_src.sqlite"
     tgt_db = tmp_path / "tl_tgt.sqlite"
     for p, is_tgt in ((src_db, False), (tgt_db, True)):

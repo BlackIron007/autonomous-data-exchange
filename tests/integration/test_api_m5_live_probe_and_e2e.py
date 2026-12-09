@@ -436,7 +436,10 @@ def test_m5_file_to_file_xlsx_export_formula_escaping_and_rollback(tmp_path: Pat
     mgr.close()
 
 
-def test_m5_live_safety_preview_and_cascading_self_heal_child_unblock(tmp_path: Path) -> None:
+def test_m5_live_safety_preview_and_cascading_self_heal_child_unblock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     src_db = tmp_path / "src_pc.sqlite"
     tgt_db = tmp_path / "tgt_pc.sqlite"
     src_uri = _seed_source_parent_child_sqlite(src_db)

@@ -40,6 +40,7 @@ def test_api_self_service_discovery_compile_hitl_self_heal_ws_and_certificate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GTADX_API_TOKEN", "studio-secret-token")
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     src_uri = _seed_sqlite(tmp_path / "src.sqlite")
     target_app, target_db = create_target_app()
 
