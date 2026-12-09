@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-import duckdb
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hygiene.normalize import standardize_table_for_mapping
 from gtadx.schema.ai_mapper import validate_safe_scalar_sql
 from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, FieldType, SequenceStrategy
@@ -20,8 +20,13 @@ _PII_SENSITIVE_TAIL_TOKENS = (
     "tin",
     "pan",
     "aadhaar",
+    "aadhar",
+    "national_id",
     "gstin",
     "passport",
+    "iban",
+    "routing",
+    "bank_account",
     "credit_card",
     "card_number",
     "cvv",
@@ -155,6 +160,25 @@ def _mask_phone_literal(text: str) -> str:
     return "***"
 
 
+_MULTI_WORD_PII_TOKENS = (
+    "tax_id",
+    "national_id",
+    "credit_card",
+    "card_number",
+    "bank_account",
+)
+
+
+def _is_sensitive_tail_key(key: str) -> bool:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", spaced) if t]
+    joined = "_".join(tokens)
+    if any(tok in joined for tok in _MULTI_WORD_PII_TOKENS):
+        return True
+    tok_set = set(tokens)
+    return any(tok in tok_set for tok in _PII_SENSITIVE_TAIL_TOKENS)
+
+
 def _mask_pii_fields(row: dict[str, Any]) -> dict[str, Any]:
     cleaned = redact_dict(row)
     out: dict[str, Any] = {}
@@ -167,7 +191,7 @@ def _mask_pii_fields(row: dict[str, Any]) -> dict[str, Any]:
         if not text.strip():
             out[key] = val
             continue
-        if any(tok in low for tok in _PII_SENSITIVE_TAIL_TOKENS):
+        if _is_sensitive_tail_key(key):
             tail = text[-4:] if len(text) > 4 else ""
             out[key] = f"***{tail}"
         elif (
@@ -236,7 +260,7 @@ class DuckDBTransformer:
             projected_targets.append(fm.target_field)
             select_exprs.append(build_field_projection_sql(fm))
 
-        con = duckdb.connect(":memory:")
+        con = open_duckdb(":memory:")
         try:
             con.register("raw_src", source_table)
             proj_sql = f"SELECT {', '.join(select_exprs)} FROM raw_src"
@@ -305,7 +329,7 @@ class DuckDBTransformer:
         }
         tgt_field_meta = {f.name: f for f in target_schema.fields}
 
-        con = duckdb.connect(":memory:")
+        con = open_duckdb(":memory:")
         col_outputs: dict[str, list[Any]] = {}
         col_errors: dict[str, str] = {}
         try:

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertOctagon,
@@ -9,10 +9,12 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Eye,
   FileSpreadsheet,
   Loader2,
   RotateCcw,
   Wrench,
+  X,
 } from "lucide-react";
 import {
   AuditCertificatePayload,
@@ -160,6 +162,17 @@ export function Step4TransferReport({
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  const lastParitySeqRef = useRef<number>(0);
+  useEffect(() => {
+    const latestParity = [...events].reverse().find((e) => e.event_type === "PARITY_VERIFIED");
+    if (latestParity && latestParity.seq_no > lastParitySeqRef.current) {
+      lastParitySeqRef.current = latestParity.seq_no;
+      void refreshAll();
+    }
+  }, [events, refreshAll]);
+
+  const [reportModalOpen, setReportModalOpen] = useState(false);
 
   const handleApplyFixAndRetry = async () => {
     if (!runId) return;
@@ -341,26 +354,31 @@ export function Step4TransferReport({
 
         {/* Sleek Completion Progress Bar */}
         {(() => {
+          const isRolledBack = runSummary?.state === "ROLLED_BACK";
+          const isZeroRowDone =
+            runSummary?.state === "COMPLETED" && transferredCount === 0 && pausedCount === 0;
           const denom = Math.max(1, transferredCount + pausedCount);
-          const pct = Math.round((transferredCount / denom) * 100);
+          const pct = isZeroRowDone ? 100 : Math.round((transferredCount / denom) * 100);
           return (
             <div className="bg-white border border-gt-border rounded-md px-4 py-2.5 flex items-center gap-3 text-xs">
               <div className="flex-1 h-1.5 rounded-full bg-gt-canvas overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${
-                    runSummary?.state === "ROLLED_BACK"
+                    isRolledBack
                       ? "bg-gt-coral"
                       : pausedCount > 0
                         ? "bg-gt-amber"
                         : "bg-gt-teal"
                   }`}
-                  style={{ width: `${runSummary?.state === "ROLLED_BACK" ? 100 : pct}%` }}
+                  style={{ width: `${isRolledBack ? 100 : pct}%` }}
                 />
               </div>
               <span className="text-gt-slate font-medium whitespace-nowrap">
-                {runSummary?.state === "ROLLED_BACK"
+                {isRolledBack
                   ? "Transfer undone"
-                  : `${pct}% transferred cleanly`}
+                  : isZeroRowDone
+                    ? "0 rows needed transfer (excluded by filters)"
+                    : `${pct}% transferred cleanly`}
               </span>
             </div>
           );
@@ -612,6 +630,15 @@ export function Step4TransferReport({
             <div className="inline-flex items-center rounded-md border border-gt-border bg-white overflow-hidden">
               <button
                 type="button"
+                onClick={() => setReportModalOpen(true)}
+                data-testid="view-report-btn"
+                className="px-3.5 py-2 text-xs font-semibold text-gt-purple hover:bg-gt-canvas inline-flex items-center gap-1.5 border-r border-gt-border"
+              >
+                <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />
+                <span>View Report</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => handleDownloadReport("html")}
                 data-testid="download-report-html-btn"
                 className="px-3.5 py-2 text-xs font-semibold text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5 border-r border-gt-border"
@@ -649,6 +676,49 @@ export function Step4TransferReport({
           </div>
         </div>
       </div>
+
+      {/* Inline Sandboxed Report Preview Modal */}
+      {reportModalOpen && certData?.html && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Final migration report preview"
+          data-testid="report-preview-modal"
+          className="fixed inset-0 z-50 bg-gt-purpleDark/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white border border-gt-border rounded-lg max-w-5xl w-full p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-gt-ink">Final Migration Report</h3>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadReport("html")}
+                  className="px-3 py-1.5 rounded-md border border-gt-border text-xs font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
+                  <span>Download HTML</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReportModalOpen(false)}
+                  aria-label="Close report preview"
+                  data-testid="close-report-modal-btn"
+                  className="p-1.5 rounded-md border border-gt-border text-gt-slate hover:text-gt-ink hover:bg-gt-canvas"
+                >
+                  <X className="w-4 h-4" strokeWidth={1.5} />
+                </button>
+              </div>
+            </div>
+            <iframe
+              title="Final Migration Report"
+              data-testid="report-preview-iframe"
+              srcDoc={certData.html}
+              sandbox=""
+              className="w-full h-[70vh] rounded-md border border-gt-border bg-white"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Undo Transfer Confirmation Dialog */}
       {undoModalOpen && rollbackPre && (

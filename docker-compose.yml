@@ -1,0 +1,40 @@
+services:
+  gtadx-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      GTADX_ENV: production
+      GTADX_STATE_DB: /tmp/gtadx/state.sqlite
+      GTADX_TEMP_DIR: /tmp/gtadx/staging
+      GTADX_DUCKDB_MEMORY_LIMIT: 200MB
+      GTADX_DUCKDB_THREADS: "1"
+      GTADX_ALLOW_PRIVATE_NETWORK: "false"
+      GTADX_MAX_UPLOAD_MB: "25"
+      GTADX_CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      GTADX_ACCESS_PASSCODE: ${GTADX_ACCESS_PASSCODE:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  gtadx-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
+    depends_on:
+      gtadx-backend:
+        condition: service_healthy

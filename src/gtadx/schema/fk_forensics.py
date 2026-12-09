@@ -8,6 +8,7 @@ import duckdb
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, SchemaCatalog
 
 _ID_TYPES = {FieldType.STRING, FieldType.INT64}
@@ -109,7 +110,7 @@ class RelationshipForensicsAnalyzer:
             for fk in catalog.all_edges()
         }
 
-        con = duckdb.connect(":memory:")
+        con = open_duckdb(":memory:")
         proposals: list[ProposedForeignKeyEdge] = []
         try:
             aliases: dict[str, str] = {}

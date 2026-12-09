@@ -97,7 +97,7 @@ class MigrationRunner:
         self_healer: QuarantineSelfHealer | None = None,
     ) -> None:
         self.state = state_store
-        self.ledger = HITLLedger(state_store.conn)
+        self.ledger = HITLLedger(state_store.conn, lock=state_store._lock)
         self.planner = CycleBreakingPlanner()
         self.deduplicator = GoldenRecordDeduplicator()
         self.transformer = DuckDBTransformer()
@@ -229,6 +229,7 @@ class MigrationRunner:
         mapping: MappingSpec,
         run_id: str | None = None,
         auto_approve: bool = False,
+        session_id: str | None = None,
     ) -> MigrationResult:
         """Execute or resume a migration pipeline through all HITL gates and parity checks."""
         active_run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
@@ -239,6 +240,7 @@ class MigrationRunner:
             state=RunState.DISCOVERING,
             source_name="source",
             target_name="target",
+            session_id=session_id,
         )
         self._emit_once(
             active_run_id,

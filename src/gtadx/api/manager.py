@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import secrets
 import shutil
 import socket
 import tempfile
+import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -52,6 +54,7 @@ from gtadx.auth.vault import (
     SecretReferenceResolver,
     SecretVault,
 )
+from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import ProtocolConnector, WriteOperationResult
 from gtadx.connectors.file_export import FileExportConnector
 from gtadx.connectors.file_upload import FileUploadConnector, FileUploadOptions
@@ -125,6 +128,15 @@ class RunConflictError(RuntimeError):
 
 class DuplicateSchemaError(RuntimeError):
     """Raised when a user adds a virtual entity or custom field that already exists."""
+
+
+class QuotaExceededError(RuntimeError):
+    """Raised when per-session connection count or storage budget limits are exceeded."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(detail)
 
 
 class ConnectionProbeError(RuntimeError):
@@ -364,7 +376,9 @@ class ControlPlaneManager:
         compiler: AIMetadataCompiler | None = None,
         transport_override: httpx.AsyncBaseTransport | None = None,
         resolver: ResolverFn = socket.getaddrinfo,
+        settings: RuntimeSettings | None = None,
     ) -> None:
+        self.settings = settings or RuntimeSettings.from_env()
         self.state = StateStore(state_db_path)
         self.event_bus = EventBus()
         self.runner = MigrationRunner(self.state, event_bus=self.event_bus)
@@ -376,9 +390,16 @@ class ControlPlaneManager:
         if vault is not None:
             resolved_vault = vault
         elif isinstance(state_db_path, Path):
+            vault_path = state_db_path.parent / "vault.enc"
+            master_key = self.settings.vault_master_key
+            if not master_key:
+                # Ephemeral per-process encryption key when GTADX_VAULT_MASTER_KEY is unset.
+                master_key = secrets.token_urlsafe(32)
+                if vault_path.exists():
+                    vault_path.unlink(missing_ok=True)
             resolved_vault = EncryptedEnvelopeVault(
-                state_db_path.parent / "vault.enc",
-                master_key="gtadx-local-dev-vault",
+                vault_path,
+                master_key=master_key,
             )
         else:
             resolved_vault = KeyringVault()
@@ -399,6 +420,11 @@ class ControlPlaneManager:
         self._file_connectors: dict[str, FileUploadConnector] = {}
         self._export_connectors: dict[str, FileExportConnector] = {}
         self._sqlite_staging_dirs: dict[str, Path] = {}
+        self._conn_session: dict[str, str] = {}
+        self._run_session: dict[str, str] = {}
+        self._conn_storage_bytes: dict[str, int] = {}
+        self._session_last_seen: dict[str, float] = {}
+        self._last_ttl_sweep: float = time.monotonic()
         self._custom_entities: dict[str, dict[str, EntitySchema]] = {}
         self._custom_fields: dict[str, dict[str, list[FieldSchema]]] = {}
         self._custom_fks: dict[str, dict[str, list[ForeignKeyEdge]]] = {}
@@ -411,6 +437,129 @@ class ControlPlaneManager:
         self.rule_compiler = BusinessRuleCompiler(llm_client=self.llm_client)
         self.rule_engine = BusinessRuleEngine()
 
+    @staticmethod
+    def _normalize_session_id(session_id: str | None) -> str:
+        raw = (session_id or "default").strip()
+        if not raw:
+            return "default"
+        return raw[:128]
+
+    def _evict_connection(self, conn_id: str) -> None:
+        fc = self._file_connectors.pop(conn_id, None)
+        if fc is not None:
+            fc.close()
+        ec = self._export_connectors.pop(conn_id, None)
+        if ec is not None:
+            ec.close()
+        self._injected_connectors.pop(conn_id, None)
+        sdir = self._sqlite_staging_dirs.pop(conn_id, None)
+        if sdir is not None:
+            shutil.rmtree(sdir, ignore_errors=True)
+        self._connections.pop(conn_id, None)
+        self._conn_session.pop(conn_id, None)
+        self._conn_storage_bytes.pop(conn_id, None)
+        self._custom_entities.pop(conn_id, None)
+        self._custom_fields.pop(conn_id, None)
+        self._custom_fks.pop(conn_id, None)
+        self._catalog_cache.pop(conn_id, None)
+
+    def cleanup_expired_sessions(self, ttl_seconds: int | None = None) -> int:
+        """Close and evict idle sessions + staging directories past TTL."""
+        ttl = self.settings.session_ttl_seconds if ttl_seconds is None else ttl_seconds
+        now = time.monotonic()
+        active_sessions = {
+            self._run_session.get(rid, "default") for rid in self._active_runs
+        }
+        expired = [
+            sid
+            for sid, last_ts in list(self._session_last_seen.items())
+            if sid not in active_sessions and (now - last_ts) > ttl
+        ]
+        for sid in expired:
+            for cid in [c for c, owner in list(self._conn_session.items()) if owner == sid]:
+                self._evict_connection(cid)
+            for rid in [r for r, owner in list(self._run_session.items()) if owner == sid]:
+                if rid not in self._active_runs:
+                    self._run_configs.pop(rid, None)
+                    self._run_locks.pop(rid, None)
+                    self._run_session.pop(rid, None)
+            self._session_last_seen.pop(sid, None)
+        return len(expired)
+
+    def _touch_session(self, session_id: str | None) -> str:
+        sid = self._normalize_session_id(session_id)
+        now = time.monotonic()
+        self._session_last_seen[sid] = now
+        if now - self._last_ttl_sweep >= 30.0:
+            self.cleanup_expired_sessions(self.settings.session_ttl_seconds)
+            self._last_ttl_sweep = now
+        return sid
+
+    def _assert_conn_access(self, conn_id: str, session_id: str | None = None) -> str:
+        sid = self._touch_session(session_id)
+        if conn_id not in self._connections:
+            raise KeyError(f"Unknown connection id: {conn_id!r}")
+        if self._conn_session.get(conn_id, "default") != sid:
+            raise KeyError(f"Unknown connection id: {conn_id!r}")
+        return sid
+
+    def _assert_conn_write_owner(self, conn_id: str, session_id: str | None = None) -> str:
+        sid = self._touch_session(session_id)
+        if conn_id in self._connections and self._conn_session.get(conn_id, "default") != sid:
+            raise KeyError(f"Unknown connection id: {conn_id!r}")
+        return sid
+
+    def _enforce_connection_quota(
+        self, session_id: str, conn_id: str, *, extra_bytes: int = 0
+    ) -> None:
+        sid = self._normalize_session_id(session_id)
+        if conn_id not in self._connections:
+            active_cnt = sum(
+                1 for cid in self._connections if self._conn_session.get(cid, "default") == sid
+            )
+            if active_cnt >= self.settings.max_connections_per_session:
+                raise QuotaExceededError(
+                    429,
+                    f"Maximum active connections per session "
+                    f"({self.settings.max_connections_per_session}) reached.",
+                )
+        if extra_bytes > 0:
+            used_other = sum(
+                self._conn_storage_bytes.get(cid, 0)
+                for cid, owner in self._conn_session.items()
+                if owner == sid and cid != conn_id
+            )
+            if used_other + extra_bytes > self.settings.max_session_storage_bytes:
+                raise QuotaExceededError(
+                    413,
+                    f"Session storage limit ({self.settings.max_session_storage_mb} MB) exceeded.",
+                )
+
+    def _assert_run_access(self, run_id: str, session_id: str | None = None) -> str:
+        sid = self._touch_session(session_id)
+        owner = self._run_session.get(run_id) or self.state.get_run_session_id(run_id)
+        if owner is None or owner != sid:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        return sid
+
+    def _enforce_private_network_policy(
+        self, protocol: str, endpoint_url: str, requested_allow: bool
+    ) -> bool:
+        if self.settings.allow_private_network:
+            return requested_allow
+        if requested_allow:
+            raise SSRFBlockedError(
+                "Private or local network connections are disabled on this hosted deployment."
+            )
+        if protocol == "sql":
+            cleaned = (endpoint_url or "").strip().strip('"').strip("'").lower()
+            if cleaned.startswith("sqlite") or ("://" not in cleaned and bool(cleaned)):
+                raise SSRFBlockedError(
+                    "Direct server filesystem SQLite paths are disabled in hosted mode; "
+                    "please upload your SQLite file directly."
+                )
+        return False
+
     def _lock_for_run(self, run_id: str) -> asyncio.Lock:
         if run_id not in self._run_locks:
             self._run_locks[run_id] = asyncio.Lock()
@@ -422,8 +571,11 @@ class ControlPlaneManager:
         connector: ProtocolConnector,
         *,
         summary: ConnectionSummary,
+        session_id: str = "default",
     ) -> ConnectionSummary:
         """Register an already-instantiated connector (useful for tests or MCP sessions)."""
+        sid = self._assert_conn_write_owner(conn_id, session_id)
+        self._enforce_connection_quota(sid, conn_id)
         self._injected_connectors[conn_id] = connector
         self._connections[conn_id] = RegisterConnectionRequest(
             conn_id=conn_id,
@@ -432,6 +584,7 @@ class ControlPlaneManager:
             auth_profile=summary.auth_profile,
             allow_private_network=summary.allow_private_network,
         )
+        self._conn_session[conn_id] = sid
         self._catalog_cache.pop(conn_id, None)
         return summary
 
@@ -443,8 +596,12 @@ class ControlPlaneManager:
                 db_uri = cred.db_uri
         return normalize_sql_uri(db_uri)
 
-    def register_connection(self, req: RegisterConnectionRequest) -> ConnectionSummary:
+    def register_connection(
+        self, req: RegisterConnectionRequest, *, session_id: str = "default"
+    ) -> ConnectionSummary:
         """Validate SSRF rules / SQL URIs and register a connection profile."""
+        sid = self._assert_conn_write_owner(req.conn_id, session_id)
+        self._enforce_connection_quota(sid, req.conn_id)
         if req.protocol == "file_export":
             old_exp = self._export_connectors.pop(req.conn_id, None)
             if old_exp is not None:
@@ -458,7 +615,8 @@ class ControlPlaneManager:
                 system_name=req.conn_id,
                 export_format=req.export_format,
             )
-            if req.target_mirror_conn_id:
+            if req.target_mirror_conn_id and req.target_mirror_conn_id in self._connections:
+                self._assert_conn_access(req.target_mirror_conn_id, sid)
                 mirror_id = req.target_mirror_conn_id
                 if mirror_id in self._file_connectors:
                     exp_conn.configure_from_source(self._file_connectors[mirror_id]._catalog)
@@ -473,6 +631,7 @@ class ControlPlaneManager:
                 }
             )
             self._connections[req.conn_id] = stored_req
+            self._conn_session[req.conn_id] = sid
             self._catalog_cache.pop(req.conn_id, None)
             return ConnectionSummary(
                 conn_id=req.conn_id,
@@ -485,23 +644,33 @@ class ControlPlaneManager:
                 watermark_column=req.watermark_column,
             )
 
+        effective_allow = self._enforce_private_network_policy(
+            req.protocol, req.endpoint_url, req.allow_private_network
+        )
         if req.protocol == "sql":
             db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
+            effective_allow = self._enforce_private_network_policy(
+                "sql", db_uri, req.allow_private_network
+            )
             normalized_uri = validate_sql_uri(
                 db_uri,
-                allow_private_network=req.allow_private_network,
+                allow_private_network=effective_allow,
                 must_exist_sqlite=(req.role == "source"),
                 resolver=self._resolver,
             )
-            req = req.model_copy(update={"endpoint_url": normalized_uri})
+            req = req.model_copy(
+                update={"endpoint_url": normalized_uri, "allow_private_network": effective_allow}
+            )
         elif req.protocol != "file_upload":
             validate_url(
                 req.endpoint_url,
-                allow_private_network=req.allow_private_network,
+                allow_private_network=effective_allow,
                 resolver=self._resolver,
             )
+            req = req.model_copy(update={"allow_private_network": effective_allow})
 
         self._connections[req.conn_id] = req
+        self._conn_session[req.conn_id] = sid
         self._injected_connectors.pop(req.conn_id, None)
         old_file = self._file_connectors.pop(req.conn_id, None)
         if old_file is not None:
@@ -527,9 +696,13 @@ class ControlPlaneManager:
         source_conn_id: str,
         *,
         export_format: Literal["xlsx", "csv"] = "xlsx",
+        session_id: str = "default",
     ) -> ConnectionSummary:
         """Register or update a FileExportConnector initialized from source_conn_id's schema."""
-        source_catalog = await self.get_catalog(source_conn_id)
+        sid = self._assert_conn_access(source_conn_id, session_id)
+        self._assert_conn_write_owner(target_conn_id, sid)
+        self._enforce_connection_quota(sid, target_conn_id)
+        source_catalog = await self.get_catalog(source_conn_id, session_id=sid)
         exp_conn = self._export_connectors.get(target_conn_id)
         if exp_conn is None:
             exp_conn = FileExportConnector(
@@ -550,6 +723,7 @@ class ControlPlaneManager:
             export_format=export_format,
             target_mirror_conn_id=source_conn_id,
         )
+        self._conn_session[target_conn_id] = sid
         self._injected_connectors.pop(target_conn_id, None)
         self._catalog_cache.pop(target_conn_id, None)
         return ConnectionSummary(
@@ -559,9 +733,11 @@ class ControlPlaneManager:
         )
 
     def _sync_mirroring_exports(self, source_conn_id: str, source_catalog: SchemaCatalog) -> None:
+        src_owner = self._conn_session.get(source_conn_id, "default")
         for tgt_cid, tgt_req in list(self._connections.items()):
             if (
-                tgt_req.protocol == "file_export"
+                self._conn_session.get(tgt_cid, "default") == src_owner
+                and tgt_req.protocol == "file_export"
                 and tgt_req.target_mirror_conn_id == source_conn_id
                 and tgt_cid in self._export_connectors
             ):
@@ -575,12 +751,19 @@ class ControlPlaneManager:
         filename: str,
         payload: bytes,
         options: FileUploadOptions | None = None,
+        session_id: str = "default",
     ) -> ConnectionSummary:
         """Stage uploaded Excel/CSV/Parquet bytes into an ephemeral ZDR DuckDB connector."""
+        sid = self._assert_conn_write_owner(conn_id, session_id)
+        self._enforce_connection_quota(sid, conn_id, extra_bytes=len(payload))
+        opts = options or FileUploadOptions(max_upload_bytes=self.settings.max_upload_bytes)
+        if options is not None and options.max_upload_bytes > self.settings.max_upload_bytes:
+            opts = options.model_copy(
+                update={"max_upload_bytes": self.settings.max_upload_bytes}
+            )
         old_file = self._file_connectors.pop(conn_id, None)
         if old_file is not None:
             old_file.close()
-        opts = options or FileUploadOptions()
         connector = FileUploadConnector(
             filename=filename,
             payload=payload,
@@ -597,6 +780,8 @@ class ControlPlaneManager:
             sync_mode=opts.sync_mode,
             watermark_column=opts.watermark_column,
         )
+        self._conn_session[conn_id] = sid
+        self._conn_storage_bytes[conn_id] = len(payload)
         self._catalog_cache.pop(conn_id, None)
         self._sync_mirroring_exports(conn_id, connector._catalog)
         return ConnectionSummary(
@@ -615,14 +800,22 @@ class ControlPlaneManager:
         filename: str,
         payload: bytes,
         role: Literal["source", "target"] = "source",
-        max_upload_bytes: int = 50 * 1024 * 1024,
+        max_upload_bytes: int | None = None,
+        session_id: str = "default",
     ) -> ConnectionSummary:
         """Stage uploaded .sqlite/.db/.sqlite3 database safely into ZDR temp storage."""
+        sid = self._assert_conn_write_owner(conn_id, session_id)
+        effective_max = (
+            min(max_upload_bytes, self.settings.max_upload_bytes)
+            if max_upload_bytes is not None
+            else self.settings.max_upload_bytes
+        )
+        self._enforce_connection_quota(sid, conn_id, extra_bytes=len(payload))
         if not payload:
             raise ValueError("Uploaded SQLite database file is empty.")
-        if len(payload) > max_upload_bytes:
+        if len(payload) > effective_max:
             raise ValueError(
-                f"Upload {filename!r} ({len(payload)} bytes) exceeds limit ({max_upload_bytes})"
+                f"Upload {filename!r} ({len(payload)} bytes) exceeds limit ({effective_max})"
             )
         if not payload.startswith(b"SQLite format 3\x00"):
             raise ValueError("Uploaded file is not a valid SQLite 3 database.")
@@ -640,7 +833,8 @@ class ControlPlaneManager:
         if old_dir is not None:
             shutil.rmtree(old_dir, ignore_errors=True)
 
-        staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_sqlite_"))
+        self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_sqlite_", dir=self.settings.temp_dir))
         dest_path = staging_dir / safe_name
         dest_path.write_bytes(payload)
         db_uri = normalize_sql_uri(str(dest_path))
@@ -655,14 +849,18 @@ class ControlPlaneManager:
                 allow_private_network=True,
             )
             self._connections[conn_id] = req
+            self._conn_session[conn_id] = sid
+            self._conn_storage_bytes[conn_id] = len(payload)
             self._sqlite_staging_dirs[conn_id] = staging_dir
             self._catalog_cache.pop(conn_id, None)
-            catalog = await self.get_catalog(conn_id)
+            catalog = await self.get_catalog(conn_id, session_id=sid)
             row_counts = self._entity_row_counts(conn_id, sorted(catalog.entities.keys()))
             if role == "source":
                 self._sync_mirroring_exports(conn_id, catalog)
         except Exception:
             self._connections.pop(conn_id, None)
+            self._conn_session.pop(conn_id, None)
+            self._conn_storage_bytes.pop(conn_id, None)
             self._sqlite_staging_dirs.pop(conn_id, None)
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
@@ -680,7 +878,8 @@ class ControlPlaneManager:
             },
         )
 
-    def list_connections(self) -> list[ConnectionSummary]:
+    def list_connections(self, *, session_id: str = "default") -> list[ConnectionSummary]:
+        sid = self._touch_session(session_id)
         return [
             ConnectionSummary(
                 conn_id=cid,
@@ -698,6 +897,7 @@ class ControlPlaneManager:
                 ),
             )
             for cid, req in sorted(self._connections.items())
+            if self._conn_session.get(cid, "default") == sid
         ]
 
     def _wrap_overlays(self, conn_id: str, conn: ProtocolConnector) -> ProtocolConnector:
@@ -843,7 +1043,8 @@ class ControlPlaneManager:
             return counts
         return counts
 
-    async def get_catalog(self, conn_id: str) -> SchemaCatalog:
+    async def get_catalog(self, conn_id: str, *, session_id: str = "default") -> SchemaCatalog:
+        self._assert_conn_access(conn_id, session_id)
         if conn_id not in self._catalog_cache:
             conn = self.build_connector(conn_id)
             ephemeral = (
@@ -865,8 +1066,10 @@ class ControlPlaneManager:
         search: str = "",
         limit: int = 50,
         offset: int = 0,
+        session_id: str = "default",
     ) -> PaginatedEntitiesResponse:
-        catalog = await self.get_catalog(conn_id)
+        sid = self._assert_conn_access(conn_id, session_id)
+        catalog = await self.get_catalog(conn_id, session_id=sid)
         needle = search.strip().lower()
         matching = [
             ent
@@ -893,16 +1096,26 @@ class ControlPlaneManager:
             ],
         )
 
-    async def get_entity_detail(self, conn_id: str, entity_name: str) -> EntitySchema:
-        catalog = await self.get_catalog(conn_id)
+    async def get_entity_detail(
+        self, conn_id: str, entity_name: str, *, session_id: str = "default"
+    ) -> EntitySchema:
+        sid = self._assert_conn_access(conn_id, session_id)
+        catalog = await self.get_catalog(conn_id, session_id=sid)
         ent = catalog.entities.get(entity_name)
         if ent is None:
             raise KeyError(f"Entity {entity_name!r} not found on connection {conn_id!r}")
         return ent
 
-    async def compile_mapping(self, req: CompileMappingRequest) -> CompiledMappingProposal:
-        src_ent = await self.get_entity_detail(req.source_conn_id, req.source_entity)
-        tgt_ent = await self.get_entity_detail(req.target_conn_id, req.target_entity)
+    async def compile_mapping(
+        self, req: CompileMappingRequest, *, session_id: str = "default"
+    ) -> CompiledMappingProposal:
+        sid = self._touch_session(session_id)
+        src_ent = await self.get_entity_detail(
+            req.source_conn_id, req.source_entity, session_id=sid
+        )
+        tgt_ent = await self.get_entity_detail(
+            req.target_conn_id, req.target_entity, session_id=sid
+        )
         src_sub = SchemaCatalog(
             system_name=req.source_conn_id,
             protocol="ir",
@@ -964,7 +1177,13 @@ class ControlPlaneManager:
         target_conn_id: str,
         mapping: MappingSpec,
         auto_approve: bool = False,
+        session_id: str = "default",
     ) -> MigrationResult:
+        sid = self._assert_conn_access(source_conn_id, session_id)
+        self._assert_conn_access(target_conn_id, sid)
+        existing_owner = self._run_session.get(run_id) or self.state.get_run_session_id(run_id)
+        if existing_owner is not None and existing_owner != sid:
+            raise KeyError(f"Unknown run_id={run_id!r}")
         if run_id in self._active_runs:
             raise RunConflictError(f"Run {run_id!r} is already executing")
         lock = self._lock_for_run(run_id)
@@ -973,6 +1192,7 @@ class ControlPlaneManager:
 
         async with lock:
             self._active_runs.add(run_id)
+            self._run_session[run_id] = sid
             self._run_configs[run_id] = {
                 "source_conn_id": source_conn_id,
                 "target_conn_id": target_conn_id,
@@ -987,13 +1207,15 @@ class ControlPlaneManager:
                     mapping=mapping,
                     run_id=run_id,
                     auto_approve=auto_approve,
+                    session_id=sid,
                 )
             finally:
                 self._active_runs.discard(run_id)
 
     async def resume_existing_run(
-        self, run_id: str, *, auto_approve: bool = False
+        self, run_id: str, *, auto_approve: bool = False, session_id: str = "default"
     ) -> MigrationResult:
+        sid = self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run configuration for run_id={run_id!r}")
@@ -1003,6 +1225,7 @@ class ControlPlaneManager:
             target_conn_id=cfg["target_conn_id"],
             mapping=cfg["mapping"],
             auto_approve=auto_approve,
+            session_id=sid,
         )
 
     def approve_gate(
@@ -1014,7 +1237,9 @@ class ControlPlaneManager:
         expected_artifact_hash: str | None = None,
         policy_overrides: dict[str, Any] | None = None,
         notes: str = "",
+        session_id: str = "default",
     ) -> None:
+        self._assert_run_access(run_id, session_id)
         if expected_artifact_hash is not None:
             artifact = self.runner.ledger.get_gate_artifact(run_id, gate)
             if artifact is None:
@@ -1029,10 +1254,14 @@ class ControlPlaneManager:
             notes=notes,
         )
 
-    def list_runs(self) -> list[dict[str, Any]]:
-        return self.state.list_runs()
+    def list_runs(self, *, session_id: str = "default") -> list[dict[str, Any]]:
+        sid = self._touch_session(session_id)
+        return self.state.list_runs(session_id=sid)
 
-    def get_gate_artifact(self, run_id: str, gate: GateName) -> dict[str, Any]:
+    def get_gate_artifact(
+        self, run_id: str, gate: GateName, *, session_id: str = "default"
+    ) -> dict[str, Any]:
+        self._assert_run_access(run_id, session_id)
         artifact = self.runner.ledger.get_gate_artifact(run_id, gate)
         if artifact is None:
             raise KeyError(f"No gate artifact for run={run_id!r}, gate={gate.value!r}")
@@ -1050,7 +1279,10 @@ class ControlPlaneManager:
             "payload": artifact["payload"],
         }
 
-    def get_quarantine_records(self, run_id: str) -> dict[str, Any]:
+    def get_quarantine_records(
+        self, run_id: str, *, session_id: str = "default"
+    ) -> dict[str, Any]:
+        self._assert_run_access(run_id, session_id)
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         records = self.state.list_record_states(run_id)
@@ -1069,7 +1301,10 @@ class ControlPlaneManager:
             "blocked_on_parent": blocked,
         }
 
-    def get_rollback_preflight(self, run_id: str) -> dict[str, Any]:
+    def get_rollback_preflight(
+        self, run_id: str, *, session_id: str = "default"
+    ) -> dict[str, Any]:
+        self._assert_run_access(run_id, session_id)
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         blast_artifact = self.runner.ledger.get_gate_artifact(run_id, GateName.EXECUTION_APPROVAL)
@@ -1085,7 +1320,8 @@ class ControlPlaneManager:
             "requires_sequence_confirmation": len(seq_warnings) > 0,
         }
 
-    def get_run_summary(self, run_id: str) -> dict[str, Any]:
+    def get_run_summary(self, run_id: str, *, session_id: str = "default") -> dict[str, Any]:
+        self._assert_run_access(run_id, session_id)
         state = self.state.get_run_state(run_id)
         if state is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1099,26 +1335,35 @@ class ControlPlaneManager:
             "reconciliation": self.runner.ledger.get_reconciliation_report(run_id),
         }
 
-    def list_run_events(self, run_id: str, *, since_seq: int = 0) -> list[RunEvent]:
+    def list_run_events(
+        self, run_id: str, *, since_seq: int = 0, session_id: str = "default"
+    ) -> list[RunEvent]:
+        self._assert_run_access(run_id, session_id)
         return self.state.list_events(run_id, since_seq=since_seq)
 
-    async def propose_self_heal(self, run_id: str) -> SelfHealPlan:
+    async def propose_self_heal(
+        self, run_id: str, *, session_id: str = "default"
+    ) -> SelfHealPlan:
+        sid = self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
-        target_catalog = await self.get_catalog(cfg["target_conn_id"])
+        target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
         return await self.runner.propose_self_heal(
             run_id=run_id,
             target_catalog=target_catalog,
             mapping=cfg["mapping"],
         )
 
-    async def apply_self_heal(self, run_id: str, *, auto_approve: bool = False) -> dict[str, int]:
+    async def apply_self_heal(
+        self, run_id: str, *, auto_approve: bool = False, session_id: str = "default"
+    ) -> dict[str, int]:
+        sid = self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         target = self.build_connector(cfg["target_conn_id"])
-        target_catalog = await self.get_catalog(cfg["target_conn_id"])
+        target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
         return await self.runner.apply_self_heal(
             run_id=run_id,
             target=target,
@@ -1128,8 +1373,13 @@ class ControlPlaneManager:
         )
 
     async def rollback_run(
-        self, run_id: str, *, confirm_sequence_gaps: bool = False
+        self,
+        run_id: str,
+        *,
+        confirm_sequence_gaps: bool = False,
+        session_id: str = "default",
     ) -> MigrationResult:
+        self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1141,7 +1391,10 @@ class ControlPlaneManager:
             confirm_sequence_gaps=confirm_sequence_gaps,
         )
 
-    def generate_certificate(self, run_id: str) -> tuple[AuditCertificate, str]:
+    def generate_certificate(
+        self, run_id: str, *, session_id: str = "default"
+    ) -> tuple[AuditCertificate, str]:
+        self._assert_run_access(run_id, session_id)
         cert = self.cert_gen.generate(
             run_id=run_id,
             state_store=self.state,
@@ -1150,7 +1403,8 @@ class ControlPlaneManager:
         html_doc = self.cert_gen.render_html(cert)
         return cert, html_doc
 
-    def get_run_state(self, run_id: str) -> RunState | None:
+    def get_run_state(self, run_id: str, *, session_id: str = "default") -> RunState | None:
+        self._assert_run_access(run_id, session_id)
         return self.state.get_run_state(run_id)
 
     def get_ai_health_status(self) -> dict[str, str]:
@@ -1175,8 +1429,9 @@ class ControlPlaneManager:
         artifact = self.runner.ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)
         if artifact is None:
             return None
-        source_catalog = await self.get_catalog(cfg["source_conn_id"])
-        target_catalog = await self.get_catalog(cfg["target_conn_id"])
+        run_sid = self._run_session.get(run_id, "default")
+        source_catalog = await self.get_catalog(cfg["source_conn_id"], session_id=run_sid)
+        target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=run_sid)
         mapping: MappingSpec = cfg["mapping"]
         target_conn = self.build_connector(cfg["target_conn_id"])
         target_entities = [em.target_entity for em in mapping.entities]
@@ -1196,9 +1451,10 @@ class ControlPlaneManager:
         return new_hash
 
     async def add_virtual_entity(
-        self, conn_id: str, req: CreateVirtualEntityRequest
+        self, conn_id: str, req: CreateVirtualEntityRequest, *, session_id: str = "default"
     ) -> EntitySchema:
-        catalog = await self.get_catalog(conn_id)
+        sid = self._assert_conn_access(conn_id, session_id)
+        catalog = await self.get_catalog(conn_id, session_id=sid)
         if req.name in catalog.entities:
             raise DuplicateSchemaError(
                 f"Entity {req.name!r} already exists on connection {conn_id!r}"
@@ -1229,9 +1485,12 @@ class ControlPlaneManager:
         return ent
 
     async def add_entity_field(
-        self, conn_id: str, entity_name: str, req: AddFieldRequest
+        self, conn_id: str, entity_name: str, req: AddFieldRequest, *, session_id: str = "default"
     ) -> AddFieldResponse:
-        ent = await self.get_entity_detail(conn_id, entity_name)
+        sid = self._assert_conn_access(conn_id, session_id)
+        if req.run_id:
+            self._assert_run_access(req.run_id, sid)
+        ent = await self.get_entity_detail(conn_id, entity_name, session_id=sid)
         if ent.get_field(req.name) is not None:
             raise DuplicateSchemaError(
                 f"Field {req.name!r} already exists on {conn_id}.{entity_name}"
@@ -1248,7 +1507,7 @@ class ControlPlaneManager:
         )
         self._custom_fields.setdefault(conn_id, {}).setdefault(entity_name, []).append(fld)
         self._catalog_cache.pop(conn_id, None)
-        updated_ent = await self.get_entity_detail(conn_id, entity_name)
+        updated_ent = await self.get_entity_detail(conn_id, entity_name, session_id=sid)
         snippets = generate_target_field_snippets(entity_name, fld)
 
         invalidated: list[str] = []
@@ -1274,8 +1533,11 @@ class ControlPlaneManager:
         )
 
     async def update_mapping(
-        self, mapping_id: str, req: UpdateMappingRequest
+        self, mapping_id: str, req: UpdateMappingRequest, *, session_id: str = "default"
     ) -> UpdateMappingResponse:
+        sid = self._touch_session(session_id)
+        if req.run_id:
+            self._assert_run_access(req.run_id, sid)
         for em in req.mapping.entities:
             seen_targets: set[str] = set()
             for fm in em.field_mappings:
@@ -1295,9 +1557,16 @@ class ControlPlaneManager:
             gate1_artifact_hash=new_hash,
         )
 
-    async def preview_mapping(self, req: MappingPreviewRequest) -> MappingPreviewResponse:
-        src_ent = await self.get_entity_detail(req.source_conn_id, req.entity_mapping.source_entity)
-        tgt_ent = await self.get_entity_detail(req.target_conn_id, req.entity_mapping.target_entity)
+    async def preview_mapping(
+        self, req: MappingPreviewRequest, *, session_id: str = "default"
+    ) -> MappingPreviewResponse:
+        sid = self._touch_session(session_id)
+        src_ent = await self.get_entity_detail(
+            req.source_conn_id, req.entity_mapping.source_entity, session_id=sid
+        )
+        tgt_ent = await self.get_entity_detail(
+            req.target_conn_id, req.entity_mapping.target_entity, session_id=sid
+        )
 
         rows: list[dict[str, Any]]
         if req.sample_rows:
@@ -1365,17 +1634,18 @@ class ControlPlaneManager:
         return pa.Table.from_pylist(rows) if rows else None
 
     async def analyze_forensics(
-        self, conn_id: str, *, max_scan_rows: int = 5000
+        self, conn_id: str, *, max_scan_rows: int = 5000, session_id: str = "default"
     ) -> list[ProposedForeignKeyEdge]:
         proposals, _note, _sampled, _skipped = await self.run_relationship_forensics(
-            conn_id, max_scan_rows=max_scan_rows
+            conn_id, max_scan_rows=max_scan_rows, session_id=session_id
         )
         return proposals
 
     async def run_relationship_forensics(
-        self, conn_id: str, *, max_scan_rows: int = 5000
+        self, conn_id: str, *, max_scan_rows: int = 5000, session_id: str = "default"
     ) -> tuple[list[ProposedForeignKeyEdge], str | None, int, list[str]]:
-        catalog = await self.get_catalog(conn_id)
+        sid = self._assert_conn_access(conn_id, session_id)
+        catalog = await self.get_catalog(conn_id, session_id=sid)
         tables: dict[str, pa.Table] = {}
         skipped_entities: list[str] = []
 
@@ -1409,9 +1679,14 @@ class ControlPlaneManager:
             )
         return proposals, note, len(tables), skipped_entities
 
-    async def promote_foreign_key(self, conn_id: str, req: PromoteFKRequest) -> PromoteFKResponse:
-        src_ent = await self.get_entity_detail(conn_id, req.source_entity)
-        tgt_ent = await self.get_entity_detail(conn_id, req.target_entity)
+    async def promote_foreign_key(
+        self, conn_id: str, req: PromoteFKRequest, *, session_id: str = "default"
+    ) -> PromoteFKResponse:
+        sid = self._assert_conn_access(conn_id, session_id)
+        if req.run_id:
+            self._assert_run_access(req.run_id, sid)
+        src_ent = await self.get_entity_detail(conn_id, req.source_entity, session_id=sid)
+        tgt_ent = await self.get_entity_detail(conn_id, req.target_entity, session_id=sid)
         if src_ent.get_field(req.source_col) is None:
             raise KeyError(
                 f"Source field {req.source_col!r} not found on {conn_id}.{req.source_entity}"
@@ -1430,7 +1705,7 @@ class ControlPlaneManager:
         )
         self._custom_fks.setdefault(conn_id, {}).setdefault(req.source_entity, []).append(edge)
         self._catalog_cache.pop(conn_id, None)
-        updated_ent = await self.get_entity_detail(conn_id, req.source_entity)
+        updated_ent = await self.get_entity_detail(conn_id, req.source_entity, session_id=sid)
 
         invalidated: list[str] = []
         target_rids = (
@@ -1464,8 +1739,9 @@ class ControlPlaneManager:
         source_conn_id: str = cfg["source_conn_id"]
         target_conn_id: str = cfg["target_conn_id"]
         mapping: MappingSpec = cfg["mapping"]
-        source_catalog = await self.get_catalog(source_conn_id)
-        target_catalog = await self.get_catalog(target_conn_id)
+        run_sid = self._run_session.get(run_id, "default")
+        source_catalog = await self.get_catalog(source_conn_id, session_id=run_sid)
+        target_catalog = await self.get_catalog(target_conn_id, session_id=run_sid)
         raw_counts: dict[str, int] = {}
         excluded_counts: dict[str, int] = {}
         merged_counts: dict[str, int] = {}
@@ -1573,9 +1849,10 @@ class ControlPlaneManager:
         return new_hash
 
     async def update_merge_vetoes(
-        self, run_id: str, excluded_cluster_ids: list[str]
+        self, run_id: str, excluded_cluster_ids: list[str], *, session_id: str = "default"
     ) -> MergeVetoResponse:
         """Persist human merge vetoes on EntityMapping and refresh Gate 2 safety/hash."""
+        self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1602,9 +1879,10 @@ class ControlPlaneManager:
         )
 
     async def compile_preview_rule(
-        self, req: RuleCompilePreviewRequest
+        self, req: RuleCompilePreviewRequest, *, session_id: str = "default"
     ) -> RuleCompilePreviewResponse:
-        schema = await self.get_entity_detail(req.source_conn_id, req.entity)
+        sid = self._assert_conn_access(req.source_conn_id, session_id)
+        schema = await self.get_entity_detail(req.source_conn_id, req.entity, session_id=sid)
         rule = await self.rule_compiler.compile(schema=schema, rule_text=req.rule_text)
 
         if req.sample_rows:
@@ -1634,12 +1912,16 @@ class ControlPlaneManager:
             llm_tokens_at_runtime=impact.llm_tokens_at_runtime,
         )
 
-    async def apply_business_rule(self, req: ApplyRuleRequest) -> ApplyRuleResponse:
+    async def apply_business_rule(
+        self, req: ApplyRuleRequest, *, session_id: str = "default"
+    ) -> ApplyRuleResponse:
+        sid = self._assert_run_access(req.run_id, session_id)
         cfg = self._run_configs.get(req.run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={req.run_id!r}")
         source_conn_id = req.source_conn_id or cfg["source_conn_id"]
-        schema = await self.get_entity_detail(source_conn_id, req.entity)
+        self._assert_conn_access(source_conn_id, sid)
+        schema = await self.get_entity_detail(source_conn_id, req.entity, session_id=sid)
         if req.rule is not None:
             rule = req.rule
             validate_business_rule_sql(rule, schema)
@@ -1664,7 +1946,8 @@ class ControlPlaneManager:
             active_rules=active,
         )
 
-    def list_run_rules(self, run_id: str) -> list[BusinessRuleSpec]:
+    def list_run_rules(self, run_id: str, *, session_id: str = "default") -> list[BusinessRuleSpec]:
+        self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1675,7 +1958,10 @@ class ControlPlaneManager:
                 rules.append(BusinessRuleSpec.model_validate(raw))
         return rules
 
-    async def remove_business_rule(self, run_id: str, rule_id: str) -> RemoveRuleResponse:
+    async def remove_business_rule(
+        self, run_id: str, rule_id: str, *, session_id: str = "default"
+    ) -> RemoveRuleResponse:
+        sid = self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1693,7 +1979,7 @@ class ControlPlaneManager:
             run_id=run_id,
             removed_rule_id=rule_id,
             gate2_artifact_hash=gate2_hash,
-            remaining_rules=self.list_run_rules(run_id),
+            remaining_rules=self.list_run_rules(run_id, session_id=sid),
         )
 
     def export_connection_data(
@@ -1702,17 +1988,20 @@ class ControlPlaneManager:
         *,
         fmt: Literal["xlsx", "csv"] = "xlsx",
         entity: str | None = None,
+        session_id: str = "default",
     ) -> tuple[bytes, str, str]:
         """Serialize staged target data from a file_export connection."""
-        if conn_id not in self._connections and conn_id not in self._export_connectors:
-            raise KeyError(f"Unknown connection id: {conn_id!r}")
+        self._assert_conn_access(conn_id, session_id)
         exp_conn = self._export_connectors.get(conn_id)
         if exp_conn is None:
             raise ValueError(f"Connection {conn_id!r} is not a file_export connection")
         return exp_conn.export_bytes(fmt=fmt, entity=entity)
 
-    async def get_safety_preview(self, run_id: str) -> SafetyPreviewResponse:
+    async def get_safety_preview(
+        self, run_id: str, *, session_id: str = "default"
+    ) -> SafetyPreviewResponse:
         """Compute live SequenceGuard + target side effects + BlastRadiusReport on demand."""
+        sid = self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1720,7 +2009,7 @@ class ControlPlaneManager:
         target_conn_id: str = cfg["target_conn_id"]
         mapping: MappingSpec = cfg["mapping"]
 
-        target_catalog = await self.get_catalog(target_conn_id)
+        target_catalog = await self.get_catalog(target_conn_id, session_id=sid)
         target = self.build_connector(target_conn_id)
         side_effects = await target.inspect_side_effects()
 
@@ -1812,9 +2101,13 @@ class ControlPlaneManager:
             return True
         return "<html" in body_head or "<!doctype html" in body_head
 
-    async def probe_connection(self, req: ProbeConnectionRequest) -> ProbeConnectionResponse:
+    async def probe_connection(
+        self, req: ProbeConnectionRequest, *, session_id: str = "default"
+    ) -> ProbeConnectionResponse:
         """Execute 3-step live handshake (Reachability -> Protocol -> Auth & Discovery)."""
         conn_id = req.conn_id or f"conn_{uuid.uuid4().hex[:8]}"
+        sid = self._assert_conn_write_owner(conn_id, session_id)
+        self._enforce_connection_quota(sid, conn_id)
 
         if req.protocol == "file_export":
             if req.target_mirror_conn_id and req.target_mirror_conn_id in self._connections:
@@ -1822,6 +2115,7 @@ class ControlPlaneManager:
                     conn_id,
                     req.target_mirror_conn_id,
                     export_format=req.export_format,
+                    session_id=sid,
                 )
             else:
                 summary = self.register_connection(
@@ -1832,9 +2126,10 @@ class ControlPlaneManager:
                         role=req.role,
                         export_format=req.export_format,
                         target_mirror_conn_id=req.target_mirror_conn_id,
-                    )
+                    ),
+                    session_id=sid,
                 )
-            catalog = await self.get_catalog(conn_id)
+            catalog = await self.get_catalog(conn_id, session_id=sid)
             row_counts = self._entity_row_counts(conn_id, list(catalog.entities.keys()))
             entities = [
                 EntityListItem(
@@ -1880,7 +2175,10 @@ class ControlPlaneManager:
             )
 
         if req.protocol == "file_upload":
-            if conn_id not in self._file_connectors:
+            if (
+                conn_id not in self._file_connectors
+                or self._conn_session.get(conn_id, "default") != sid
+            ):
                 self._fail_probe(
                     400,
                     title="No file uploaded yet",
@@ -1909,7 +2207,7 @@ class ControlPlaneManager:
                         ),
                     ],
                 )
-            catalog = await self.get_catalog(conn_id)
+            catalog = await self.get_catalog(conn_id, session_id=sid)
             row_counts = self._entity_row_counts(conn_id, list(catalog.entities.keys()))
             entities = [
                 EntityListItem(
@@ -1974,19 +2272,22 @@ class ControlPlaneManager:
         )
 
         if is_sql:
-            return await self._probe_sql_connection(conn_id, req)
+            return await self._probe_sql_connection(conn_id, req, session_id=sid)
 
-        return await self._probe_http_connection(conn_id, req)
+        return await self._probe_http_connection(conn_id, req, session_id=sid)
 
     async def _probe_sql_connection(
-        self, conn_id: str, req: ProbeConnectionRequest
+        self, conn_id: str, req: ProbeConnectionRequest, *, session_id: str = "default"
     ) -> ProbeConnectionResponse:
         db_uri = self._resolve_sql_uri(req.endpoint_url, req.auth_profile)
         try:
+            effective_allow = self._enforce_private_network_policy(
+                "sql", db_uri, req.allow_private_network
+            )
             db_uri = await asyncio.wait_for(
                 validate_sql_uri_async(
                     db_uri,
-                    allow_private_network=req.allow_private_network,
+                    allow_private_network=effective_allow,
                     must_exist_sqlite=(req.role == "source"),
                     resolver=self._resolver,
                 ),
@@ -2035,16 +2336,27 @@ class ControlPlaneManager:
                 ],
             )
         except SSRFBlockedError as exc:
+            is_hosted_lockout = not self.settings.allow_private_network
+            is_sqlite_err = "sqlite" in str(exc).lower()
+            fix_msg = (
+                "Upload your SQLite database file directly using Upload SQLite File."
+                if (is_hosted_lockout and is_sqlite_err)
+                else (
+                    "Use a publicly reachable cloud database endpoint."
+                    if is_hosted_lockout
+                    else "Enable private network access if this database runs on your local "
+                    "machine or internal network."
+                )
+            )
             self._fail_probe(
                 400,
                 title="Database address blocked by security policy",
-                reason="Private or internal network addresses are blocked by default.",
-                fix=(
-                    "Enable private network access if this database runs on your local "
-                    "machine or internal network."
-                ),
+                reason=redact_text(str(exc))
+                if is_hosted_lockout
+                else "Private or internal network addresses are blocked by default.",
+                fix=fix_msg,
                 technical=str(exc),
-                code="SSRF_BLOCKED",
+                code="PRIVATE_NETWORK_DISABLED" if is_hosted_lockout else "SSRF_BLOCKED",
                 steps=[
                     ProbeStep(
                         step=1,
@@ -2182,10 +2494,11 @@ class ControlPlaneManager:
             endpoint_url=db_uri,
             role=req.role,
             auth_profile=req.auth_profile,
-            allow_private_network=req.allow_private_network,
+            allow_private_network=effective_allow,
         )
         if req.register_on_success:
             self._connections[conn_id] = reg_req
+            self._conn_session[conn_id] = session_id
             self._injected_connectors.pop(conn_id, None)
             self._catalog_cache[conn_id] = catalog
             self._sync_mirroring_exports(conn_id, catalog)
@@ -2214,7 +2527,7 @@ class ControlPlaneManager:
             protocol="sql",
             endpoint_url=redact_url(req.endpoint_url),
             auth_profile=req.auth_profile,
-            allow_private_network=req.allow_private_network,
+            allow_private_network=effective_allow,
         )
         return ProbeConnectionResponse(
             status="connected",
@@ -2229,13 +2542,16 @@ class ControlPlaneManager:
         )
 
     async def _probe_http_connection(
-        self, conn_id: str, req: ProbeConnectionRequest
+        self, conn_id: str, req: ProbeConnectionRequest, *, session_id: str = "default"
     ) -> ProbeConnectionResponse:
         try:
+            effective_allow = self._enforce_private_network_policy(
+                req.protocol, req.endpoint_url, req.allow_private_network
+            )
             await asyncio.wait_for(
                 validate_url_async(
                     req.endpoint_url,
-                    allow_private_network=req.allow_private_network,
+                    allow_private_network=effective_allow,
                     resolver=self._resolver,
                 ),
                 timeout=_PROBE_OVERALL_SECONDS,
@@ -2283,16 +2599,21 @@ class ControlPlaneManager:
                 ],
             )
         except SSRFBlockedError as exc:
+            is_hosted_lockout = not self.settings.allow_private_network
             self._fail_probe(
                 400,
                 title="Connection blocked by security policy",
-                reason="Private, local, or restricted network addresses are blocked by default.",
+                reason=redact_text(str(exc))
+                if is_hosted_lockout
+                else "Private, local, or restricted network addresses are blocked by default.",
                 fix=(
-                    "Use a public HTTPS address, or enable private network access "
+                    "Use a publicly reachable HTTPS endpoint."
+                    if is_hosted_lockout
+                    else "Use a public HTTPS address, or enable private network access "
                     "for local testing."
                 ),
                 technical=str(exc),
-                code="SSRF_BLOCKED",
+                code="PRIVATE_NETWORK_DISABLED" if is_hosted_lockout else "SSRF_BLOCKED",
                 steps=[
                     ProbeStep(
                         step=1,
@@ -3280,6 +3601,7 @@ class ControlPlaneManager:
 
             if req.register_on_success:
                 self._connections[conn_id] = temp_req
+                self._conn_session[conn_id] = session_id
                 self._injected_connectors.pop(conn_id, None)
                 self._catalog_cache[conn_id] = catalog
                 self._sync_mirroring_exports(conn_id, catalog)
@@ -3332,4 +3654,6 @@ class ControlPlaneManager:
             shutil.rmtree(sdir, ignore_errors=True)
         self._sqlite_staging_dirs.clear()
         self.broker.close()
+        with contextlib.suppress(Exception):
+            self.state.checkpoint_wal()
         self.state.close()

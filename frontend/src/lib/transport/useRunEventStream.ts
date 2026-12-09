@@ -63,20 +63,65 @@ export function useRunEventStream(runId: string, transport: StudioTransport) {
 
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let attempt = 0;
 
-    const connect = () => {
+    const startPolling = () => {
+      if (pollTimer || cancelled) return;
+      pollTimer = setInterval(() => {
+        if (!cancelled) {
+          void transport.getRunEvents(runId, lastSeqRef.current).then(appendDeduped).catch(() => {});
+        }
+      }, 2500);
+    };
+
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (cancelled) return;
+      setWsStatus("reconnecting");
+      startPolling();
+      const delayMs = Math.min(5000, 300 * 2 ** attempt);
+      attempt += 1;
+      reconnectTimer = setTimeout(() => {
+        void connect();
+      }, delayMs);
+    };
+
+    const connect = async () => {
       if (cancelled) return;
       const qs = new URLSearchParams({ since_seq: String(lastSeqRef.current) });
-      if (transport.token) {
-        qs.set("token", transport.token);
+      try {
+        if (typeof transport.issueWsTicket === "function") {
+          const ticket = await transport.issueWsTicket(runId);
+          if (cancelled) return;
+          qs.set("ticket", ticket);
+        } else {
+          if (transport.sessionId) {
+            qs.set("session_id", transport.sessionId);
+          }
+          if (transport.token) {
+            qs.set("token", transport.token);
+          }
+        }
+      } catch {
+        scheduleReconnect();
+        return;
       }
+
+      if (cancelled) return;
       const wsUrl = `${transport.wsBaseUrl}/ws/runs/${encodeURIComponent(runId)}?${qs.toString()}`;
       socket = new WebSocket(wsUrl);
 
       socket.onopen = () => {
         if (cancelled) return;
         attempt = 0;
+        stopPolling();
         setWsStatus("connected");
       };
 
@@ -90,18 +135,15 @@ export function useRunEventStream(runId: string, transport: StudioTransport) {
       };
 
       socket.onclose = () => {
-        if (cancelled) return;
-        setWsStatus("reconnecting");
-        const delayMs = Math.min(5000, 300 * 2 ** attempt);
-        attempt += 1;
-        reconnectTimer = setTimeout(connect, delayMs);
+        scheduleReconnect();
       };
     };
 
-    connect();
+    void connect();
 
     return () => {
       cancelled = true;
+      stopPolling();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (socket) socket.close();
     };

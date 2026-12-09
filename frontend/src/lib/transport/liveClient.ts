@@ -40,35 +40,97 @@ import {
   UpdateMappingResponse,
 } from "@/types/studio";
 
+function resolveOrCreateSessionId(): string {
+  if (typeof window === "undefined") {
+    return "sess_ssr";
+  }
+  try {
+    const existing = window.sessionStorage.getItem("gtadx_session_id");
+    if (existing && existing.trim()) {
+      return existing.trim();
+    }
+    const generated =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `sess_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
+        : `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem("gtadx_session_id", generated);
+    return generated;
+  } catch {
+    return `sess_${Math.random().toString(36).slice(2, 12)}`;
+  }
+}
+
 export class LiveEngineTransport implements StudioTransport {
   private readonly baseUrl: string;
   private readonly apiToken: string;
+  private readonly _sessionId: string;
+  private passcodeValue: string;
 
   constructor(baseUrl?: string, apiToken = "") {
     this.baseUrl = (
       baseUrl ??
+      process.env.NEXT_PUBLIC_API_BASE_URL ??
       process.env.NEXT_PUBLIC_GTADX_API_URL ??
       "http://localhost:8000"
     ).replace(/\/+$/, "");
     this.apiToken = apiToken;
+    this._sessionId = resolveOrCreateSessionId();
+    try {
+      this.passcodeValue =
+        typeof window !== "undefined"
+          ? (window.sessionStorage.getItem("gtadx_passcode") ?? "")
+          : "";
+    } catch {
+      this.passcodeValue = "";
+    }
   }
 
   get wsBaseUrl(): string {
-    return this.baseUrl.replace(/^http/, "ws");
+    return this.baseUrl.replace(/^http(s?):\/\//i, (_, s) => (s ? "wss://" : "ws://"));
   }
 
   get token(): string {
     return this.apiToken;
   }
 
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+  get sessionId(): string {
+    return this._sessionId;
+  }
+
+  setPasscode(code: string): void {
+    this.passcodeValue = code;
+    if (typeof window !== "undefined") {
+      try {
+        if (code) {
+          window.sessionStorage.setItem("gtadx_passcode", code);
+        } else {
+          window.sessionStorage.removeItem("gtadx_passcode");
+        }
+      } catch {
+        // ignore storage failures
+      }
+    }
+  }
+
+  private authHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...(init?.headers as Record<string, string> | undefined),
+      "X-GTADX-Session": this._sessionId,
+      ...extra,
     };
+    if (this.passcodeValue) {
+      headers["X-GTADX-Passcode"] = this.passcodeValue;
+    }
     if (this.apiToken) {
       headers.Authorization = `Bearer ${this.apiToken}`;
     }
+    return headers;
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers = this.authHeaders({
+      "Content-Type": "application/json",
+      ...(init?.headers as Record<string, string> | undefined),
+    });
     const resp = await fetch(`${this.baseUrl}${path}`, { ...init, headers });
     if (!resp.ok) {
       let parsed: Record<string, unknown> | null = null;
@@ -111,22 +173,37 @@ export class LiveEngineTransport implements StudioTransport {
           steps: Array.isArray(errDetail.steps) ? errDetail.steps : [],
         });
       }
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail)) as Error & {
+        status?: number;
+      };
+      err.status = resp.status;
+      throw err;
     }
     return (await resp.json()) as T;
   }
 
   async checkHealth(): Promise<StudioHealthStatus> {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
     try {
       const data = await this.request<{
-        status: string;
+        ok?: boolean;
+        status?: string;
         service: string;
+        env?: string;
+        passcode_required?: boolean;
+        private_network_allowed?: boolean;
+        max_upload_mb?: number;
         ai_mode?: "metadata_ai" | "deterministic";
         ai_status_label?: string;
-      }>("/health");
+      }>("/health", controller ? { signal: controller.signal } : undefined);
       return {
-        ok: data.status === "ok",
+        ok: Boolean(data.ok ?? data.status === "ok"),
         service: data.service,
+        env: data.env,
+        passcode_required: Boolean(data.passcode_required),
+        private_network_allowed: data.private_network_allowed ?? true,
+        max_upload_mb: data.max_upload_mb ?? 50,
         ai_mode: data.ai_mode ?? "deterministic",
         ai_status_label: data.ai_status_label ?? "Standard Mode",
       };
@@ -137,7 +214,36 @@ export class LiveEngineTransport implements StudioTransport {
         ai_mode: "deterministic",
         ai_status_label: "Offline",
       };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+  }
+
+  async verifyPasscode(
+    passcode: string
+  ): Promise<{ ok: boolean; passcode_required: boolean }> {
+    const res = await this.request<{ ok: boolean; passcode_required: boolean }>(
+      "/auth/passcode",
+      {
+        method: "POST",
+        body: JSON.stringify({ passcode }),
+      }
+    );
+    if (res.ok) {
+      this.setPasscode(passcode);
+    }
+    return res;
+  }
+
+  async issueWsTicket(runId: string): Promise<string> {
+    const res = await this.request<{ ticket: string; expires_in_seconds: number }>(
+      "/auth/ws-ticket",
+      {
+        method: "POST",
+        body: JSON.stringify({ run_id: runId }),
+      }
+    );
+    return res.ticket;
   }
 
   listProfiles() {
@@ -340,10 +446,7 @@ export class LiveEngineTransport implements StudioTransport {
     const json = await this.request<AuditCertificatePayload>(
       `/runs/${encodeURIComponent(runId)}/certificate?format=json`
     );
-    const headers: Record<string, string> = {};
-    if (this.apiToken) {
-      headers.Authorization = `Bearer ${this.apiToken}`;
-    }
+    const headers = this.authHeaders();
     const htmlResp = await fetch(
       `${this.baseUrl}/runs/${encodeURIComponent(runId)}/certificate?format=html`,
       { headers }
@@ -425,10 +528,7 @@ export class LiveEngineTransport implements StudioTransport {
     if (input.watermark_column) {
       form.append("watermark_column", input.watermark_column);
     }
-    const headers: Record<string, string> = {};
-    if (this.apiToken) {
-      headers.Authorization = `Bearer ${this.apiToken}`;
-    }
+    const headers = this.authHeaders();
     const resp = await fetch(`${this.baseUrl}/connections/upload`, {
       method: "POST",
       headers,
@@ -457,10 +557,7 @@ export class LiveEngineTransport implements StudioTransport {
     form.append("file", input.file);
     form.append("conn_id", input.conn_id);
     form.append("role", input.role ?? "source");
-    const headers: Record<string, string> = {};
-    if (this.apiToken) {
-      headers.Authorization = `Bearer ${this.apiToken}`;
-    }
+    const headers = this.authHeaders();
     const resp = await fetch(`${this.baseUrl}/connections/upload-sqlite`, {
       method: "POST",
       headers,
@@ -494,10 +591,7 @@ export class LiveEngineTransport implements StudioTransport {
     connId: string,
     format: "xlsx" | "csv"
   ): Promise<{ blob: Blob; filename: string }> {
-    const headers: Record<string, string> = {};
-    if (this.apiToken) {
-      headers.Authorization = `Bearer ${this.apiToken}`;
-    }
+    const headers = this.authHeaders();
     const resp = await fetch(
       `${this.baseUrl}/connections/${encodeURIComponent(connId)}/export?format=${encodeURIComponent(format)}`,
       { headers }

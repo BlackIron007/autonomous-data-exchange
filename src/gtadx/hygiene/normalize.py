@@ -11,21 +11,22 @@ import phonenumbers
 import pyarrow as pa
 import pycountry
 
+from gtadx.hygiene.legal_forms import canonicalize_entity_name
+
 if TYPE_CHECKING:
     from gtadx.schema.ir import EntityMapping, EntitySchema
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
-_ORG_SUFFIX_RE = re.compile(
-    r"(?:\b(?:corporation|corp|incorporated|inc|private\s+limited|pvt\s+ltd|pvt|limited|ltd|llc|llp|gmbh|plc|co|company)\s*)+$",
-    re.IGNORECASE,
-)
 _CURRENCY_DOT_DEC_RE = re.compile(
-    r"^\s*([+-]?)\s*(?:[$₹€£¥]|INR|USD|EUR|GBP)?\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:[$₹€£¥]|INR|USD|EUR|GBP)?\s*$",
+    r"^\s*([+-]?)\s*(?:[$₹€£¥]|INR|USD|EUR|GBP|CAD|AUD|SGD|JPY)?\s*([+-]?)\s*"
+    r"((?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:\.\d+)?)\s*"
+    r"(?:[$₹€£¥]|INR|USD|EUR|GBP|CAD|AUD|SGD|JPY)?\s*$",
     re.IGNORECASE,
 )
 _CURRENCY_EURO_DEC_RE = re.compile(
-    r"^\s*([+-]?)\s*(?:[$₹€£¥]|EUR)?\s*([+-]?\d{1,3}(?:\.\d{3})*,\d{1,2})\s*(?:[$₹€£¥]|EUR)?\s*$",
+    r"^\s*([+-]?)\s*(?:[$₹€£¥]|EUR)?\s*([+-]?)\s*"
+    r"((?:\d{1,3}(?:[.\s]\d{3})+|\d+),\d{1,2})\s*(?:[$₹€£¥]|EUR)?\s*$",
     re.IGNORECASE,
 )
 _COUNTRY_ALIASES: dict[str, str] = {
@@ -84,13 +85,13 @@ def canonical_entity_match_key(value: str | None, field_name: str = "") -> str:
     if "phone" in low_col or "mobile" in low_col or "tel" in low_col:
         digits = re.sub(r"\D+", "", raw)
         return digits[-10:] if len(digits) >= 7 else canonical_match_key(raw)
-    base = canonical_match_key(raw)
-    stripped = _ORG_SUFFIX_RE.sub("", base).strip()
-    candidate = stripped if stripped else base
-    tokens = candidate.split()
+    canon, tokens = canonicalize_entity_name(raw)
+    if not canon:
+        canon = canonical_match_key(raw)
+        tokens = canon.split()
     if len(tokens) > 1 and tokens[0] == "the":
-        candidate = " ".join(tokens[1:])
-    return _WHITESPACE_RE.sub(" ", candidate).strip()
+        canon = " ".join(tokens[1:])
+    return _WHITESPACE_RE.sub(" ", canon).strip()
 
 
 def normalize_phone_e164(value: str | None, default_region: str = "US") -> str | None:
@@ -119,7 +120,7 @@ def normalize_country_iso2(value: str | None) -> str | None:
         match = pycountry.countries.lookup(cleaned)
         return str(match.alpha_2)
     except LookupError:
-        return cleaned.upper()
+        return cleaned.upper() if (len(cleaned) == 2 and cleaned.isalpha()) else cleaned
 
 
 def is_country_column(field_name: str, semantic_hint: str | None = None) -> bool:
@@ -150,7 +151,7 @@ def normalize_numeric_currency(
     if not raw:
         return None, False
 
-    # Already plain unformatted numeric string ("100", "42.5") -> not counted as currency clean
+    # Already plain unformatted numeric string ("100", "-42.5") -> not counted as currency clean
     try:
         plain = float(raw)
         if target_is_int and plain.is_integer():
@@ -159,24 +160,30 @@ def normalize_numeric_currency(
     except ValueError:
         pass
 
-    sign_mul = -1.0 if raw.startswith("-") or "(-" in raw else 1.0
-    m_euro = _CURRENCY_EURO_DEC_RE.match(raw)
+    paren_neg = False
+    work = raw
+    if work.startswith("(") and work.endswith(")") and len(work) > 2:
+        paren_neg = True
+        work = work[1:-1].strip()
+
+    sign_mul = -1.0 if paren_neg or work.startswith("-") or "(-" in raw else 1.0
+    m_euro = _CURRENCY_EURO_DEC_RE.match(work)
     if m_euro:
-        sign_tok, num_part = m_euro.groups()
-        if sign_tok == "-":
+        sign_tok, inner_sign, num_part = m_euro.groups()
+        if sign_tok == "-" or inner_sign == "-":
             sign_mul = -1.0
-        canonical = num_part.replace(".", "").replace(",", ".")
+        canonical = num_part.replace(".", "").replace(" ", "").replace(",", ".")
         val = abs(float(canonical)) * sign_mul
         if target_is_int and val.is_integer():
             return int(val), True
         return (round(val) if target_is_int else val), True
 
-    m_dot = _CURRENCY_DOT_DEC_RE.match(raw)
+    m_dot = _CURRENCY_DOT_DEC_RE.match(work)
     if m_dot:
-        sign_tok, num_part = m_dot.groups()
-        if sign_tok == "-":
+        sign_tok, inner_sign, num_part = m_dot.groups()
+        if sign_tok == "-" or inner_sign == "-":
             sign_mul = -1.0
-        canonical = num_part.replace(",", "")
+        canonical = num_part.replace(",", "").replace(" ", "")
         val = abs(float(canonical)) * sign_mul
         if target_is_int and val.is_integer():
             return int(val), True
@@ -232,11 +239,23 @@ def normalize_flexible_date(
     except ValueError:
         pass
 
+    month_name_fmts = [
+        "%d-%b-%Y",
+        "%d %b %Y",
+        "%d-%B-%Y",
+        "%d %B %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d-%b-%y",
+        "%Y-%b-%d",
+    ]
     fmts = (
         ["%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%m/%d/%Y", "%m-%d-%Y"]
         if day_first
         else ["%Y/%m/%d", "%m/%d/%Y", "%m-%d-%Y", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"]
-    )
+    ) + month_name_fmts
     for fmt in fmts:
         try:
             dt = datetime.strptime(text, fmt).replace(tzinfo=UTC)
@@ -279,12 +298,33 @@ def cleanse_table(
     columns_data: dict[str, list[Any]] = table.to_pydict()
     row_count = table.num_rows
 
+    # Infer row-level country codes for country-aware E.164 phone parsing.
+    row_regions: list[str] = [default_region] * row_count
+    country_col_candidate = next(
+        (
+            col
+            for col in columns_data
+            if hints.get(col) == "country" or is_country_column(col, hints.get(col))
+        ),
+        None,
+    )
+    if country_col_candidate:
+        for idx, raw_c in enumerate(columns_data[country_col_candidate]):
+            iso2 = normalize_country_iso2(str(raw_c)) if raw_c is not None else None
+            if iso2 and len(iso2) == 2 and iso2.isalpha() and iso2.isupper():
+                row_regions[idx] = iso2
+
     for col_name, values in list(columns_data.items()):
         hint = hints.get(col_name)
         if hint == "phone":
             columns_data[col_name] = [
-                normalize_phone_e164(v, default_region=default_region) if v is not None else None
-                for v in values
+                normalize_phone_e164(
+                    v,
+                    default_region=row_regions[idx] if idx < len(row_regions) else default_region,
+                )
+                if v is not None
+                else None
+                for idx, v in enumerate(values)
             ]
         elif hint == "country":
             columns_data[col_name] = [

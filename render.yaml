@@ -1,0 +1,35 @@
+# Render Free Docker Web Service Blueprint (GT-ADX Control Plane Backend)
+services:
+  - type: web
+    name: gt-adx-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health/ready
+    envVars:
+      - key: GTADX_ENV
+        value: production
+      - key: GTADX_STATE_DB
+        value: /tmp/gtadx/state.sqlite
+      - key: GTADX_TEMP_DIR
+        value: /tmp/gtadx/staging
+      - key: GTADX_DUCKDB_MEMORY_LIMIT
+        value: 200MB
+      - key: GTADX_DUCKDB_THREADS
+        value: "1"
+      - key: GTADX_ALLOW_PRIVATE_NETWORK
+        value: "false"
+      - key: GTADX_MAX_UPLOAD_MB
+        value: "25"
+      - key: GTADX_MAX_CONNECTIONS_PER_SESSION
+        value: "8"
+      - key: GTADX_MAX_SESSION_STORAGE_MB
+        value: "100"
+      - key: GTADX_SESSION_TTL_SECONDS
+        value: "1800"
+      - key: GTADX_CORS_ORIGINS
+        sync: false
+      - key: GTADX_ACCESS_PASSCODE
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false

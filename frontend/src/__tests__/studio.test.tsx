@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { ReactNode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ErrorBoundary } from "@/components/studio/ErrorBoundary";
 import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
+import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
 import { RunEvent } from "@/types/studio";
 import { MockStudioTransport } from "./mockStudioTransport";
@@ -73,6 +76,8 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
         expect(content).not.toMatch(/Interactive Client Sandbox/i);
         expect(content).not.toMatch(/sandboxClient/);
         expect(content).not.toMatch(/seed-sample-run/);
+        expect(content).not.toMatch(/\bVERCEL\b/);
+        expect(content).not.toMatch(/\bRENDER\b/);
       }
     }
 
@@ -597,5 +602,214 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     });
     expect(await screen.findByTestId("duplicate-merge-D001")).toHaveTextContent("Kept separate");
     assertNoBannedJargonInPrimaryUI(container, "Milestone 5.2 flow");
+  });
+
+  it("verifies Milestone 5.3 cold-start wake retry, passcode gate, wss URL, ErrorBoundary, zero-row/pagination, duplicate Continue guard, and View Report iframe", async () => {
+    // 1. LiveEngineTransport https -> wss upgrade + session ID generation
+    const liveHttps = new LiveEngineTransport("https://api.gtadx.example.com/");
+    expect(liveHttps.wsBaseUrl).toBe("wss://api.gtadx.example.com");
+    expect(liveHttps.sessionId).toMatch(/^sess_/);
+
+    // 2. Cold-start wake-up retry ("Starting engine..." -> "Ready")
+    const coldTransport = new MockStudioTransport();
+    let healthAttempt = 0;
+    vi.spyOn(coldTransport, "checkHealth").mockImplementation(async () => {
+      healthAttempt += 1;
+      if (healthAttempt <= 2) {
+        return {
+          ok: false,
+          service: "unreachable",
+          ai_mode: "deterministic",
+          ai_status_label: "Offline",
+        };
+      }
+      return {
+        ok: true,
+        service: "gt-adx",
+        ai_mode: "deterministic",
+        ai_status_label: "Ready",
+        passcode_required: true,
+        private_network_allowed: false,
+        max_upload_mb: 25,
+      };
+    });
+    coldTransport.expectedPasscode = "gt-unlock-2026";
+    // Before passcode unlock, listConnections simulates 401
+    let unlockedServer = false;
+    const origListConns = coldTransport.listConnections.bind(coldTransport);
+    vi.spyOn(coldTransport, "listConnections").mockImplementation(async () => {
+      if (!unlockedServer) throw new Error("Workspace passcode required or invalid.");
+      return origListConns();
+    });
+    const origVerify = coldTransport.verifyPasscode.bind(coldTransport);
+    vi.spyOn(coldTransport, "verifyPasscode").mockImplementation(async (code) => {
+      const res = await origVerify(code);
+      unlockedServer = true;
+      return res;
+    });
+
+    const { container, unmount } = render(
+      <StudioWorkspace
+        transport={coldTransport}
+        healthRetryIntervalMs={5}
+        healthRetryMaxAttempts={5}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("engine-status-pill")).toHaveTextContent("Starting engine...");
+    });
+
+    const unlockCard = await screen.findByTestId("passcode-unlock-card");
+    expect(unlockCard).toHaveTextContent("Enter Workspace Passcode");
+    await waitFor(() => {
+      expect(screen.getByTestId("engine-status-pill")).toHaveTextContent("Ready");
+    });
+    assertNoBannedJargonInPrimaryUI(container, "Passcode unlock card");
+
+    // Wrong passcode displays error; right passcode unlocks cleanly
+    fireEvent.change(screen.getByTestId("passcode-input"), { target: { value: "bad" } });
+    fireEvent.click(screen.getByTestId("passcode-submit-btn"));
+    expect(await screen.findByTestId("passcode-error")).toHaveTextContent(/invalid|required/i);
+
+    fireEvent.change(screen.getByTestId("passcode-input"), {
+      target: { value: "gt-unlock-2026" },
+    });
+    fireEvent.click(screen.getByTestId("passcode-submit-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("passcode-unlock-card")).not.toBeInTheDocument();
+    });
+
+    // Private network checkbox hidden when private_network_allowed=false
+    fireEvent.click(screen.getByTestId("source-tile-api"));
+    expect(screen.queryByTestId("source-private-net-checkbox")).not.toBeInTheDocument();
+
+    // Pagination + 0-row badge on Step 1
+    const origListEnt = coldTransport.listEntities.bind(coldTransport);
+    vi.spyOn(coldTransport, "listEntities").mockImplementation(async (cid, params) => {
+      const base = await origListEnt(cid, params);
+      if (cid.startsWith("conn_src") && (params?.offset ?? 0) === 0) {
+        return {
+          ...base,
+          total: 3,
+          entities: [
+            { ...base.entities[0], row_count: 0 },
+            base.entities[1],
+          ],
+        };
+      }
+      if (cid.startsWith("conn_src") && (params?.offset ?? 0) === 2) {
+        return {
+          ...base,
+          total: 3,
+          entities: [
+            {
+              name: "Extra_Table",
+              primary_key: "ID",
+              field_count: 2,
+              fk_count: 0,
+              side_effect_count: 0,
+              row_count: 5,
+            },
+          ],
+        };
+      }
+      return base;
+    });
+    const origGetDetail = coldTransport.getEntityDetail.bind(coldTransport);
+    vi.spyOn(coldTransport, "getEntityDetail").mockImplementation(async (cid, entName) => {
+      if (entName === "Extra_Table") {
+        return {
+          name: "Extra_Table",
+          primary_key: "ID",
+          natural_keys: [],
+          fields: [
+            {
+              name: "ID",
+              field_type: "string",
+              nullable: false,
+              is_primary_key: true,
+              is_natural_key: false,
+              is_auto_number: false,
+              read_only: false,
+            },
+            {
+              name: "DEPT_CODE",
+              field_type: "string",
+              nullable: true,
+              is_primary_key: false,
+              is_natural_key: false,
+              is_auto_number: false,
+              read_only: false,
+            },
+          ],
+          foreign_keys: [],
+          side_effects: [],
+        };
+      }
+      return origGetDetail(cid, entName);
+    });
+    fireEvent.click(screen.getByTestId("source-tile-file"));
+    const csvFile = new File(["ID,DEPT_CODE,DEPT_NAME\n1,FIN,Finance\n"], "company.csv", {
+      type: "text/csv",
+    });
+    fireEvent.change(screen.getByTestId("source-file-input"), {
+      target: { files: [csvFile] },
+    });
+    expect(await screen.findByTestId("empty-entity-badge-Departments")).toHaveTextContent(
+      "0 rows (empty)"
+    );
+    await screen.findByTestId("target-connected-banner");
+    const loadMoreBtn = await screen.findByTestId("load-more-entities-btn");
+    fireEvent.click(loadMoreBtn);
+    expect(await screen.findByTestId("entity-row-Extra_Table")).toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(container, "Step 1 zero-row and pagination");
+
+    // Step 2: unresolved duplicate targets disable Continue button + show guard hint
+    await waitFor(() => {
+      expect(screen.getByTestId("continue-to-match-btn")).not.toBeDisabled();
+    });
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+    await screen.findByTestId("entity-switcher");
+    fireEvent.click(screen.getByTestId("add-mapping-row-btn"));
+    const allSelects = screen.getAllByTestId(/^target-col-select-/);
+    fireEvent.change(allSelects[allSelects.length - 1], { target: { value: "DEPT_CODE" } });
+    expect(await screen.findByTestId("mapping-continue-guard-hint")).toBeInTheDocument();
+    expect(screen.getByTestId("continue-to-clean-btn")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("undo-mapping-btn"));
+    fireEvent.click(screen.getByTestId("undo-mapping-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("continue-to-clean-btn")).not.toBeDisabled();
+    });
+
+    // Step 3 -> Step 4 View Report inline iframe modal
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    await screen.findByTestId("card-duplicate-cleanup");
+    fireEvent.click(screen.getByTestId("approve-start-transfer-btn"));
+    fireEvent.click(await screen.findByTestId("view-report-btn"));
+    expect(await screen.findByTestId("report-preview-modal")).toBeInTheDocument();
+    const iframe = screen.getByTestId("report-preview-iframe");
+    expect(iframe).toHaveAttribute("sandbox", "");
+    assertNoBannedJargonInPrimaryUI(container, "Step 4 View Report modal");
+    fireEvent.click(screen.getByTestId("close-report-modal-btn"));
+    unmount();
+
+    // 3. ErrorBoundary recovery card (suppress expected React error console noise)
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    function Boom(): ReactNode {
+      throw new Error("Simulated render crash");
+    }
+    try {
+      const eb = render(
+        <ErrorBoundary>
+          <Boom />
+        </ErrorBoundary>
+      );
+      expect(eb.getByTestId("workspace-error-boundary")).toHaveTextContent("Something went wrong");
+      expect(eb.getByTestId("reload-workspace-btn")).toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(eb.container, "ErrorBoundary card");
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

@@ -479,10 +479,8 @@ def validate_safe_scalar_sql(expr: str) -> None:
     """Ensure AI-generated transform_sql contains only safe scalar expressions (no I/O/DDL)."""
     if not expr or not expr.strip():
         raise ValueError("Empty SQL expression rejected")
-    if _UNSAFE_SQL_RE.search(expr):
-        raise ValueError(f"Unsafe or non-scalar SQL expression rejected: {expr!r}")
 
-    # Verify balanced string quotes and parentheses to prevent alias-escape injections
+    # Verify balanced string quotes and parentheses first so literals cannot smuggle SQL out.
     depth = 0
     in_single = False
     in_double = False
@@ -517,6 +515,15 @@ def validate_safe_scalar_sql(expr: str) -> None:
     if in_single or in_double or depth != 0:
         raise ValueError(f"Unterminated quote or parentheses in SQL expression: {expr!r}")
 
+    # Strip balanced single-quoted literals before checking comment/statement separators,
+    # then also strip balanced double-quoted identifiers before keyword allow-list check.
+    no_single = re.sub(r"'(?:''|[^'])*'", "''", expr)
+    if re.search(r";|--|/\*", no_single):
+        raise ValueError(f"Unsafe or non-scalar SQL expression rejected: {expr!r}")
+    unquoted = re.sub(r'"(?:""|[^"])*"', '""', no_single)
+    if _UNSAFE_SQL_RE.search(unquoted):
+        raise ValueError(f"Unsafe or non-scalar SQL expression rejected: {expr!r}")
+
 
 _ID_COLUMN_TOKENS = frozenset({"id", "pk", "key", "uuid", "guid", "row_id", "__row_id"})
 
@@ -529,26 +536,41 @@ def infer_identity_fields(entity: EntitySchema) -> dict[str, Any]:
 
     for fld in entity.fields:
         low = fld.name.lower()
+        norm_low = re.sub(r"[^a-z0-9]+", "_", low).strip("_")
         if (
             fld.is_primary_key
             or fld.is_auto_number
             or fld.name == "__row_id"
-            or low in _ID_COLUMN_TOKENS
-            or low.endswith(("_id", "_pk", "_key", "_uuid", "_guid", "__c_id"))
+            or norm_low in _ID_COLUMN_TOKENS
+            or norm_low.endswith(
+                (
+                    "_id",
+                    "_pk",
+                    "_key",
+                    "_uuid",
+                    "_guid",
+                    "_code",
+                    "_num",
+                    "_number",
+                    "_no",
+                    "_ref",
+                    "__c_id",
+                )
+            )
         ):
             continue
         if fld.field_type not in {FieldType.STRING}:
             continue
         if fld.semantic_hint == "email" or any(
-            tok in low for tok in ("email", "e_mail", "mail")
+            tok in norm_low for tok in ("email", "e_mail", "mail")
         ):
             email_cols.append(fld.name)
         elif fld.semantic_hint == "phone" or any(
-            tok in low for tok in ("phone", "mobile", "tel")
+            tok in norm_low for tok in ("phone", "mobile", "tel")
         ):
             phone_cols.append(fld.name)
         elif any(
-            tok in low
+            tok in norm_low
             for tok in (
                 "full_name",
                 "account_name",

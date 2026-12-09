@@ -6,12 +6,12 @@ import json
 import re
 from typing import Any
 
-import duckdb
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
 from gtadx.connectors.base import ProtocolConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.planner import CycleBreakingPlanner
 from gtadx.engine.state import RecordStatus, StateStore, WALAction
 from gtadx.hitl.gates import GateDecisionType, GateName, compute_artifact_hash
@@ -628,7 +628,7 @@ def _apply_duckdb_repair_sql(
     tbl = pa.Table.from_pylist(rows)
     other_cols = [f'"{c}"' for c in tbl.column_names if c != target_field]
     select_parts = [*other_cols, f'({repair_sql}) AS "{target_field}"']
-    con = duckdb.connect(":memory:")
+    con = open_duckdb(":memory:")
     try:
         con.register("q_rows", tbl)
         return con.sql(f"SELECT {', '.join(select_parts)} FROM q_rows").to_arrow_table()

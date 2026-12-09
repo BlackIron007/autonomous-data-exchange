@@ -9,6 +9,7 @@ interface StudioHeaderProps {
   maxReachedStep: StudioStep;
   onSelectStep: (step: StudioStep) => void;
   liveHealthy: boolean | null;
+  wakingEngine?: boolean;
 }
 
 const STEPS: Array<{ step: StudioStep; label: string }> = [
@@ -23,6 +24,7 @@ export function StudioHeader({
   maxReachedStep,
   onSelectStep,
   liveHealthy,
+  wakingEngine = false,
 }: StudioHeaderProps) {
   const [helpOpen, setHelpOpen] = useState(false);
 
@@ -111,17 +113,21 @@ export function StudioHeader({
               className={`w-2 h-2 rounded-full ${
                 liveHealthy === true
                   ? "bg-gt-teal"
-                  : liveHealthy === false
-                    ? "bg-gt-coral"
-                    : "bg-gt-amber"
+                  : wakingEngine
+                    ? "bg-gt-amber animate-pulse"
+                    : liveHealthy === false
+                      ? "bg-gt-coral"
+                      : "bg-gt-amber animate-pulse"
               }`}
             />
             <span>
               {liveHealthy === true
                 ? "Ready"
-                : liveHealthy === false
-                  ? "Offline"
-                  : "Connecting"}
+                : wakingEngine
+                  ? "Starting engine..."
+                  : liveHealthy === false
+                    ? "Offline"
+                    : "Connecting"}
             </span>
           </div>
 

@@ -6,10 +6,10 @@ import re
 import uuid
 from typing import Any, Literal
 
-import duckdb
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.transform import _mask_pii_fields
 from gtadx.schema.ai_mapper import validate_safe_scalar_sql
 from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType
@@ -17,13 +17,13 @@ from gtadx.schema.llm_provider import UniversalLLMClient
 from gtadx.security.redactor import redact_dict
 
 _PREDICATE_RE = re.compile(
-    r"^(?P<lhs>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"^(?P<lhs>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_ \-]*?)\s*"
     r"(?P<op>is\s+not|is|>=|<=|!=|<>|==|=|>|<)\s*"
     r"(?P<rhs>.+)$",
     re.IGNORECASE,
 )
 _SET_WHEN_RE = re.compile(
-    r"\bset\s+(?P<col>[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|to)\s*"
+    r"\bset\s+(?P<col>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_ \-]*?)\s*(?:=|to)\s*"
     r"(?P<val>'[^']*'|-?\d+(?:\.\d+)?|true|false|null)"
     r"(?:\s+when\s+(?P<cond>.+))?$",
     re.IGNORECASE,
@@ -70,9 +70,17 @@ def _quote(ident: str) -> str:
 
 
 def _resolve_field(name: str, schema: EntitySchema) -> FieldSchema | None:
-    low = name.strip().lower()
+    stripped = name.strip()
+    if stripped.startswith('"') and stripped.endswith('"') and len(stripped) >= 2:
+        stripped = stripped[1:-1].replace('""', '"').strip()
+    low = stripped.lower()
+    norm = re.sub(r"[^a-z0-9]+", "_", low).strip("_")
     for f in schema.fields:
         if f.name.lower() == low:
+            return f
+    for f in schema.fields:
+        f_norm = re.sub(r"[^a-z0-9]+", "_", f.name.lower()).strip("_")
+        if f_norm == norm and norm:
             return f
     return None
 
@@ -107,6 +115,16 @@ def _format_literal(raw_rhs: str) -> str:
     return f"'{escaped}'"
 
 
+def _numeric_expr_from_varchar(col_sql: str) -> str:
+    """Safely cast currency/accounting strings (e.g. '₹-500', '($1,200.00)') to DOUBLE."""
+    cleaned = f"REGEXP_REPLACE(CAST({col_sql} AS VARCHAR), '[^0-9.-]', '', 'g')"
+    return (
+        f"(CASE WHEN REGEXP_MATCHES(TRIM(CAST({col_sql} AS VARCHAR)), '^\\([^)]+\\)$') "
+        f"THEN -TRY_CAST({cleaned} AS DOUBLE) "
+        f"ELSE TRY_CAST({cleaned} AS DOUBLE) END)"
+    )
+
+
 def _compile_atomic_predicate(atom: str, schema: EntitySchema) -> str:
     m = _PREDICATE_RE.match(atom.strip())
     if not m:
@@ -115,6 +133,7 @@ def _compile_atomic_predicate(atom: str, schema: EntitySchema) -> str:
     op_raw = re.sub(r"\s+", " ", m.group("op").strip().lower())
     rhs_raw = m.group("rhs").strip()
 
+    fld: FieldSchema | None = None
     if lhs_raw.lower() == "year" and _resolve_field("year", schema) is None:
         lhs_sql = _resolve_year_expr(schema)
     else:
@@ -129,6 +148,13 @@ def _compile_atomic_predicate(atom: str, schema: EntitySchema) -> str:
         if op_raw in {"is not", "!=", "<>"}:
             return f"{lhs_sql} IS NOT NULL"
         raise ValueError(f"Unsupported NULL operator {op_raw!r}")
+
+    if (
+        fld is not None
+        and fld.field_type == FieldType.STRING
+        and re.match(r"^-?\d+(?:\.\d+)?$", rhs_raw)
+    ):
+        lhs_sql = _numeric_expr_from_varchar(lhs_sql)
 
     rhs_sql = _format_literal(rhs_raw)
     op_map = {"is": "=", "is not": "!=", "==": "=", "=": "=", "!=": "!=", "<>": "!="}
@@ -161,7 +187,8 @@ def deterministic_compile_business_rule(
     text = rule_text.strip()
     if not text:
         raise ValueError("Rule text cannot be empty")
-    validate_safe_scalar_sql(text)
+    if "\x00" in text or len(text) > 2000:
+        raise ValueError("Rule text is invalid or exceeds maximum allowed length")
 
     # Extract optional exclusion clause & assignment clauses
     exclude_sql: str | None = None
@@ -258,7 +285,7 @@ def validate_business_rule_sql(rule: BusinessRuleSpec, schema: EntitySchema) -> 
         f"CAST(NULL AS {duck_types.get(f.field_type, 'VARCHAR')}) AS {_quote(f.name)}"
         for f in schema.fields
     )
-    con = duckdb.connect(":memory:")
+    con = open_duckdb(":memory:")
     try:
         con.execute(f"CREATE TABLE _schema_probe AS SELECT {cols_def} WHERE FALSE")
         if rule.exclude_where_sql:
@@ -268,7 +295,7 @@ def validate_business_rule_sql(rule: BusinessRuleSpec, schema: EntitySchema) -> 
             )
         for col, expr in rule.column_updates.items():
             con.execute(f"SELECT ({expr}) AS {_quote(col)} FROM _schema_probe")
-    except duckdb.Error as exc:
+    except Exception as exc:
         raise ValueError(f"Invalid DuckDB rule SQL against schema {schema.name!r}: {exc}") from exc
     finally:
         con.close()
@@ -335,7 +362,7 @@ class BusinessRuleEngine:
                 rule=rule, rows_before=0, rows_excluded=0, rows_modified=0, sample_diffs=[]
             )
 
-        con = duckdb.connect(":memory:")
+        con = open_duckdb(":memory:")
         try:
             con.register("_rule_src", table)
             excl_expr = (
@@ -346,80 +373,139 @@ class BusinessRuleEngine:
 
             col_names = table.column_names
             proj_parts: list[str] = []
+            modified_terms: list[str] = []
             for cname in col_names:
                 c_q = _quote(cname)
                 if cname in rule.column_updates:
-                    proj_parts.append(f"({rule.column_updates[cname]}) AS {c_q}")
+                    upd = rule.column_updates[cname]
+                    proj_parts.append(f"({upd}) AS {c_q}")
+                    modified_terms.append(f"(({upd}) IS DISTINCT FROM {c_q})")
                 else:
                     proj_parts.append(c_q)
             for extra_col, expr in rule.column_updates.items():
                 if extra_col not in col_names:
                     proj_parts.append(f"({expr}) AS {_quote(extra_col)}")
+                    modified_terms.append("TRUE")
 
-            before_rows = table.to_pylist()
-            eval_tbl = con.sql(
-                f"SELECT ({excl_expr}) AS __gt_excluded, {', '.join(proj_parts)} FROM _rule_src"
-            ).to_arrow_table()
-            after_rows = eval_tbl.to_pylist()
+            mod_expr = " OR ".join(modified_terms) if modified_terms else "FALSE"
+            agg_row = con.execute(
+                f"""
+                WITH tagged AS (
+                    SELECT
+                        ROW_NUMBER() OVER () AS __gt_idx,
+                        ({excl_expr}) AS __gt_excluded,
+                        ({mod_expr}) AS __gt_modified
+                    FROM _rule_src
+                )
+                SELECT
+                    COUNT(*) AS rows_before,
+                    COALESCE(SUM(CASE WHEN __gt_excluded THEN 1 ELSE 0 END), 0) AS rows_excluded,
+                    COALESCE(
+                        SUM(CASE WHEN NOT __gt_excluded AND __gt_modified THEN 1 ELSE 0 END),
+                        0
+                    ) AS rows_modified
+                FROM tagged
+                """
+            ).fetchone()
+            rows_before = int(agg_row[0]) if agg_row else 0
+            rows_excluded = int(agg_row[1]) if agg_row else 0
+            rows_modified = int(agg_row[2]) if agg_row else 0
+
+            # Sample only up to `limit` rows via DuckDB ORDER BY + LIMIT (never full to_pylist).
+            sample_indices = con.execute(
+                f"""
+                WITH tagged AS (
+                    SELECT
+                        ROW_NUMBER() OVER () AS __gt_idx,
+                        ({excl_expr}) AS __gt_excluded,
+                        ({mod_expr}) AS __gt_modified
+                    FROM _rule_src
+                )
+                SELECT __gt_idx
+                FROM tagged
+                ORDER BY CASE WHEN __gt_excluded OR __gt_modified THEN 0 ELSE 1 END, __gt_idx ASC
+                LIMIT ?
+                """,
+                [max(1, limit)],
+            ).fetchall()
+            picked_ids = {int(r[0]) for r in sample_indices}
+
+            before_by_idx: dict[int, dict[str, Any]] = {}
+            after_rows_sample: list[dict[str, Any]] = []
+            if picked_ids:
+                id_csv = ", ".join(str(i) for i in sorted(picked_ids))
+                before_tbl = con.sql(
+                    f"""
+                    SELECT * FROM (
+                        SELECT ROW_NUMBER() OVER () AS __gt_idx, * FROM _rule_src
+                    ) WHERE __gt_idx IN ({id_csv})
+                    """
+                ).to_arrow_table()
+                for br in before_tbl.to_pylist():
+                    idx_val = int(br.pop("__gt_idx"))
+                    before_by_idx[idx_val] = br
+
+                after_tbl = con.sql(
+                    f"""
+                    SELECT
+                        __gt_idx,
+                        ({excl_expr}) AS __gt_excluded,
+                        ({mod_expr}) AS __gt_modified,
+                        {', '.join(proj_parts)}
+                    FROM (
+                        SELECT ROW_NUMBER() OVER () AS __gt_idx, * FROM _rule_src
+                    )
+                    WHERE __gt_idx IN ({id_csv})
+                    ORDER BY CASE WHEN ({excl_expr}) OR ({mod_expr}) THEN 0 ELSE 1 END, __gt_idx ASC
+                    """
+                ).to_arrow_table()
+                after_rows_sample = after_tbl.to_pylist()
         finally:
             con.close()
 
-        rows_before = len(before_rows)
-        rows_excluded = 0
-        rows_modified = 0
-        interesting: list[RuleSampleDiff] = []
-        unchanged: list[RuleSampleDiff] = []
-
-        for idx, (b_row, a_full) in enumerate(zip(before_rows, after_rows, strict=False)):
-            is_excl = bool(a_full.get("__gt_excluded"))
-            a_row = {k: v for k, v in a_full.items() if k != "__gt_excluded"}
+        diffs: list[RuleSampleDiff] = []
+        for a_full in after_rows_sample[:limit]:
+            idx_val = int(a_full.pop("__gt_idx"))
+            is_excl = bool(a_full.pop("__gt_excluded"))
+            is_mod = bool(a_full.pop("__gt_modified"))
+            b_row = before_by_idx.get(idx_val, {})
             safe_before = _mask_pii_fields(b_row) if redact_pii else redact_dict(b_row)
-            safe_after = _mask_pii_fields(a_row) if redact_pii else redact_dict(a_row)
-
             if is_excl:
-                rows_excluded += 1
-                if len(interesting) < limit:
-                    interesting.append(
-                        RuleSampleDiff(
-                            row_index=idx + 1,
-                            status="EXCLUDED",
-                            before_row=safe_before,
-                            after_row={},
-                        )
-                    )
-                continue
-
-            changed = any(
-                col in b_row and b_row[col] != a_row.get(col) for col in rule.column_updates
-            ) or any(col not in b_row for col in rule.column_updates)
-            if changed:
-                rows_modified += 1
-                if len(interesting) < limit:
-                    interesting.append(
-                        RuleSampleDiff(
-                            row_index=idx + 1,
-                            status="MODIFIED",
-                            before_row=safe_before,
-                            after_row=safe_after,
-                        )
-                    )
-            elif len(unchanged) < limit:
-                unchanged.append(
+                diffs.append(
                     RuleSampleDiff(
-                        row_index=idx + 1,
+                        row_index=idx_val,
+                        status="EXCLUDED",
+                        before_row=safe_before,
+                        after_row={},
+                    )
+                )
+            elif is_mod:
+                safe_after = _mask_pii_fields(a_full) if redact_pii else redact_dict(a_full)
+                diffs.append(
+                    RuleSampleDiff(
+                        row_index=idx_val,
+                        status="MODIFIED",
+                        before_row=safe_before,
+                        after_row=safe_after,
+                    )
+                )
+            else:
+                safe_after = _mask_pii_fields(a_full) if redact_pii else redact_dict(a_full)
+                diffs.append(
+                    RuleSampleDiff(
+                        row_index=idx_val,
                         status="UNCHANGED",
                         before_row=safe_before,
                         after_row=safe_after,
                     )
                 )
 
-        combined = (interesting + unchanged)[:limit]
         return RuleImpactPreview(
             rule=rule,
             rows_before=rows_before,
             rows_excluded=rows_excluded,
             rows_modified=rows_modified,
-            sample_diffs=combined,
+            sample_diffs=diffs,
             llm_tokens_at_runtime=0,
         )
 
@@ -438,7 +524,7 @@ class BusinessRuleEngine:
         for rule in rules:
             if current.num_rows == 0:
                 break
-            con = duckdb.connect(":memory:")
+            con = open_duckdb(":memory:")
             try:
                 con.register("_apply_src", current)
                 col_names = current.column_names

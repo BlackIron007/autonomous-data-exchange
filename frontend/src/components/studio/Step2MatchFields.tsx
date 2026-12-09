@@ -472,6 +472,8 @@ export function Step2MatchFields({
 
   const effectiveAddFieldProtocol =
     addFieldSnippetsSide === "source" ? sourceProtocol : targetProtocol;
+  const hasDuplicateTargets = Array.from(targetCounts.values()).some((c) => c > 1);
+  const hasEmptyMappings = activeMappings.length === 0;
   const showDatabaseScript =
     effectiveAddFieldProtocol === "sql" ||
     (!effectiveAddFieldProtocol && addFieldSnippetsSide === "target");
@@ -1339,6 +1341,20 @@ export function Step2MatchFields({
         </div>
       )}
 
+      {(hasDuplicateTargets || hasEmptyMappings) && (
+        <div
+          data-testid="mapping-continue-guard-hint"
+          className="border border-gt-coral/50 bg-red-50/50 rounded-md px-4 py-2.5 text-xs text-gt-coral font-medium flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+          <span>
+            {hasDuplicateTargets
+              ? "Each destination column can only be mapped once. Resolve duplicate targets to continue."
+              : "Map at least one source column to a destination column before continuing."}
+          </span>
+        </div>
+      )}
+
       {/* Bottom Action Bar */}
       <div className="flex items-center justify-between pt-2 border-t border-gt-border">
         <button
@@ -1353,7 +1369,7 @@ export function Step2MatchFields({
 
         <button
           type="button"
-          disabled={advancing}
+          disabled={advancing || hasDuplicateTargets || hasEmptyMappings}
           onClick={() => void handleContinue()}
           data-testid="continue-to-clean-btn"
           className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"

@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import hmac
+import logging
 import os
+import re
 import secrets
+import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 import httpx
@@ -16,17 +23,20 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel
 
 from gtadx.api.manager import (
     ConnectionProbeError,
     ControlPlaneManager,
     DuplicateSchemaError,
+    QuotaExceededError,
     RunConflictError,
     StaleArtifactHashError,
 )
@@ -67,7 +77,9 @@ from gtadx.api.models import (
     UpdateMappingRequest,
     UpdateMappingResponse,
 )
+from gtadx.config import RuntimeSettings
 from gtadx.connectors.file_upload import FileUploadOptions
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hitl.gates import GateName
 from gtadx.hygiene.rule_compiler import BusinessRuleSpec
 from gtadx.profiles.loader import list_profiles
@@ -75,18 +87,51 @@ from gtadx.schema.ir import EntitySchema
 from gtadx.security.redactor import redact_text
 from gtadx.security.ssrf import SSRFBlockedError
 
+logger = logging.getLogger(__name__)
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_PASSCODE_WINDOW_SECONDS = 300.0
+_PASSCODE_MAX_FAILURES = 10
+_WS_TICKET_TTL_SECONDS = 30.0
 
-def _verify_api_token(
-    authorization: str | None = Header(default=None),
-) -> None:
-    expected = os.environ.get("GTADX_API_TOKEN", "").strip()
-    if not expected:
-        return
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
-    supplied = authorization.removeprefix("Bearer ").strip()
-    if not secrets.compare_digest(supplied, expected):
-        raise HTTPException(status_code=403, detail="Invalid GTADX_API_TOKEN")
+
+class PasscodeVerifyRequest(BaseModel):
+    passcode: str = ""
+
+
+class WsTicketRequest(BaseModel):
+    run_id: str
+
+
+def _get_session_id(
+    x_gtadx_session: str | None = Header(default=None, alias="X-GTADX-Session"),
+) -> str:
+    raw = (x_gtadx_session or "default").strip()
+    return raw[:128] if raw else "default"
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    """Read UploadFile strictly in 1 MiB chunks, aborting early with HTTP 413 on overflow."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            max_mb = max(1, max_bytes // (1024 * 1024))
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size ({max_mb} MB).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
 
 
 def create_control_plane_app(
@@ -95,8 +140,72 @@ def create_control_plane_app(
     cors_origins: list[str] | None = None,
 ) -> FastAPI:
     """Create the decoupled GT-ADX FastAPI + WebSocket control plane application."""
-    mgr = manager or ControlPlaneManager()
-    app = FastAPI(title="GT-ADX Control Plane API", version="0.1.0")
+    owns_manager = manager is None
+    settings = manager.settings if manager is not None else RuntimeSettings.from_env()
+    mgr = manager or ControlPlaneManager(
+        state_db_path=settings.state_db_path,
+        settings=settings,
+    )
+    failed_passcode_attempts: dict[str, list[float]] = {}
+    ws_tickets: dict[str, tuple[str, str, float]] = {}
+
+    def _active_passcode() -> str:
+        return settings.access_passcode or os.environ.get("GTADX_ACCESS_PASSCODE", "").strip()
+
+    def _active_api_token() -> str:
+        return settings.api_token or os.environ.get("GTADX_API_TOKEN", "").strip()
+
+    def _check_passcode(client_ip: str, supplied: str | None) -> bool:
+        expected = _active_passcode()
+        if not expected:
+            return False
+        now = time.monotonic()
+        history = [
+            ts
+            for ts in failed_passcode_attempts.get(client_ip, [])
+            if now - ts < _PASSCODE_WINDOW_SECONDS
+        ]
+        failed_passcode_attempts[client_ip] = history
+        if len(history) >= _PASSCODE_MAX_FAILURES:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed passcode attempts. Please wait 5 minutes and try again.",
+            )
+        matched = bool(supplied) and hmac.compare_digest(
+            supplied.encode("utf-8"), expected.encode("utf-8")
+        )
+        if not matched:
+            history.append(now)
+            failed_passcode_attempts[client_ip] = history
+            raise HTTPException(status_code=401, detail="Workspace passcode required or invalid.")
+        return True
+
+    def _verify_request_auth(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_gtadx_passcode: str | None = Header(default=None, alias="X-GTADX-Passcode"),
+    ) -> None:
+        expected_token = _active_api_token()
+        if expected_token:
+            if not authorization or not authorization.startswith("Bearer "):
+                raise HTTPException(status_code=401, detail="Missing Bearer token")
+            supplied = authorization.removeprefix("Bearer ").strip()
+            if not hmac.compare_digest(supplied, expected_token):
+                raise HTTPException(status_code=403, detail="Invalid GTADX_API_TOKEN")
+        _check_passcode(_client_ip(request), x_gtadx_passcode)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if owns_manager:
+                mgr.close()
+            else:
+                with contextlib.suppress(Exception):
+                    mgr.state.checkpoint_wal()
+
+    app = FastAPI(title="GT-ADX Control Plane API", version="0.1.0", lifespan=_lifespan)
     app.state.manager = mgr
 
     @app.exception_handler(ConnectionProbeError)
@@ -107,26 +216,115 @@ def create_control_plane_app(
             content={"detail": exc.error_detail.plain_english_reason, **payload},
         )
 
-    origins = cors_origins or [
-        o.strip()
-        for o in os.environ.get(
-            "GTADX_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
-        ).split(",")
-        if o.strip()
+    @app.exception_handler(QuotaExceededError)
+    async def _handle_quota_error(_request: Any, exc: QuotaExceededError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+        )
+
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next: Any) -> Response:
+        try:
+            response: Response = await call_next(request)
+        except Exception:
+            # Handle inside CORSMiddleware so 500 responses still carry CORS + security headers.
+            logger.exception(
+                "Unhandled error while serving %s %s", request.method, request.url.path
+            )
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "detail": "Unexpected server error while processing your request.",
+                    "error_title": "Unexpected Server Error",
+                    "plain_english_reason": (
+                        "The transfer engine hit an unexpected internal error. "
+                        "Please review your configuration and try again."
+                    ),
+                },
+            )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        return response
+
+    origins = cors_origins or settings.cors_origins or [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
     ]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "X-GTADX-Session",
+            "X-GTADX-Passcode",
+        ],
+        expose_headers=["Content-Disposition"],
     )
 
-    auth_dep = [Depends(_verify_api_token)]
+    auth_dep = [Depends(_verify_request_auth)]
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "service": "gt-adx", **mgr.get_ai_health_status()}
+    async def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status": "ok",
+            "service": "gt-adx",
+            "env": settings.env,
+            "passcode_required": bool(_active_passcode()),
+            "private_network_allowed": settings.allow_private_network,
+            "max_upload_mb": settings.max_upload_mb,
+            **mgr.get_ai_health_status(),
+        }
+
+    @app.get("/health/live")
+    async def health_live() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    async def health_ready() -> Response:
+        try:
+            mgr.state.get_run_state("__health_probe__")
+            con = open_duckdb(":memory:", settings=settings)
+            try:
+                con.execute("SELECT 1").fetchone()
+            finally:
+                con.close()
+        except Exception:
+            return JSONResponse(status_code=503, content={"status": "unready"})
+        return JSONResponse(status_code=200, content={"status": "ready"})
+
+    @app.post("/auth/passcode")
+    async def verify_workspace_passcode(
+        request: Request,
+        req: PasscodeVerifyRequest,
+    ) -> dict[str, Any]:
+        required = _check_passcode(_client_ip(request), req.passcode)
+        return {"ok": True, "passcode_required": required}
+
+    @app.post("/auth/ws-ticket", dependencies=auth_dep)
+    async def issue_ws_ticket(
+        req: WsTicketRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
+        try:
+            sid = mgr._assert_run_access(req.run_id, session_id=session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        now = time.monotonic()
+        expired = [tok for tok, (_, _, exp) in ws_tickets.items() if exp < now]
+        for tok in expired:
+            ws_tickets.pop(tok, None)
+        ticket = secrets.token_urlsafe(24)
+        ws_tickets[ticket] = (sid, req.run_id, now + _WS_TICKET_TTL_SECONDS)
+        return {"ticket": ticket, "expires_in_seconds": int(_WS_TICKET_TTL_SECONDS)}
 
     @app.get("/profiles", dependencies=auth_dep)
     async def get_profiles() -> list[dict[str, str]]:
@@ -190,9 +388,12 @@ def create_control_plane_app(
         }
 
     @app.post("/connections", response_model=ConnectionSummary, dependencies=auth_dep)
-    async def create_connection(req: RegisterConnectionRequest) -> ConnectionSummary:
+    async def create_connection(
+        req: RegisterConnectionRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> ConnectionSummary:
         try:
-            summary = mgr.register_connection(req)
+            summary = mgr.register_connection(req, session_id=session_id)
             if (
                 req.protocol == "file_export"
                 and req.target_mirror_conn_id
@@ -202,19 +403,27 @@ def create_control_plane_app(
                     req.conn_id,
                     req.target_mirror_conn_id,
                     export_format=req.export_format,
+                    session_id=session_id,
                 )
             return summary
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SSRFBlockedError as exc:
+            is_hosted_lockout = not settings.allow_private_network
             err = ProbeErrorDetail(
                 error_title="Connection blocked by security policy",
                 plain_english_reason=(
-                    "Private, local, or restricted network addresses are blocked by default."
+                    redact_text(str(exc))
+                    if is_hosted_lockout
+                    else "Private, local, or restricted network addresses are blocked by default."
                 ),
                 suggested_fix=(
-                    "Use a public address or enable private network access for local servers."
+                    "Use a publicly reachable endpoint or upload your SQLite file."
+                    if is_hosted_lockout
+                    else "Use a public address or enable private network access for local servers."
                 ),
                 technical_detail=redact_text(str(exc)),
-                code="SSRF_BLOCKED",
+                code="PRIVATE_NETWORK_DISABLED" if is_hosted_lockout else "SSRF_BLOCKED",
             )
             raise ConnectionProbeError(400, err) from exc
         except FileNotFoundError as exc:
@@ -237,21 +446,31 @@ def create_control_plane_app(
             raise ConnectionProbeError(400, err) from exc
 
     @app.post("/connections/probe", response_model=ProbeConnectionResponse, dependencies=auth_dep)
-    async def probe_connection(req: ProbeConnectionRequest) -> ProbeConnectionResponse:
-        return await mgr.probe_connection(req)
+    async def probe_connection(
+        req: ProbeConnectionRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> ProbeConnectionResponse:
+        try:
+            return await mgr.probe_connection(req, session_id=session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/connections/{conn_id}/export", dependencies=auth_dep)
     async def export_connection(
         conn_id: str,
         format: Literal["xlsx", "csv"] = Query(default="xlsx"),
         entity: str | None = Query(default=None),
+        session_id: str = Depends(_get_session_id),
     ) -> Response:
         try:
-            data, mime, fname = mgr.export_connection_data(conn_id, fmt=format, entity=entity)
+            data, mime, fname = mgr.export_connection_data(
+                conn_id, fmt=format, entity=entity, session_id=session_id
+            )
+            safe_fname = re.sub(r"[^A-Za-z0-9_.-]+", "_", fname).strip("._") or f"export.{format}"
             return Response(
                 content=data,
                 media_type=mime,
-                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                headers={"Content-Disposition": f'attachment; filename="{safe_fname}"'},
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -268,8 +487,9 @@ def create_control_plane_app(
         skip_footer_rows: int = Form(default=0),
         sync_mode: Literal["full", "incremental"] = Form(default="full"),
         watermark_column: str | None = Form(default=None),
+        session_id: str = Depends(_get_session_id),
     ) -> ConnectionSummary:
-        payload = await file.read()
+        payload = await _read_upload_bounded(file, settings.max_upload_bytes)
         fname = file.filename or "upload.csv"
         if fname.lower().endswith((".sqlite", ".sqlite3", ".db")):
             try:
@@ -278,7 +498,10 @@ def create_control_plane_app(
                     filename=fname,
                     payload=payload,
                     role=role,
+                    session_id=session_id,
                 )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
@@ -288,6 +511,7 @@ def create_control_plane_app(
             skip_footer_rows=max(0, skip_footer_rows),
             sync_mode=sync_mode,
             watermark_column=watermark_column or None,
+            max_upload_bytes=settings.max_upload_bytes,
         )
         try:
             return mgr.register_file_upload(
@@ -295,7 +519,10 @@ def create_control_plane_app(
                 filename=fname,
                 payload=payload,
                 options=opts,
+                session_id=session_id,
             )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
@@ -304,21 +531,27 @@ def create_control_plane_app(
         file: UploadFile = File(...),
         conn_id: str = Form(default="sqlite_upload"),
         role: Literal["source", "target"] = Form(default="source"),
+        session_id: str = Depends(_get_session_id),
     ) -> ConnectionSummary:
-        payload = await file.read()
+        payload = await _read_upload_bounded(file, settings.max_upload_bytes)
         try:
             return await mgr.register_sqlite_upload(
                 conn_id=conn_id,
                 filename=file.filename or "database.sqlite",
                 payload=payload,
                 role=role,
+                session_id=session_id,
             )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.get("/connections", response_model=list[ConnectionSummary], dependencies=auth_dep)
-    async def list_connections() -> list[ConnectionSummary]:
-        return mgr.list_connections()
+    async def list_connections(
+        session_id: str = Depends(_get_session_id),
+    ) -> list[ConnectionSummary]:
+        return mgr.list_connections(session_id=session_id)
 
     @app.get(
         "/connections/{conn_id}/entities",
@@ -330,9 +563,12 @@ def create_control_plane_app(
         search: str = Query(default=""),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
+        session_id: str = Depends(_get_session_id),
     ) -> PaginatedEntitiesResponse:
         try:
-            return await mgr.list_entities(conn_id, search=search, limit=limit, offset=offset)
+            return await mgr.list_entities(
+                conn_id, search=search, limit=limit, offset=offset, session_id=session_id
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -341,9 +577,13 @@ def create_control_plane_app(
         response_model=EntityDetailResponse,
         dependencies=auth_dep,
     )
-    async def get_connection_entity(conn_id: str, entity_name: str) -> EntityDetailResponse:
+    async def get_connection_entity(
+        conn_id: str,
+        entity_name: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> EntityDetailResponse:
         try:
-            ent = await mgr.get_entity_detail(conn_id, entity_name)
+            ent = await mgr.get_entity_detail(conn_id, entity_name, session_id=session_id)
             return EntityDetailResponse(conn_id=conn_id, entity=ent)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -353,9 +593,13 @@ def create_control_plane_app(
         response_model=EntitySchema,
         dependencies=auth_dep,
     )
-    async def create_virtual_entity(conn_id: str, req: CreateVirtualEntityRequest) -> EntitySchema:
+    async def create_virtual_entity(
+        conn_id: str,
+        req: CreateVirtualEntityRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> EntitySchema:
         try:
-            return await mgr.add_virtual_entity(conn_id, req)
+            return await mgr.add_virtual_entity(conn_id, req, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except DuplicateSchemaError as exc:
@@ -367,10 +611,13 @@ def create_control_plane_app(
         dependencies=auth_dep,
     )
     async def add_connection_entity_field(
-        conn_id: str, entity_name: str, req: AddFieldRequest
+        conn_id: str,
+        entity_name: str,
+        req: AddFieldRequest,
+        session_id: str = Depends(_get_session_id),
     ) -> AddFieldResponse:
         try:
-            return await mgr.add_entity_field(conn_id, entity_name, req)
+            return await mgr.add_entity_field(conn_id, entity_name, req, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except DuplicateSchemaError as exc:
@@ -381,9 +628,14 @@ def create_control_plane_app(
         response_model=ForensicsResponse,
         dependencies=auth_dep,
     )
-    async def analyze_connection_forensics(conn_id: str) -> ForensicsResponse:
+    async def analyze_connection_forensics(
+        conn_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> ForensicsResponse:
         try:
-            proposals, note, sampled, skipped = await mgr.run_relationship_forensics(conn_id)
+            proposals, note, sampled, skipped = await mgr.run_relationship_forensics(
+                conn_id, session_id=session_id
+            )
             return ForensicsResponse(
                 conn_id=conn_id,
                 proposals=proposals,
@@ -399,9 +651,13 @@ def create_control_plane_app(
         response_model=PromoteFKResponse,
         dependencies=auth_dep,
     )
-    async def promote_connection_fk(conn_id: str, req: PromoteFKRequest) -> PromoteFKResponse:
+    async def promote_connection_fk(
+        conn_id: str,
+        req: PromoteFKRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> PromoteFKResponse:
         try:
-            return await mgr.promote_foreign_key(conn_id, req)
+            return await mgr.promote_foreign_key(conn_id, req, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -412,18 +668,22 @@ def create_control_plane_app(
     )
     async def compile_preview_business_rule(
         req: RuleCompilePreviewRequest,
+        session_id: str = Depends(_get_session_id),
     ) -> RuleCompilePreviewResponse:
         try:
-            return await mgr.compile_preview_rule(req)
+            return await mgr.compile_preview_rule(req, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, SSRFBlockedError) as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.post("/rules/apply", response_model=ApplyRuleResponse, dependencies=auth_dep)
-    async def apply_business_rule(req: ApplyRuleRequest) -> ApplyRuleResponse:
+    async def apply_business_rule(
+        req: ApplyRuleRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> ApplyRuleResponse:
         try:
-            return await mgr.apply_business_rule(req)
+            return await mgr.apply_business_rule(req, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, SSRFBlockedError) as exc:
@@ -434,9 +694,12 @@ def create_control_plane_app(
         response_model=list[BusinessRuleSpec],
         dependencies=auth_dep,
     )
-    async def get_run_rules(run_id: str) -> list[BusinessRuleSpec]:
+    async def get_run_rules(
+        run_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> list[BusinessRuleSpec]:
         try:
-            return mgr.list_run_rules(run_id)
+            return mgr.list_run_rules(run_id, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -445,9 +708,13 @@ def create_control_plane_app(
         response_model=RemoveRuleResponse,
         dependencies=auth_dep,
     )
-    async def delete_run_rule(run_id: str, rule_id: str) -> RemoveRuleResponse:
+    async def delete_run_rule(
+        run_id: str,
+        rule_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> RemoveRuleResponse:
         try:
-            return await mgr.remove_business_rule(run_id, rule_id)
+            return await mgr.remove_business_rule(run_id, rule_id, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -457,39 +724,58 @@ def create_control_plane_app(
         dependencies=auth_dep,
     )
     async def update_run_merge_vetoes(
-        run_id: str, req: MergeVetoRequest
+        run_id: str,
+        req: MergeVetoRequest,
+        session_id: str = Depends(_get_session_id),
     ) -> MergeVetoResponse:
         try:
-            return await mgr.update_merge_vetoes(run_id, req.excluded_cluster_ids)
+            return await mgr.update_merge_vetoes(
+                run_id, req.excluded_cluster_ids, session_id=session_id
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/mappings/compile", dependencies=auth_dep)
-    async def compile_mapping(req: CompileMappingRequest) -> dict[str, Any]:
+    async def compile_mapping(
+        req: CompileMappingRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            compiled = await mgr.compile_mapping(req)
+            compiled = await mgr.compile_mapping(req, session_id=session_id)
             return compiled.model_dump(mode="json")
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.put("/mappings/{mapping_id}", response_model=UpdateMappingResponse, dependencies=auth_dep)
-    async def update_mapping(mapping_id: str, req: UpdateMappingRequest) -> UpdateMappingResponse:
+    async def update_mapping(
+        mapping_id: str,
+        req: UpdateMappingRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> UpdateMappingResponse:
         try:
-            return await mgr.update_mapping(mapping_id, req)
+            return await mgr.update_mapping(mapping_id, req, session_id=session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.post("/mappings/preview", response_model=MappingPreviewResponse, dependencies=auth_dep)
-    async def preview_mapping(req: MappingPreviewRequest) -> MappingPreviewResponse:
+    async def preview_mapping(
+        req: MappingPreviewRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> MappingPreviewResponse:
         try:
-            return await mgr.preview_mapping(req)
+            return await mgr.preview_mapping(req, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.post("/runs", dependencies=auth_dep)
-    async def create_and_start_run(req: CreateRunRequest) -> dict[str, Any]:
+    async def create_and_start_run(
+        req: CreateRunRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         run_id = req.run_id or f"run-{uuid.uuid4().hex[:10]}"
         try:
             result = await mgr.start_or_resume_run(
@@ -498,6 +784,7 @@ def create_control_plane_app(
                 target_conn_id=req.target_conn_id,
                 mapping=req.mapping,
                 auto_approve=req.auto_approve,
+                session_id=session_id,
             )
             return result.model_dump(mode="json")
         except RunConflictError as exc:
@@ -506,34 +793,47 @@ def create_control_plane_app(
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.get("/runs", dependencies=auth_dep)
-    async def list_runs() -> list[dict[str, Any]]:
-        return mgr.list_runs()
+    async def list_runs(session_id: str = Depends(_get_session_id)) -> list[dict[str, Any]]:
+        return mgr.list_runs(session_id=session_id)
 
     @app.get("/runs/{run_id}", dependencies=auth_dep)
-    async def get_run(run_id: str) -> dict[str, Any]:
+    async def get_run(
+        run_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            return mgr.get_run_summary(run_id)
+            return mgr.get_run_summary(run_id, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/runs/{run_id}/gates/{gate}", dependencies=auth_dep)
-    async def get_run_gate(run_id: str, gate: GateName) -> dict[str, Any]:
+    async def get_run_gate(
+        run_id: str,
+        gate: GateName,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            return mgr.get_gate_artifact(run_id, gate)
+            return mgr.get_gate_artifact(run_id, gate, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/runs/{run_id}/quarantine", dependencies=auth_dep)
-    async def get_run_quarantine(run_id: str) -> dict[str, Any]:
+    async def get_run_quarantine(
+        run_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            return mgr.get_quarantine_records(run_id)
+            return mgr.get_quarantine_records(run_id, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/runs/{run_id}/rollback/preflight", dependencies=auth_dep)
-    async def get_rollback_preflight(run_id: str) -> dict[str, Any]:
+    async def get_rollback_preflight(
+        run_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            return mgr.get_rollback_preflight(run_id)
+            return mgr.get_rollback_preflight(run_id, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -542,20 +842,35 @@ def create_control_plane_app(
         response_model=SafetyPreviewResponse,
         dependencies=auth_dep,
     )
-    async def get_safety_preview(run_id: str) -> SafetyPreviewResponse:
+    async def get_safety_preview(
+        run_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> SafetyPreviewResponse:
         try:
-            return await mgr.get_safety_preview(run_id)
+            return await mgr.get_safety_preview(run_id, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/runs/{run_id}/events", dependencies=auth_dep)
     async def get_run_events(
-        run_id: str, since_seq: int = Query(default=0, ge=0)
+        run_id: str,
+        since_seq: int = Query(default=0, ge=0),
+        session_id: str = Depends(_get_session_id),
     ) -> list[dict[str, Any]]:
-        return [e.model_dump(mode="json") for e in mgr.list_run_events(run_id, since_seq=since_seq)]
+        try:
+            return [
+                e.model_dump(mode="json")
+                for e in mgr.list_run_events(run_id, since_seq=since_seq, session_id=session_id)
+            ]
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/runs/{run_id}/approve", dependencies=auth_dep)
-    async def approve_gate(run_id: str, req: ApproveGateRequest) -> dict[str, str]:
+    async def approve_gate(
+        run_id: str,
+        req: ApproveGateRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, str]:
         try:
             mgr.approve_gate(
                 run_id=run_id,
@@ -564,6 +879,7 @@ def create_control_plane_app(
                 expected_artifact_hash=req.expected_artifact_hash,
                 policy_overrides=req.policy_overrides,
                 notes=req.notes,
+                session_id=session_id,
             )
             return {"run_id": run_id, "gate": req.gate.value, "status": "APPROVED"}
         except StaleArtifactHashError as exc:
@@ -579,9 +895,15 @@ def create_control_plane_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/runs/{run_id}/resume", dependencies=auth_dep)
-    async def resume_run(run_id: str, req: ResumeRunRequest) -> dict[str, Any]:
+    async def resume_run(
+        run_id: str,
+        req: ResumeRunRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            result = await mgr.resume_existing_run(run_id, auto_approve=req.auto_approve)
+            result = await mgr.resume_existing_run(
+                run_id, auto_approve=req.auto_approve, session_id=session_id
+            )
             return result.model_dump(mode="json")
         except RunConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -589,26 +911,43 @@ def create_control_plane_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/runs/{run_id}/self-heal/propose", dependencies=auth_dep)
-    async def propose_self_heal(run_id: str) -> dict[str, Any]:
+    async def propose_self_heal(
+        run_id: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            plan = await mgr.propose_self_heal(run_id)
+            plan = await mgr.propose_self_heal(run_id, session_id=session_id)
             return plan.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/runs/{run_id}/self-heal/apply", dependencies=auth_dep)
-    async def apply_self_heal(run_id: str, req: ApplySelfHealRequest) -> dict[str, int]:
+    async def apply_self_heal(
+        run_id: str,
+        req: ApplySelfHealRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, int]:
         try:
-            return await mgr.apply_self_heal(run_id, auto_approve=req.auto_approve)
+            return await mgr.apply_self_heal(
+                run_id, auto_approve=req.auto_approve, session_id=session_id
+            )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/runs/{run_id}/rollback", dependencies=auth_dep)
-    async def rollback_run(run_id: str, req: RollbackRequest) -> dict[str, Any]:
+    async def rollback_run(
+        run_id: str,
+        req: RollbackRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
         try:
-            res = await mgr.rollback_run(run_id, confirm_sequence_gaps=req.confirm_sequence_gaps)
+            res = await mgr.rollback_run(
+                run_id,
+                confirm_sequence_gaps=req.confirm_sequence_gaps,
+                session_id=session_id,
+            )
             return res.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -617,9 +956,10 @@ def create_control_plane_app(
     async def get_certificate(
         run_id: str,
         format: Literal["json", "html"] = Query(default="json"),
+        session_id: str = Depends(_get_session_id),
     ):
         try:
-            cert, html_doc = mgr.generate_certificate(run_id)
+            cert, html_doc = mgr.generate_certificate(run_id, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if format == "html":
@@ -632,17 +972,44 @@ def create_control_plane_app(
         run_id: str,
         since_seq: int = Query(default=0, ge=0),
         token: str | None = Query(default=None),
+        ticket: str | None = Query(default=None),
+        session_id: str = Query(default="default"),
     ) -> None:
-        expected = os.environ.get("GTADX_API_TOKEN", "").strip()
-        if expected and (not token or not secrets.compare_digest(token, expected)):
-            await websocket.close(code=4401)
+        ws_session_id = mgr._normalize_session_id(session_id)
+        if ticket is not None:
+            now_mono = time.monotonic()
+            ticket_info = ws_tickets.pop(ticket, None)
+            if (
+                ticket_info is None
+                or ticket_info[2] < now_mono
+                or ticket_info[1] != run_id
+            ):
+                await websocket.close(code=4401)
+                return
+            ws_session_id = ticket_info[0]
+        else:
+            if settings.access_passcode:
+                await websocket.close(code=4401)
+                return
+            expected = settings.api_token
+            if expected and (not token or not hmac.compare_digest(token, expected)):
+                await websocket.close(code=4401)
+                return
+
+        try:
+            initial_events = mgr.list_run_events(
+                run_id, since_seq=since_seq, session_id=ws_session_id
+            )
+        except KeyError:
+            await websocket.close(code=4404)
             return
+
         await websocket.accept()
         last_sent = since_seq
         try:
             async with mgr.event_bus.subscribe(run_id) as queue:
                 # Replay any historical events missed prior to subscription.
-                for ev in mgr.list_run_events(run_id, since_seq=since_seq):
+                for ev in initial_events:
                     await websocket.send_json(ev.model_dump(mode="json"))
                     last_sent = max(last_sent, ev.seq_no)
 
@@ -655,3 +1022,6 @@ def create_control_plane_app(
             return
 
     return app
+
+
+app = create_control_plane_app()

@@ -12,14 +12,15 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-import duckdb
 import openpyxl
 import pyarrow as pa
 import pyarrow.parquet as pq
 import xlrd
 from pydantic import BaseModel
 
+from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import WriteOperationResult
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -153,12 +154,16 @@ def _tokenize_name(name: str) -> list[str]:
     return [tok for tok in re.split(r"[^a-z0-9]+", spaced) if tok]
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def _sanitize_headers(raw_headers: list[Any]) -> list[str]:
-    """Trim BOM/whitespace, fill blank column headers, and disambiguate duplicates."""
+    """Trim BOM/whitespace, strip control chars, fill blanks, and disambiguate duplicates."""
     seen: dict[str, int] = {}
     cleaned: list[str] = []
     for idx, raw in enumerate(raw_headers, start=1):
-        base = "" if raw is None else str(raw).replace("\ufeff", "").strip()
+        raw_str = "" if raw is None else str(raw).replace("\ufeff", "")
+        base = _CONTROL_CHARS_RE.sub("", raw_str).strip()
         if not base:
             base = f"column_{idx}"
         count = seen.get(base, 0) + 1
@@ -289,7 +294,9 @@ class FileUploadConnector:
                 f"Upload {filename!r} ({len(payload)} bytes) exceeds max_upload_bytes "
                 f"({self.options.max_upload_bytes})"
             )
-        self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_upload_"))
+        cfg = RuntimeSettings.from_env()
+        cfg.temp_dir.mkdir(parents=True, exist_ok=True)
+        self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_upload_", dir=cfg.temp_dir))
         self._db_path = self._staging_dir / "staging.duckdb"
         self._table_map: dict[str, str] = {}
         self._diagnostics: dict[str, Any] = {
@@ -302,7 +309,11 @@ class FileUploadConnector:
             "sync_mode": self.options.sync_mode,
             "watermark_column": self.options.watermark_column,
         }
-        self._catalog: SchemaCatalog = self._ingest(filename, payload)
+        try:
+            self._catalog: SchemaCatalog = self._ingest(filename, payload)
+        except Exception:
+            self.close()
+            raise
 
     def _safe_table_name(self, entity_name: str, idx: int) -> str:
         slug = re.sub(r"[^A-Za-z0-9_]", "_", entity_name).strip("_") or f"sheet_{idx}"
@@ -394,7 +405,7 @@ class FileUploadConnector:
         table = pa.table(arrays)
         duck_table = self._safe_table_name(entity_name, idx)
         self._table_map[entity_name] = duck_table
-        con = duckdb.connect(str(self._db_path))
+        con = open_duckdb(self._db_path)
         try:
             con.register("_upload_arrow", table)
             con.execute(f'CREATE OR REPLACE TABLE "{duck_table}" AS SELECT * FROM _upload_arrow')
@@ -650,9 +661,13 @@ class FileUploadConnector:
         wm_col = watermark_column or (
             self.options.watermark_column if self.options.sync_mode == "incremental" else None
         )
+        if wm_col and since_value is not None:
+            valid_fields = {f.name for f in self._catalog.entities[entity].fields}
+            if wm_col not in valid_fields:
+                raise ValueError(f"Unknown watermark column {wm_col!r} for entity {entity!r}")
         offset = 0
         while True:
-            con = duckdb.connect(str(self._db_path), read_only=True)
+            con = open_duckdb(self._db_path, read_only=True)
             try:
                 if wm_col and since_value is not None:
                     safe_col = wm_col.replace('"', '""')
@@ -681,7 +696,7 @@ class FileUploadConnector:
         duck_table = self._table_map.get(entity)
         if duck_table is None:
             raise KeyError(f"Entity {entity!r} not found in upload {self.filename!r}")
-        con = duckdb.connect(str(self._db_path), read_only=True)
+        con = open_duckdb(self._db_path, read_only=True)
         try:
             tbl = con.sql(
                 f'SELECT * FROM "{duck_table}" LIMIT ?',

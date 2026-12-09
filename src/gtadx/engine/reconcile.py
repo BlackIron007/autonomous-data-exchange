@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-import duckdb
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
 from gtadx.connectors.base import ProtocolConnector
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
 
@@ -74,7 +74,7 @@ class ParityReconciler:
                 target_connector, entity_map.target_entity
             )
 
-        con = duckdb.connect(":memory:")
+        con = open_duckdb(":memory:")
         entity_reports: list[EntityReconciliation] = []
         all_passed = True
 

@@ -48,6 +48,9 @@ export interface Step1ConnectState {
 interface Step1ConnectProps {
   transport: StudioTransport;
   initialState: Step1ConnectState;
+  privateNetworkAllowed?: boolean;
+  maxUploadMb?: number;
+  onConnectionReset?: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep1: (result: {
     state: Step1ConnectState;
@@ -79,6 +82,8 @@ interface SidePanelState {
   steps: ProbeStep[];
   conn: ConnectionSummary | null;
   entities: EntityListItem[];
+  entitiesTotal: number;
+  loadingMoreEntities: boolean;
   totalRows: number | null;
   errorDetail: {
     status: number;
@@ -165,6 +170,8 @@ function makeInitialSide(
       : [],
     conn: existingConn,
     entities: existingEntities,
+    entitiesTotal: existingEntities.length,
+    loadingMoreEntities: false,
     totalRows: hasAnyRowCount ? knownRows : null,
     errorDetail: null,
     needsAuthRetry: false,
@@ -249,6 +256,9 @@ function defaultTargetMatch(sourceName: string, targetEntities: EntityListItem[]
 export function Step1Connect({
   transport,
   initialState,
+  privateNetworkAllowed = true,
+  maxUploadMb = 50,
+  onConnectionReset,
   onToast,
   onCompleteStep1,
 }: Step1ConnectProps) {
@@ -358,6 +368,7 @@ export function Step1Connect({
             expanded: false,
             conn: created,
             entities: ents,
+            entitiesTotal: ents.length,
             exportFormat: format,
             errorDetail: null,
             steps: [
@@ -407,6 +418,25 @@ export function Step1Connect({
     headerRow: number,
     autoDetectHeader = !source.manualHeaderOverride
   ) => {
+    if (file.size > maxUploadMb * 1024 * 1024) {
+      const msg = `This file exceeds the maximum upload size of ${maxUploadMb} MB.`;
+      setSource((prev) => ({
+        ...prev,
+        probing: false,
+        conn: null,
+        entities: [],
+        entitiesTotal: 0,
+        errorDetail: {
+          status: 413,
+          errorTitle: "File is too large",
+          reason: msg,
+          suggestedFix: `Split or compress the file under ${maxUploadMb} MB and try again.`,
+          technicalDetail: `size=${file.size} max=${maxUploadMb * 1024 * 1024}`,
+          code: "FILE_TOO_LARGE",
+        },
+      }));
+      return;
+    }
     const connId = source.conn?.conn_id ?? randomId("conn_src");
     setSource((prev) => ({
       ...prev,
@@ -458,9 +488,11 @@ export function Step1Connect({
         headerRow: detectedRow,
         uploadNote: noteText,
         entities: listed.entities,
+        entitiesTotal: listed.total ?? listed.entities.length,
         totalRows: hasRowCounts ? totalRows : null,
         errorDetail: null,
       }));
+      onConnectionReset?.();
       onToast?.(
         noteText ? `File ready: ${file.name} (${noteText})` : `File ready: ${file.name}`,
         "success"
@@ -491,6 +523,25 @@ export function Step1Connect({
     const isSource = role === "source";
     const side = isSource ? source : target;
     const setSide = isSource ? setSource : setTarget;
+    if (file.size > maxUploadMb * 1024 * 1024) {
+      const msg = `This database file exceeds the maximum upload size of ${maxUploadMb} MB.`;
+      setSide((prev) => ({
+        ...prev,
+        probing: false,
+        conn: null,
+        entities: [],
+        entitiesTotal: 0,
+        errorDetail: {
+          status: 413,
+          errorTitle: "Database file is too large",
+          reason: msg,
+          suggestedFix: `Use a database file under ${maxUploadMb} MB and try again.`,
+          technicalDetail: `size=${file.size} max=${maxUploadMb * 1024 * 1024}`,
+          code: "FILE_TOO_LARGE",
+        },
+      }));
+      return;
+    }
     const targetGen = !isSource ? ++targetOpGenRef.current : 0;
     const connId = side.conn?.conn_id ?? randomId(isSource ? "conn_src" : "conn_tgt");
 
@@ -522,10 +573,12 @@ export function Step1Connect({
         expanded: false,
         conn: summary,
         entities: listed.entities,
+        entitiesTotal: listed.total ?? listed.entities.length,
         totalRows: hasRowCounts ? totalRows : null,
         uploadNote: `Loaded ${file.name}`,
         errorDetail: null,
       }));
+      onConnectionReset?.();
       onToast?.(
         `SQLite ready: ${file.name} (${listed.entities.length} table${listed.entities.length === 1 ? "" : "s"})`,
         "success"
@@ -658,7 +711,7 @@ export function Step1Connect({
         auth_profile: authProfile,
         profile_template: profileTemplate,
         api_version: "v61.0",
-        allow_private_network: side.allowPrivate,
+        allow_private_network: privateNetworkAllowed ? side.allowPrivate : false,
         register_on_success: true,
       });
 
@@ -680,12 +733,14 @@ export function Step1Connect({
         expanded: false,
         conn: res.summary,
         entities,
+        entitiesTotal: listed?.total ?? res.entity_count ?? entities.length,
         totalRows,
         steps: res.steps,
         errorDetail: null,
         needsAuthRetry: false,
         retryToken: "",
       }));
+      onConnectionReset?.();
       onToast?.(
         `${role === "source" ? "Source" : "Destination"} connected (${entities.length} table${entities.length === 1 ? "" : "s"})`,
         "success"
@@ -1311,17 +1366,23 @@ export function Step1Connect({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={side.allowPrivate}
-                      onChange={(e) =>
-                        setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
-                      }
-                      data-testid={`${role}-private-net-checkbox`}
-                    />
-                    <span>Allow local or private network address</span>
-                  </label>
+                  {privateNetworkAllowed ? (
+                    <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={side.allowPrivate}
+                        onChange={(e) =>
+                          setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
+                        }
+                        data-testid={`${role}-private-net-checkbox`}
+                      />
+                      <span>Allow local or private network address</span>
+                    </label>
+                  ) : (
+                    <span className="text-[11px] text-gt-slate">
+                      Hosted mode supports public servers and uploaded database files
+                    </span>
+                  )}
 
                   <button
                     type="button"
@@ -1409,17 +1470,23 @@ export function Step1Connect({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={side.allowPrivate}
-                      onChange={(e) =>
-                        setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
-                      }
-                      data-testid={`${role}-private-net-checkbox`}
-                    />
-                    <span>Allow local or private network address</span>
-                  </label>
+                  {privateNetworkAllowed ? (
+                    <label className="inline-flex items-center gap-2 text-xs text-gt-slate cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={side.allowPrivate}
+                        onChange={(e) =>
+                          setSide((prev) => ({ ...prev, allowPrivate: e.target.checked }))
+                        }
+                        data-testid={`${role}-private-net-checkbox`}
+                      />
+                      <span>Allow local or private network address</span>
+                    </label>
+                  ) : (
+                    <span className="text-[11px] text-gt-slate">
+                      Hosted mode supports public servers and uploaded database files
+                    </span>
+                  )}
 
                   <button
                     type="button"
@@ -1624,6 +1691,15 @@ export function Step1Connect({
             )}
           </div>
 
+          {source.entities.some((ent) => checkedSources[ent.name] && ent.row_count === 0) && (
+            <div
+              data-testid="zero-row-selection-warning"
+              className="rounded-md border border-gt-amber bg-amber-50/70 px-3.5 py-2 text-xs text-gt-ink"
+            >
+              One or more selected tables contain 0 rows and will not transfer any records.
+            </div>
+          )}
+
           <div className="divide-y divide-gt-border border border-gt-border rounded-md">
             {source.entities.map((ent) => {
               const checked = Boolean(checkedSources[ent.name]);
@@ -1649,7 +1725,17 @@ export function Step1Connect({
                       className="rounded border-gt-border text-gt-purple focus:ring-gt-purple"
                     />
                     <div className="min-w-0">
-                      <div className="text-sm font-medium text-gt-ink truncate">{ent.name}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-gt-ink truncate">{ent.name}</span>
+                        {ent.row_count === 0 && (
+                          <span
+                            data-testid={`empty-entity-badge-${ent.name}`}
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 border border-gt-amber text-gt-ink shrink-0"
+                          >
+                            0 rows (empty)
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-gt-slate">
                         {ent.field_count} columns
                         {typeof ent.row_count === "number"
@@ -1685,6 +1771,37 @@ export function Step1Connect({
               );
             })}
           </div>
+
+          {source.conn && source.entitiesTotal > source.entities.length && (
+            <button
+              type="button"
+              disabled={source.loadingMoreEntities}
+              data-testid="load-more-entities-btn"
+              onClick={async () => {
+                if (!source.conn) return;
+                setSource((prev) => ({ ...prev, loadingMoreEntities: true }));
+                try {
+                  const next = await transport.listEntities(source.conn.conn_id, {
+                    limit: 50,
+                    offset: source.entities.length,
+                  });
+                  setSource((prev) => ({
+                    ...prev,
+                    loadingMoreEntities: false,
+                    entities: [...prev.entities, ...next.entities],
+                    entitiesTotal: next.total ?? prev.entitiesTotal,
+                  }));
+                } catch {
+                  setSource((prev) => ({ ...prev, loadingMoreEntities: false }));
+                }
+              }}
+              className="w-full py-2 text-xs font-medium text-gt-purple hover:bg-gt-canvas border border-gt-border rounded-md bg-white disabled:opacity-50"
+            >
+              {source.loadingMoreEntities
+                ? "Loading more tables..."
+                : `Load more tables (showing ${source.entities.length} of ${source.entitiesTotal})`}
+            </button>
+          )}
 
           {linksOpen && (
             <div

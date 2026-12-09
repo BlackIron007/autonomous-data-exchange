@@ -1,0 +1,77 @@
+# GT-ADX Systems Architecture
+
+**GT-ADX** (Autonomous Data Exchange) separates its lightweight web control plane from an embedded, out-of-core analytical data plane. The platform requires zero GPUs, zero external paid message queues, and zero runtime LLM processing of bulk customer rows.
+
+## 1. Layered Separation of Concerns
+
+```mermaid
+flowchart TB
+  subgraph Client["Browser Studio (Next.js App Router)"]
+    UI["4-Step Guided Flow: Connect -> Match -> Clean -> Transfer"]
+    Session["X-GTADX-Session + Optional Passcode + WS Ticket"]
+  end
+
+  subgraph ControlPlane["FastAPI Control Plane (Single Worker)"]
+    API["src/gtadx/api/app.py (REST + WS + Probes)"]
+    Mgr["src/gtadx/api/manager.py (Session Isolation & Quotas)"]
+    Config["src/gtadx/config.py (12-Factor RuntimeSettings)"]
+  end
+
+  subgraph Security["Auth & Security Boundaries"]
+    SSRF["src/gtadx/security/ssrf.py (DNS Rebinding & Redirect Guard)"]
+    Redactor["src/gtadx/security/redactor.py"]
+    Vault["src/gtadx/auth/ (OS Keyring / AES-256 Envelope / Env URI)"]
+  end
+
+  subgraph DataPlane["Embedded Zero-Cost Data Plane"]
+    Conn["Connectors: SQLAlchemy, OpenAPI, OData, GraphQL, Excel/CSV, YAML"]
+    Duck["DuckDB Out-of-Core Engine (open_duckdb memory/thread/spill caps)"]
+    Hygiene["ISO 20275 Legal Forms + IDF Hybrid Dedup + Rule Compiler"]
+    Ledger["SQLite WAL + RLock (key_map, record_states, WAL, HITLLedger)"]
+    Graph["NetworkX Tarjan SCC Cycle Breaker & Parity Reconciler"]
+  end
+
+  UI --> API
+  API --> Mgr
+  Mgr --> Config
+  Mgr --> Security
+  Mgr --> Conn
+  Mgr --> DataPlane
+```
+
+## 2. Cloud-Agnostic 12-Factor Runtime Boundary
+
+Application source code under `src/gtadx/` and `frontend/src/` contains **zero cloud-vendor coupling** (no provider-specific environment checks). Container and platform orchestration behavior is controlled solely through `RuntimeSettings.from_env()` in `src/gtadx/config.py`:
+
+| Environment Variable | Development Default | Production (`GTADX_ENV=production`) Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GTADX_ENV` | `development` | `production` | Enables hardened container defaults |
+| `GTADX_STATE_DB` | `.gtadx/state.sqlite` | `<tmpdir>/gtadx/state.sqlite` | SQLite ledger & WAL checkpoint path |
+| `GTADX_TEMP_DIR` | `<tmpdir>/gtadx/staging` | `<tmpdir>/gtadx/staging` | Ephemeral upload, export & DuckDB spill root |
+| `GTADX_DUCKDB_MEMORY_LIMIT` | `512MB` | `200MB` | Per-connection DuckDB memory ceiling |
+| `GTADX_DUCKDB_THREADS` | `2` | `1` | Worker threads per DuckDB query |
+| `GTADX_ALLOW_PRIVATE_NETWORK` | `true` | `false` | Disables SSRF overrides & host `sqlite://` URIs when `false` |
+| `GTADX_MAX_UPLOAD_MB` | `50` | `25` | Streaming 1 MiB chunk upload ceiling (`HTTP 413`) |
+| `GTADX_MAX_CONNECTIONS_PER_SESSION` | `8` | `8` | Active connections allowed per session (`HTTP 429`) |
+| `GTADX_MAX_SESSION_STORAGE_MB` | `100` | `100` | Cumulative staged bytes per session (`HTTP 413`) |
+| `GTADX_SESSION_TTL_SECONDS` | `1800` | `1800` | Idle session eviction & temp cleanup window |
+| `GTADX_CORS_ORIGINS` | `localhost:3000` | Configured frontend URL(s) | Explicit browser origin allow-list |
+| `GTADX_ACCESS_PASSCODE` | Unset (open locally) | Optional shared secret | Constant-time (`hmac.compare_digest`) gate + IP rate limit |
+| `GTADX_VAULT_MASTER_KEY` | Ephemeral per-process key | Ephemeral unless configured | AES-256-GCM envelope key |
+| `GTADX_API_TOKEN` | Unset | Optional bearer token | Machine-to-machine API authorization |
+
+Because uploaded file staging, active export artifacts, and live event streams are held in process memory and temporary storage, deployments run a **single Uvicorn worker (`--workers 1`)**.
+
+## 3. Pluggable Extension Seams
+
+- **Protocol Connectors (`src/gtadx/connectors/base.py`):** New enterprise protocols implement `discover_schema`, `inspect_side_effects`, `read_batches`, `write_batch`, and `compensate`.
+- **Secret Resolvers (`src/gtadx/auth/vault.py`):** `SecretReferenceResolver` resolves `env://` references cleanly and abstracts vault URI schemes (`aws-sm://`, `azure-kv://`, `gcp-sm://`, `vault://`) outside connector drivers.
+- **Metadata-Only AI (`src/gtadx/schema/llm_provider.py`, `ai_mapper.py`, `rule_compiler.py`):** AI prompts carry only entity schemas, field hints, and error signatures—never bulk production rows—and seamlessly fall back to deterministic compilation offline.
+
+## 4. Security, Multi-Session Isolation & Zero-Data-Retention Posture
+
+- **Session Ownership Isolation (`X-GTADX-Session`):** Every connection, staged upload, export, migration run, audit certificate, and WebSocket event stream is strictly scoped to its owning browser session. Cross-session probes return `HTTP 404` (`4401`/`4404` on WebSockets).
+- **WebSocket Single-Use Tickets:** WebSocket upgrades authenticate via short-lived (`30s`), single-use opaque random tickets issued by `POST /auth/ws-ticket`, ensuring passcodes never appear in proxy URL logs.
+- **Passcode Brute-Force Rate Limiting:** `POST /auth/passcode` and `X-GTADX-Passcode` verification enforce constant-time comparison and trigger `HTTP 429` after 10 failures per IP within 300 seconds.
+- **DuckDB & SQLite Concurrency Safety:** `StateStore` and `HITLLedger` share a re-entrant `threading.RLock()` over WAL-mode SQLite, flushed with `PRAGMA wal_checkpoint(TRUNCATE)` on clean `lifespan` shutdown alongside automatic cleanup of ephemeral staging directories.
+- **SQL & Export Hardening:** Dynamic SQL column identifiers are escaped via `_quote_ident`, spreadsheet outputs neutralize Excel formula prefixes (`=`, `+`, `-`, `@`), ZIP archives sanitize entry paths, and `BusinessRuleEngine.preview_impact` aggregates counts inside DuckDB before sampling up to 10 redacted rows.

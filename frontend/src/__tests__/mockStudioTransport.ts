@@ -61,6 +61,8 @@ export class MockStudioTransport implements StudioTransport {
   simulateGate1Drift = false;
   simulateGate2Drift = false;
   simulateGate3Drift = false;
+  healthOverrides: Partial<StudioHealthStatus> = {};
+  expectedPasscode = "";
 
   constructor() {
     this.seedDefaultTargetSchema("default_target");
@@ -171,7 +173,23 @@ export class MockStudioTransport implements StudioTransport {
       service: "gt-adx",
       ai_mode: "deterministic",
       ai_status_label: "Ready",
+      ...this.healthOverrides,
     };
+  }
+
+  async verifyPasscode(
+    passcode: string
+  ): Promise<{ ok: boolean; passcode_required: boolean }> {
+    this.record("verifyPasscode", passcode ? "[REDACTED]" : "");
+    if (this.expectedPasscode && passcode !== this.expectedPasscode) {
+      throw new Error("Workspace passcode required or invalid.");
+    }
+    return { ok: true, passcode_required: Boolean(this.expectedPasscode) };
+  }
+
+  async issueWsTicket(runId: string): Promise<string> {
+    this.record("issueWsTicket", runId);
+    return `ticket_${runId}`;
   }
 
   async listProfiles() {
@@ -356,8 +374,11 @@ export class MockStudioTransport implements StudioTransport {
     return summary;
   }
 
-  async listEntities(connId: string): Promise<PaginatedEntitiesResponse> {
-    this.record("listEntities", connId);
+  async listEntities(
+    connId: string,
+    params: { search?: string; limit?: number; offset?: number } = {}
+  ): Promise<PaginatedEntitiesResponse> {
+    this.record("listEntities", connId, params);
     const ents = this.entitiesByConn.get(connId) ?? [];
     const items: EntityListItem[] = ents.map((e) => ({
       name: e.name,
@@ -367,12 +388,14 @@ export class MockStudioTransport implements StudioTransport {
       side_effect_count: e.side_effects.length,
       row_count: this.rowCountsByConnEntity.get(`${connId}:${e.name}`) ?? 6,
     }));
+    const offset = params.offset ?? 0;
+    const limit = params.limit ?? 50;
     return {
       conn_id: connId,
       total: items.length,
-      limit: 50,
-      offset: 0,
-      entities: items,
+      limit,
+      offset,
+      entities: items.slice(offset, offset + limit),
     };
   }
 

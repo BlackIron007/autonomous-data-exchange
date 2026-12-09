@@ -17,7 +17,9 @@ import duckdb
 import openpyxl
 import pyarrow as pa
 
+from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import WriteOperationResult
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import (
     EntitySchema,
     FieldType,
@@ -37,6 +39,11 @@ def sanitize_formula_cell(val: Any) -> Any:
 
 def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def _safe_filename_stem(name: str, default: str = "export") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._")
+    return cleaned or default
 
 
 def _field_type_to_duckdb(ft: FieldType) -> str:
@@ -95,13 +102,19 @@ class FileExportConnector:
     ) -> None:
         self.system_name = system_name
         self.export_format: Literal["xlsx", "csv"] = export_format
-        self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_export_"))
+        cfg = RuntimeSettings.from_env()
+        cfg.temp_dir.mkdir(parents=True, exist_ok=True)
+        self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_export_", dir=cfg.temp_dir))
         self._db_path = self._staging_dir / "staging.duckdb"
         self._table_map: dict[str, str] = {}
         self._row_seq = 0
         self._catalog = SchemaCatalog(system_name=system_name, protocol="file_export", entities={})
         if catalog is not None:
-            self.configure_schema(catalog)
+            try:
+                self.configure_schema(catalog)
+            except Exception:
+                self.close()
+                raise
 
     def _safe_table_name(self, entity_name: str, idx: int) -> str:
         slug = re.sub(r"[^A-Za-z0-9_]", "_", entity_name).strip("_") or f"entity_{idx}"
@@ -167,7 +180,7 @@ class FileExportConnector:
             seen.add(fld.name)
             col_defs.append(f"{_quote_ident(fld.name)} {_field_type_to_duckdb(fld.field_type)}")
 
-        con = duckdb.connect(str(self._db_path))
+        con = open_duckdb(self._db_path)
         try:
             con.execute(
                 f"CREATE OR REPLACE TABLE {_quote_ident(duck_table)} ({', '.join(col_defs)})"
@@ -198,7 +211,7 @@ class FileExportConnector:
         duck_table = self._table_map.get(entity)
         if duck_table is None or not self._db_path.exists():
             return 0 if entity in self._catalog.entities else None
-        con = duckdb.connect(str(self._db_path), read_only=True)
+        con = open_duckdb(self._db_path, read_only=True)
         try:
             row = con.execute(f"SELECT COUNT(*) FROM {_quote_ident(duck_table)}").fetchone()
             return int(row[0]) if row else 0
@@ -220,7 +233,7 @@ class FileExportConnector:
 
         offset = 0
         while True:
-            con = duckdb.connect(str(self._db_path), read_only=True)
+            con = open_duckdb(self._db_path, read_only=True)
             try:
                 info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
                 user_cols = [
@@ -290,7 +303,7 @@ class FileExportConnector:
         present_cols = set(batch.column_names)
         results: list[WriteOperationResult] = []
 
-        con = duckdb.connect(str(self._db_path))
+        con = open_duckdb(self._db_path)
         try:
             table_cols = self._ensure_duckdb_columns(con, duck_table, batch)
             table_col_set = set(table_cols)
@@ -392,7 +405,7 @@ class FileExportConnector:
             return
         pk_col = self._catalog.entities[entity].primary_key
 
-        con = duckdb.connect(str(self._db_path))
+        con = open_duckdb(self._db_path)
         try:
             info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
             table_cols = {str(r[1]) for r in info_rows}
@@ -428,7 +441,7 @@ class FileExportConnector:
             ent = self._catalog.entities[entity]
             return [f.name for f in ent.fields if f.name != "__row_id"], []
 
-        con = duckdb.connect(str(self._db_path), read_only=True)
+        con = open_duckdb(self._db_path, read_only=True)
         try:
             info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
             cols = [
@@ -486,7 +499,7 @@ class FileExportConnector:
             return (
                 buf.getvalue(),
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                f"{self.system_name}.xlsx",
+                f"{_safe_filename_stem(self.system_name)}.xlsx",
             )
 
         # CSV export (single CSV for 1 entity, ZIP of CSVs for multiple entities)
@@ -502,10 +515,11 @@ class FileExportConnector:
             return (
                 sbuf.getvalue().encode("utf-8"),
                 "text/csv; charset=utf-8",
-                f"{target_ent}.csv",
+                f"{_safe_filename_stem(target_ent)}.csv",
             )
 
         zbuf = io.BytesIO()
+        used_zip_names: set[str] = set()
         with zipfile.ZipFile(zbuf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             for ent_name in entity_names:
                 cols, rows = self._read_entity_rows_for_export(ent_name)
@@ -515,11 +529,18 @@ class FileExportConnector:
                     writer.writerow([sanitize_formula_cell(c) for c in cols])
                     for row in rows:
                         writer.writerow([sanitize_formula_cell(row.get(c)) for c in cols])
-                zf.writestr(f"{ent_name}.csv", sbuf.getvalue().encode("utf-8"))
+                stem = _safe_filename_stem(ent_name, default="sheet")
+                candidate = f"{stem}.csv"
+                idx = 2
+                while candidate in used_zip_names:
+                    candidate = f"{stem}_{idx}.csv"
+                    idx += 1
+                used_zip_names.add(candidate)
+                zf.writestr(candidate, sbuf.getvalue().encode("utf-8"))
         return (
             zbuf.getvalue(),
             "application/zip",
-            f"{self.system_name}.zip",
+            f"{_safe_filename_stem(self.system_name)}.zip",
         )
 
     def close(self) -> None:

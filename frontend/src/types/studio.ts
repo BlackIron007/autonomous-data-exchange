@@ -246,6 +246,10 @@ export interface StudioHealthStatus {
   service: string;
   ai_mode: "metadata_ai" | "deterministic";
   ai_status_label: string;
+  env?: string;
+  passcode_required?: boolean;
+  private_network_allowed?: boolean;
+  max_upload_mb?: number;
 }
 
 export interface ProposedForeignKeyEdge {
@@ -690,5 +694,8 @@ export interface StudioTransport {
     sample_rows?: Array<Record<string, unknown>>;
     redact_pii?: boolean;
   }): Promise<MappingPreviewResponse>;
+  verifyPasscode?(passcode: string): Promise<{ ok: boolean; passcode_required: boolean }>;
+  setPasscode?(passcode: string): void;
+  issueWsTicket?(runId: string): Promise<string>;
   subscribeEvents?: (runId: string, onEvent: (ev: RunEvent) => void) => () => void;
 }
