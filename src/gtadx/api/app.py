@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import html
+import json
 import logging
 import os
 import re
@@ -57,6 +59,12 @@ from gtadx.api.models import (
     MappingPreviewResponse,
     MergeVetoRequest,
     MergeVetoResponse,
+    OAuthDiscoverRequest,
+    OAuthDiscoverResponse,
+    OAuthProviderListResponse,
+    OAuthStartRequest,
+    OAuthStartResponse,
+    OAuthStatusResponse,
     PaginatedEntitiesResponse,
     PKCECompleteRequest,
     PKCEStartRequest,
@@ -78,6 +86,7 @@ from gtadx.api.models import (
     UpdateMappingResponse,
 )
 from gtadx.config import RuntimeSettings
+from gtadx.connectors.base import CredentialExpiredError
 from gtadx.connectors.file_upload import FileUploadOptions
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hitl.gates import GateName
@@ -86,7 +95,7 @@ from gtadx.profiles.loader import list_profiles
 from gtadx.schema.ir import EntitySchema
 from gtadx.schema.llm_provider import AINotConfiguredError, AIProviderError
 from gtadx.security.redactor import redact_text
-from gtadx.security.ssrf import SSRFBlockedError
+from gtadx.security.ssrf import SSRFBlockedError, SSRFResolutionError, validate_url_async
 
 logger = logging.getLogger(__name__)
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -133,6 +142,26 @@ def _client_ip(request: Request) -> str:
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
+
+
+def _safe_json_for_html(value: Any) -> str:
+    raw = json.dumps(value, separators=(",", ":"))
+    return (
+        raw.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("/", "\\u002f")
+    )
+
+
+def _resolve_callback_base_url(request: Request, public_base_url: str) -> str:
+    if public_base_url:
+        return public_base_url.rstrip("/")
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if fwd_proto in {"http", "https"} and fwd_host and not any(c.isspace() for c in fwd_host):
+        return f"{fwd_proto}://{fwd_host}"
+    return str(request.base_url).rstrip("/")
 
 
 def create_control_plane_app(
@@ -358,16 +387,173 @@ def create_control_plane_app(
 
     @app.post("/auth/static", dependencies=auth_dep)
     async def register_static_auth(req: StaticAuthRequest) -> dict[str, str]:
-        rec = mgr.broker.register_static_profile(
-            profile_name=req.profile_name,
-            auth_type=req.auth_type,
-            api_key=req.api_key,
-            access_token=req.access_token,
-            db_uri=req.db_uri,
-            header_name=req.header_name,
-            header_prefix=req.header_prefix,
-        )
+        if req.token_url:
+            if req.allow_private_network and not settings.allow_private_network:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Private network addresses are disabled in hosted/production deployments."
+                    ),
+                )
+            effective_allow = bool(req.allow_private_network and settings.allow_private_network)
+            try:
+                await validate_url_async(
+                    req.token_url,
+                    allow_private_network=effective_allow,
+                    resolver=mgr._resolver,
+                )
+            except SSRFResolutionError as exc:
+                raise HTTPException(status_code=502, detail=redact_text(str(exc))) from exc
+            except SSRFBlockedError as exc:
+                raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        try:
+            rec = mgr.broker.register_static_profile(
+                profile_name=req.profile_name,
+                auth_type=req.auth_type,
+                api_key=req.api_key,
+                access_token=req.access_token,
+                db_uri=req.db_uri,
+                header_name=req.header_name,
+                header_prefix=req.header_prefix,
+                client_id=req.client_id,
+                client_secret=req.client_secret,
+                token_url=req.token_url,
+                scopes=req.scopes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
         return {"profile_name": rec.profile_name, "auth_type": rec.auth_type.value}
+
+    @app.get(
+        "/auth/oauth/providers",
+        response_model=OAuthProviderListResponse,
+        dependencies=auth_dep,
+    )
+    async def list_oauth_providers() -> OAuthProviderListResponse:
+        return mgr.list_oauth_providers()
+
+    @app.post(
+        "/auth/oauth/discover",
+        response_model=OAuthDiscoverResponse,
+        dependencies=auth_dep,
+    )
+    async def discover_oauth(req: OAuthDiscoverRequest) -> OAuthDiscoverResponse:
+        try:
+            return await mgr.discover_oauth(
+                req.issuer_url, allow_private_network=req.allow_private_network
+            )
+        except SSRFResolutionError as exc:
+            raise HTTPException(status_code=502, detail=redact_text(str(exc))) from exc
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.post(
+        "/auth/oauth/start",
+        response_model=OAuthStartResponse,
+        dependencies=auth_dep,
+    )
+    async def start_oauth_flow(
+        request: Request,
+        req: OAuthStartRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> OAuthStartResponse:
+        callback_base_url = _resolve_callback_base_url(request, settings.public_base_url)
+        try:
+            return await mgr.start_oauth_flow(
+                req,
+                callback_base_url=callback_base_url,
+                session_id=session_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
+        except SSRFResolutionError as exc:
+            raise HTTPException(status_code=502, detail=redact_text(str(exc))) from exc
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.get("/auth/oauth/callback")
+    async def oauth_callback(
+        state: str = Query(...),
+        code: str | None = Query(default=None),
+        error: str | None = Query(default=None),
+        error_description: str | None = Query(default=None),
+    ) -> HTMLResponse:
+        try:
+            outcome = await mgr.complete_oauth_callback(
+                state=state,
+                code=code,
+                error=error,
+                error_description=error_description,
+            )
+        except (KeyError, ValueError, TimeoutError) as exc:
+            safe_err = html.escape(redact_text(str(exc)))
+            return HTMLResponse(
+                status_code=400,
+                content=(
+                    "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                    "<title>GT-ADX Sign-In Error</title></head>"
+                    "<body style='font-family:system-ui,-apple-system,sans-serif;padding:24px;'>"
+                    "<h1 style='font-size:18px;margin:0 0 8px'>Sign-in could not be completed</h1>"
+                    f"<p style='font-size:14px;color:#4b5563'>{safe_err}</p>"
+                    "</body></html>"
+                ),
+            )
+
+        status_val = outcome.get("status", "error")
+        is_ok = status_val in {"connected", "authenticated"}
+        heading = "Sign-in complete" if is_ok else "Sign-in could not be completed"
+        body_text = (
+            "You can close this window and return to GT-ADX Studio."
+            if is_ok
+            else str(outcome.get("error") or "Please return to GT-ADX Studio and try again.")
+        )
+        msg_payload = {
+            "type": "gtadx_oauth_complete",
+            "state": outcome.get("state"),
+            "conn_id": outcome.get("conn_id"),
+            "profile_name": outcome.get("profile_name"),
+            "status": status_val,
+            "error": outcome.get("error"),
+            "instance_url": outcome.get("instance_url"),
+        }
+        target_origin = str(outcome.get("frontend_origin") or "")
+        html_doc = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>GT-ADX Sign-In</title></head>"
+            "<body style='font-family:system-ui,-apple-system,sans-serif;"
+            "padding:24px;color:#111827'>"
+            f"<h1 style='font-size:18px;margin:0 0 8px'>{html.escape(heading)}</h1>"
+            f"<p style='font-size:14px;color:#4b5563'>{html.escape(body_text)}</p>"
+            "<script>(function(){"
+            f"var msg={_safe_json_for_html(msg_payload)};"
+            f"var targetOrigin={_safe_json_for_html(target_origin)};"
+            "try{if(window.opener&&targetOrigin){window.opener.postMessage(msg,targetOrigin);}}"
+            "catch(e){}"
+            "setTimeout(function(){window.close();},350);"
+            "})();</script>"
+            "</body></html>"
+        )
+        return HTMLResponse(status_code=200, content=html_doc)
+
+    @app.get(
+        "/auth/oauth/status/{state}",
+        response_model=OAuthStatusResponse,
+        dependencies=auth_dep,
+    )
+    async def get_oauth_status(
+        state: str,
+        session_id: str = Depends(_get_session_id),
+    ) -> OAuthStatusResponse:
+        try:
+            return mgr.get_oauth_status(state, session_id=session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/auth/pkce/start", dependencies=auth_dep)
     async def start_pkce(req: PKCEStartRequest) -> dict[str, str]:
@@ -813,6 +999,16 @@ def create_control_plane_app(
                 session_id=session_id,
             )
             return result.model_dump(mode="json")
+        except CredentialExpiredError as exc:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": redact_text(str(exc)),
+                    "code": "CREDENTIAL_EXPIRED",
+                    "reauth_required": True,
+                    "profile_name": exc.profile_name,
+                },
+            )
         except RunConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (KeyError, ValueError) as exc:
@@ -931,6 +1127,16 @@ def create_control_plane_app(
                 run_id, auto_approve=req.auto_approve, session_id=session_id
             )
             return result.model_dump(mode="json")
+        except CredentialExpiredError as exc:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": redact_text(str(exc)),
+                    "code": "CREDENTIAL_EXPIRED",
+                    "reauth_required": True,
+                    "profile_name": exc.profile_name,
+                },
+            )
         except RunConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
@@ -956,6 +1162,16 @@ def create_control_plane_app(
         try:
             return await mgr.apply_self_heal(
                 run_id, auto_approve=req.auto_approve, session_id=session_id
+            )
+        except CredentialExpiredError as exc:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": redact_text(str(exc)),
+                    "code": "CREDENTIAL_EXPIRED",
+                    "reauth_required": True,
+                    "profile_name": exc.profile_name,
+                },
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

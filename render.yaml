@@ -29,6 +29,8 @@ services:
         value: "1800"
       - key: GTADX_CORS_ORIGINS
         sync: false
+      - key: GTADX_PUBLIC_BASE_URL
+        sync: false
       - key: GTADX_ACCESS_PASSCODE
         sync: false
       - key: OPENROUTER_API_KEY

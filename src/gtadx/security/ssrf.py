@@ -328,6 +328,9 @@ class SSRFGuardedTransport(httpx.AsyncBaseTransport):
         await self._inner.aclose()
 
 
+SSRFGuardedAsyncTransport = SSRFGuardedTransport
+
+
 def create_guarded_async_client(
     *,
     base_url: str = "",
@@ -336,6 +339,7 @@ def create_guarded_async_client(
     resolver: ResolverFn | None = None,
     timeout: float | httpx.Timeout = 30.0,
     validate_base_url: bool = True,
+    follow_redirects: bool = True,
 ) -> httpx.AsyncClient:
     """Create an httpx.AsyncClient protected by SSRFGuardedTransport (including redirect hops)."""
     if base_url and validate_base_url and not _SKIP_BASE_URL_VALIDATION.get():
@@ -352,6 +356,6 @@ def create_guarded_async_client(
     return httpx.AsyncClient(
         base_url=base_url,
         transport=transport,
-        follow_redirects=True,
+        follow_redirects=follow_redirects,
         timeout=timeout,
     )

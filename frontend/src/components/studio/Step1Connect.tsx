@@ -9,12 +9,15 @@ import {
   ChevronRight,
   Cloud,
   Database,
+  ExternalLink,
   FileSpreadsheet,
   Globe,
   KeyRound,
   Layers,
   Link2,
   Loader2,
+  LogIn,
+  ShieldCheck,
   UploadCloud,
 } from "lucide-react";
 import {
@@ -23,6 +26,8 @@ import {
   ConnectorProtocol,
   EntityListItem,
   MigrationResult,
+  OAuthProviderInfo,
+  OAuthStatusResult,
   ProbeError,
   ProbeStep,
   ProposedForeignKeyEdge,
@@ -72,7 +77,27 @@ interface SidePanelState {
   dbPass: string;
   endpointUrl: string;
   credentialValue: string;
-  credentialType: "bearer" | "api_key" | "db_uri";
+  credentialType: "bearer" | "api_key" | "db_uri" | "client_credentials";
+  customHeaderName: string;
+  clientId: string;
+  clientSecret: string;
+  tokenUrl: string;
+  oauthScopes: string;
+  oauthCustomOpen: boolean;
+  oauthCustomAuthorizeUrl: string;
+  oauthCustomTokenUrl: string;
+  oauthCustomIssuerUrl: string;
+  oauthCustomClientId: string;
+  oauthCustomClientSecret: string;
+  oauthCustomScopes: string;
+  oauthDiscovering: boolean;
+  oauthAuthProfile: string | null;
+  oauthPending: {
+    state: string;
+    providerLabel: string;
+    authorizeUrl: string;
+    popupBlocked: boolean;
+  } | null;
   allowPrivate: boolean;
   headerRow: number;
   manualHeaderOverride: boolean;
@@ -156,6 +181,21 @@ function makeInitialSide(
         : "",
     credentialValue: "",
     credentialType: tile === "database" ? "db_uri" : "bearer",
+    customHeaderName: "",
+    clientId: "",
+    clientSecret: "",
+    tokenUrl: "",
+    oauthScopes: "",
+    oauthCustomOpen: false,
+    oauthCustomAuthorizeUrl: "",
+    oauthCustomTokenUrl: "",
+    oauthCustomIssuerUrl: "",
+    oauthCustomClientId: "",
+    oauthCustomClientSecret: "",
+    oauthCustomScopes: "",
+    oauthDiscovering: false,
+    oauthAuthProfile: existingConn?.auth_profile ?? null,
+    oauthPending: null,
     allowPrivate: existingConn?.allow_private_network ?? false,
     headerRow: 1,
     manualHeaderOverride: false,
@@ -302,12 +342,39 @@ export function Step1Connect({
 
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
+  const [oauthProviders, setOAuthProviders] = useState<OAuthProviderInfo[]>([]);
+  const [oauthByoaEnabled, setOAuthByoaEnabled] = useState(true);
+  const oauthCleanupsRef = useRef<Record<"source" | "target", (() => void) | null>>({
+    source: null,
+    target: null,
+  });
   const probingRef = useRef<{ source: boolean; target: boolean }>({
     source: false,
     target: false,
   });
   const continuingRef = useRef(false);
   const lastSourceConnIdRef = useRef<string | null>(initialState.sourceConn?.conn_id ?? null);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof transport.listOAuthProviders === "function") {
+      void transport
+        .listOAuthProviders()
+        .then((res) => {
+          if (!active) return;
+          setOAuthProviders(Array.isArray(res.providers) ? res.providers : []);
+          setOAuthByoaEnabled(res.byoa_enabled ?? true);
+        })
+        .catch(() => {
+          // Keep standard manual auth available even if providers lookup fails
+        });
+    }
+    return () => {
+      active = false;
+      oauthCleanupsRef.current.source?.();
+      oauthCleanupsRef.current.target?.();
+    };
+  }, [transport]);
 
   // Keep entity checkboxes & target pairings synchronized whenever source/target entities update
   useEffect(() => {
@@ -725,6 +792,26 @@ export function Step1Connect({
     const targetGen = role === "target" ? ++targetOpGenRef.current : 0;
     const connId = side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt");
     const secretToSave = (overrideCredential ?? formSecretUri ?? side.credentialValue).trim();
+
+    if (
+      side.credentialType === "client_credentials" &&
+      !overrideCredential &&
+      (!side.tokenUrl.trim() || !side.clientId.trim() || !side.clientSecret.trim())
+    ) {
+      setSide((prev) => ({
+        ...prev,
+        errorDetail: {
+          status: 400,
+          errorTitle: "Missing sign-in details",
+          reason: "Client credentials sign-in requires a Token URL, Client ID, and Client secret.",
+          suggestedFix: "Complete all three fields or choose a different sign-in method.",
+          technicalDetail: "Missing client_credentials fields",
+          code: "INVALID_CONFIG",
+        },
+      }));
+      return;
+    }
+
     probingRef.current[role] = true;
 
     setSide((prev) => ({
@@ -741,12 +828,29 @@ export function Step1Connect({
     }));
 
     try {
-      let authProfile: string | undefined = side.conn?.auth_profile ?? undefined;
+      let authProfile: string | undefined =
+        side.oauthAuthProfile ?? side.conn?.auth_profile ?? undefined;
       // Guard against browser password autofill accidentally overwriting database endpoint URIs
       const shouldSaveDbUri =
         (side.tile === "database" || side.credentialType === "db_uri") &&
         secretToSave.includes("://");
-      if (secretToSave && (side.tile !== "database" || shouldSaveDbUri)) {
+      if (side.credentialType === "client_credentials" && !overrideCredential) {
+        const profileName = randomId("auth");
+        const parsedScopes = side.oauthScopes
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        await transport.registerStaticAuth({
+          profile_name: profileName,
+          auth_type: "client_credentials",
+          client_id: side.clientId.trim(),
+          client_secret: side.clientSecret.trim(),
+          token_url: side.tokenUrl.trim(),
+          scopes: parsedScopes,
+          allow_private_network: privateNetworkAllowed ? side.allowPrivate : false,
+        });
+        authProfile = profileName;
+      } else if (secretToSave && (side.tile !== "database" || shouldSaveDbUri)) {
         const profileName = randomId("auth");
         await transport.registerStaticAuth({
           profile_name: profileName,
@@ -755,6 +859,10 @@ export function Step1Connect({
           access_token:
             side.credentialType === "bearer" && !shouldSaveDbUri ? secretToSave : undefined,
           db_uri: shouldSaveDbUri ? secretToSave : undefined,
+          header_name:
+            side.credentialType === "api_key" && side.customHeaderName.trim()
+              ? side.customHeaderName.trim()
+              : undefined,
         });
         authProfile = profileName;
       }
@@ -856,6 +964,360 @@ export function Step1Connect({
       }
     } finally {
       probingRef.current[role] = false;
+    }
+  };
+
+  const applyConnectedOAuthResult = async (
+    role: "source" | "target",
+    outcome: OAuthStatusResult
+  ) => {
+    const setSide = role === "source" ? setSource : setTarget;
+    oauthCleanupsRef.current[role]?.();
+    oauthCleanupsRef.current[role] = null;
+
+    if (outcome.status === "error" || outcome.status === "expired") {
+      const msg = outcome.error || "Sign-in did not complete. Please try again.";
+      setSide((prev) => ({
+        ...prev,
+        probing: false,
+        oauthPending: null,
+        errorDetail: {
+          status: 400,
+          errorTitle: outcome.status === "expired" ? "Sign-in session expired" : "Sign-in failed",
+          reason: msg,
+          suggestedFix: "Click the sign-in button again to authorize access.",
+          technicalDetail: msg,
+          code: outcome.status === "expired" ? "OAUTH_EXPIRED" : "OAUTH_FAILED",
+        },
+      }));
+      return;
+    }
+
+    if (outcome.status === "connected" && outcome.conn_id) {
+      try {
+        const [listed, allConns] = await Promise.all([
+          transport.listEntities(outcome.conn_id, { limit: 100, offset: 0 }).catch(() => null),
+          transport.listConnections().catch(() => []),
+        ]);
+        const entities = listed?.entities ?? [];
+        const matchedConn: ConnectionSummary =
+          allConns.find((c) => c.conn_id === outcome.conn_id) ?? {
+            conn_id: outcome.conn_id,
+            protocol: "openapi3",
+            endpoint_url: outcome.instance_url ?? "",
+            auth_profile: outcome.profile_name,
+            allow_private_network: false,
+          };
+        setSide((prev) => ({
+          ...prev,
+          probing: false,
+          expanded: false,
+          oauthPending: null,
+          oauthAuthProfile: outcome.profile_name,
+          endpointUrl: outcome.instance_url ?? prev.endpointUrl,
+          conn: matchedConn,
+          entities,
+          entitiesTotal: listed?.total ?? entities.length,
+          totalRows: null,
+          steps: [
+            { step: 1, name: "Network Reachability", status: "passed", detail: "Verified." },
+            { step: 2, name: "Protocol Detection", status: "passed", detail: "Signed in via OAuth." },
+            {
+              step: 3,
+              name: "Auth & Discovery",
+              status: "passed",
+              detail: `Discovered ${entities.length} table(s)/object(s).`,
+            },
+          ],
+          errorDetail: null,
+          needsAuthRetry: false,
+        }));
+        onConnectionReset?.();
+        onToast?.(
+          `${role === "source" ? "Source" : "Destination"} signed in and connected (${entities.length} table${entities.length === 1 ? "" : "s"})`,
+          "success"
+        );
+        if (role === "source" && targetTileRef.current === "file") {
+          await syncFileExportTarget(outcome.conn_id, target.exportFormat, target.conn?.conn_id);
+        }
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not load discovered tables.";
+        setSide((prev) => ({
+          ...prev,
+          probing: false,
+          oauthPending: null,
+          oauthAuthProfile: outcome.profile_name,
+          errorDetail: {
+            status: 502,
+            errorTitle: "Signed in, but discovery failed",
+            reason: msg,
+            suggestedFix: "Confirm the web address below and click Connect.",
+            technicalDetail: msg,
+            code: "DISCOVERY_FAILED",
+          },
+        }));
+        return;
+      }
+    }
+
+    // status === "authenticated": credentials stored, operator should enter API address and click Connect
+    setSide((prev) => ({
+      ...prev,
+      probing: false,
+      oauthPending: null,
+      oauthAuthProfile: outcome.profile_name,
+      endpointUrl: outcome.instance_url ?? prev.endpointUrl,
+      errorDetail: null,
+    }));
+    onToast?.(
+      outcome.error || "Sign-in succeeded. Enter or confirm the web address below and click Connect.",
+      "info"
+    );
+  };
+
+  const handleDiscoverOAuth = async (role: "source" | "target") => {
+    if (typeof transport.discoverOAuth !== "function") return;
+    const side = role === "source" ? source : target;
+    const setSide = role === "source" ? setSource : setTarget;
+    const issuerUrl = (side.oauthCustomIssuerUrl || side.endpointUrl).trim();
+    if (!issuerUrl) {
+      setSide((prev) => ({
+        ...prev,
+        errorDetail: {
+          status: 400,
+          errorTitle: "Enter a Discovery URL first",
+          reason: "Provide your identity server or web address to look up OAuth endpoints.",
+          suggestedFix: "Enter a URL such as https://login.example.com and try again.",
+          technicalDetail: "Empty issuerUrl",
+          code: "INVALID_URI",
+        },
+      }));
+      return;
+    }
+    setSide((prev) => ({ ...prev, oauthDiscovering: true, errorDetail: null }));
+    try {
+      const meta = await transport.discoverOAuth(
+        issuerUrl,
+        privateNetworkAllowed ? side.allowPrivate : false
+      );
+      setSide((prev) => ({
+        ...prev,
+        oauthDiscovering: false,
+        oauthCustomIssuerUrl: meta.issuer ?? prev.oauthCustomIssuerUrl,
+        oauthCustomAuthorizeUrl: meta.authorization_endpoint,
+        oauthCustomTokenUrl: meta.token_endpoint,
+        oauthCustomScopes:
+          prev.oauthCustomScopes.trim() || meta.scopes_supported.slice(0, 5).join(" "),
+      }));
+      onToast?.("OAuth endpoints discovered automatically.", "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not auto-detect OAuth endpoints.";
+      setSide((prev) => ({
+        ...prev,
+        oauthDiscovering: false,
+        errorDetail: {
+          status: getErrorStatus(err) ?? 400,
+          errorTitle: "OAuth discovery failed",
+          reason: msg,
+          suggestedFix: "Enter the Authorize and Token URLs manually or verify the server URL.",
+          technicalDetail: msg,
+          code: "OAUTH_DISCOVERY_FAILED",
+        },
+      }));
+    }
+  };
+
+  const handleStartOAuth = async (role: "source" | "target", provider?: OAuthProviderInfo) => {
+    if (typeof transport.startOAuth !== "function") return;
+    const side = role === "source" ? source : target;
+    const setSide = role === "source" ? setSource : setTarget;
+
+    if (!provider && !side.oauthCustomClientId.trim()) {
+      setSide((prev) => ({
+        ...prev,
+        errorDetail: {
+          status: 400,
+          errorTitle: "Client ID required",
+          reason: "Enter your OAuth app Client ID before signing in.",
+          suggestedFix: "Paste the Client ID from your OAuth app configuration.",
+          technicalDetail: "Missing oauthCustomClientId",
+          code: "INVALID_CONFIG",
+        },
+      }));
+      return;
+    }
+
+    // Open popup synchronously on click to avoid browser async pop-up blockers.
+    const popup =
+      typeof window !== "undefined"
+        ? window.open(
+            "about:blank",
+            `gtadx_oauth_${role}`,
+            "width=560,height=700,menubar=no,toolbar=no"
+          )
+        : null;
+    const popupBlocked = !popup || popup.closed;
+
+    setSide((prev) => ({ ...prev, errorDetail: null }));
+
+    try {
+      const frontendOrigin =
+        typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+      const customScopes = side.oauthCustomScopes
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const protocol =
+        side.tile === "salesforce"
+          ? "yaml_profile"
+          : side.tile === "sap"
+            ? "odata"
+            : undefined;
+      const profileTemplate =
+        side.tile === "salesforce" ? "salesforce_composite_graph" : undefined;
+
+      const startRes = await transport.startOAuth(
+        provider
+          ? {
+              provider_id: provider.id,
+              instance_url: side.endpointUrl.trim() || undefined,
+              side: role,
+              conn_id: side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt"),
+              protocol,
+              profile_template: profileTemplate,
+              api_version: "v61.0",
+              allow_private_network: privateNetworkAllowed ? side.allowPrivate : false,
+              frontend_origin: frontendOrigin,
+            }
+          : {
+              custom_oauth: {
+                authorize_url: side.oauthCustomAuthorizeUrl.trim(),
+                token_url: side.oauthCustomTokenUrl.trim(),
+                issuer_url: side.oauthCustomIssuerUrl.trim() || undefined,
+                api_base_url: side.endpointUrl.trim() || undefined,
+                client_id: side.oauthCustomClientId.trim(),
+                client_secret: side.oauthCustomClientSecret.trim() || undefined,
+                scopes: customScopes,
+              },
+              instance_url: side.endpointUrl.trim() || undefined,
+              side: role,
+              conn_id: side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt"),
+              protocol,
+              profile_template: profileTemplate,
+              api_version: "v61.0",
+              allow_private_network: privateNetworkAllowed ? side.allowPrivate : false,
+              frontend_origin: frontendOrigin,
+            }
+      );
+
+      if (popup && !popup.closed) {
+        popup.location.href = startRes.authorize_url;
+      }
+
+      oauthCleanupsRef.current[role]?.();
+
+      const allowedOrigins = new Set<string>(
+        [transport.getApiOrigin?.(), frontendOrigin].filter(
+          (v): v is string => typeof v === "string" && v.length > 0
+        )
+      );
+      let completed = false;
+      let timerId: number | null = null;
+
+      const cleanup = () => {
+        if (typeof window !== "undefined") {
+          window.removeEventListener("message", onMessage);
+          if (timerId !== null) {
+            window.clearInterval(timerId);
+            timerId = null;
+          }
+        }
+      };
+
+      const finish = (outcome: OAuthStatusResult) => {
+        if (completed) return;
+        completed = true;
+        cleanup();
+        void applyConnectedOAuthResult(role, outcome);
+      };
+
+      const onMessage = (event: MessageEvent) => {
+        if (!allowedOrigins.has(event.origin)) return;
+        const data = event.data as Record<string, unknown> | null;
+        if (
+          !data ||
+          data.type !== "gtadx_oauth_complete" ||
+          data.state !== startRes.state
+        ) {
+          return;
+        }
+        finish({
+          state: String(data.state),
+          status: (data.status as OAuthStatusResult["status"]) ?? "error",
+          conn_id: typeof data.conn_id === "string" ? data.conn_id : null,
+          profile_name:
+            typeof data.profile_name === "string" ? data.profile_name : startRes.profile_name,
+          instance_url: typeof data.instance_url === "string" ? data.instance_url : null,
+          error: typeof data.error === "string" ? data.error : null,
+        });
+      };
+
+      if (typeof window !== "undefined") {
+        window.addEventListener("message", onMessage);
+        if (typeof transport.getOAuthStatus === "function") {
+          const startedAt = Date.now();
+          timerId = window.setInterval(() => {
+            if (Date.now() - startedAt > 10 * 60 * 1000) {
+              finish({
+                state: startRes.state,
+                status: "expired",
+                profile_name: startRes.profile_name,
+                error: "Sign-in timed out after 10 minutes. Please try again.",
+              });
+              return;
+            }
+            void transport
+              .getOAuthStatus?.(startRes.state)
+              .then((st) => {
+                if (st && st.status !== "pending") {
+                  finish(st);
+                }
+              })
+              .catch(() => {
+                // Keep polling transiently while user authorizes in popup
+              });
+          }, 1200);
+        }
+      }
+
+      oauthCleanupsRef.current[role] = cleanup;
+      setSide((prev) => ({
+        ...prev,
+        oauthPending: {
+          state: startRes.state,
+          providerLabel: provider?.label ?? "Custom OAuth",
+          authorizeUrl: startRes.authorize_url,
+          popupBlocked,
+        },
+      }));
+    } catch (err) {
+      if (popup && !popup.closed) {
+        popup.close();
+      }
+      const msg = err instanceof Error ? err.message : "Could not start sign-in flow.";
+      setSide((prev) => ({
+        ...prev,
+        oauthPending: null,
+        errorDetail: {
+          status: getErrorStatus(err) ?? 400,
+          errorTitle: "Could not start OAuth sign-in",
+          reason: msg,
+          suggestedFix: "Verify the configuration and web address, then try again.",
+          technicalDetail: msg,
+          code: "OAUTH_START_FAILED",
+        },
+      }));
     }
   };
 
@@ -1125,6 +1587,8 @@ export function Step1Connect({
                     steps: [],
                     conn: null,
                     entities: [],
+                    oauthAuthProfile: null,
+                    oauthPending: null,
                   }));
                   if (!isSource && tile.id === "file") {
                     void syncFileExportTarget(
@@ -1539,9 +2003,245 @@ export function Step1Connect({
               </div>
             ) : (
               <>
+                {(side.tile === "salesforce" || side.tile === "sap" || side.tile === "api") && (
+                  <div className="space-y-2 pb-2 border-b border-gt-border/70">
+                    {(() => {
+                      const tileProviders = oauthProviders.filter(
+                        (p) =>
+                          side.tile === "api" ||
+                          p.tile_hints.includes(side.tile) ||
+                          p.tile_hints.length === 0
+                      );
+                      return (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {tileProviders.map((prov) => (
+                            <button
+                              key={prov.id}
+                              type="button"
+                              onClick={() => void handleStartOAuth(role, prov)}
+                              data-testid={`${role}-oauth-btn-${prov.id}`}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold transition-colors"
+                            >
+                              <LogIn className="w-3.5 h-3.5" strokeWidth={1.75} />
+                              <span>Sign in with {prov.label}</span>
+                            </button>
+                          ))}
+                          {oauthByoaEnabled && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSide((prev) => ({
+                                  ...prev,
+                                  oauthCustomOpen: !prev.oauthCustomOpen,
+                                }))
+                              }
+                              data-testid={`${role}-custom-oauth-toggle`}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-gt-border bg-white hover:bg-gt-canvas text-gt-ink text-xs font-medium"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
+                              <span>Custom OAuth App</span>
+                            </button>
+                          )}
+                          {side.oauthAuthProfile && (
+                            <span
+                              data-testid={`${role}-oauth-ready-badge`}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded"
+                            >
+                              <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} />
+                              <span>Signed in with OAuth</span>
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {side.oauthPending && (
+                      <div
+                        data-testid={`${role}-oauth-pending-box`}
+                        className="p-2.5 rounded-md border border-gt-purple/30 bg-purple-50/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2 text-gt-ink">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-gt-purple" strokeWidth={1.75} />
+                          <span>
+                            {side.oauthPending.popupBlocked
+                              ? `Pop-up blocked for ${side.oauthPending.providerLabel}.`
+                              : `Waiting for ${side.oauthPending.providerLabel} sign-in confirmation...`}
+                          </span>
+                          <a
+                            href={side.oauthPending.authorizeUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-testid={`${role}-oauth-fallback-link`}
+                            className="inline-flex items-center gap-1 text-gt-purple font-semibold underline"
+                          >
+                            <span>Open sign-in window</span>
+                            <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
+                          </a>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            oauthCleanupsRef.current[role]?.();
+                            oauthCleanupsRef.current[role] = null;
+                            setSide((prev) => ({ ...prev, oauthPending: null }));
+                          }}
+                          className="text-[11px] text-gt-slate hover:text-gt-ink font-medium"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+
+                    {side.oauthCustomOpen && (
+                      <div
+                        data-testid={`${role}-custom-oauth-panel`}
+                        className="p-3 rounded-md border border-gt-border bg-gt-canvas/60 space-y-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-end gap-2">
+                          <div className="flex-1 min-w-[200px]">
+                            <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                              Identity server / Discovery URL (optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={side.oauthCustomIssuerUrl}
+                              onChange={(e) =>
+                                setSide((prev) => ({
+                                  ...prev,
+                                  oauthCustomIssuerUrl: e.target.value,
+                                }))
+                              }
+                              data-testid={`${role}-custom-oauth-issuer`}
+                              placeholder="https://login.example.com"
+                              className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={side.oauthDiscovering}
+                            onClick={() => void handleDiscoverOAuth(role)}
+                            data-testid={`${role}-custom-oauth-discover-btn`}
+                            className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white hover:bg-gray-50 text-gt-ink text-xs font-medium disabled:opacity-50"
+                          >
+                            {side.oauthDiscovering ? "Detecting..." : "Auto-detect endpoints"}
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                              Authorize URL
+                            </label>
+                            <input
+                              type="text"
+                              value={side.oauthCustomAuthorizeUrl}
+                              onChange={(e) =>
+                                setSide((prev) => ({
+                                  ...prev,
+                                  oauthCustomAuthorizeUrl: e.target.value,
+                                }))
+                              }
+                              data-testid={`${role}-custom-oauth-auth-url`}
+                              placeholder="https://login.example.com/oauth/authorize"
+                              className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                              Token URL
+                            </label>
+                            <input
+                              type="text"
+                              value={side.oauthCustomTokenUrl}
+                              onChange={(e) =>
+                                setSide((prev) => ({
+                                  ...prev,
+                                  oauthCustomTokenUrl: e.target.value,
+                                }))
+                              }
+                              data-testid={`${role}-custom-oauth-token-url`}
+                              placeholder="https://login.example.com/oauth/token"
+                              className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                              Client ID
+                            </label>
+                            <input
+                              type="text"
+                              value={side.oauthCustomClientId}
+                              onChange={(e) =>
+                                setSide((prev) => ({
+                                  ...prev,
+                                  oauthCustomClientId: e.target.value,
+                                }))
+                              }
+                              data-testid={`${role}-custom-oauth-client-id`}
+                              placeholder="Your OAuth Client ID"
+                              className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                              Client secret (optional)
+                            </label>
+                            <input
+                              type="password"
+                              autoComplete="new-password"
+                              value={side.oauthCustomClientSecret}
+                              onChange={(e) =>
+                                setSide((prev) => ({
+                                  ...prev,
+                                  oauthCustomClientSecret: e.target.value,
+                                }))
+                              }
+                              data-testid={`${role}-custom-oauth-client-secret`}
+                              placeholder="Optional for public browser apps"
+                              className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-end justify-between gap-2">
+                          <div className="flex-1 min-w-[180px]">
+                            <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                              Permissions / scopes (optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={side.oauthCustomScopes}
+                              onChange={(e) =>
+                                setSide((prev) => ({
+                                  ...prev,
+                                  oauthCustomScopes: e.target.value,
+                                }))
+                              }
+                              data-testid={`${role}-custom-oauth-scopes`}
+                              placeholder="openid api offline_access"
+                              className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleStartOAuth(role)}
+                            data-testid={`${role}-custom-oauth-start-btn`}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold"
+                          >
+                            <LogIn className="w-3.5 h-3.5" strokeWidth={1.75} />
+                            <span>Sign in with Custom OAuth</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs font-medium text-gt-slate mb-1">
-                    {side.tile === "database" ? "Database address" : "Server or web address"}
+                    {side.tile === "database"
+                      ? "Database address"
+                      : "Server, web, or custom domain address"}
                   </label>
                   <input
                     type="text"
@@ -1571,7 +2271,11 @@ export function Step1Connect({
                       onChange={(e) =>
                         setSide((prev) => ({
                           ...prev,
-                          credentialType: e.target.value as "bearer" | "api_key" | "db_uri",
+                          credentialType: e.target.value as
+                            | "bearer"
+                            | "api_key"
+                            | "db_uri"
+                            | "client_credentials",
                         }))
                       }
                       aria-label={`${role} sign-in method`}
@@ -1579,31 +2283,125 @@ export function Step1Connect({
                     >
                       <option value="bearer">Access token</option>
                       <option value="api_key">API key</option>
+                      {side.tile !== "database" && (
+                        <option value="client_credentials">OAuth Client Credentials</option>
+                      )}
                       <option value="db_uri">Database login</option>
                     </select>
                   </div>
-                  <div className="sm:col-span-2">
+                  {side.credentialType !== "client_credentials" && (
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-gt-slate mb-1">
+                        Credentials (optional)
+                      </label>
+                      <input
+                        type="password"
+                        name={`gtadx-${role}-credential`}
+                        autoComplete="new-password"
+                        value={side.credentialValue}
+                        onChange={(e) =>
+                          setSide((prev) => ({ ...prev, credentialValue: e.target.value }))
+                        }
+                        data-testid={`${role}-credential-input`}
+                        placeholder={
+                          side.tile === "database"
+                            ? "Leave blank for SQLite or local files"
+                            : "Stored securely; never shown again"
+                        }
+                        className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {side.credentialType === "api_key" && (
+                  <div>
                     <label className="block text-xs font-medium text-gt-slate mb-1">
-                      Credentials (optional)
+                      Custom HTTP header name (optional)
                     </label>
                     <input
-                      type="password"
-                      name={`gtadx-${role}-credential`}
-                      autoComplete="new-password"
-                      value={side.credentialValue}
+                      type="text"
+                      name={`gtadx-${role}-header-name`}
+                      autoComplete="off"
+                      value={side.customHeaderName}
                       onChange={(e) =>
-                        setSide((prev) => ({ ...prev, credentialValue: e.target.value }))
+                        setSide((prev) => ({ ...prev, customHeaderName: e.target.value }))
                       }
-                      data-testid={`${role}-credential-input`}
-                      placeholder={
-                        side.tile === "database"
-                          ? "Leave blank for SQLite or local files"
-                          : "Stored securely; never shown again"
-                      }
-                      className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+                      data-testid={`${role}-header-name-input`}
+                      placeholder="Authorization (or e.g. X-Auth-Token, Ocp-Apim-Subscription-Key)"
+                      className="w-full border border-gt-border rounded-md px-3 py-1.5 text-xs text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
                     />
                   </div>
-                </div>
+                )}
+
+                {side.credentialType === "client_credentials" && (
+                  <div
+                    data-testid={`${role}-client-credentials-fields`}
+                    className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 rounded-md border border-gt-border bg-gt-canvas/50"
+                  >
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                        Token URL
+                      </label>
+                      <input
+                        type="text"
+                        value={side.tokenUrl}
+                        onChange={(e) =>
+                          setSide((prev) => ({ ...prev, tokenUrl: e.target.value }))
+                        }
+                        data-testid={`${role}-token-url-input`}
+                        placeholder="https://login.example.com/oauth/token"
+                        className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                        Client ID
+                      </label>
+                      <input
+                        type="text"
+                        value={side.clientId}
+                        onChange={(e) =>
+                          setSide((prev) => ({ ...prev, clientId: e.target.value }))
+                        }
+                        data-testid={`${role}-m2m-client-id`}
+                        placeholder="Application client ID"
+                        className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                        Client secret
+                      </label>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={side.clientSecret}
+                        onChange={(e) =>
+                          setSide((prev) => ({ ...prev, clientSecret: e.target.value }))
+                        }
+                        data-testid={`${role}-m2m-client-secret`}
+                        placeholder="Stored securely; never shown again"
+                        className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-gt-slate mb-1">
+                        Scopes (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={side.oauthScopes}
+                        onChange={(e) =>
+                          setSide((prev) => ({ ...prev, oauthScopes: e.target.value }))
+                        }
+                        data-testid={`${role}-m2m-scopes`}
+                        placeholder="api catalog.read"
+                        className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   {privateNetworkAllowed ? (

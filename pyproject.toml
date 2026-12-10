@@ -48,6 +48,13 @@ gtadx = "gtadx.cli.main:app"
 [tool.hatch.build.targets.wheel]
 packages = ["src/gtadx"]
 
+[tool.hatch.build]
+include = [
+    "src/gtadx/**/*.py",
+    "src/gtadx/profiles/*.yaml",
+    "README.md",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

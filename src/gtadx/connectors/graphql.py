@@ -13,6 +13,7 @@ import pyarrow as pa
 from pydantic import BaseModel
 
 from gtadx.auth.broker import ConnectionBroker
+from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import BatchRetryableError, WriteOperationResult
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -169,20 +170,45 @@ class GraphQLConnector:
             allow_private_network=allow_private_network,
             inner_transport=inner_transport,
         )
+        self._token_client = create_guarded_async_client(
+            base_url="",
+            allow_private_network=allow_private_network,
+            inner_transport=inner_transport,
+            follow_redirects=False,
+            validate_base_url=False,
+        )
         self._catalog: SchemaCatalog | None = None
         self._raw_schema: dict[str, Any] = {}
         self.throttle_pauses: list[float] = []
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
-            return await self.broker.get_auth_headers(self.auth_profile, self._client)
+            return await self.broker.get_auth_headers(self.auth_profile, self._token_client)
         return {}
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        return await execute_with_auth_refresh(
+            self._client,
+            method,
+            url,
+            broker=self.broker,
+            auth_profile=self.auth_profile,
+            token_client=self._token_client,
+            headers=headers,
+            **kwargs,
+        )
 
     async def discover_schema(self) -> SchemaCatalog:
         """Introspect __schema or fall back to user-supplied SDL when introspection is disabled."""
-        headers = await self._auth_headers()
         introspection_q = graphql.get_introspection_query(descriptions=False)
-        resp = await self._client.post("", json={"query": introspection_q}, headers=headers)
+        resp = await self._request("POST", "", json={"query": introspection_q})
 
         schema_dict: dict[str, Any] | None = None
         if resp.status_code == 200:
@@ -259,16 +285,15 @@ class GraphQLConnector:
         page_limit = min(batch_size, self.budget.page_size)
 
         while True:
-            headers = await self._auth_headers()
             query = (
                 f"query($first: Int, $after: String) {{ "
                 f"{query_name}(first: $first, after: $after) {{ "
                 f"nodes {selection} pageInfo {{ hasNextPage endCursor }} }} }}"
             )
-            resp = await self._client.post(
+            resp = await self._request(
+                "POST",
                 "",
                 json={"query": query, "variables": {"first": page_limit, "after": cursor}},
-                headers=headers,
             )
             if resp.status_code == 429:
                 raise BatchRetryableError(
@@ -327,11 +352,11 @@ class GraphQLConnector:
             )
 
         query = "mutation { " + " ".join(mutation_parts) + " }"
-        headers = await self._auth_headers()
+        extra_headers: dict[str, str] = {}
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
-        resp = await self._client.post("", json={"query": query}, headers=headers)
+        resp = await self._request("POST", "", json={"query": query}, headers=extra_headers)
         if resp.status_code in {429, 502, 503, 504}:
             raise BatchRetryableError(
                 f"GraphQL transient HTTP {resp.status_code}",
@@ -413,7 +438,6 @@ class GraphQLConnector:
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
     ) -> None:
-        headers = await self._auth_headers()
         if action == "patch_null" and patch_fields:
             null_args = ", ".join(f"{k}: null" for k in patch_fields)
             obj_field = entity[0].lower() + entity[1:]
@@ -421,12 +445,13 @@ class GraphQLConnector:
                 f"mutation {{ update{entity}(input: {{ id: {json.dumps(target_id)}, "
                 f"{null_args} }}) {{ {obj_field} {{ id }} }} }}"
             )
-            resp = await self._client.post("", json={"query": q}, headers=headers)
+            resp = await self._request("POST", "", json={"query": q})
             resp.raise_for_status()
         elif action == "delete":
             q = f'mutation {{ delete{entity}(id: {json.dumps(target_id)}) {{ deletedId }} }}'
-            resp = await self._client.post("", json={"query": q}, headers=headers)
+            resp = await self._request("POST", "", json={"query": q})
             resp.raise_for_status()
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        await self._token_client.aclose()

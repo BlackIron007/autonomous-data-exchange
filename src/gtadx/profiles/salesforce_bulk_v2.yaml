@@ -2,6 +2,8 @@ version: "1.0"
 system_name: salesforce_bulk_v2
 base_url: ${base_url}
 auth_profile: ${auth_profile}
+probe_paths:
+  - /services/data/${api_version}
 entities:
   Account:
     primary_key: Id

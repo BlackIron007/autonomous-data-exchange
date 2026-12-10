@@ -9,7 +9,7 @@ from typing import Any
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
-from gtadx.connectors.base import ProtocolConnector
+from gtadx.connectors.base import CredentialExpiredError, ProtocolConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
@@ -251,7 +251,55 @@ class MigrationRunner:
     ) -> MigrationResult:
         """Execute or resume a migration pipeline through all HITL gates and parity checks."""
         active_run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
+        source_label = "source"
+        target_label = "target"
+        try:
+            return await self._run_pipeline(
+                active_run_id=active_run_id,
+                source=source,
+                target=target,
+                mapping=mapping,
+                auto_approve=auto_approve,
+                session_id=session_id,
+            )
+        except CredentialExpiredError as exc:
+            run_info = self.state.get_run_info(active_run_id)
+            if run_info:
+                source_label = str(run_info.get("source_name") or source_label)
+                target_label = str(run_info.get("target_name") or target_label)
+            self.state.upsert_run(
+                run_id=active_run_id,
+                state=RunState.FAILED,
+                source_name=source_label,
+                target_name=target_label,
+                session_id=session_id,
+            )
+            self._emit(
+                active_run_id,
+                RunEventType.CREDENTIAL_EXPIRED,
+                {
+                    "error": str(exc),
+                    "plain_english_reason": (
+                        "Your connection session or credentials expired during transfer. "
+                        "Re-authenticate or update your connection, then resume."
+                    ),
+                    "profile_name": exc.profile_name,
+                    "reauth_required": True,
+                },
+            )
+            self.state.checkpoint_wal()
+            raise
 
+    async def _run_pipeline(
+        self,
+        *,
+        active_run_id: str,
+        source: ProtocolConnector,
+        target: ProtocolConnector,
+        mapping: MappingSpec,
+        auto_approve: bool,
+        session_id: str | None,
+    ) -> MigrationResult:
         # --- Stage 1: DISCOVERING -> Gate 1 (SCHEMA_APPROVAL) ---
         self.state.upsert_run(
             run_id=active_run_id,
@@ -563,11 +611,18 @@ class MigrationRunner:
                 cached_rows_by_target[phase.entity] = {str(r["__source_id"]): dict(r) for r in rows}
 
                 sendable_rows: list[dict[str, Any]] = []
+                already_succeeded_rows: list[dict[str, Any]] = []
                 deferred_set = set(phase.deferred_fk_fields)
 
                 for row in rows:
                     raw_row = dict(row)
                     golden_sid = str(row["__source_id"])
+                    if (
+                        self.state.get_record_status(active_run_id, src_name, golden_sid)
+                        == RecordStatus.SUCCEEDED
+                    ):
+                        already_succeeded_rows.append(raw_row)
+                        continue
                     # Check non-deferred FK edges for parent quarantine/block before calling target!
                     blocked_reason: str | None = None
                     for fk in tgt_schema.foreign_keys:
@@ -704,10 +759,15 @@ class MigrationRunner:
                             "total": len(sendable_rows),
                         },
                     )
-                    if succeeded_rows:
+                    combined_succeeded = [*already_succeeded_rows, *succeeded_rows]
+                    if combined_succeeded:
                         expected_written_for_reconcile[src_name] = pa.Table.from_pylist(
-                            succeeded_rows
+                            combined_succeeded
                         )
+                elif already_succeeded_rows:
+                    expected_written_for_reconcile[src_name] = pa.Table.from_pylist(
+                        already_succeeded_rows
+                    )
 
             elif phase.mode == "atomic_graph":
                 cluster_fn = getattr(target, "write_atomic_graph_cluster", None)

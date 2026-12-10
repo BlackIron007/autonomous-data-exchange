@@ -14,6 +14,7 @@ import pyarrow as pa
 from lxml import etree
 
 from gtadx.auth.broker import ConnectionBroker
+from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import (
     BatchAtomicFailureError,
     BatchRetryableError,
@@ -460,6 +461,13 @@ class ODataConnector:
             allow_private_network=allow_private_network,
             inner_transport=inner_transport,
         )
+        self._token_client = create_guarded_async_client(
+            base_url="",
+            allow_private_network=allow_private_network,
+            inner_transport=inner_transport,
+            follow_redirects=False,
+            validate_base_url=False,
+        )
         self._catalog: SchemaCatalog | None = None
         self._csrf_token: str | None = None
         self.csrf_fetch_count: int = 0
@@ -556,17 +564,34 @@ class ODataConnector:
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
-            return await self.broker.get_auth_headers(self.auth_profile, self._client)
+            return await self.broker.get_auth_headers(self.auth_profile, self._token_client)
         return {}
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        return await execute_with_auth_refresh(
+            self._client,
+            method,
+            url,
+            broker=self.broker,
+            auth_profile=self.auth_profile,
+            token_client=self._token_client,
+            headers=headers,
+            **kwargs,
+        )
 
     async def _ensure_csrf_token(self, *, force_refresh: bool = False) -> str | None:
         if not self.enable_csrf_handshake:
             return None
         if self._csrf_token is not None and not force_refresh:
             return self._csrf_token
-        headers = await self._auth_headers()
-        headers["x-csrf-token"] = "fetch"
-        resp = await self._client.get("/$metadata", headers=headers)
+        resp = await self._request("GET", "/$metadata", headers={"x-csrf-token": "fetch"})
         token = resp.headers.get("x-csrf-token")
         self.csrf_fetch_count += 1
         if token and token.lower() != "required":
@@ -575,8 +600,7 @@ class ODataConnector:
 
     async def discover_schema(self) -> SchemaCatalog:
         """Fetch /$metadata CSDL XML (plus edmx:Reference schemas) and build SchemaCatalog."""
-        headers = await self._auth_headers()
-        resp = await self._client.get("/$metadata", headers=headers)
+        resp = await self._request("GET", "/$metadata")
         resp.raise_for_status()
         xml_bytes = resp.content
 
@@ -585,7 +609,7 @@ class ODataConnector:
             if self._reference_loader is not None:
                 extra_schemas.append(await self._reference_loader(ref_uri))
             else:
-                ref_resp = await self._client.get(ref_uri, headers=headers)
+                ref_resp = await self._request("GET", ref_uri)
                 ref_resp.raise_for_status()
                 extra_schemas.append(ref_resp.content)
 
@@ -610,8 +634,7 @@ class ODataConnector:
 
         next_url: str | None = f"/{entity}"
         while next_url:
-            headers = await self._auth_headers()
-            resp = await self._client.get(next_url, headers=headers)
+            resp = await self._request("GET", next_url)
             resp.raise_for_status()
             data = resp.json()
 
@@ -760,15 +783,15 @@ class ODataConnector:
         *,
         idempotency_key: str | None,
     ) -> httpx.Response:
-        headers = await self._auth_headers()
+        extra_headers: dict[str, str] = {}
         csrf = await self._ensure_csrf_token()
         if csrf:
-            headers["x-csrf-token"] = csrf
+            extra_headers["x-csrf-token"] = csrf
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
         if self.batch_format == "json":
-            headers["Content-Type"] = "application/json"
+            extra_headers["Content-Type"] = "application/json"
             payload_json = {
                 "requests": [
                     {
@@ -782,11 +805,13 @@ class ODataConnector:
                     for op in operations
                 ]
             }
-            return await self._client.post("/$batch", json=payload_json, headers=headers)
+            return await self._request(
+                "POST", "/$batch", json=payload_json, headers=extra_headers
+            )
 
         content_type, raw_bytes = build_multipart_batch(operations)
-        headers["Content-Type"] = content_type
-        return await self._client.post("/$batch", content=raw_bytes, headers=headers)
+        extra_headers["Content-Type"] = content_type
+        return await self._request("POST", "/$batch", content=raw_bytes, headers=extra_headers)
 
     async def compensate(
         self,
@@ -799,26 +824,28 @@ class ODataConnector:
         catalog = self._catalog or await self.discover_schema()
         key_fields = catalog.entities[entity].effective_key_fields()
         key_path = _format_odata_key_segment(target_id, key_fields)
-        headers = await self._auth_headers()
+        extra_headers: dict[str, str] = {}
         csrf = await self._ensure_csrf_token()
         if csrf:
-            headers["x-csrf-token"] = csrf
+            extra_headers["x-csrf-token"] = csrf
 
         if action == "patch_null" and patch_fields:
-            resp = await self._client.patch(
+            resp = await self._request(
+                "PATCH",
                 f"/{entity}({key_path})",
                 json=dict.fromkeys(patch_fields, None),
-                headers=headers,
+                headers=extra_headers,
             )
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
         elif action == "delete":
-            resp = await self._client.delete(f"/{entity}({key_path})", headers=headers)
+            resp = await self._request("DELETE", f"/{entity}({key_path})", headers=extra_headers)
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        await self._token_client.aclose()
 
 
 def _format_odata_key_segment(encoded_id: str, key_fields: list[str]) -> str:

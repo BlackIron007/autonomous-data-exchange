@@ -24,7 +24,7 @@ from gtadx.schema.ir import (
 
 
 class StaticAuthRequest(BaseModel):
-    """Store API key, Bearer token, or DB URI in encrypted vault (never returned in responses)."""
+    """Store API key, Bearer token, DB URI, or client_credentials in vault."""
 
     profile_name: str
     auth_type: AuthType
@@ -32,7 +32,70 @@ class StaticAuthRequest(BaseModel):
     access_token: str | None = None
     db_uri: str | None = None
     header_name: str = "Authorization"
-    header_prefix: str = "Bearer"
+    header_prefix: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
+    token_url: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    allow_private_network: bool = False
+
+
+class CustomOAuthConfig(BaseModel):
+    """Bring-Your-Own-OAuth-App configuration supplied from Step 1 Studio."""
+
+    authorize_url: str = ""
+    token_url: str = ""
+    issuer_url: str | None = None
+    api_base_url: str | None = None
+    client_id: str
+    client_secret: str | None = Field(default=None, repr=False)
+    scopes: list[str] = Field(default_factory=list)
+
+
+class OAuthDiscoverRequest(BaseModel):
+    issuer_url: str
+    allow_private_network: bool = False
+
+
+class OAuthDiscoverResponse(BaseModel):
+    issuer: str | None = None
+    authorization_endpoint: str
+    token_endpoint: str
+    scopes_supported: list[str] = Field(default_factory=list)
+    discovered_from: str
+
+
+class OAuthStartRequest(BaseModel):
+    provider_id: str | None = None
+    custom_oauth: CustomOAuthConfig | None = None
+    instance_url: str | None = None
+    side: Literal["source", "target"] = "source"
+    conn_id: str | None = None
+    protocol: str | None = None
+    profile_template: str | None = None
+    api_version: str = "v61.0"
+    allow_private_network: bool = False
+    frontend_origin: str
+
+
+class OAuthStartResponse(BaseModel):
+    state: str
+    authorize_url: str
+    profile_name: str
+
+
+class OAuthStatusResponse(BaseModel):
+    state: str
+    status: str
+    conn_id: str | None = None
+    profile_name: str
+    instance_url: str | None = None
+    error: str | None = None
+
+
+class OAuthProviderListResponse(BaseModel):
+    providers: list[dict[str, Any]]
+    byoa_enabled: bool = True
 
 
 class PKCEStartRequest(BaseModel):

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
@@ -25,7 +26,23 @@ class AuthType(StrEnum):
     BEARER = "bearer"
     DB_URI = "db_uri"
     OAUTH2 = "oauth2"
+    CLIENT_CREDENTIALS = "client_credentials"
     JWT_BEARER = "jwt_bearer"
+
+
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
+
+
+def validate_header_name(header_name: str) -> str:
+    """Validate an outbound HTTP header name strictly against RFC 9110 tokens (blocks CRLF)."""
+    cleaned = header_name.strip()
+    if not cleaned or any(ch in header_name for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Custom header name contains invalid characters.")
+    if cleaned != header_name or not _HEADER_NAME_RE.match(cleaned):
+        raise ValueError(
+            "Custom header name must be a valid HTTP header token without whitespace or ':'."
+        )
+    return cleaned
 
 
 class CredentialRecord(BaseModel):
@@ -44,6 +61,7 @@ class CredentialRecord(BaseModel):
     client_secret: str | None = None
     token_url: str | None = None
     auth_url: str | None = None
+    redirect_uri: str | None = None
     scopes: list[str] = Field(default_factory=list)
     subject_token: str | None = None
     secret_ref: str | None = None

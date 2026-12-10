@@ -32,6 +32,11 @@ from gtadx.api.models import (
     MappingPreviewRequest,
     MappingPreviewResponse,
     MergeVetoResponse,
+    OAuthDiscoverResponse,
+    OAuthProviderListResponse,
+    OAuthStartRequest,
+    OAuthStartResponse,
+    OAuthStatusResponse,
     PaginatedEntitiesResponse,
     ProbeConnectionRequest,
     ProbeConnectionResponse,
@@ -47,7 +52,13 @@ from gtadx.api.models import (
     UpdateMappingRequest,
     UpdateMappingResponse,
 )
-from gtadx.auth.broker import ConnectionBroker
+from gtadx.auth.broker import AuthSessionStatus, ConnectionBroker
+from gtadx.auth.oauth_registry import (
+    OAuthProviderConfig,
+    OAuthProviderRegistry,
+    discover_oauth_metadata,
+    resolve_provider_endpoints,
+)
 from gtadx.auth.vault import (
     EncryptedEnvelopeVault,
     KeyringVault,
@@ -55,12 +66,18 @@ from gtadx.auth.vault import (
     SecretVault,
 )
 from gtadx.config import RuntimeSettings
-from gtadx.connectors.base import ProtocolConnector, WriteOperationResult
+from gtadx.connectors.base import CredentialExpiredError, ProtocolConnector, WriteOperationResult
 from gtadx.connectors.file_export import FileExportConnector
 from gtadx.connectors.file_upload import FileUploadConnector, FileUploadOptions
 from gtadx.connectors.graphql import GraphQLConnector
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
+from gtadx.connectors.probe import (
+    _derive_canonical_base,
+    normalize_web_endpoint_url,
+    probe_declared_profile_reachability,
+    run_auto_protocol_probes,
+)
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
@@ -383,6 +400,7 @@ class ControlPlaneManager:
         transport_override: httpx.AsyncBaseTransport | None = None,
         resolver: ResolverFn = socket.getaddrinfo,
         settings: RuntimeSettings | None = None,
+        oauth_registry: OAuthProviderRegistry | None = None,
     ) -> None:
         self.settings = settings or RuntimeSettings.from_env()
         self.state = StateStore(state_db_path)
@@ -390,6 +408,7 @@ class ControlPlaneManager:
         self.cert_gen = AuditCertificateGenerator()
         self._transport_override = transport_override
         self._resolver = resolver
+        self.oauth_registry = oauth_registry or OAuthProviderRegistry.from_env()
 
         resolved_vault: SecretVault
         if vault is not None:
@@ -409,16 +428,24 @@ class ControlPlaneManager:
         else:
             resolved_vault = KeyringVault()
 
-        self.broker = ConnectionBroker(resolved_vault, session_db_path=state_db_path)
+        self.broker = ConnectionBroker(
+            resolved_vault,
+            session_db_path=state_db_path,
+            allow_private_network=self.settings.allow_private_network,
+        )
         self.secret_resolver = SecretReferenceResolver(resolved_vault)
         self.llm_config = LLMConfig.from_env()
-        self.llm_client = UniversalLLMClient(
+        default_llm = UniversalLLMClient(
             config=self.llm_config,
             secret_resolver=self.secret_resolver,
             inner_transport=self._transport_override,
         )
         self._compiler_overridden = compiler is not None
-        self.compiler = compiler or AIMetadataCompiler(llm_client=self.llm_client)
+        self.compiler = compiler or AIMetadataCompiler(llm_client=default_llm)
+        compiler_llm = getattr(compiler, "llm", None) if compiler is not None else None
+        self.llm_client = (
+            compiler_llm if isinstance(compiler_llm, UniversalLLMClient) else default_llm
+        )
         self.runner = MigrationRunner(
             self.state,
             event_bus=self.event_bus,
@@ -696,6 +723,14 @@ class ControlPlaneManager:
                 allow_private_network=effective_allow,
                 resolver=self._resolver,
             )
+            if req.auth_profile:
+                cred = self.broker.vault.get(req.auth_profile)
+                if cred and cred.token_url:
+                    validate_url(
+                        cred.token_url,
+                        allow_private_network=effective_allow,
+                        resolver=self._resolver,
+                    )
             req = req.model_copy(update={"allow_private_network": effective_allow})
 
         self._connections[req.conn_id] = req
@@ -2603,21 +2638,351 @@ class ControlPlaneManager:
             summary=summary,
         )
 
+    def _validate_frontend_origin(self, origin: str, callback_base_url: str) -> str:
+        parsed = urlparse(origin.strip())
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or (parsed.path and parsed.path != "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("Invalid frontend_origin: must be an http:// or https:// origin.")
+        clean_origin = f"{parsed.scheme.lower()}://{parsed.netloc}"
+        cb_parsed = urlparse(callback_base_url.strip())
+        cb_origin = (
+            f"{cb_parsed.scheme.lower()}://{cb_parsed.netloc}"
+            if cb_parsed.scheme and cb_parsed.netloc
+            else ""
+        )
+        allowed = {o.rstrip("/").lower() for o in self.settings.cors_origins if o.strip()}
+        if allowed:
+            if clean_origin.lower() not in allowed and clean_origin.lower() != cb_origin.lower():
+                raise ValueError("Origin is not permitted to receive OAuth sign-in results.")
+        elif (
+            self.settings.is_production
+            and cb_origin
+            and clean_origin.lower() != cb_origin.lower()
+        ):
+            raise ValueError(
+                "Cross-origin OAuth sign-in requires GTADX_CORS_ORIGINS "
+                "configuration in production."
+            )
+        return clean_origin
+
+    def list_oauth_providers(self) -> OAuthProviderListResponse:
+        providers = [
+            p.model_dump(mode="json") for p in self.oauth_registry.list_public_providers()
+        ]
+        return OAuthProviderListResponse(providers=providers, byoa_enabled=True)
+
+    async def discover_oauth(
+        self, issuer_url: str, *, allow_private_network: bool = False
+    ) -> OAuthDiscoverResponse:
+        effective_allow = self._enforce_private_network_policy(
+            "openapi3", issuer_url, allow_private_network
+        )
+        meta = await discover_oauth_metadata(
+            issuer_url,
+            allow_private_network=effective_allow,
+            inner_transport=self._transport_override,
+            resolver=self._resolver,
+        )
+        return OAuthDiscoverResponse(
+            issuer=meta.issuer,
+            authorization_endpoint=meta.authorization_endpoint,
+            token_endpoint=meta.token_endpoint,
+            scopes_supported=meta.scopes_supported,
+            discovered_from=meta.discovered_from,
+        )
+
+    async def start_oauth_flow(
+        self,
+        req: OAuthStartRequest,
+        *,
+        callback_base_url: str,
+        session_id: str = "default",
+    ) -> OAuthStartResponse:
+        sid = self._touch_session(session_id)
+        validated_origin = self._validate_frontend_origin(req.frontend_origin, callback_base_url)
+
+        provider: OAuthProviderConfig | None = None
+        if req.provider_id:
+            provider = self.oauth_registry.get(req.provider_id)
+            if provider is None:
+                raise KeyError(f"Unknown OAuth provider: {req.provider_id!r}")
+        elif req.custom_oauth is not None:
+            provider = OAuthProviderConfig(
+                id="custom",
+                label="Custom OAuth",
+                authorize_url=req.custom_oauth.authorize_url,
+                token_url=req.custom_oauth.token_url,
+                issuer_url=req.custom_oauth.issuer_url,
+                api_base_url=req.custom_oauth.api_base_url,
+                client_id=req.custom_oauth.client_id,
+                client_secret=req.custom_oauth.client_secret,
+                scopes=list(req.custom_oauth.scopes),
+                supports_custom_domain=True,
+            )
+        else:
+            raise ValueError("Provide either provider_id or custom_oauth configuration.")
+
+        if req.allow_private_network and not self.settings.allow_private_network:
+            raise SSRFBlockedError(
+                "Private network addresses are disabled in hosted/production deployments."
+            )
+        effective_allow = bool(req.allow_private_network and self.settings.allow_private_network)
+
+        auth_url, token_url, api_base = await resolve_provider_endpoints(
+            provider,
+            req.instance_url,
+            allow_private_network=effective_allow,
+            inner_transport=self._transport_override,
+            resolver=self._resolver,
+        )
+
+        clean_cb = (self.settings.public_base_url or callback_base_url).rstrip("/")
+        redirect_uri = f"{clean_cb}/auth/oauth/callback"
+        profile_name = f"oauth_{provider.id}_{secrets.token_hex(4)}"
+        conn_id = req.conn_id or f"{req.side}_oauth_{secrets.token_hex(4)}"
+
+        session = self.broker.start_pkce_session(
+            profile_name=profile_name,
+            auth_url=auth_url,
+            token_url=token_url,
+            client_id=provider.client_id,
+            redirect_uri=redirect_uri,
+            scopes=list(provider.scopes),
+            client_secret=provider.client_secret,
+            owner_session_id=sid,
+            frontend_origin=validated_origin,
+            side=req.side,
+            conn_id=conn_id,
+            provider_id=provider.id,
+            instance_url=api_base
+            or (req.instance_url.strip().rstrip("/") if req.instance_url else None),
+            protocol=req.protocol or provider.default_protocol,
+            profile_template=req.profile_template or provider.default_profile_template,
+            api_version=req.api_version,
+            allow_private_network=effective_allow,
+        )
+        return OAuthStartResponse(
+            state=session.state,
+            authorize_url=session.authorization_url,
+            profile_name=session.profile_name,
+        )
+
+    async def complete_oauth_callback(
+        self,
+        *,
+        state: str,
+        code: str | None = None,
+        error: str | None = None,
+        error_description: str | None = None,
+    ) -> dict[str, Any]:
+        session = self.broker.claim_pending_pkce_state(state)
+        frontend_origin = session.frontend_origin or ""
+        if error:
+            reason = redact_text(f"{error}: {error_description}" if error_description else error)
+            self.broker.mark_session_failed(session.session_id, reason)
+            return {
+                "state": state,
+                "conn_id": None,
+                "profile_name": session.profile_name,
+                "status": "error",
+                "error": reason,
+                "frontend_origin": frontend_origin,
+                "instance_url": session.instance_url,
+            }
+        if not code or not code.strip():
+            reason = "Missing authorization code from identity provider."
+            self.broker.mark_session_failed(session.session_id, reason)
+            return {
+                "state": state,
+                "conn_id": None,
+                "profile_name": session.profile_name,
+                "status": "error",
+                "error": reason,
+                "frontend_origin": frontend_origin,
+                "instance_url": session.instance_url,
+            }
+
+        effective_allow = bool(
+            session.allow_private_network and self.settings.allow_private_network
+        )
+        token_client = create_guarded_async_client(
+            base_url="",
+            allow_private_network=effective_allow,
+            inner_transport=self._transport_override,
+            resolver=self._resolver,
+            timeout=_PROBE_TIMEOUT,
+            validate_base_url=False,
+            follow_redirects=False,
+        )
+        cred = None
+        try:
+            cred = await asyncio.wait_for(
+                self.broker.complete_pkce_session(
+                    session_id=session.session_id,
+                    code=code.strip(),
+                    state=state,
+                    http_client=token_client,
+                    preclaimed_session=session,
+                ),
+                timeout=_PROBE_OVERALL_SECONDS,
+            )
+            raw_instance = (cred.extra.get("instance_url") or session.instance_url or "").strip()
+            if raw_instance:
+                norm_api = normalize_web_endpoint_url(raw_instance)
+                await validate_url_async(
+                    norm_api.normalized_url,
+                    allow_private_network=effective_allow,
+                    resolver=self._resolver,
+                )
+                probe_proto: Any = session.protocol or (
+                    "yaml_profile" if session.profile_template else "auto"
+                )
+                probed = await self.probe_connection(
+                    ProbeConnectionRequest(
+                        conn_id=session.conn_id,
+                        role="target" if session.side == "target" else "source",
+                        protocol=probe_proto,
+                        endpoint_url=norm_api.normalized_url,
+                        auth_profile=cred.profile_name,
+                        profile_template=session.profile_template,
+                        api_version=session.api_version,
+                        allow_private_network=effective_allow,
+                        register_on_success=True,
+                    ),
+                    session_id=session.owner_session_id,
+                )
+                self.broker.mark_session_completed(
+                    session.session_id,
+                    result_conn_id=probed.conn_id,
+                    instance_url=norm_api.normalized_url,
+                )
+                return {
+                    "state": state,
+                    "conn_id": probed.conn_id,
+                    "profile_name": cred.profile_name,
+                    "status": "connected",
+                    "error": None,
+                    "frontend_origin": frontend_origin,
+                    "instance_url": norm_api.normalized_url,
+                    "probe": probed.model_dump(mode="json"),
+                }
+
+            self.broker.mark_session_completed(
+                session.session_id,
+                result_conn_id=None,
+                instance_url=None,
+            )
+            return {
+                "state": state,
+                "conn_id": None,
+                "profile_name": cred.profile_name,
+                "status": "authenticated",
+                "error": None,
+                "frontend_origin": frontend_origin,
+                "instance_url": None,
+            }
+        except ConnectionProbeError as exc:
+            # Credentials succeeded, but endpoint probing needs user guidance (keep vaulted creds!).
+            err_msg = redact_text(exc.error_detail.plain_english_reason)
+            if exc.error_detail.code in {"SSRF_BLOCKED", "PRIVATE_NETWORK_DISABLED"}:
+                if cred is not None:
+                    with contextlib.suppress(Exception):
+                        self.broker.vault.delete(cred.profile_name)
+                self.broker.mark_session_failed(session.session_id, err_msg)
+                return {
+                    "state": state,
+                    "conn_id": None,
+                    "profile_name": session.profile_name,
+                    "status": "error",
+                    "error": err_msg,
+                    "frontend_origin": frontend_origin,
+                    "instance_url": session.instance_url,
+                }
+            self.broker.mark_session_completed(
+                session.session_id,
+                result_conn_id=None,
+                instance_url=cred.extra.get("instance_url") if cred else session.instance_url,
+            )
+            return {
+                "state": state,
+                "conn_id": None,
+                "profile_name": cred.profile_name if cred else session.profile_name,
+                "status": "authenticated",
+                "error": err_msg,
+                "frontend_origin": frontend_origin,
+                "instance_url": cred.extra.get("instance_url") if cred else session.instance_url,
+            }
+        except Exception as exc:
+            if cred is not None:
+                with contextlib.suppress(Exception):
+                    self.broker.vault.delete(cred.profile_name)
+            err_msg = redact_text(str(exc)) or "OAuth sign-in could not complete."
+            self.broker.mark_session_failed(session.session_id, err_msg)
+            return {
+                "state": state,
+                "conn_id": None,
+                "profile_name": session.profile_name,
+                "status": "error",
+                "error": err_msg,
+                "frontend_origin": frontend_origin,
+                "instance_url": session.instance_url,
+            }
+        finally:
+            await token_client.aclose()
+
+    def get_oauth_status(self, state: str, *, session_id: str = "default") -> OAuthStatusResponse:
+        sid = self._touch_session(session_id)
+        session = self.broker.get_session_by_state(state)
+        if session is None or session.owner_session_id != sid:
+            raise KeyError(f"Unknown OAuth session state={state!r}")
+        status_label = session.result_status or (
+            "expired"
+            if session.status == AuthSessionStatus.EXPIRED
+            else "error"
+            if session.status == AuthSessionStatus.FAILED
+            else "pending"
+        )
+        return OAuthStatusResponse(
+            state=session.state,
+            status=status_label,
+            conn_id=session.result_conn_id,
+            profile_name=session.profile_name,
+            instance_url=session.instance_url,
+            error=session.result_error,
+        )
+
     async def _probe_http_connection(
         self, conn_id: str, req: ProbeConnectionRequest, *, session_id: str = "default"
     ) -> ProbeConnectionResponse:
         try:
+            normalized = normalize_web_endpoint_url(req.endpoint_url)
             effective_allow = self._enforce_private_network_policy(
-                req.protocol, req.endpoint_url, req.allow_private_network
+                req.protocol, normalized.normalized_url, req.allow_private_network
             )
             await asyncio.wait_for(
                 validate_url_async(
-                    req.endpoint_url,
+                    normalized.normalized_url,
                     allow_private_network=effective_allow,
                     resolver=self._resolver,
                 ),
                 timeout=_PROBE_OVERALL_SECONDS,
             )
+            if req.auth_profile:
+                cred = self.broker.vault.get(req.auth_profile)
+                if cred and cred.token_url:
+                    await asyncio.wait_for(
+                        validate_url_async(
+                            cred.token_url,
+                            allow_private_network=effective_allow,
+                            resolver=self._resolver,
+                        ),
+                        timeout=_PROBE_OVERALL_SECONDS,
+                    )
         except TimeoutError as exc:
             self._fail_probe(
                 504,
@@ -2723,15 +3088,24 @@ class ControlPlaneManager:
         async def _capture_response(response: httpx.Response) -> None:
             last_responses.append(response)
 
-        base_url = req.endpoint_url.rstrip("/")
+        base_url = normalized.normalized_url.rstrip("/")
         try:
             probe_client = create_guarded_async_client(
-                base_url=base_url,
+                base_url="",
                 allow_private_network=req.allow_private_network,
                 inner_transport=self._transport_override,
                 resolver=self._resolver,
                 timeout=_PROBE_TIMEOUT,
                 validate_base_url=False,
+            )
+            probe_token_client = create_guarded_async_client(
+                base_url="",
+                allow_private_network=req.allow_private_network,
+                inner_transport=self._transport_override,
+                resolver=self._resolver,
+                timeout=_PROBE_TIMEOUT,
+                validate_base_url=False,
+                follow_redirects=False,
             )
         except (ValueError, httpx.InvalidURL) as exc:
             self._fail_probe(
@@ -2811,7 +3185,7 @@ class ControlPlaneManager:
             )
 
         detected_protocol = req.protocol
-        resolved_endpoint_url = req.endpoint_url
+        resolved_endpoint_url = base_url
         extra_vars = dict(req.extra_vars)
         step2_detail = f"Using {req.protocol} protocol."
 
@@ -2820,8 +3194,38 @@ class ControlPlaneManager:
             if req.auth_profile:
                 try:
                     auth_headers = await asyncio.wait_for(
-                        self.broker.get_auth_headers(req.auth_profile, probe_client),
+                        self.broker.get_auth_headers(req.auth_profile, probe_token_client),
                         timeout=_PROBE_OVERALL_SECONDS,
+                    )
+                except CredentialExpiredError as exc:
+                    _raise_auth_failure(
+                        exc.status_code,
+                        step2_detail=step2_detail,
+                        technical=str(exc),
+                    )
+                except SSRFBlockedError as exc:
+                    self._fail_probe(
+                        400,
+                        title="Connection blocked by security policy",
+                        reason="The token endpoint targets a restricted or internal address.",
+                        fix="Use a public HTTPS token endpoint.",
+                        technical=str(exc),
+                        code="SSRF_BLOCKED",
+                        steps=[
+                            step1,
+                            ProbeStep(
+                                step=2,
+                                name="Protocol Detection",
+                                status="skipped",
+                                detail="Skipped.",
+                            ),
+                            ProbeStep(
+                                step=3,
+                                name="Auth & Discovery",
+                                status="failed",
+                                detail=redact_text(str(exc)),
+                            ),
+                        ],
                     )
                 except KeyError as exc:
                     self._fail_probe(
@@ -2849,53 +3253,12 @@ class ControlPlaneManager:
                     )
 
             if req.protocol == "auto":
-
-                async def _run_auto_probes() -> list[tuple[str, Any]]:
-                    candidates: list[tuple[str, Any]] = [
-                        (
-                            "openapi3:/openapi.json",
-                            probe_client.get("/openapi.json", headers=auth_headers),
-                        ),
-                        (
-                            "openapi3:/swagger.json",
-                            probe_client.get("/swagger.json", headers=auth_headers),
-                        ),
-                        (
-                            "openapi3:/v3/api-docs",
-                            probe_client.get("/v3/api-docs", headers=auth_headers),
-                        ),
-                        ("odata:/$metadata", probe_client.get("/$metadata", headers=auth_headers)),
-                        (
-                            "graphql:",
-                            probe_client.post(
-                                "",
-                                json={"query": "{ __schema { queryType { name } } }"},
-                                headers=auth_headers,
-                            ),
-                        ),
-                    ]
-                    if not base_url.endswith("/graphql"):
-                        candidates.append(
-                            (
-                                "graphql:/graphql",
-                                probe_client.post(
-                                    "/graphql",
-                                    json={"query": "{ __schema { queryType { name } } }"},
-                                    headers=auth_headers,
-                                ),
-                            )
-                        )
-                    candidates.append(("base:/", probe_client.get("", headers=auth_headers)))
-                    raw_res = await asyncio.gather(
-                        *(coro for _, coro in candidates), return_exceptions=True
-                    )
-                    return [
-                        (label, res) for (label, _), res in zip(candidates, raw_res, strict=True)
-                    ]
-
                 try:
-                    probe_outcomes = await asyncio.wait_for(
-                        _run_auto_probes(), timeout=_PROBE_OVERALL_SECONDS
+                    probe_outcomes = await run_auto_protocol_probes(
+                        probe_client,
+                        normalized=normalized,
+                        auth_headers=auth_headers,
+                        overall_timeout=_PROBE_OVERALL_SECONDS,
                     )
                 except (TimeoutError, httpx.TimeoutException) as exc:
                     self._fail_probe(
@@ -2922,7 +3285,7 @@ class ControlPlaneManager:
                         ],
                     )
 
-                for _, outcome in probe_outcomes:
+                for _, _, outcome in probe_outcomes:
                     if isinstance(outcome, SSRFResolutionError):
                         self._fail_probe(
                             502,
@@ -2979,7 +3342,7 @@ class ControlPlaneManager:
                         )
 
                 matched = False
-                for label, outcome in probe_outcomes:
+                for label, matched_root, outcome in probe_outcomes:
                     if not isinstance(outcome, httpx.Response):
                         continue
                     if outcome.status_code != 200:
@@ -2992,6 +3355,9 @@ class ControlPlaneManager:
                             ):
                                 detected_protocol = "openapi3"
                                 matched_path = label.split(":", 1)[1]
+                                resolved_endpoint_url = _derive_canonical_base(
+                                    outcome, matched_path, matched_root
+                                )
                                 extra_vars["_openapi_path"] = matched_path
                                 step2_detail = f"Detected OpenAPI schema at {matched_path}."
                                 matched = True
@@ -3007,6 +3373,9 @@ class ControlPlaneManager:
                             or "<edmx" in body_low
                         ):
                             detected_protocol = "odata"
+                            resolved_endpoint_url = _derive_canonical_base(
+                                outcome, "/$metadata", matched_root
+                            )
                             step2_detail = "Detected OData service metadata."
                             matched = True
                             break
@@ -3020,8 +3389,14 @@ class ControlPlaneManager:
                             ):
                                 detected_protocol = "graphql"
                                 matched_path = label.split(":", 1)[1]
-                                if matched_path:
-                                    resolved_endpoint_url = f"{base_url}{matched_path}"
+                                canonical_base = _derive_canonical_base(
+                                    outcome, matched_path, matched_root
+                                )
+                                resolved_endpoint_url = (
+                                    f"{canonical_base}{matched_path}"
+                                    if matched_path
+                                    else canonical_base
+                                )
                                 step2_detail = "Detected GraphQL API schema."
                                 matched = True
                                 break
@@ -3029,7 +3404,7 @@ class ControlPlaneManager:
                             pass
 
                 if not matched:
-                    responses = [o for _, o in probe_outcomes if isinstance(o, httpx.Response)]
+                    responses = [o for _, _, o in probe_outcomes if isinstance(o, httpx.Response)]
                     auth_401 = next((r for r in responses if r.status_code == 401), None)
                     auth_403 = next((r for r in responses if r.status_code == 403), None)
                     www_auth_resp = next(
@@ -3045,10 +3420,10 @@ class ControlPlaneManager:
                         assert target_r is not None
                         hdrs_low = {k.lower(): v for k, v in target_r.headers.items()}
                         hint = "Authentication challenge detected."
-                        if any(k.startswith("sforce-") for k in hdrs_low):
-                            hint = "Detected Salesforce API endpoint requiring sign-in."
-                        elif "odata-version" in hdrs_low:
+                        if "odata-version" in hdrs_low:
                             hint = "Detected OData service requiring sign-in."
+                        elif www_auth_resp is not None:
+                            hint = "Detected protected REST API endpoint requiring sign-in."
                         www_hdr = target_r.headers.get("www-authenticate", "")
                         _raise_auth_failure(
                             401,
@@ -3058,9 +3433,7 @@ class ControlPlaneManager:
                     if auth_403 is not None:
                         hdrs_low = {k.lower(): v for k, v in auth_403.headers.items()}
                         hint = "Endpoint returned HTTP 403 Forbidden."
-                        if any(k.startswith("sforce-") for k in hdrs_low):
-                            hint = "Detected Salesforce API endpoint (access forbidden)."
-                        elif "odata-version" in hdrs_low:
+                        if "odata-version" in hdrs_low:
                             hint = "Detected OData service (access forbidden)."
                         www_hdr = auth_403.headers.get("www-authenticate", "")
                         _raise_auth_failure(
@@ -3084,7 +3457,7 @@ class ControlPlaneManager:
                             title="Sign-in page detected",
                         )
 
-                    exceptions = [o for _, o in probe_outcomes if isinstance(o, BaseException)]
+                    exceptions = [o for _, _, o in probe_outcomes if isinstance(o, BaseException)]
                     if not responses and any(
                         isinstance(e, httpx.TimeoutException) for e in exceptions
                     ):
@@ -3160,6 +3533,7 @@ class ControlPlaneManager:
                     )
 
             elif req.protocol in {"yaml_profile", "yaml_spec"}:
+                probe_paths: list[str] = []
                 if req.protocol == "yaml_profile":
                     if not req.profile_template:
                         self._fail_probe(
@@ -3188,7 +3562,7 @@ class ControlPlaneManager:
                     try:
                         rendered = load_profile_template(
                             req.profile_template,
-                            base_url=req.endpoint_url,
+                            base_url=resolved_endpoint_url,
                             auth_profile=req.auth_profile,
                             api_version=req.api_version,
                             allow_private_network=req.allow_private_network,
@@ -3218,6 +3592,7 @@ class ControlPlaneManager:
                                 ),
                             ],
                         )
+                    probe_paths = [str(p) for p in (rendered.get("probe_paths") or []) if p]
                     if rendered.get("protocol") == "odata":
                         detected_protocol = "odata"
                         step2_detail = f"Matched {req.profile_template} (OData)."
@@ -3249,7 +3624,8 @@ class ControlPlaneManager:
                             ],
                         )
                     try:
-                        YAMLConnectorSpec.from_yaml(req.yaml_spec_text)
+                        parsed_spec = YAMLConnectorSpec.from_yaml(req.yaml_spec_text)
+                        probe_paths = list(parsed_spec.probe_paths)
                     except Exception as exc:
                         self._fail_probe(
                             400,
@@ -3279,21 +3655,15 @@ class ControlPlaneManager:
                 # Live HTTP reachability & auth check for yaml_profile (non-odata) and yaml_spec
                 if detected_protocol in {"yaml_profile", "yaml_spec"}:
                     try:
-                        live_resp = await asyncio.wait_for(
-                            probe_client.get("", headers=auth_headers),
-                            timeout=_PROBE_OVERALL_SECONDS,
-                        )
-                        if (
-                            live_resp.status_code == 404
-                            and req.profile_template
-                            and req.profile_template.startswith("salesforce")
-                        ):
-                            live_resp = await asyncio.wait_for(
-                                probe_client.get(
-                                    f"/services/data/{req.api_version}", headers=auth_headers
-                                ),
-                                timeout=_PROBE_OVERALL_SECONDS,
+                        live_resp, resolved_endpoint_url = (
+                            await probe_declared_profile_reachability(
+                                probe_client,
+                                normalized=normalized,
+                                probe_paths=probe_paths,
+                                auth_headers=auth_headers,
+                                overall_timeout=_PROBE_OVERALL_SECONDS,
                             )
+                        )
                     except SSRFResolutionError as exc:
                         self._fail_probe(
                             502,
@@ -3472,7 +3842,6 @@ class ControlPlaneManager:
 
             prev_req = self._connections.get(conn_id)
             self._connections[conn_id] = temp_req
-            discovery_client = probe_client
             extra_discovery_client: httpx.AsyncClient | None = None
             if reg_protocol == "graphql":
                 exact_gql_client = _build_exact_graphql_client(
@@ -3486,7 +3855,18 @@ class ControlPlaneManager:
                     exact_gql_client.event_hooks["response"] = [_capture_response]
                     extra_discovery_client = exact_gql_client
                     discovery_client = exact_gql_client
-            elif resolved_endpoint_url.rstrip("/") != base_url:
+                else:
+                    discovery_client = create_guarded_async_client(
+                        base_url=resolved_endpoint_url.rstrip("/"),
+                        allow_private_network=req.allow_private_network,
+                        inner_transport=self._transport_override,
+                        resolver=self._resolver,
+                        timeout=_PROBE_TIMEOUT,
+                        validate_base_url=False,
+                    )
+                    discovery_client.event_hooks["response"] = [_capture_response]
+                    extra_discovery_client = discovery_client
+            else:
                 extra_discovery_client = create_guarded_async_client(
                     base_url=resolved_endpoint_url.rstrip("/"),
                     allow_private_network=req.allow_private_network,
@@ -3522,6 +3902,12 @@ class ControlPlaneManager:
                         title="Sign-in page detected",
                     )
                 probe_succeeded = True
+            except CredentialExpiredError as exc:
+                _raise_auth_failure(
+                    exc.status_code,
+                    step2_detail=step2_detail,
+                    technical=str(exc),
+                )
             except SSRFResolutionError as exc:
                 self._fail_probe(
                     502,
@@ -3706,6 +4092,7 @@ class ControlPlaneManager:
             )
         finally:
             await probe_client.aclose()
+            await probe_token_client.aclose()
 
     def close(self) -> None:
         for fc in self._file_connectors.values():

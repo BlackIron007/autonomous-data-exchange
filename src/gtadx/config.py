@@ -60,6 +60,7 @@ class RuntimeSettings:
     access_passcode: str
     vault_master_key: str
     api_token: str
+    public_base_url: str = ""
 
     @property
     def max_upload_bytes(self) -> int:
@@ -138,6 +139,7 @@ class RuntimeSettings:
         access_passcode = os.environ.get("GTADX_ACCESS_PASSCODE", "").strip()
         vault_master_key = os.environ.get("GTADX_VAULT_MASTER_KEY", "").strip()
         api_token = os.environ.get("GTADX_API_TOKEN", "").strip()
+        public_base_url = os.environ.get("GTADX_PUBLIC_BASE_URL", "").strip().rstrip("/")
 
         return cls(
             env=env_label,
@@ -155,4 +157,5 @@ class RuntimeSettings:
             access_passcode=access_passcode,
             vault_master_key=vault_master_key,
             api_token=api_token,
+            public_base_url=public_base_url,
         )

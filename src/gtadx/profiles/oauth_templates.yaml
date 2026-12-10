@@ -1,0 +1,76 @@
+# Declarative non-secret public OAuth 2.0 / OIDC endpoint templates.
+# Never put client_id or client_secret here. Supply credentials via environment variables:
+# GTADX_OAUTH_<ID>_CLIENT_ID, GTADX_OAUTH_<ID>_CLIENT_SECRET, or GTADX_OAUTH_PROVIDERS.
+
+templates:
+  salesforce:
+    label: Salesforce
+    authorize_url: https://login.salesforce.com/services/oauth2/authorize
+    token_url: https://login.salesforce.com/services/oauth2/token
+    issuer_url: https://login.salesforce.com
+    scopes:
+      - api
+      - refresh_token
+    supports_custom_domain: true
+    custom_domain_replaces_oauth_host: true
+    tile_hints:
+      - salesforce
+    default_protocol: yaml_profile
+    default_profile_template: salesforce_bulk_v2
+
+  hubspot:
+    label: HubSpot
+    authorize_url: https://app.hubspot.com/oauth/authorize
+    token_url: https://api.hubapi.com/oauth/v1/token
+    api_base_url: https://api.hubapi.com
+    scopes:
+      - crm.objects.contacts.read
+      - crm.objects.contacts.write
+      - oauth
+    supports_custom_domain: false
+    custom_domain_replaces_oauth_host: false
+    tile_hints:
+      - api
+      - salesforce
+    default_protocol: openapi3
+
+  microsoft:
+    label: Microsoft Dynamics 365 / Entra ID
+    authorize_url: https://login.microsoftonline.com/common/oauth2/v2.0/authorize
+    token_url: https://login.microsoftonline.com/common/oauth2/v2.0/token
+    issuer_url: https://login.microsoftonline.com/common/v2.0
+    scopes:
+      - offline_access
+      - openid
+    supports_custom_domain: true
+    custom_domain_replaces_oauth_host: false
+    tile_hints:
+      - api
+      - sap
+    default_protocol: odata
+
+  google:
+    label: Google Cloud / Workspace
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    issuer_url: https://accounts.google.com
+    scopes:
+      - openid
+      - email
+    supports_custom_domain: false
+    custom_domain_replaces_oauth_host: false
+    tile_hints:
+      - api
+    default_protocol: openapi3
+
+  servicenow:
+    label: ServiceNow
+    authorize_url: "https://{instance}/oauth_auth.do"
+    token_url: "https://{instance}/oauth_token.do"
+    scopes:
+      - useraccount
+    supports_custom_domain: true
+    custom_domain_replaces_oauth_host: true
+    tile_hints:
+      - api
+    default_protocol: openapi3

@@ -16,6 +16,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from gtadx.auth.broker import ConnectionBroker
+from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import BatchRetryableError, WriteOperationResult
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -104,6 +105,7 @@ class YAMLConnectorSpec(BaseModel):
     base_url: str
     auth_profile: str | None = None
     allow_private_network: bool = False
+    probe_paths: list[str] = Field(default_factory=list)
     composite_graph: CompositeGraphSpec | None = None
     entities: dict[str, YAMLEntitySpec]
 
@@ -155,7 +157,33 @@ class YAMLSpecConnector:
             allow_private_network=spec.allow_private_network,
             inner_transport=inner_transport,
         )
+        self._token_client = create_guarded_async_client(
+            base_url="",
+            allow_private_network=spec.allow_private_network,
+            inner_transport=inner_transport,
+            follow_redirects=False,
+            validate_base_url=False,
+        )
         self._catalog: SchemaCatalog | None = None
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        return await execute_with_auth_refresh(
+            self._client,
+            method,
+            url,
+            broker=self.broker,
+            auth_profile=self.spec.auth_profile,
+            token_client=self._token_client,
+            headers=headers,
+            **kwargs,
+        )
 
     @property
     def supports_atomic_graph(self) -> bool:
@@ -174,7 +202,6 @@ class YAMLSpecConnector:
         if cg is None:
             raise RuntimeError("YAMLConnectorSpec lacks composite_graph configuration")
 
-        headers = await self._auth_headers()
         rows_by_ent = {
             ent: tbl.to_pylist() for ent, tbl in cluster_batches.items()
         }
@@ -222,10 +249,10 @@ class YAMLSpecConnector:
                     }
                 )
 
-        resp = await self._client.post(
+        resp = await self._request(
+            "POST",
             cg.path,
             json={"graphs": [{"graphId": "g0", "compositeRequest": composite_reqs}]},
-            headers=headers,
         )
         resp.raise_for_status()
         payload = resp.json()
@@ -271,7 +298,7 @@ class YAMLSpecConnector:
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.spec.auth_profile is not None:
-            return await self.broker.get_auth_headers(self.spec.auth_profile, self._client)
+            return await self.broker.get_auth_headers(self.spec.auth_profile, self._token_client)
         return {}
 
     async def discover_schema(self) -> SchemaCatalog:
@@ -309,13 +336,11 @@ class YAMLSpecConnector:
         cursor: str | None = None
 
         while True:
-            headers = await self._auth_headers()
             params = {ent_spec.read.cursor_param: cursor} if cursor else {}
-            resp = await self._client.request(
+            resp = await self._request(
                 ent_spec.read.method,
                 ent_spec.read.path,
                 params=params,
-                headers=headers,
             )
             resp.raise_for_status()
             payload = resp.json()
@@ -338,12 +363,10 @@ class YAMLSpecConnector:
         ent_spec = self.spec.entities[entity]
         if ent_spec.soft_delete_probe is None:
             return {}
-        headers = await self._auth_headers()
-        resp = await self._client.request(
+        resp = await self._request(
             ent_spec.soft_delete_probe.method,
             ent_spec.soft_delete_probe.path,
             params={"field": key_field, "values": ",".join(key_values), "include_deleted": "true"},
-            headers=headers,
         )
         resp.raise_for_status()
         items = jmespath.search(ent_spec.soft_delete_probe.items_jmespath, resp.json()) or []
@@ -378,9 +401,9 @@ class YAMLSpecConnector:
         if op is None:
             raise ValueError(f"YAML spec for {entity!r} defines no {mode!r} operation")
 
-        headers = await self._auth_headers()
+        extra_headers: dict[str, str] = {}
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
         results: list[WriteOperationResult] = []
         for row in batch.to_pylist():
@@ -391,7 +414,7 @@ class YAMLSpecConnector:
                 path = op.path.format(id=target_id, **payload)
             else:
                 path = op.path.format(**payload)
-            resp = await self._client.request(op.method, path, json=payload, headers=headers)
+            resp = await self._request(op.method, path, json=payload, headers=extra_headers)
             if resp.status_code in {429, 502, 503, 504}:
                 raise BatchRetryableError(
                     f"YAML endpoint transient HTTP {resp.status_code}",
@@ -450,9 +473,9 @@ class YAMLSpecConnector:
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
             )
-        headers = await self._auth_headers()
+        extra_headers: dict[str, str] = {}
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
         results: list[WriteOperationResult] = []
         for row in batch.to_pylist():
@@ -464,7 +487,7 @@ class YAMLSpecConnector:
                 external_id=ext_val,
                 **payload,
             )
-            resp = await self._client.request(op.method, path, json=payload, headers=headers)
+            resp = await self._request(op.method, path, json=payload, headers=extra_headers)
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else ext_val
@@ -506,22 +529,22 @@ class YAMLSpecConnector:
         source_ids = [str(r.get(source_id_field, "")) for r in rows]
         clean_rows = [{k: v for k, v in r.items() if k != source_id_field} for r in rows]
 
-        headers = await self._auth_headers()
+        base_extra: dict[str, str] = {}
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            base_extra["Idempotency-Key"] = idempotency_key
 
         # 1. Create async bulk job
-        create_resp = await self._client.request(
+        create_resp = await self._request(
             job_spec.create_job_method,
             job_spec.create_job_path,
             json=job_spec.create_job_body,
-            headers=headers,
+            headers=base_extra,
         )
         create_resp.raise_for_status()
         job_id = str(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
 
         # 2. Upload batch payload (CSV, NDJSON, or JSON)
-        upload_headers = dict(headers)
+        upload_headers = dict(base_extra)
         if job_spec.upload_format == "csv":
             buf = io.StringIO()
             fieldnames = list(clean_rows[0].keys())
@@ -529,7 +552,7 @@ class YAMLSpecConnector:
             writer.writeheader()
             writer.writerows(clean_rows)
             upload_headers["Content-Type"] = "text/csv"
-            up_resp = await self._client.request(
+            up_resp = await self._request(
                 job_spec.upload_method,
                 job_spec.upload_path_template.format(job_id=job_id),
                 content=buf.getvalue().encode("utf-8"),
@@ -538,14 +561,14 @@ class YAMLSpecConnector:
         elif job_spec.upload_format == "ndjson":
             ndjson_body = "\n".join(json.dumps(r, default=str) for r in clean_rows)
             upload_headers["Content-Type"] = "application/x-ndjson"
-            up_resp = await self._client.request(
+            up_resp = await self._request(
                 job_spec.upload_method,
                 job_spec.upload_path_template.format(job_id=job_id),
                 content=ndjson_body.encode("utf-8"),
                 headers=upload_headers,
             )
         else:
-            up_resp = await self._client.request(
+            up_resp = await self._request(
                 job_spec.upload_method,
                 job_spec.upload_path_template.format(job_id=job_id),
                 json=clean_rows,
@@ -554,20 +577,21 @@ class YAMLSpecConnector:
         up_resp.raise_for_status()
 
         # 3. Close job to trigger server-side processing
-        close_resp = await self._client.request(
+        close_resp = await self._request(
             job_spec.close_method,
             job_spec.close_path_template.format(job_id=job_id),
             json=job_spec.close_body,
-            headers=headers,
+            headers=base_extra,
         )
         close_resp.raise_for_status()
 
         # 4. Poll job status with exponential backoff
         final_status = ""
         for attempt in range(job_spec.max_poll_attempts):
-            poll_resp = await self._client.get(
+            poll_resp = await self._request(
+                "GET",
                 job_spec.poll_path_template.format(job_id=job_id),
-                headers=headers,
+                headers=base_extra,
             )
             poll_resp.raise_for_status()
             final_status = str(jmespath.search(job_spec.status_jmespath, poll_resp.json()))
@@ -580,14 +604,16 @@ class YAMLSpecConnector:
             raise TimeoutError(f"Async bulk job {job_id!r} timed out (last state={final_status!r})")
 
         # 5. Fetch both succeeded and failed row streams
-        succ_resp = await self._client.get(
+        succ_resp = await self._request(
+            "GET",
             job_spec.succeeded_results_path_template.format(job_id=job_id),
-            headers=headers,
+            headers=base_extra,
         )
         succ_resp.raise_for_status()
-        fail_resp = await self._client.get(
+        fail_resp = await self._request(
+            "GET",
             job_spec.failed_results_path_template.format(job_id=job_id),
-            headers=headers,
+            headers=base_extra,
         )
         fail_resp.raise_for_status()
 
@@ -668,25 +694,24 @@ class YAMLSpecConnector:
         patch_fields: dict[str, Any] | None = None,
     ) -> None:
         ent_spec = self.spec.entities[entity]
-        headers = await self._auth_headers()
         if action == "patch_null" and ent_spec.patch and patch_fields:
             path = ent_spec.patch.path.format(id=target_id)
-            resp = await self._client.request(
+            resp = await self._request(
                 ent_spec.patch.method,
                 path,
                 json=dict.fromkeys(patch_fields, None),
-                headers=headers,
             )
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
         elif action == "delete" and ent_spec.delete:
             path = ent_spec.delete.path.format(id=target_id)
-            resp = await self._client.request(ent_spec.delete.method, path, headers=headers)
+            resp = await self._request(ent_spec.delete.method, path)
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        await self._token_client.aclose()
 
 
 def _parse_bulk_result_stream(resp: httpx.Response, fmt: str) -> list[dict[str, Any]]:

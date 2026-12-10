@@ -47,6 +47,26 @@ class BatchAtomicFailureError(RuntimeError):
         super().__init__(message)
 
 
+class CredentialExpiredError(RuntimeError):
+    """Raised when HTTP 401 persists because credentials cannot refresh or refresh failed."""
+
+    def __init__(
+        self,
+        message: str = (
+            "Your connection credentials expired or were rejected (HTTP 401). "
+            "Please sign in again or update your credentials, then resume the transfer."
+        ),
+        *,
+        profile_name: str | None = None,
+        status_code: int = 401,
+        can_retry_after_reauth: bool = True,
+    ) -> None:
+        self.profile_name = profile_name
+        self.status_code = status_code
+        self.can_retry_after_reauth = can_retry_after_reauth
+        super().__init__(message)
+
+
 class ProtocolConnector(Protocol):
     """Unified async protocol contract for SQL, OpenAPI, OData, GraphQL, MCP, and YAML specs."""
 

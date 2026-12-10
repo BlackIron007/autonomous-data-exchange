@@ -59,12 +59,15 @@ Application source code under `src/gtadx/` and `frontend/src/` contains **zero c
 | `GTADX_ACCESS_PASSCODE` | Unset (open locally) | Optional shared secret | Constant-time (`hmac.compare_digest`) gate + IP rate limit |
 | `GTADX_VAULT_MASTER_KEY` | Ephemeral per-process key | Ephemeral unless configured | AES-256-GCM envelope key |
 | `GTADX_API_TOKEN` | Unset | Optional bearer token | Machine-to-machine API authorization |
+| `GTADX_PUBLIC_BASE_URL` | Auto-resolved from request | External backend HTTPS URL | Canonical OAuth callback `redirect_uri` base |
+| `GTADX_OAUTH_*` / `GTADX_OAUTH_PROVIDERS` | Unset (BYOA still enabled) | Configured OAuth 2.0 client IDs | Config-driven 1-click OAuth providers merged with `oauth_templates.yaml` |
 
 Because uploaded file staging, active export artifacts, and live event streams are held in process memory and temporary storage, deployments run a **single Uvicorn worker (`--workers 1`)**.
 
 ## 3. Pluggable Extension Seams
 
-- **Protocol Connectors (`src/gtadx/connectors/base.py`):** New enterprise protocols implement `discover_schema`, `inspect_side_effects`, `read_batches`, `write_batch`, and `compensate`.
+- **Protocol Connectors (`src/gtadx/connectors/base.py`, `probe.py`):** New enterprise protocols implement `discover_schema`, `inspect_side_effects`, `read_batches`, `write_batch`, and `compensate`. `src/gtadx/connectors/probe.py` normalizes SPA/console browser URLs (`normalize_web_endpoint_url`) and resolves SSRF-validated canonical origins, while all HTTP connectors share single-flight reactive `HTTP 401` refresh (`execute_with_auth_refresh`) and raise `CredentialExpiredError` on non-refreshable failures so `MigrationRunner` preserves `key_map` / WAL state cleanly without quarantining valid rows.
+- **Universal Config-Driven OAuth 2.0 PKCE & M2M Broker (`src/gtadx/auth/oauth_registry.py`, `oauth.py`, `broker.py`):** `OAuthProviderRegistry.from_env()` merges declarative non-secret templates (`src/gtadx/profiles/oauth_templates.yaml`), `GTADX_OAUTH_<ID>_*` env vars, and RFC 8414 / OIDC `.well-known` discovery (`discover_oauth_metadata`, SSRF-guarded including `follow_redirects=False` on token POSTs). Single-use `state` tokens bind strictly to `X-GTADX-Session` and deliver completion events via XSS-safe HTML `postMessage` targeting the exact validated frontend origin (with `/auth/oauth/status/{state}` fallback polling). Confidential secrets, custom non-Bearer API key headers, and `client_credentials` secrets reside strictly in `SecretVault`, and rotating `refresh_token` / `expires_at_epoch` / `scopes` updates are persisted atomically.
 - **Secret Resolvers (`src/gtadx/auth/vault.py`):** `SecretReferenceResolver` resolves `env://` references cleanly and abstracts vault URI schemes (`aws-sm://`, `azure-kv://`, `gcp-sm://`, `vault://`) outside connector drivers.
 - **Metadata-Only AI (`src/gtadx/schema/llm_provider.py`, `ai_mapper.py`, `rule_compiler.py`):** AI prompts carry only entity schemas, field hints, and error signatures—never bulk production rows—and seamlessly fall back to deterministic compilation offline.
 

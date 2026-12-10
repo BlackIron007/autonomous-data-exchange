@@ -136,10 +136,75 @@ export interface RegisterConnectionInput {
 
 export interface StaticAuthInput {
   profile_name: string;
-  auth_type: "api_key" | "bearer" | "db_uri";
+  auth_type: "api_key" | "bearer" | "db_uri" | "client_credentials";
   api_key?: string;
   access_token?: string;
   db_uri?: string;
+  header_name?: string;
+  header_prefix?: string;
+  client_id?: string;
+  client_secret?: string;
+  token_url?: string;
+  scopes?: string[];
+  allow_private_network?: boolean;
+}
+
+export interface OAuthProviderInfo {
+  id: string;
+  label: string;
+  supports_custom_domain: boolean;
+  tile_hints: string[];
+  scopes: string[];
+  default_protocol?: string | null;
+  default_profile_template?: string | null;
+  api_base_url?: string | null;
+  requires_discovery?: boolean;
+}
+
+export interface CustomOAuthConfigInput {
+  authorize_url?: string;
+  token_url?: string;
+  issuer_url?: string;
+  api_base_url?: string;
+  client_id: string;
+  client_secret?: string;
+  scopes?: string[];
+}
+
+export interface OAuthStartInput {
+  provider_id?: string;
+  custom_oauth?: CustomOAuthConfigInput;
+  instance_url?: string;
+  side: "source" | "target";
+  conn_id?: string;
+  protocol?: string;
+  profile_template?: string;
+  api_version?: string;
+  allow_private_network?: boolean;
+  frontend_origin: string;
+}
+
+export interface OAuthStartResult {
+  state: string;
+  authorize_url: string;
+  profile_name: string;
+}
+
+export interface OAuthStatusResult {
+  state: string;
+  status: "pending" | "connected" | "authenticated" | "error" | "expired";
+  conn_id?: string | null;
+  profile_name: string;
+  instance_url?: string | null;
+  error?: string | null;
+}
+
+export interface OAuthDiscoveryResult {
+  issuer?: string | null;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  scopes_supported: string[];
+  discovered_from: string;
 }
 
 export interface EntityListItem {
@@ -701,4 +766,9 @@ export interface StudioTransport {
   setPasscode?(passcode: string): void;
   issueWsTicket?(runId: string): Promise<string>;
   subscribeEvents?: (runId: string, onEvent: (ev: RunEvent) => void) => () => void;
+  listOAuthProviders?(): Promise<{ providers: OAuthProviderInfo[]; byoa_enabled: boolean }>;
+  discoverOAuth?(issuerUrl: string, allowPrivateNetwork?: boolean): Promise<OAuthDiscoveryResult>;
+  startOAuth?(input: OAuthStartInput): Promise<OAuthStartResult>;
+  getOAuthStatus?(state: string): Promise<OAuthStatusResult>;
+  getApiOrigin?(): string;
 }

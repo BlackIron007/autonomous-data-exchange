@@ -17,6 +17,11 @@ import {
   MappingPreviewResponse,
   MergeVetoResponse,
   MigrationResult,
+  OAuthDiscoveryResult,
+  OAuthProviderInfo,
+  OAuthStartInput,
+  OAuthStartResult,
+  OAuthStatusResult,
   PaginatedEntitiesResponse,
   ProbeConnectionRequest,
   ProbeConnectionResponse,
@@ -281,6 +286,43 @@ export class LiveEngineTransport implements StudioTransport {
       method: "POST",
       body: JSON.stringify(input),
     });
+  }
+
+  getApiOrigin(): string {
+    try {
+      return new URL(this.baseUrl).origin;
+    } catch {
+      return typeof window !== "undefined" ? window.location.origin : this.baseUrl;
+    }
+  }
+
+  listOAuthProviders() {
+    return this.request<{ providers: OAuthProviderInfo[]; byoa_enabled: boolean }>(
+      "/auth/oauth/providers"
+    );
+  }
+
+  discoverOAuth(issuerUrl: string, allowPrivateNetwork = false) {
+    return this.request<OAuthDiscoveryResult>("/auth/oauth/discover", {
+      method: "POST",
+      body: JSON.stringify({
+        issuer_url: issuerUrl,
+        allow_private_network: allowPrivateNetwork,
+      }),
+    });
+  }
+
+  startOAuth(input: OAuthStartInput) {
+    return this.request<OAuthStartResult>("/auth/oauth/start", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  getOAuthStatus(state: string) {
+    return this.request<OAuthStatusResult>(
+      `/auth/oauth/status/${encodeURIComponent(state)}`
+    );
   }
 
   listConnections() {

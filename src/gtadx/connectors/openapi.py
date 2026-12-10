@@ -9,6 +9,7 @@ import httpx
 import pyarrow as pa
 
 from gtadx.auth.broker import ConnectionBroker
+from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import WriteOperationResult
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -83,19 +84,44 @@ class OpenAPIConnector:
             allow_private_network=allow_private_network,
             inner_transport=inner_transport,
         )
+        self._token_client = create_guarded_async_client(
+            base_url="",
+            allow_private_network=allow_private_network,
+            inner_transport=inner_transport,
+            follow_redirects=False,
+            validate_base_url=False,
+        )
         self._catalog: SchemaCatalog | None = None
         self._entity_paths: dict[str, str] = {}
         self._raw_spec: dict[str, Any] = {}
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
-            return await self.broker.get_auth_headers(self.auth_profile, self._client)
+            return await self.broker.get_auth_headers(self.auth_profile, self._token_client)
         return {}
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        return await execute_with_auth_refresh(
+            self._client,
+            method,
+            url,
+            broker=self.broker,
+            auth_profile=self.auth_profile,
+            token_client=self._token_client,
+            headers=headers,
+            **kwargs,
+        )
 
     async def discover_schema(self) -> SchemaCatalog:
         """Fetch and compile OpenAPI 3.x paths + schemas into Canonical Schema IR."""
-        headers = await self._auth_headers()
-        resp = await self._client.get(self.openapi_path, headers=headers)
+        resp = await self._request("GET", self.openapi_path)
         resp.raise_for_status()
         spec = resp.json()
         self._raw_spec = spec
@@ -286,8 +312,7 @@ class OpenAPIConnector:
         """Read all records from GET /{entity} and yield Arrow Table chunks."""
         catalog = self._catalog or await self.discover_schema()
         path = self._entity_paths.get(entity, f"/{entity}")
-        headers = await self._auth_headers()
-        resp = await self._client.get(path, headers=headers)
+        resp = await self._request("GET", path)
         resp.raise_for_status()
         payload = resp.json()
         records = payload.get("items", payload) if isinstance(payload, dict) else payload
@@ -314,12 +339,11 @@ class OpenAPIConnector:
         if self._catalog is None:
             await self.discover_schema()
         path = self._entity_paths.get(entity, f"/{entity}")
-        headers = await self._auth_headers()
         results: list[WriteOperationResult] = []
         for row in batch.to_pylist():
             src_id = str(row.pop(source_id_field, ""))
             if mode == "insert":
-                resp = await self._client.post(path, json=row, headers=headers)
+                resp = await self._request("POST", path, json=row)
                 if resp.status_code in {200, 201}:
                     data = resp.json()
                     results.append(
@@ -340,9 +364,7 @@ class OpenAPIConnector:
                     )
             else:
                 target_id = str(row.pop(id_field))
-                resp = await self._client.patch(
-                    f"{path}/{target_id}", json=row, headers=headers
-                )
+                resp = await self._request("PATCH", f"{path}/{target_id}", json=row)
                 if resp.status_code in {200, 204}:
                     results.append(
                         WriteOperationResult(
@@ -375,16 +397,16 @@ class OpenAPIConnector:
         if self._catalog is None:
             await self.discover_schema()
         path = self._entity_paths.get(entity, f"/{entity}")
-        headers = await self._auth_headers()
         if action == "patch_null" and patch_fields:
             null_body = dict.fromkeys(patch_fields, None)
-            resp = await self._client.patch(f"{path}/{target_id}", json=null_body, headers=headers)
+            resp = await self._request("PATCH", f"{path}/{target_id}", json=null_body)
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
         elif action == "delete":
-            resp = await self._client.delete(f"{path}/{target_id}", headers=headers)
+            resp = await self._request("DELETE", f"{path}/{target_id}")
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        await self._token_client.aclose()

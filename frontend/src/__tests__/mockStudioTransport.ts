@@ -18,6 +18,11 @@ import {
   MappingPreviewResponse,
   MergeVetoResponse,
   MigrationResult,
+  OAuthDiscoveryResult,
+  OAuthProviderInfo,
+  OAuthStartInput,
+  OAuthStartResult,
+  OAuthStatusResult,
   PaginatedEntitiesResponse,
   ProbeConnectionRequest,
   ProbeConnectionResponse,
@@ -63,6 +68,77 @@ export class MockStudioTransport implements StudioTransport {
   simulateGate3Drift = false;
   healthOverrides: Partial<StudioHealthStatus> = {};
   expectedPasscode = "";
+  oauthProviders: OAuthProviderInfo[] = [];
+  oauthStartBehavior: ((input: OAuthStartInput) => OAuthStartResult) | null = null;
+  oauthStatuses = new Map<string, OAuthStatusResult>();
+
+  async listOAuthProviders() {
+    this.record("listOAuthProviders");
+    return { providers: this.oauthProviders, byoa_enabled: true };
+  }
+
+  async discoverOAuth(
+    issuerUrl: string,
+    allowPrivateNetwork = false
+  ): Promise<OAuthDiscoveryResult> {
+    this.record("discoverOAuth", issuerUrl, allowPrivateNetwork);
+    const clean = issuerUrl.replace(/\/+$/, "");
+    return {
+      issuer: clean,
+      authorization_endpoint: `${clean}/oauth/authorize`,
+      token_endpoint: `${clean}/oauth/token`,
+      scopes_supported: ["openid", "api"],
+      discovered_from: `${clean}/.well-known/openid-configuration`,
+    };
+  }
+
+  async startOAuth(input: OAuthStartInput): Promise<OAuthStartResult> {
+    this.record("startOAuth", input);
+    if (this.oauthStartBehavior) {
+      return this.oauthStartBehavior(input);
+    }
+    const state = `st_${Math.random().toString(36).slice(2, 10)}`;
+    const profileName = `oauth_${input.provider_id ?? "custom"}_1`;
+    const connId = input.conn_id ?? `${input.side}_oauth_1`;
+    this.oauthStatuses.set(state, {
+      state,
+      status: "connected",
+      conn_id: connId,
+      profile_name: profileName,
+      instance_url: input.instance_url ?? "https://api.example.com",
+    });
+    if (!this.entitiesByConn.has(connId)) {
+      this.seedDefaultTargetSchema(connId);
+    }
+    this.connections.set(connId, {
+      conn_id: connId,
+      protocol: input.protocol ?? "openapi3",
+      endpoint_url: input.instance_url ?? "https://api.example.com",
+      auth_profile: profileName,
+      profile_template: input.profile_template ?? null,
+      allow_private_network: Boolean(input.allow_private_network),
+    });
+    return {
+      state,
+      authorize_url: `https://login.example.com/authorize?state=${state}`,
+      profile_name: profileName,
+    };
+  }
+
+  async getOAuthStatus(state: string): Promise<OAuthStatusResult> {
+    this.record("getOAuthStatus", state);
+    return (
+      this.oauthStatuses.get(state) ?? {
+        state,
+        status: "pending",
+        profile_name: "oauth_pending",
+      }
+    );
+  }
+
+  getApiOrigin(): string {
+    return typeof window !== "undefined" ? window.location.origin : "http://localhost:8000";
+  }
 
   constructor() {
     this.seedDefaultTargetSchema("default_target");

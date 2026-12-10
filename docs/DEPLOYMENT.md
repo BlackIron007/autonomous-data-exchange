@@ -24,8 +24,10 @@ Ideal for sharing a live browser preview with stakeholders at zero infrastructur
    - `GTADX_ALLOW_PRIVATE_NETWORK=false`
    - `GTADX_MAX_UPLOAD_MB=25`
    - `GTADX_CORS_ORIGINS=https://<your-vercel-app>.vercel.app`
+   - `GTADX_PUBLIC_BASE_URL=https://<your-render-service>.onrender.com` *(recommended behind reverse proxies so 1-click OAuth callback redirect URIs match `https://`)*
    - `GTADX_ACCESS_PASSCODE=<strong-preview-passcode>` *(optional but strongly recommended for public preview URLs)*
    - `OPENROUTER_API_KEY=<optional-key>` *(if left unset, GT-ADX automatically uses zero-cost deterministic mapping & rule compilation)*
+   - *(Optional 1-Click OAuth)* Set `GTADX_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` (or `GTADX_OAUTH_PROVIDERS` JSON) alongside public templates in `src/gtadx/profiles/oauth_templates.yaml`; set the provider's Authorized Redirect URI to `https://<your-render-service>.onrender.com/auth/oauth/callback`.
 5. Health check path is `/health/ready`.
 
 ### B. Deploy Frontend on Vercel
@@ -65,4 +67,4 @@ Use the root `Dockerfile` and `frontend/Dockerfile` unchanged:
    - Keep replica count at **1** unless external shared staging/session routing (`sticky sessions`) is configured at the load balancer.
 3. **Private VPC / Database Connectivity:**
    - When deployed inside a client's private VPC to connect to internal ERP/SQL databases, explicitly set `GTADX_ALLOW_PRIVATE_NETWORK=true` and restrict ingress via internal VPN / SSO reverse proxy (ALB + Cognito/OIDC, Azure EasyAuth, or IAP).
-4. **Secrets Injection:** Inject `GTADX_ACCESS_PASSCODE`, `GTADX_VAULT_MASTER_KEY`, and `OPENROUTER_API_KEY` from AWS Secrets Manager, Azure Key Vault, or GCP Secret Manager as environment secrets—never commit secrets into manifests or Git.
+4. **Secrets Injection:** Inject `GTADX_ACCESS_PASSCODE`, `GTADX_VAULT_MASTER_KEY`, `OPENROUTER_API_KEY`, and optional `GTADX_OAUTH_*_CLIENT_SECRET` values from AWS Secrets Manager, Azure Key Vault, or GCP Secret Manager as environment secrets—never commit secrets into manifests or Git. Set `GTADX_PUBLIC_BASE_URL` to your external load balancer origin when enabling interactive OAuth popups.

@@ -1326,4 +1326,169 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     });
     unmount();
   });
+
+  it("supports 1-click OAuth popup + postMessage origin guard, blocked-popup polling fallback, BYOA discovery, custom API header, and Client Credentials with zero jargon", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+    transport.oauthProviders = [
+      {
+        id: "salesforce",
+        label: "Salesforce",
+        supports_custom_domain: true,
+        tile_hints: ["salesforce"],
+        scopes: ["api", "refresh_token"],
+        default_protocol: "yaml_profile",
+        default_profile_template: "salesforce_bulk_v2",
+      },
+    ];
+    const startOAuthSpy = vi.spyOn(transport, "startOAuth");
+    const discoverOAuthSpy = vi.spyOn(transport, "discoverOAuth");
+    const staticAuthSpy = vi.spyOn(transport, "registerStaticAuth");
+    const popupMock = { location: { href: "" }, closed: false, close: vi.fn() };
+    const origOpen = window.open;
+    window.open = vi.fn().mockReturnValue(popupMock) as unknown as typeof window.open;
+
+    try {
+      const { container, unmount } = render(<StudioWorkspace transport={transport} />);
+      fireEvent.click(screen.getByTestId("source-tile-salesforce"));
+
+      const sfBtn = await screen.findByTestId("source-oauth-btn-salesforce");
+      expect(sfBtn).toHaveTextContent("Sign in with Salesforce");
+      assertNoBannedJargonInPrimaryUI(container, "M6 Step 1 OAuth button");
+
+      // Prevent instant poll completion so we can verify origin check + postMessage cleanly
+      vi.spyOn(transport, "getOAuthStatus").mockImplementation(async (st) => ({
+        state: st,
+        status: "pending",
+        profile_name: "oauth_salesforce_1",
+      }));
+
+      fireEvent.click(sfBtn);
+      await waitFor(() => expect(startOAuthSpy).toHaveBeenCalledTimes(1));
+      const startedState = (await startOAuthSpy.mock.results[0].value).state;
+      expect(popupMock.location.href).toContain(startedState);
+      expect(await screen.findByTestId("source-oauth-pending-box")).toBeInTheDocument();
+
+      // Untrusted origin postMessage must be ignored!
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          origin: "https://evil.attacker.com",
+          data: {
+            type: "gtadx_oauth_complete",
+            state: startedState,
+            conn_id: "evil_conn",
+            status: "connected",
+          },
+        })
+      );
+      expect(screen.queryByTestId("source-connected-banner")).not.toBeInTheDocument();
+
+      // Valid origin completes connection immediately
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          origin: window.location.origin,
+          data: {
+            type: "gtadx_oauth_complete",
+            state: startedState,
+            conn_id: "source_oauth_1",
+            profile_name: "oauth_salesforce_1",
+            status: "connected",
+            instance_url: "https://acme.example.com",
+          },
+        })
+      );
+      expect(await screen.findByTestId("source-connected-banner")).toBeInTheDocument();
+
+      // Test blocked popup fallback + status polling on target Custom API tile
+      window.open = vi.fn().mockReturnValue(null) as unknown as typeof window.open;
+      fireEvent.click(await screen.findByTestId("target-change-btn"));
+      fireEvent.click(await screen.findByTestId("target-tile-api"));
+      fireEvent.click(await screen.findByTestId("target-custom-oauth-toggle"));
+      fireEvent.change(screen.getByTestId("target-custom-oauth-issuer"), {
+        target: { value: "https://idp.example.com" },
+      });
+      fireEvent.click(screen.getByTestId("target-custom-oauth-discover-btn"));
+      await waitFor(() =>
+        expect(discoverOAuthSpy).toHaveBeenCalledWith("https://idp.example.com", false)
+      );
+      expect(
+        (screen.getByTestId("target-custom-oauth-auth-url") as HTMLInputElement).value
+      ).toBe("https://idp.example.com/oauth/authorize");
+      assertNoBannedJargonInPrimaryUI(container, "M6 Step 1 Custom OAuth panel");
+
+      // Test blocked-popup UI notice + Open sign-in window fallback link
+      fireEvent.change(screen.getByTestId("target-custom-oauth-client-id"), {
+        target: { value: "byoa-cid" },
+      });
+      fireEvent.click(screen.getByTestId("target-custom-oauth-start-btn"));
+      expect(await screen.findByTestId("target-oauth-pending-box")).toBeInTheDocument();
+      expect(screen.getByTestId("target-oauth-fallback-link")).toHaveAttribute(
+        "href",
+        expect.stringContaining("https://login.example.com/authorize")
+      );
+      // Cancel pending state cleanly before switching to API Key custom header test
+      fireEvent.click(screen.getByTestId("target-oauth-pending-box").querySelector("button")!);
+
+      // Test API Key custom header forwarding + Client Credentials M2M inputs
+      const methodSelect = screen.getByLabelText("target sign-in method");
+      fireEvent.change(methodSelect, { target: { value: "api_key" } });
+      fireEvent.change(screen.getByTestId("target-endpoint-input"), {
+        target: { value: "https://gw.example.com" },
+      });
+      fireEvent.change(screen.getByTestId("target-credential-input"), {
+        target: { value: "apim-secret" },
+      });
+      fireEvent.change(screen.getByTestId("target-header-name-input"), {
+        target: { value: "Ocp-Apim-Subscription-Key" },
+      });
+      fireEvent.click(screen.getByTestId("target-connect-btn"));
+      await waitFor(() =>
+        expect(staticAuthSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            auth_type: "api_key",
+            api_key: "apim-secret",
+            header_name: "Ocp-Apim-Subscription-Key",
+          })
+        )
+      );
+
+      // Re-open target to test OAuth Client Credentials
+      fireEvent.click(await screen.findByTestId("target-change-btn"));
+      fireEvent.change(screen.getByLabelText("target sign-in method"), {
+        target: { value: "client_credentials" },
+      });
+      expect(screen.getByTestId("target-client-credentials-fields")).toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(container, "M6 Step 1 Client Credentials");
+      fireEvent.change(screen.getByTestId("target-token-url-input"), {
+        target: { value: "https://idp.example.com/oauth/token" },
+      });
+      fireEvent.change(screen.getByTestId("target-m2m-client-id"), {
+        target: { value: "m2m-cid" },
+      });
+      fireEvent.change(screen.getByTestId("target-m2m-client-secret"), {
+        target: { value: "m2m-sec" },
+      });
+      fireEvent.change(screen.getByTestId("target-m2m-scopes"), {
+        target: { value: "api read" },
+      });
+      fireEvent.click(screen.getByTestId("target-connect-btn"));
+      await waitFor(() =>
+        expect(staticAuthSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            auth_type: "client_credentials",
+            token_url: "https://idp.example.com/oauth/token",
+            client_id: "m2m-cid",
+            client_secret: "m2m-sec",
+            scopes: ["api", "read"],
+          })
+        )
+      );
+
+      unmount();
+    } finally {
+      window.open = origOpen;
+    }
+  });
 });
