@@ -84,7 +84,7 @@ from gtadx.hitl.gates import GateName
 from gtadx.hygiene.rule_compiler import BusinessRuleSpec
 from gtadx.profiles.loader import list_profiles
 from gtadx.schema.ir import EntitySchema
-from gtadx.schema.llm_provider import AINotConfiguredError
+from gtadx.schema.llm_provider import AINotConfiguredError, AIProviderError
 from gtadx.security.redactor import redact_text
 from gtadx.security.ssrf import SSRFBlockedError
 
@@ -232,6 +232,19 @@ def create_control_plane_app(
                 "code": exc.code,
                 "error_title": "AI Not Enabled",
                 "plain_english_reason": exc.plain_english_reason,
+                "detail": exc.plain_english_reason,
+            },
+        )
+
+    @app.exception_handler(AIProviderError)
+    async def _handle_ai_provider_error(_request: Any, exc: AIProviderError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "code": exc.code,
+                "error_title": "AI Service Unavailable",
+                "plain_english_reason": exc.plain_english_reason,
+                "technical_detail": exc.technical_detail,
                 "detail": exc.plain_english_reason,
             },
         )

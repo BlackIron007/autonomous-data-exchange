@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -95,6 +95,7 @@ export function Step3CleanReview({
   // Approve & start transfer
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const startingRef = useRef(false);
 
   useEffect(() => {
     if (entityNames.length > 0 && !entityNames.includes(selectedEntity)) {
@@ -261,6 +262,8 @@ export function Step3CleanReview({
   };
 
   const handleApproveAndStart = async () => {
+    if (startingRef.current) return;
+    startingRef.current = true;
     setStarting(true);
     setStartError(null);
     try {
@@ -275,10 +278,18 @@ export function Step3CleanReview({
       if (current.state === "AWAITING_HYGIENE_APPROVAL") {
         await approveWithFreshHash("hygiene_approval");
         current = await transport.resumeRun(runId);
+      } else if (
+        current.state === "PROFILING" ||
+        current.state === "SIMULATING" ||
+        current.state === "DISCOVERING"
+      ) {
+        current = await transport.resumeRun(runId);
       }
 
       if (current.state === "AWAITING_EXECUTION_APPROVAL") {
         await approveWithFreshHash("execution_approval");
+        current = await transport.resumeRun(runId);
+      } else if (current.state === "EXECUTING") {
         current = await transport.resumeRun(runId);
       }
 
@@ -288,6 +299,7 @@ export function Step3CleanReview({
         err instanceof Error ? err.message : "Could not start the data transfer."
       );
     } finally {
+      startingRef.current = false;
       setStarting(false);
     }
   };
@@ -306,7 +318,7 @@ export function Step3CleanReview({
 
   return (
     <div className="flex-1 flex flex-col gap-8">
-      <div className="flex-1 space-y-8">
+      <div className="flex-1 space-y-8 pb-4">
         {/* Page Title */}
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">Clean and review</h1>

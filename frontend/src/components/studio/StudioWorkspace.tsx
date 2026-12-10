@@ -85,6 +85,9 @@ export function StudioWorkspace({
   const [healthMeta, setHealthMeta] = useState<StudioHealthStatus | null>(null);
 
   const [passcodeLocked, setPasscodeLocked] = useState(false);
+  const [authChecked, setAuthChecked] = useState(
+    () => injectedTransport !== undefined
+  );
   const [passcodeInput, setPasscodeInput] = useState("");
   const [passcodeError, setPasscodeError] = useState<string | null>(null);
   const [unlockingPasscode, setUnlockingPasscode] = useState(false);
@@ -110,10 +113,15 @@ export function StudioWorkspace({
   const hydratedRef = useRef(false);
 
   const showToast = useCallback(
-    (message: string, tone: "success" | "info" | "error" = "info") => {
+    (
+      message: string,
+      tone: "success" | "info" | "error" = "info",
+      durationMs?: number
+    ) => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       setToast({ message, tone });
-      toastTimerRef.current = setTimeout(() => setToast(null), 3000);
+      const ttl = durationMs ?? (tone === "info" || tone === "error" ? 5000 : 3500);
+      toastTimerRef.current = setTimeout(() => setToast(null), ttl);
     },
     []
   );
@@ -147,7 +155,7 @@ export function StudioWorkspace({
     setPlan(null);
     setCurrentStep(1);
     setMaxReachedStep(1);
-    showToast("Your previous session expired — start a new transfer.", "info");
+    showToast("Your previous session expired — start a new transfer.", "info", 6000);
   }, [storageKey, showToast]);
 
   const handleStreamAuthError = useCallback(() => {
@@ -206,7 +214,7 @@ export function StudioWorkspace({
           setPlan(null);
           setCurrentStep(1);
           setMaxReachedStep(1);
-          showToast("Your previous session expired — start a new transfer.", "info");
+          showToast("Your previous session expired — start a new transfer.", "info", 6000);
         }
       } catch {
         window.sessionStorage.removeItem(storageKey);
@@ -244,6 +252,7 @@ export function StudioWorkspace({
 
       if (!latestHealth || !latestHealth.ok) {
         setLiveHealthy(false);
+        setAuthChecked(true);
         return;
       }
 
@@ -253,11 +262,19 @@ export function StudioWorkspace({
       if (latestHealth.passcode_required) {
         try {
           await transport.listConnections();
-          if (active) setPasscodeLocked(false);
+          if (active) {
+            setPasscodeLocked(false);
+            setAuthChecked(true);
+          }
         } catch {
-          if (active) setPasscodeLocked(true);
+          if (active) {
+            setPasscodeLocked(true);
+            setAuthChecked(true);
+          }
           return;
         }
+      } else if (active) {
+        setAuthChecked(true);
       }
 
       await hydrateFromStorage(() => active);
@@ -359,7 +376,14 @@ export function StudioWorkspace({
         wakingEngine={wakingEngine}
       />
 
-      {passcodeLocked ? (
+      {!authChecked ? (
+        <main className="flex-1 flex items-center justify-center px-6 py-12">
+          <div className="flex items-center gap-2.5 text-sm text-gt-slate">
+            <Loader2 className="w-4 h-4 animate-spin text-gt-purple" strokeWidth={1.5} />
+            <span>Connecting to workspace...</span>
+          </div>
+        </main>
+      ) : passcodeLocked ? (
         <main className="flex-1 flex items-center justify-center px-6 py-12">
           <div
             data-testid="passcode-unlock-card"
@@ -565,7 +589,7 @@ export function StudioWorkspace({
         <div
           role="status"
           data-testid="studio-toast"
-          className="fixed bottom-5 right-5 z-50 bg-gt-purpleDark text-white px-4 py-2.5 rounded-lg border border-white/15 flex items-center gap-2.5 text-xs shadow-lg"
+          className="fixed bottom-24 right-6 z-50 bg-gt-purpleDark text-white px-4 py-2.5 rounded-lg border border-white/15 flex items-center gap-2.5 text-xs shadow-lg"
         >
           {toast.tone === "success" ? (
             <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />

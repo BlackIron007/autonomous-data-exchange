@@ -235,6 +235,8 @@ export interface EditableFieldMapping {
   constant_value?: string | number | boolean | null;
   picklist_map?: Record<string, string>;
   picklist_default?: string | null;
+  split_delimiter?: string;
+  split_index?: number;
   confidence?: number;
   rationale?: string;
   needs_review?: boolean;

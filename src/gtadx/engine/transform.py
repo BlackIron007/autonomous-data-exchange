@@ -77,6 +77,46 @@ class XRayPreviewResult(BaseModel):
     llm_tokens_at_runtime: int = 0
 
 
+def _field_to_arrow_type(ft: FieldType) -> pa.DataType:
+    return {
+        FieldType.STRING: pa.string(),
+        FieldType.INT64: pa.int64(),
+        FieldType.FLOAT64: pa.float64(),
+        FieldType.BOOLEAN: pa.bool_(),
+        FieldType.TIMESTAMP_UTC: pa.timestamp("us", tz="UTC"),
+        FieldType.DATE: pa.date32(),
+        FieldType.JSON: pa.string(),
+        FieldType.BINARY: pa.binary(),
+    }.get(ft, pa.string())
+
+
+def pad_missing_source_fields(table: pa.Table, source_schema: EntitySchema) -> pa.Table:
+    """Append user-added custom source fields missing from raw read batches using defaults."""
+    if table.num_rows == 0:
+        return table
+    existing = set(table.column_names)
+    missing = [f for f in source_schema.fields if f.name not in existing]
+    if not missing:
+        return table
+    out = table
+    n_rows = out.num_rows
+    for fld in missing:
+        val = fld.default
+        if val is not None:
+            try:
+                if fld.field_type == FieldType.INT64:
+                    val = int(val)
+                elif fld.field_type == FieldType.FLOAT64:
+                    val = float(val)
+                elif fld.field_type == FieldType.BOOLEAN:
+                    val = str(val).strip().lower() in {"1", "true", "yes"}
+            except (ValueError, TypeError):
+                pass
+        arr = pa.array([val] * n_rows, type=_field_to_arrow_type(fld.field_type))
+        out = out.append_column(fld.name, arr)
+    return out
+
+
 def _sql_literal(value: Any) -> str:
     if value is None:
         return "NULL"
@@ -138,7 +178,12 @@ def build_field_projection_sql(fm: FieldMapping) -> str:
     if kind == "split":
         if not sources:
             raise ValueError(f"Split mapping for {fm.target_field!r} requires source_field")
-        return f"SPLIT_PART(CAST({_quote_ident(sources[0])} AS VARCHAR), ' ', 1) AS {target_ident}"
+        delim = fm.split_delimiter if fm.split_delimiter else " "
+        part_idx = int(fm.split_index) if fm.split_index != 0 else 1
+        return (
+            f"SPLIT_PART(CAST({_quote_ident(sources[0])} AS VARCHAR), "
+            f"{_sql_literal(delim)}, {part_idx}) AS {target_ident}"
+        )
 
     if not sources:
         raise ValueError(f"Direct mapping for {fm.target_field!r} requires source_field")

@@ -37,7 +37,7 @@ LLMProviderType = Literal[
 PROVIDER_DEFAULTS: dict[LLMProviderType, dict[str, str]] = {
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "meta-llama/llama-3-8b-instruct",
+        "model": "openai/gpt-4o-mini",
         "secret_ref": "env://OPENROUTER_API_KEY",
     },
     "openai": {
@@ -105,7 +105,7 @@ class LLMConfig(BaseModel):
 
     provider: LLMProviderType = "openrouter"
     base_url: str = "https://openrouter.ai/api/v1"
-    model: str = "meta-llama/llama-3-8b-instruct"
+    model: str = "openai/gpt-4o-mini"
     secret_ref: str = "env://OPENROUTER_API_KEY"
     allow_private_network: bool = False
     fallback_to_deterministic: bool = True
@@ -198,6 +198,27 @@ class AINotConfiguredError(RuntimeError):
     ) -> None:
         self.code = code
         self.plain_english_reason = reason
+        super().__init__(reason)
+
+
+class AIProviderError(RuntimeError):
+    """Raised when the configured upstream LLM endpoint returns an HTTP/network/format error."""
+
+    def __init__(
+        self,
+        reason: str = (
+            "The AI model service could not process that request right now. "
+            "Check the configured AI model or try again."
+        ),
+        *,
+        technical_detail: str = "",
+        code: str = "AI_PROVIDER_ERROR",
+        status_code: int = 502,
+    ) -> None:
+        self.code = code
+        self.status_code = status_code
+        self.plain_english_reason = reason
+        self.technical_detail = redact_text(technical_detail)
         super().__init__(reason)
 
 
@@ -365,16 +386,46 @@ class UniversalLLMClient:
             )
 
         bounded_samples = {k: v[:3] for k, v in redacted_samples.items()}
+        sanitized_src = {
+            name: {
+                **ent.model_dump(mode="json"),
+                "fields": [
+                    f.model_dump(mode="json")
+                    for f in ent.fields
+                    if f.name != "__row_id"
+                ],
+            }
+            for name, ent in source_catalog.entities.items()
+        }
+        sanitized_tgt = {
+            name: {
+                **ent.model_dump(mode="json"),
+                "fields": [
+                    f.model_dump(mode="json")
+                    for f in ent.fields
+                    if f.name != "__row_id" and not (f.is_auto_number and f.read_only)
+                ],
+            }
+            for name, ent in target_catalog.entities.items()
+        }
         system_prompt = (
             "You are GT-ADX schema mapper. Map source_catalog entities/fields to target_catalog "
-            "using metadata + up to 3 redacted samples. Output strict JSON: "
+            "using metadata + up to 3 redacted samples. Only emit target_field names that exist in "
+            "target_catalog (never emit internal __row_id or read_only auto-number fields). "
+            "Output strict JSON: "
             "{'entities': [{'source_entity': str, 'target_entity': str, 'fields': "
             "[{'source_field': str, 'target_field': str, 'confidence': float, "
             "'rationale': str, 'transform_sql': str|null, 'picklist_maps': []}]}]}."
         )
         payload = {
-            "source_catalog": source_catalog.model_dump(mode="json"),
-            "target_catalog": target_catalog.model_dump(mode="json"),
+            "source_catalog": {
+                "system_name": source_catalog.system_name,
+                "entities": sanitized_src,
+            },
+            "target_catalog": {
+                "system_name": target_catalog.system_name,
+                "entities": sanitized_tgt,
+            },
             "redacted_samples": bounded_samples,
         }
         try:
@@ -458,12 +509,21 @@ class UniversalLLMClient:
             return await self._invoke_dialect(
                 system_prompt=system_prompt, user_payload=payload, max_tokens=512
             )
-        except (SSRFBlockedError, AINotConfiguredError):
+        except (SSRFBlockedError, AINotConfiguredError, AIProviderError):
             raise
         except ValueError:
             raise
+        except (httpx.HTTPError, SecretResolutionError, KeyError, TypeError) as exc:
+            raise AIProviderError(
+                "The AI model service could not suggest a repair right now. "
+                "Verify the configured model and provider credentials, then try again.",
+                technical_detail=str(exc),
+            ) from exc
         except Exception as exc:
-            raise RuntimeError(redact_text(str(exc))) from exc
+            raise AIProviderError(
+                "The AI model service encountered an error generating a repair.",
+                technical_detail=str(exc),
+            ) from exc
 
     async def compile_business_rule(
         self,
@@ -489,10 +549,14 @@ class UniversalLLMClient:
             "1. Output ONLY one valid JSON object matching this exact schema: "
             '{"exclude_where_sql": string|null, "column_updates": {<col_name>: <scalar_sql>}, '
             '"rationale": string}.\n'
-            "2. Always double-quote exact column names from allowed_columns "
-            '(e.g. "Status" = \'Archived\'). If updating a string column containing formatted '
-            "currency/numbers via numeric comparison, strip non-numeric characters with "
-            "TRY_CAST(REGEXP_REPLACE(CAST(\"Col\" AS VARCHAR), '[^0-9.-]', '', 'g') AS DOUBLE).\n"
+            "2. In SQL expressions, always double-quote exact column names from allowed_columns "
+            '(e.g. "Status" = \'Archived\'). For column_updates JSON dictionary keys, always use '
+            "the UNQUOTED exact column name (e.g. {\"Country\": \"'Germany'\"}). Note that GT-ADX "
+            "auto-cleans currencies into numeric values and country names into 2-letter ISO codes "
+            "(e.g. 'DE', 'IN') before evaluating rules. When doing numeric comparisons on a column "
+            "typed 'string' in schema metadata, always use TRY_CAST(\"Col\" AS DOUBLE) "
+            "(or TRY_CAST(REGEXP_REPLACE(CAST(\"Col\" AS VARCHAR), "
+            "'[^0-9.-]', '', 'g') AS DOUBLE)).\n"
             "3. NEVER overwrite a column marked is_primary_key=true inside column_updates.\n"
             "4. NEVER emit SELECT, FROM, JOIN, DML, DDL, semicolons, comments, or file/system "
             "functions. Preserve NULLs safely inside exclude_where_sql using COALESCE(..., FALSE)."
@@ -511,12 +575,21 @@ class UniversalLLMClient:
             return await self._invoke_dialect(
                 system_prompt=system_prompt, user_payload=payload, max_tokens=512
             )
-        except (SSRFBlockedError, AINotConfiguredError):
+        except (SSRFBlockedError, AINotConfiguredError, AIProviderError):
             raise
         except ValueError:
             raise
+        except (httpx.HTTPError, SecretResolutionError, KeyError, TypeError) as exc:
+            raise AIProviderError(
+                "The AI model service could not compile that rule right now. "
+                "Verify the configured model and provider credentials, then try again.",
+                technical_detail=str(exc),
+            ) from exc
         except Exception as exc:
-            raise RuntimeError(redact_text(str(exc))) from exc
+            raise AIProviderError(
+                "The AI model service encountered an error compiling that rule.",
+                technical_detail=str(exc),
+            ) from exc
 
     async def test_connection(self) -> dict[str, Any]:
         """Run a 1-token metadata-only connectivity probe against the active LLM provider."""

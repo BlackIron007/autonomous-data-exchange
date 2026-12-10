@@ -687,6 +687,10 @@ class AIMetadataCompiler:
                 tf_name = str(f_item["target_field"])
                 referenced_sources = sf_list or ([sf_name] if sf_name else [])
 
+                # Silently omit synthetic __row_id if target has no __row_id column
+                if (tf_name == "__row_id" or sf_name == "__row_id") and tf_name not in tgt_fields:
+                    continue
+
                 if tf_name not in tgt_fields:
                     raise ValueError(
                         f"Hallucinated target field rejected: {tgt_name}.{tf_name}"

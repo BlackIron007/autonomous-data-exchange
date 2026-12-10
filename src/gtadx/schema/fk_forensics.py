@@ -12,7 +12,7 @@ from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, SchemaCatalog
 
 _ID_TYPES = {FieldType.STRING, FieldType.INT64}
-_ID_SUFFIX_RE = re.compile(r"(?:^id$|_(?:id|pk|key|code|ref|fk)$)", re.IGNORECASE)
+_ID_SUFFIX_RE = re.compile(r"(?:^id$|(?:^|[\s_\-])(?:id|pk|key|code|ref|fk)$)", re.IGNORECASE)
 
 
 def _tokenize(name: str) -> set[str]:
@@ -62,7 +62,7 @@ class RelationshipForensicsAnalyzer:
         fld: FieldSchema,
     ) -> int | None:
         """Return distinct non-null/blank count if column is a unique FK target, else None."""
-        if fld.field_type not in _ID_TYPES:
+        if fld.name.startswith("__") or fld.field_type not in _ID_TYPES:
             return None
         col_q = _quote(fld.name)
         rows = con.sql(
@@ -135,7 +135,11 @@ class RelationshipForensicsAnalyzer:
                 src_ent = catalog.entities[src_name]
                 src_tbl = tables_by_entity[src_name]
                 for sf in src_ent.fields:
-                    if sf.field_type not in _ID_TYPES or sf.name not in src_tbl.column_names:
+                    if (
+                        sf.name.startswith("__")
+                        or sf.field_type not in _ID_TYPES
+                        or sf.name not in src_tbl.column_names
+                    ):
                         continue
                     sf_q = _quote(sf.name)
                     s_rows = con.sql(

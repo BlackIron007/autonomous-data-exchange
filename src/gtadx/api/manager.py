@@ -65,10 +65,15 @@ from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
 from gtadx.engine.events import EventBus, RunEvent
-from gtadx.engine.runner import MigrationResult, MigrationRunner, build_schema_gate_artifact
+from gtadx.engine.runner import (
+    MigrationResult,
+    MigrationRunner,
+    build_schema_gate_artifact,
+    redact_proposals_for_ui,
+)
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan, humanize_quarantine_error
 from gtadx.engine.state import RecordStatus, StateStore
-from gtadx.engine.transform import build_field_projection_sql
+from gtadx.engine.transform import build_field_projection_sql, pad_missing_source_fields
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
 from gtadx.hygiene.normalize import (
     cleanse_table,
@@ -93,6 +98,7 @@ from gtadx.schema.ai_mapper import (
 from gtadx.schema.ddl_export import generate_target_field_snippets
 from gtadx.schema.fk_forensics import ProposedForeignKeyEdge, RelationshipForensicsAnalyzer
 from gtadx.schema.ir import (
+    EntityMapping,
     EntitySchema,
     FieldMapping,
     FieldSchema,
@@ -600,12 +606,31 @@ class ControlPlaneManager:
                 db_uri = cred.db_uri
         return normalize_sql_uri(db_uri)
 
+    def _clear_connection_overlays(self, conn_id: str) -> None:
+        self._custom_entities.pop(conn_id, None)
+        self._custom_fields.pop(conn_id, None)
+        self._custom_fks.pop(conn_id, None)
+
+    def _friendly_connection_label(self, conn_id: str) -> str | None:
+        req = self._connections.get(conn_id)
+        if req is None:
+            return None
+        if req.protocol == "file_upload":
+            return req.endpoint_url.removeprefix("upload://") or conn_id
+        if req.protocol == "file_export":
+            return f"Cleaned {req.export_format.upper()} export"
+        if req.protocol == "sql" and req.endpoint_url.startswith("sqlite:"):
+            clean = req.endpoint_url.split("?")[0]
+            return Path(clean.replace("sqlite:////", "/").replace("sqlite:///", "")).name or conn_id
+        return redact_url(req.endpoint_url)
+
     def register_connection(
         self, req: RegisterConnectionRequest, *, session_id: str = "default"
     ) -> ConnectionSummary:
         """Validate SSRF rules / SQL URIs and register a connection profile."""
         sid = self._assert_conn_write_owner(req.conn_id, session_id)
         self._enforce_connection_quota(sid, req.conn_id)
+        self._clear_connection_overlays(req.conn_id)
         if req.protocol == "file_export":
             old_exp = self._export_connectors.pop(req.conn_id, None)
             if old_exp is not None:
@@ -768,6 +793,7 @@ class ControlPlaneManager:
         old_file = self._file_connectors.pop(conn_id, None)
         if old_file is not None:
             old_file.close()
+        self._clear_connection_overlays(conn_id)
         connector = FileUploadConnector(
             filename=filename,
             payload=payload,
@@ -832,10 +858,12 @@ class ControlPlaneManager:
         old_file = self._file_connectors.pop(conn_id, None)
         if old_file is not None:
             old_file.close()
+        self._clear_connection_overlays(conn_id)
         self._injected_connectors.pop(conn_id, None)
         old_dir = self._sqlite_staging_dirs.pop(conn_id, None)
         if old_dir is not None:
             shutil.rmtree(old_dir, ignore_errors=True)
+        self._clear_connection_overlays(conn_id)
 
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_sqlite_", dir=self.settings.temp_dir))
@@ -1400,10 +1428,15 @@ class ControlPlaneManager:
         self, run_id: str, *, session_id: str = "default"
     ) -> tuple[AuditCertificate, str]:
         self._assert_run_access(run_id, session_id)
+        cfg = self._run_configs.get(run_id)
+        src_label = self._friendly_connection_label(cfg["source_conn_id"]) if cfg else None
+        tgt_label = self._friendly_connection_label(cfg["target_conn_id"]) if cfg else None
         cert = self.cert_gen.generate(
             run_id=run_id,
             state_store=self.state,
             ledger=self.runner.ledger,
+            source_label=src_label,
+            target_label=tgt_label,
         )
         html_doc = self.cert_gen.render_html(cert)
         return cert, html_doc
@@ -1773,12 +1806,8 @@ class ControlPlaneManager:
                 merged_counts[src_name] = 0
                 continue
 
+            raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
             raw_counts[src_name] = raw_tbl.num_rows
-            excl_cnt = 0
-            if em.business_rules:
-                rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
-                raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
-            excluded_counts[src_name] = excl_cnt
             if tgt_schema is not None:
                 raw_tbl, ent_clean = standardize_table_for_mapping(
                     raw_tbl,
@@ -1788,6 +1817,11 @@ class ControlPlaneManager:
                 )
                 for k, v in ent_clean.items():
                     total_clean_counts[k] = total_clean_counts.get(k, 0) + v
+            excl_cnt = 0
+            if em.business_rules:
+                rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
+                raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
+            excluded_counts[src_name] = excl_cnt
 
             target_to_source = {fm.target_field: fm.source_field for fm in em.field_mappings}
             if em.fuzzy_match_fields:
@@ -1847,7 +1881,7 @@ class ControlPlaneManager:
             "applied_rules": {
                 em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
             },
-            "proposals": [p.model_dump(mode="json") for p in proposals],
+            "proposals": redact_proposals_for_ui(proposals),
         }
         new_hash = compute_artifact_hash(hygiene_artifact)
         self.runner.ledger.save_gate_artifact(
@@ -1907,6 +1941,22 @@ class ControlPlaneManager:
                 rule=rule, rows_before=0, rows_excluded=0, rows_modified=0, sample_diffs=[]
             )
 
+        tbl = pad_missing_source_fields(tbl, schema)
+        identity_map = EntityMapping(
+            source_entity=schema.name,
+            target_entity=schema.name,
+            field_mappings=[
+                FieldMapping(source_field=f.name, target_field=f.name)
+                for f in schema.fields
+                if f.name != "__row_id"
+            ],
+        )
+        tbl, _ = standardize_table_for_mapping(
+            tbl,
+            mapping=identity_map,
+            target_schema=schema,
+            source_schema=schema,
+        )
         impact = self.rule_engine.preview_impact(
             table=tbl,
             schema=schema,

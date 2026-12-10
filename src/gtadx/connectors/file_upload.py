@@ -7,6 +7,8 @@ import io
 import re
 import shutil
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import AsyncIterator
 from datetime import date, datetime
 from pathlib import Path
@@ -354,7 +356,7 @@ class FileUploadConnector:
             vals = col_values[i]
             non_null = [v for v in vals if v is not None and v != ""]
             low = h.lower()
-            is_id_name = low == "id" or low.endswith(("_pk", "_id", "_code", "_key"))
+            is_id_name = bool(re.search(r"(?:^|[\s_\-])(?:id|pk|code|key)$", low))
             if (
                 is_id_name
                 and len(non_null) == len(raw_rows)
@@ -434,7 +436,20 @@ class FileUploadConnector:
         footer_skip = max(0, self.options.skip_footer_rows)
 
         if ext in {".xlsx", ".xlsm"}:
-            wb = openpyxl.load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+            try:
+                wb = openpyxl.load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+            except (
+                zipfile.BadZipFile,
+                KeyError,
+                OSError,
+                EOFError,
+                ET.ParseError,
+                ValueError,
+            ) as exc:
+                raise ValueError(
+                    f"Could not read {Path(filename).name!r} as a valid Excel workbook. "
+                    "Please confirm the file is a valid .xlsx or .xlsm file and not corrupted."
+                ) from exc
             try:
                 allowed = set(self.options.sheet_names) if self.options.sheet_names else None
                 for s_idx, sheet_name in enumerate(wb.sheetnames, start=1):
@@ -482,11 +497,21 @@ class FileUploadConnector:
                         idx=s_idx,
                     )
                     self._diagnostics["sheets"][sheet_name]["header_row"] = sheet_h_idx + 1
+            except (zipfile.BadZipFile, KeyError, OSError, EOFError, ET.ParseError) as exc:
+                raise ValueError(
+                    f"Could not read {Path(filename).name!r} as a valid Excel workbook. "
+                    "Please confirm the file is not corrupted."
+                ) from exc
             finally:
                 wb.close()
 
         elif ext == ".xls":
-            book = xlrd.open_workbook(file_contents=payload)
+            try:
+                book = xlrd.open_workbook(file_contents=payload)
+            except (xlrd.XLRDError, ValueError, OSError, EOFError) as exc:
+                raise ValueError(
+                    f"Could not read {Path(filename).name!r} as a valid legacy Excel (.xls) file."
+                ) from exc
             allowed = set(self.options.sheet_names) if self.options.sheet_names else None
             for s_idx in range(book.nsheets):
                 sh = book.sheet_by_index(s_idx)
@@ -560,7 +585,12 @@ class FileUploadConnector:
                 self._diagnostics["sheets"][entity_name]["header_row"] = csv_h_idx + 1
 
         elif ext == ".parquet":
-            table = pq.read_table(io.BytesIO(payload))
+            try:
+                table = pq.read_table(io.BytesIO(payload))
+            except (pa.ArrowInvalid, pa.ArrowIOError, OSError, ValueError) as exc:
+                raise ValueError(
+                    f"Could not read {Path(filename).name!r} as a valid Parquet file."
+                ) from exc
             entity_name = Path(filename).stem or "uploaded_parquet"
             raw_dicts = table.to_pylist()
             headers = _sanitize_headers(table.column_names)
@@ -607,8 +637,8 @@ class FileUploadConnector:
                     if tgt_name == src_name:
                         continue
                     same_pk = f_low == tgt_pk.lower()
-                    token_fk = bool(tgt_tokens & f_tokens) and (
-                        "id" in f_tokens or "pk" in f_tokens or f_low.endswith("_id")
+                    token_fk = bool(tgt_tokens & f_tokens) and bool(
+                        f_tokens & {"id", "pk", "code", "key", "ref", "fk"}
                     )
                     if (same_pk or token_fk) and (fld.name, tgt_name) not in existing:
                         src_ent.foreign_keys.append(

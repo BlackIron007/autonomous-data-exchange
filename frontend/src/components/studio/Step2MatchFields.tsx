@@ -129,7 +129,9 @@ export function Step2MatchFields({
   >(() => {
     const init: Record<string, { stack: EditableFieldMapping[][]; index: number }> = {};
     for (const em of initialMappingSpec.entities) {
-      const hydrated = hydrateEditableMappings(em, proposalsByEntity[em.source_entity]);
+      const hydrated = hydrateEditableMappings(em, proposalsByEntity[em.source_entity]).filter(
+        (m) => m.source_field !== "__row_id" && m.target_field !== "__row_id"
+      );
       init[em.source_entity] = { stack: [hydrated], index: 0 };
     }
     return init;
@@ -482,8 +484,12 @@ export function Step2MatchFields({
       Boolean(targetProfileTemplate?.includes("salesforce"))) ||
     (!effectiveAddFieldProtocol && addFieldSnippetsSide === "target");
 
-  const srcFieldNames = sourceSchema?.fields.map((f) => f.name) ?? [];
-  const tgtFieldNames = targetSchema?.fields.map((f) => f.name) ?? [];
+  const srcFieldNames = (sourceSchema?.fields ?? [])
+    .map((f) => f.name)
+    .filter((name) => name !== "__row_id");
+  const tgtFieldNames = (targetSchema?.fields ?? [])
+    .map((f) => f.name)
+    .filter((name) => name !== "__row_id");
 
   const previewTargetCols = activeMappings.map((m) => m.target_field);
   const previewSourceCols = Array.from(
@@ -500,7 +506,7 @@ export function Step2MatchFields({
 
   return (
     <div className="flex-1 flex flex-col gap-8">
-      <div className="flex-1 space-y-8">
+      <div className="flex-1 space-y-8 pb-4">
         {/* Page Title */}
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">Match fields</h1>
@@ -846,7 +852,9 @@ export function Step2MatchFields({
                             aria-label={`Source column for ${row.target_field}`}
                             className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink"
                           >
-                            {!srcFieldNames.includes(row.source_field) && row.source_field && (
+                            {row.source_field &&
+                              row.source_field !== "__row_id" &&
+                              !srcFieldNames.includes(row.source_field) && (
                               <option value={row.source_field}>{row.source_field}</option>
                             )}
                             {srcFieldNames.map((sf) => (
@@ -877,7 +885,9 @@ export function Step2MatchFields({
                           aria-label={`Destination column for row ${idx + 1}`}
                           className="w-full border border-gt-border rounded-md px-2.5 py-1.5 text-xs font-medium bg-white text-gt-ink"
                         >
-                          {!tgtFieldNames.includes(row.target_field) && row.target_field && (
+                          {row.target_field &&
+                            row.target_field !== "__row_id" &&
+                            !tgtFieldNames.includes(row.target_field) && (
                             <option value={row.target_field}>{row.target_field}</option>
                           )}
                           {tgtFieldNames.map((tf) => (
@@ -999,6 +1009,66 @@ export function Step2MatchFields({
                           </div>
                         )}
 
+                        {kind === "split" && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-gt-slate mb-1">Split delimiter</label>
+                              <select
+                                value={
+                                  [" ", ",", "|", "-", "/"].includes(row.split_delimiter ?? " ")
+                                    ? (row.split_delimiter ?? " ")
+                                    : "__custom__"
+                                }
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  updateRow(idx, {
+                                    split_delimiter: v === "__custom__" ? ":" : v,
+                                  });
+                                }}
+                                aria-label="Split delimiter"
+                                data-testid={`split-delim-select-${idx}`}
+                                className="w-full border border-gt-border rounded px-2.5 py-1.5 bg-white text-xs text-gt-ink"
+                              >
+                                <option value=" ">Space</option>
+                                <option value=",">Comma (,)</option>
+                                <option value="|">Pipe (|)</option>
+                                <option value="-">Hyphen (-)</option>
+                                <option value="/">Slash (/)</option>
+                                <option value="__custom__">Custom</option>
+                              </select>
+                              {![" ", ",", "|", "-", "/"].includes(row.split_delimiter ?? " ") && (
+                                <input
+                                  value={row.split_delimiter ?? ""}
+                                  onChange={(e) =>
+                                    updateRow(idx, { split_delimiter: e.target.value || " " })
+                                  }
+                                  placeholder="Enter delimiter"
+                                  aria-label="Custom split delimiter"
+                                  className="mt-1.5 w-full border border-gt-border rounded px-2.5 py-1 bg-white text-xs"
+                                />
+                              )}
+                            </div>
+                            <div>
+                              <label className="block text-gt-slate mb-1">Keep part</label>
+                              <select
+                                value={String(row.split_index ?? 1)}
+                                onChange={(e) =>
+                                  updateRow(idx, { split_index: Number(e.target.value) || 1 })
+                                }
+                                aria-label="Split part index"
+                                data-testid={`split-index-select-${idx}`}
+                                className="w-full border border-gt-border rounded px-2.5 py-1.5 bg-white text-xs text-gt-ink"
+                              >
+                                <option value="1">1st part</option>
+                                <option value="2">2nd part</option>
+                                <option value="3">3rd part</option>
+                                <option value="4">4th part</option>
+                                <option value="-1">Last part</option>
+                              </select>
+                            </div>
+                          </div>
+                        )}
+
                         {kind === "constant" && (
                           <div>
                             <label className="block text-gt-slate mb-1">Fixed value</label>
@@ -1017,12 +1087,16 @@ export function Step2MatchFields({
                               <span className="text-gt-slate">Match source labels to target values:</span>
                               <button
                                 type="button"
+                                data-testid={`add-picklist-value-${idx}`}
                                 onClick={() => {
                                   const entries = Object.entries(row.picklist_map ?? {});
+                                  const nextKey = entries.some(([k]) => k === "")
+                                    ? `Value_${entries.length + 1}`
+                                    : "";
                                   updateRow(idx, {
                                     picklist_map: {
                                       ...(row.picklist_map ?? {}),
-                                      [`Value_${entries.length + 1}`]: "Target_Value",
+                                      [nextKey]: "",
                                     },
                                   });
                                 }}
@@ -1032,25 +1106,60 @@ export function Step2MatchFields({
                               </button>
                             </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              {Object.entries(row.picklist_map ?? {}).map(([srcVal, tgtVal]) => (
+                              {Object.entries(row.picklist_map ?? {}).map(([srcVal, tgtVal], pIdx) => (
                                 <div
-                                  key={srcVal}
-                                  className="flex items-center gap-2 bg-white border border-gt-border rounded px-2.5 py-1.5"
+                                  key={pIdx}
+                                  data-testid={`picklist-row-${idx}-${pIdx}`}
+                                  className="flex items-center gap-1.5 bg-white border border-gt-border rounded px-2 py-1.5"
                                 >
-                                  <span className="text-gt-slate truncate flex-1">{srcVal}</span>
-                                  <ArrowRight className="w-3 h-3 text-gt-teal" strokeWidth={1.5} />
+                                  <input
+                                    value={srcVal}
+                                    onChange={(e) => {
+                                      const newKey = e.target.value;
+                                      const entries = Object.entries(row.picklist_map ?? {});
+                                      const nextMap: Record<string, string> = {};
+                                      entries.forEach(([k, v], eIdx) => {
+                                        nextMap[eIdx === pIdx ? newKey : k] = v;
+                                      });
+                                      updateRow(idx, { picklist_map: nextMap });
+                                    }}
+                                    placeholder="Source value"
+                                    aria-label={`Source value ${pIdx + 1}`}
+                                    data-testid={`picklist-src-${idx}-${pIdx}`}
+                                    className="w-full min-w-0 flex-1 border border-gt-border rounded px-2 py-0.5 text-xs text-gt-ink"
+                                  />
+                                  <ArrowRight className="w-3 h-3 text-gt-teal shrink-0" strokeWidth={1.5} />
                                   <input
                                     value={tgtVal}
-                                    onChange={(e) =>
-                                      updateRow(idx, {
-                                        picklist_map: {
-                                          ...(row.picklist_map ?? {}),
-                                          [srcVal]: e.target.value,
-                                        },
-                                      })
-                                    }
-                                    className="w-28 border border-gt-border rounded px-2 py-0.5 text-xs"
+                                    onChange={(e) => {
+                                      const newVal = e.target.value;
+                                      const entries = Object.entries(row.picklist_map ?? {});
+                                      const nextMap: Record<string, string> = {};
+                                      entries.forEach(([k, v], eIdx) => {
+                                        nextMap[k] = eIdx === pIdx ? newVal : v;
+                                      });
+                                      updateRow(idx, { picklist_map: nextMap });
+                                    }}
+                                    placeholder="Target value"
+                                    aria-label={`Target value ${pIdx + 1}`}
+                                    data-testid={`picklist-tgt-${idx}-${pIdx}`}
+                                    className="w-full min-w-0 flex-1 border border-gt-border rounded px-2 py-0.5 text-xs text-gt-ink"
                                   />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const entries = Object.entries(row.picklist_map ?? {});
+                                      const nextMap: Record<string, string> = {};
+                                      entries.forEach(([k, v], eIdx) => {
+                                        if (eIdx !== pIdx) nextMap[k] = v;
+                                      });
+                                      updateRow(idx, { picklist_map: nextMap });
+                                    }}
+                                    aria-label={`Remove picklist value ${pIdx + 1}`}
+                                    className="p-1 rounded text-gt-slate hover:text-gt-coral shrink-0"
+                                  >
+                                    <Trash2 className="w-3 h-3" strokeWidth={1.5} />
+                                  </button>
                                 </div>
                               ))}
                             </div>

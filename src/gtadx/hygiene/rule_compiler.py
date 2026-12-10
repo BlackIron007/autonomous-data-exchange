@@ -344,9 +344,17 @@ class BusinessRuleCompiler:
                 if not isinstance(raw, dict):
                     raise ValueError("LLM response was not a JSON object")
                 excl_sql = raw.get("exclude_where_sql")
-                col_updates = {
-                    str(k): str(v) for k, v in (raw.get("column_updates") or {}).items()
-                }
+                raw_updates = raw.get("column_updates") or {}
+                if not isinstance(raw_updates, dict):
+                    raise ValueError("LLM response column_updates must be a JSON object")
+                col_updates: dict[str, str] = {}
+                for raw_k, raw_v in raw_updates.items():
+                    resolved = _resolve_field(str(raw_k), schema)
+                    if resolved is None:
+                        raise ValueError(
+                            f"Unknown column_updates target {raw_k!r} on {schema.name!r}"
+                        )
+                    col_updates[resolved.name] = str(raw_v)
                 if (not excl_sql or not str(excl_sql).strip()) and not col_updates:
                     raise ValueError(
                         "LLM response must include exclude_where_sql or non-empty column_updates"

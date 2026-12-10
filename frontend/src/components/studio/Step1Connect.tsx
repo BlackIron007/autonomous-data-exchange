@@ -28,6 +28,7 @@ import {
   ProposedForeignKeyEdge,
   StudioTransport,
 } from "@/types/studio";
+import { getErrorStatus } from "@/lib/transport/liveClient";
 
 export type ConnectorTile = "file" | "salesforce" | "sap" | "database" | "api";
 
@@ -234,7 +235,7 @@ function formatStepDisplay(
       pill = "Verified";
     }
   } else if (st.status === "failed") {
-    pill = st.step === 1 ? "Unreachable" : "Blocked";
+    pill = tile === "file" ? "Failed" : st.step === 1 ? "Unreachable" : "Blocked";
   } else if (st.status === "action_required") {
     pill = "Action Needed";
   } else if (st.status === "skipped") {
@@ -301,12 +302,26 @@ export function Step1Connect({
 
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
+  const probingRef = useRef<{ source: boolean; target: boolean }>({
+    source: false,
+    target: false,
+  });
+  const continuingRef = useRef(false);
+  const lastSourceConnIdRef = useRef<string | null>(initialState.sourceConn?.conn_id ?? null);
 
   // Keep entity checkboxes & target pairings synchronized whenever source/target entities update
   useEffect(() => {
+    const curConnId = source.conn?.conn_id ?? null;
+    const connChanged = Boolean(curConnId && curConnId !== lastSourceConnIdRef.current);
+    if (connChanged) {
+      lastSourceConnIdRef.current = curConnId;
+      setLinkProposals([]);
+      setLinksMessage(null);
+      setLinksOpen(false);
+    }
     if (source.entities.length === 0) return;
     setCheckedSources((prev) => {
-      const next = { ...prev };
+      const next: Record<string, boolean> = connChanged ? {} : { ...prev };
       const hasAnyChecked = Object.values(next).some(Boolean);
       for (const ent of source.entities) {
         if (!(ent.name in next)) {
@@ -315,12 +330,19 @@ export function Step1Connect({
       }
       return next;
     });
-  }, [source.entities]);
+  }, [source.conn?.conn_id, source.entities]);
 
   useEffect(() => {
+    const curConnId = source.conn?.conn_id ?? null;
     if (source.entities.length === 0) return;
     setPairMap((prev) => {
-      const next = { ...prev };
+      const sourceNames = new Set(source.entities.map((e) => e.name));
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (sourceNames.has(k) && (!curConnId || curConnId === lastSourceConnIdRef.current)) {
+          next[k] = v;
+        }
+      }
       for (const ent of source.entities) {
         if (!next[ent.name] || !target.entities.some((t) => t.name === next[ent.name])) {
           next[ent.name] = defaultTargetMatch(ent.name, target.entities);
@@ -328,7 +350,7 @@ export function Step1Connect({
       }
       return next;
     });
-  }, [source.entities, target.entities]);
+  }, [source.conn?.conn_id, source.entities, target.entities]);
 
   const targetTileRef = useRef<ConnectorTile>(target.tile);
   targetTileRef.current = target.tile;
@@ -342,6 +364,10 @@ export function Step1Connect({
       setTarget((prev) => ({
         ...prev,
         probing: true,
+        conn: existingTgtConnId ? prev.conn : null,
+        entities: existingTgtConnId ? prev.entities : [],
+        entitiesTotal: existingTgtConnId ? prev.entitiesTotal : 0,
+        totalRows: existingTgtConnId ? prev.totalRows : null,
         errorDetail: null,
       }));
       try {
@@ -420,6 +446,7 @@ export function Step1Connect({
     headerRow: number,
     autoDetectHeader = !source.manualHeaderOverride
   ) => {
+    if (probingRef.current.source) return;
     if (file.size > maxUploadMb * 1024 * 1024) {
       const msg = `This file exceeds the maximum upload size of ${maxUploadMb} MB.`;
       setSource((prev) => ({
@@ -439,7 +466,11 @@ export function Step1Connect({
       }));
       return;
     }
-    const connId = source.conn?.conn_id ?? randomId("conn_src");
+    const isSameFile = source.selectedFile === file;
+    const effectiveAutoDetect = isSameFile ? autoDetectHeader : true;
+    const connId =
+      isSameFile && source.conn?.conn_id ? source.conn.conn_id : randomId("conn_src");
+    probingRef.current.source = true;
     setSource((prev) => ({
       ...prev,
       selectedFile: file,
@@ -447,10 +478,11 @@ export function Step1Connect({
       errorDetail: null,
       uploadNote: null,
       adjustingHeaderRow: false,
+      manualHeaderOverride: isSameFile ? prev.manualHeaderOverride : false,
       steps: [
         { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
-        { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
-        { step: 3, name: "Auth & Discovery", status: "passed", detail: "Ready" },
+        { step: 2, name: "Protocol Detection", status: "skipped", detail: "Checking..." },
+        { step: 3, name: "Auth & Discovery", status: "skipped", detail: "Waiting..." },
       ],
     }));
     try {
@@ -458,8 +490,8 @@ export function Step1Connect({
         file,
         conn_id: connId,
         role: "source",
-        header_row: headerRow,
-        auto_detect_header: autoDetectHeader,
+        header_row: isSameFile ? headerRow : 1,
+        auto_detect_header: effectiveAutoDetect,
         skip_footer_rows: 0,
         sync_mode: "full",
       });
@@ -494,6 +526,11 @@ export function Step1Connect({
         entitiesTotal: listed.total ?? listed.entities.length,
         totalRows: hasRowCounts ? totalRows : null,
         errorDetail: null,
+        steps: [
+          { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
+          { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
+          { step: 3, name: "Auth & Discovery", status: "passed", detail: "Ready" },
+        ],
       }));
       onConnectionReset?.();
       onToast?.(
@@ -501,7 +538,11 @@ export function Step1Connect({
         "success"
       );
       if (targetTileRef.current === "file") {
-        await syncFileExportTarget(summary.conn_id, target.exportFormat, target.conn?.conn_id);
+        await syncFileExportTarget(
+          summary.conn_id,
+          target.exportFormat,
+          isSameFile ? target.conn?.conn_id : undefined
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -510,8 +551,11 @@ export function Step1Connect({
         probing: false,
         conn: null,
         entities: [],
+        steps: prev.steps.map((s) =>
+          s.step >= 2 ? { ...s, status: "failed", detail: "Could not read file" } : s
+        ),
         errorDetail: {
-          status: 400,
+          status: getErrorStatus(err) ?? 400,
           errorTitle: "Could not read that file",
           reason: msg,
           suggestedFix: "Check that the file is a valid .xlsx, .csv, .tsv, or .parquet file and verify the header row number.",
@@ -519,10 +563,13 @@ export function Step1Connect({
           code: "FILE_UPLOAD_FAILED",
         },
       }));
+    } finally {
+      probingRef.current.source = false;
     }
   };
 
   const handleSqliteFileUpload = async (role: "source" | "target", file: File) => {
+    if (probingRef.current[role]) return;
     const isSource = role === "source";
     const side = isSource ? source : target;
     const setSide = isSource ? setSource : setTarget;
@@ -546,7 +593,12 @@ export function Step1Connect({
       return;
     }
     const targetGen = !isSource ? ++targetOpGenRef.current : 0;
-    const connId = side.conn?.conn_id ?? randomId(isSource ? "conn_src" : "conn_tgt");
+    const isSameFile = side.selectedFile === file;
+    const connId =
+      isSameFile && side.conn?.conn_id
+        ? side.conn.conn_id
+        : randomId(isSource ? "conn_src" : "conn_tgt");
+    probingRef.current[role] = true;
 
     setSide((prev) => ({
       ...prev,
@@ -556,8 +608,8 @@ export function Step1Connect({
       uploadNote: null,
       steps: [
         { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
-        { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
-        { step: 3, name: "Auth & Discovery", status: "passed", detail: "Ready" },
+        { step: 2, name: "Protocol Detection", status: "skipped", detail: "Checking..." },
+        { step: 3, name: "Auth & Discovery", status: "skipped", detail: "Waiting..." },
       ],
     }));
 
@@ -580,6 +632,11 @@ export function Step1Connect({
         totalRows: hasRowCounts ? totalRows : null,
         uploadNote: `Loaded ${file.name}`,
         errorDetail: null,
+        steps: [
+          { step: 1, name: "Network Reachability", status: "passed", detail: "Verified" },
+          { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
+          { step: 3, name: "Auth & Discovery", status: "passed", detail: "Ready" },
+        ],
       }));
       onConnectionReset?.();
       onToast?.(
@@ -598,8 +655,11 @@ export function Step1Connect({
         conn: null,
         entities: [],
         totalRows: null,
+        steps: prev.steps.map((s) =>
+          s.step >= 2 ? { ...s, status: "failed", detail: "Could not open database" } : s
+        ),
         errorDetail: {
-          status: 400,
+          status: getErrorStatus(err) ?? 400,
           errorTitle: "Could not open SQLite database file",
           reason: msg,
           suggestedFix: "Confirm the file is a valid .sqlite, .sqlite3, or .db database.",
@@ -607,10 +667,13 @@ export function Step1Connect({
           code: "SQLITE_UPLOAD_FAILED",
         },
       }));
+    } finally {
+      probingRef.current[role] = false;
     }
   };
 
   const handleProbeSide = async (role: "source" | "target", overrideCredential?: string) => {
+    if (probingRef.current[role]) return;
     const side = role === "source" ? source : target;
     const setSide = role === "source" ? setSource : setTarget;
 
@@ -662,6 +725,7 @@ export function Step1Connect({
     const targetGen = role === "target" ? ++targetOpGenRef.current : 0;
     const connId = side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt");
     const secretToSave = (overrideCredential ?? formSecretUri ?? side.credentialValue).trim();
+    probingRef.current[role] = true;
 
     setSide((prev) => ({
       ...prev,
@@ -781,7 +845,7 @@ export function Step1Connect({
           entities: [],
           totalRows: null,
           errorDetail: {
-            status: 502,
+            status: getErrorStatus(err) ?? 502,
             errorTitle: "Connection check failed",
             reason: msg,
             suggestedFix: "Verify the address and credentials, then try again.",
@@ -790,6 +854,8 @@ export function Step1Connect({
           },
         }));
       }
+    } finally {
+      probingRef.current[role] = false;
     }
   };
 
@@ -857,7 +923,9 @@ export function Step1Connect({
   const canContinue = bothConnected && selectedPairs.length > 0 && !continuing;
 
   const handleContinue = async () => {
+    if (continuingRef.current) return;
     if (!source.conn || !target.conn || selectedPairs.length === 0) return;
+    continuingRef.current = true;
     setContinuing(true);
     setContinueError(null);
     try {
@@ -909,6 +977,7 @@ export function Step1Connect({
           : "Could not prepare field matches for the selected tables."
       );
     } finally {
+      continuingRef.current = false;
       setContinuing(false);
     }
   };
@@ -976,7 +1045,11 @@ export function Step1Connect({
                 data-testid="source-header-row-summary"
                 className="pl-6 text-[11px] text-gt-slate flex items-center gap-1.5"
               >
-                <span>Headers detected on row {side.headerRow}</span>
+                <span>
+                  {side.uploadNote?.includes("Detected headers")
+                    ? "Wrong header row?"
+                    : `Headers detected on row ${side.headerRow}`}
+                </span>
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
@@ -1714,7 +1787,7 @@ export function Step1Connect({
 
   return (
     <div className="flex-1 flex flex-col gap-8">
-      <div className="flex-1 space-y-8">
+      <div className="flex-1 space-y-8 pb-4">
         {/* Page Title */}
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">Connect your data</h1>

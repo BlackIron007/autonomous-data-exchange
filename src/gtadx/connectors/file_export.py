@@ -28,11 +28,14 @@ from gtadx.schema.ir import (
 )
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
+_SIGNED_FINITE_NUMBER_RE = re.compile(r"^\s*-\d+(?:\.\d+)?\s*$")
 
 
 def sanitize_formula_cell(val: Any) -> Any:
-    """Escape spreadsheet formula prefixes (=, +, -, @) while preserving numeric types."""
+    """Escape spreadsheet formula prefixes (=, +, -, @) while preserving numeric types/literals."""
     if isinstance(val, str) and val.lstrip("\t\r\n ").startswith(_FORMULA_PREFIXES):
+        if val.lstrip("\t\r\n ").startswith("-") and _SIGNED_FINITE_NUMBER_RE.match(val):
+            return val
         return f"'{val}"
     return val
 
@@ -107,6 +110,7 @@ class FileExportConnector:
         self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_export_", dir=cfg.temp_dir))
         self._db_path = self._staging_dir / "staging.duckdb"
         self._table_map: dict[str, str] = {}
+        self._written_entities: set[str] = set()
         self._row_seq = 0
         self._catalog = SchemaCatalog(system_name=system_name, protocol="file_export", entities={})
         if catalog is not None:
@@ -122,6 +126,7 @@ class FileExportConnector:
 
     def configure_schema(self, catalog: SchemaCatalog) -> SchemaCatalog:
         """Initialize target schema and empty DuckDB staging tables from an explicit catalog."""
+        self._written_entities.clear()
         cloned_entities: dict[str, EntitySchema] = {}
         for idx, (ent_name, ent) in enumerate(catalog.entities.items(), start=1):
             fields = [
@@ -193,18 +198,30 @@ class FileExportConnector:
     ) -> list[str]:
         info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
         existing_cols = [str(r[1]) for r in info_rows]
+        existing_types = {str(r[1]): str(r[2]).upper() for r in info_rows}
         existing_set = set(existing_cols)
+        row_cnt_row = con.execute(f"SELECT COUNT(*) FROM {_quote_ident(duck_table)}").fetchone()
+        is_empty = (int(row_cnt_row[0]) if row_cnt_row else 0) == 0
         for field in batch.schema:
             if field.name in {"__source_id", "__target_id", "__row_id"}:
                 continue
+            duck_type = _arrow_type_to_duckdb(field.type)
             if field.name not in existing_set:
-                duck_type = _arrow_type_to_duckdb(field.type)
                 con.execute(
                     f"ALTER TABLE {_quote_ident(duck_table)} "
                     f"ADD COLUMN {_quote_ident(field.name)} {duck_type}"
                 )
                 existing_cols.append(field.name)
                 existing_set.add(field.name)
+            elif (
+                is_empty
+                and existing_types.get(field.name) == "VARCHAR"
+                and duck_type in {"BIGINT", "DOUBLE"}
+            ):
+                con.execute(
+                    f"ALTER TABLE {_quote_ident(duck_table)} "
+                    f"ALTER COLUMN {_quote_ident(field.name)} TYPE {duck_type}"
+                )
         return existing_cols
 
     def row_count(self, entity: str) -> int | None:
@@ -299,6 +316,7 @@ class FileExportConnector:
             raise KeyError(f"Entity {entity!r} not found in file_export {self.system_name!r}")
         entity_schema = self._catalog.entities[entity]
         duck_table = self._table_map[entity]
+        self._written_entities.add(entity)
         rows = batch.to_pylist()
         present_cols = set(batch.column_names)
         results: list[WriteOperationResult] = []
@@ -470,7 +488,12 @@ class FileExportConnector:
                 raise KeyError(f"Entity {entity!r} not found in file_export {self.system_name!r}")
             entity_names = [entity]
         else:
-            entity_names = list(self._catalog.entities.keys())
+            if self._written_entities:
+                entity_names = [
+                    e for e in self._catalog.entities if e in self._written_entities
+                ]
+            else:
+                entity_names = list(self._catalog.entities.keys())
 
         if chosen_fmt == "xlsx":
             wb = openpyxl.Workbook()

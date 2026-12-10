@@ -146,6 +146,8 @@ class FieldMapping(BaseModel):
     constant_value: Any = None
     picklist_map: dict[str, str] = Field(default_factory=dict)
     picklist_default: str | None = None
+    split_delimiter: str = " "
+    split_index: int = 1
 
     def effective_source_fields(self) -> list[str]:
         """Return all referenced source field names in deterministic order."""

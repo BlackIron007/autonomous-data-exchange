@@ -42,6 +42,8 @@ class AuditCertificateGenerator:
         run_id: str,
         state_store: StateStore,
         ledger: HITLLedger,
+        source_label: str | None = None,
+        target_label: str | None = None,
     ) -> AuditCertificate:
         run_row = state_store.conn.execute(
             "SELECT state, source_name, target_name FROM pipeline_runs WHERE run_id = ?",
@@ -74,8 +76,8 @@ class AuditCertificateGenerator:
             run_id=run_id,
             generated_at_utc=now,
             run_state=RunState(run_row["state"]),
-            source_system=str(run_row["source_name"]),
-            target_system=str(run_row["target_name"]),
+            source_system=source_label or str(run_row["source_name"]),
+            target_system=target_label or str(run_row["target_name"]),
             reconciliation=reconciliation,
             hitl_decisions=decisions,
             record_status_counts=counts,
@@ -97,15 +99,36 @@ class AuditCertificateGenerator:
             return html.escape(str(val), quote=True)
 
         parity_passed = bool(cert.reconciliation and cert.reconciliation.passed)
-        parity_badge = (
-            "100% VERIFIED MATCH"
-            if parity_passed
-            else ("NOT RUN" if cert.reconciliation is None else "REVIEW REQUIRED")
+        paused_cnt = int(cert.record_status_counts.get("QUARANTINED", 0)) + int(
+            cert.record_status_counts.get("BLOCKED_ON_PARENT", 0)
         )
-        parity_cls = (
-            "badge-teal"
-            if parity_passed
-            else ("badge-muted" if cert.reconciliation is None else "badge-coral")
+        if cert.run_state == RunState.ROLLED_BACK:
+            parity_badge = "TRANSFER UNDONE"
+            parity_cls = "badge-coral"
+        elif paused_cnt > 0 or cert.run_state == RunState.QUARANTINE_REVIEW:
+            parity_badge = "REVIEW PAUSED RECORDS"
+            parity_cls = "badge-amber"
+        elif parity_passed:
+            parity_badge = "100% VERIFIED MATCH"
+            parity_cls = "badge-teal"
+        elif cert.reconciliation is None:
+            parity_badge = "NOT RUN"
+            parity_cls = "badge-muted"
+        else:
+            parity_badge = "REVIEW REQUIRED"
+            parity_cls = "badge-coral"
+
+        status_labels = {
+            RunState.COMPLETED: "Completed",
+            RunState.QUARANTINE_REVIEW: "Paused for Review",
+            RunState.ROLLED_BACK: "Transfer Undone",
+            RunState.FAILED: "Failed",
+            RunState.AWAITING_SCHEMA_APPROVAL: "Awaiting Field Approval",
+            RunState.AWAITING_HYGIENE_APPROVAL: "Awaiting Cleanup Approval",
+            RunState.AWAITING_EXECUTION_APPROVAL: "Awaiting Start Approval",
+        }
+        friendly_state = status_labels.get(
+            cert.run_state, cert.run_state.value.replace("_", " ").title()
         )
 
         entity_rows_html = ""
@@ -248,6 +271,7 @@ class AuditCertificateGenerator:
     letter-spacing: 0.02em;
   }}
   .badge-teal {{ background: #e6f7f9; color: #007782; border: 1px solid rgba(0,164,179,0.45); }}
+  .badge-amber {{ background: #fffbeb; color: #92400e; border: 1px solid rgba(255,194,61,0.75); }}
   .badge-coral {{ background: #fff1f0; color: #c81e1e; border: 1px solid rgba(255,81,73,0.45); }}
   .badge-purple {{
     background: #f3eff9;
@@ -345,7 +369,7 @@ class AuditCertificateGenerator:
         </div>
         <div class="metric-box">
           <div class="metric-label">Final Status</div>
-          <div class="metric-value">{esc(cert.run_state.value)}</div>
+          <div class="metric-value">{esc(friendly_state)}</div>
         </div>
         <div class="metric-box">
           <div class="metric-label">Reversible Ledger Entries</div>
@@ -356,7 +380,7 @@ class AuditCertificateGenerator:
       </div>
       <div>{status_badges}</div>
       <div class="seal">
-        <strong>Certificate SHA-256 Seal:</strong>
+        <strong>Verification Seal:</strong>
         <code>{esc(cert.certificate_sha256)}</code> &bull;
         <span class="nowrap">
           <strong>Generated (UTC):</strong> {esc(cert.generated_at_utc)}
@@ -384,7 +408,7 @@ class AuditCertificateGenerator:
         <thead>
           <tr>
             <th>Checkpoint</th><th>Decision</th><th>Approver</th>
-            <th>Snapshot Hash</th><th>Timestamp (UTC)</th>
+            <th>Approval Ref</th><th>Timestamp (UTC)</th>
           </tr>
         </thead>
         <tbody>{hitl_rows_html}</tbody>

@@ -77,7 +77,7 @@ def test_llm_config_defaults_and_production_ui_secret_guard(
     cfg = LLMConfig.from_env()
     assert cfg.provider == "openrouter"
     assert cfg.base_url == "https://openrouter.ai/api/v1"
-    assert cfg.model == "meta-llama/llama-3-8b-instruct"
+    assert cfg.model == "openai/gpt-4o-mini"
     assert cfg.secret_ref == "env://OPENROUTER_API_KEY"
     assert is_ui_raw_secret_allowed() is True
 

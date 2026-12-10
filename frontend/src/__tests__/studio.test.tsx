@@ -1013,4 +1013,317 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     assertNoBannedJargonInPrimaryUI(container, "M5.4 Step 4 ai_enabled=false");
     unmount();
   });
+
+  it("prevents Step 1 flash until authChecked resolves and hides passcode card once unlocked", async () => {
+    window.sessionStorage.clear();
+    let resolveHealth!: (val: Response) => void;
+    const healthPromise = new Promise<Response>((resolve) => {
+      resolveHealth = resolve;
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/health")) {
+        return healthPromise;
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ detail: "Auth required" }), { status: 401 })
+      );
+    });
+
+    try {
+      const { unmount } = render(<StudioWorkspace />);
+      // Cold mount must NOT flash dimmed Step 1 or passcode card before checkHealth resolves
+      expect(screen.queryByTestId("source-file-input")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("passcode-unlock-card")).not.toBeInTheDocument();
+
+      await act(async () => {
+        resolveHealth(
+          new Response(
+            JSON.stringify({
+              status: "ok",
+              ai_enabled: false,
+              env: "production",
+              allow_private_network_ui: false,
+              max_upload_mb: 25,
+              passcode_required: true,
+              version: "0.1.0",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      });
+
+      expect(await screen.findByTestId("passcode-unlock-card")).toBeInTheDocument();
+      expect(screen.queryByTestId("source-file-input")).not.toBeInTheDocument();
+      unmount();
+    } finally {
+      fetchSpy.mockRestore();
+      window.sessionStorage.clear();
+    }
+  });
+
+  it("verifies Step 2 Split delimiter/index, editable Picklist inputs, __row_id hiding, and fresh file change reset", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+    const origDetail = transport.getEntityDetail.bind(transport);
+    vi.spyOn(transport, "getEntityDetail").mockImplementation(async (connId, entity) => {
+      const detail = await origDetail(connId, entity);
+      return {
+        ...detail,
+        fields: [
+          {
+            name: "__row_id",
+            field_type: "int64",
+            nullable: false,
+            is_primary_key: false,
+            is_natural_key: false,
+            is_auto_number: false,
+            read_only: false,
+          },
+          ...detail.fields,
+        ],
+      };
+    });
+    const uploadSpy = vi.spyOn(transport, "uploadConnectionFile");
+    const compileMappingSpy = vi.spyOn(transport, "compileMapping");
+
+    const { container, unmount } = render(<StudioWorkspace transport={transport} />);
+    uploadSpy.mockRejectedValueOnce(new Error("Could not read 'fake.xlsx' as a valid Excel workbook."));
+    const badFile = new File(["corrupt"], "fake.xlsx", { type: "application/octet-stream" });
+    fireEvent.change(screen.getByTestId("source-file-input"), {
+      target: { files: [badFile] },
+    });
+    expect(await screen.findByTestId("source-error-card")).toBeInTheDocument();
+    expect(screen.getByTestId("source-probe-steps")).toHaveTextContent("Failed");
+    expect(screen.getByTestId("source-probe-steps")).not.toHaveTextContent("Ready");
+
+    const csvA = new File(["ID,Name,Country\n1,Acme,Bharat\n"], "clients_a.csv", {
+      type: "text/csv",
+    });
+    fireEvent.change(screen.getByTestId("source-file-input"), {
+      target: { files: [csvA] },
+    });
+    await screen.findByTestId("source-connected-banner");
+    await screen.findByTestId("target-connected-banner");
+    await waitFor(() => expect(screen.getByTestId("continue-to-match-btn")).not.toBeDisabled());
+    const firstConnId = uploadSpy.mock.calls[1]?.[0]?.conn_id;
+    expect(firstConnId).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+    await screen.findByTestId("mapping-row-0");
+
+    // Source dropdowns must hide internal __row_id column
+    const firstSelect = screen.getByTestId("mapping-row-0").querySelector("select");
+    expect(firstSelect?.textContent ?? "").not.toContain("__row_id");
+
+    // Customize row 0: test Split delimiter + index
+    fireEvent.click(screen.getByTestId("customize-btn-0"));
+    const pop0 = await screen.findByTestId("customize-popover-0");
+    const kindSelect = screen.getByLabelText("Transform rule type");
+    fireEvent.change(kindSelect, { target: { value: "split" } });
+    fireEvent.change(screen.getByTestId("split-delim-select-0"), { target: { value: "|" } });
+    fireEvent.change(screen.getByTestId("split-index-select-0"), { target: { value: "2" } });
+    expect(screen.getByTestId("split-delim-select-0")).toHaveValue("|");
+    expect(screen.getByTestId("split-index-select-0")).toHaveValue("2");
+    expect(pop0).toBeInTheDocument();
+
+    // Switch row 0 to Picklist and verify both Source Value & Target Value inputs are editable
+    fireEvent.change(kindSelect, { target: { value: "picklist" } });
+    fireEvent.click(screen.getByTestId("add-picklist-value-0"));
+    const srcInput = screen.getByTestId("picklist-src-0-0") as HTMLInputElement;
+    const tgtInput = screen.getByTestId("picklist-tgt-0-0") as HTMLInputElement;
+    fireEvent.change(srcInput, { target: { value: "Bharat" } });
+    fireEvent.change(tgtInput, { target: { value: "India_Custom" } });
+    expect(srcInput.value).toBe("Bharat");
+    expect(tgtInput.value).toBe("India_Custom");
+    assertNoBannedJargonInPrimaryUI(container, "M5.5 Step 2 Split & Picklist");
+
+    // Back to Step 1 -> Change file -> must allocate a brand-new conn_id cleanly
+    fireEvent.click(screen.getByTestId("step2-back-btn"));
+    fireEvent.click(await screen.findByTestId("source-change-btn"));
+    const csvB = new File(["Dept Code,Dept Name\n0010,Tax\n"], "depts_b.csv", {
+      type: "text/csv",
+    });
+    fireEvent.change(screen.getByTestId("source-file-input"), {
+      target: { files: [csvB] },
+    });
+    await screen.findByTestId("source-connected-banner");
+    expect(uploadSpy).toHaveBeenCalledTimes(3);
+    expect(uploadSpy.mock.calls[2]?.[0]?.conn_id).not.toBe(firstConnId);
+    expect(compileMappingSpy).toHaveBeenCalled();
+    unmount();
+  });
+
+  it("verifies double-click locks, ai_enabled=false paused details, plain-English Undo sequence dialog, and modal/toast CSS", async () => {
+    window.sessionStorage.clear();
+    const cssSource = fs.readFileSync(
+      path.join(process.cwd(), "src", "app", "globals.css"),
+      "utf-8"
+    );
+    expect(cssSource).not.toMatch(/@keyframes\s+gtStepEnter[\s\S]*?transform\s*:/i);
+
+    const transport = new MockStudioTransport();
+    const origCheckHealth = transport.checkHealth.bind(transport);
+    vi.spyOn(transport, "checkHealth").mockImplementation(async () => ({
+      ...(await origCheckHealth()),
+      ai_enabled: false,
+    }));
+    const origGetQuarantine = transport.getQuarantine.bind(transport);
+    vi.spyOn(transport, "getQuarantine").mockImplementation(async (runId) => {
+      const q = await origGetQuarantine(runId);
+      return {
+        ...q,
+        quarantined: q.quarantined.map((item) => ({
+          ...item,
+          error_message: "CHECK constraint failed: budget >= 0",
+          human_summary: "Budget must be 0 or higher.",
+        })),
+      };
+    });
+    const origPreflight = transport.getRollbackPreflight.bind(transport);
+    vi.spyOn(transport, "getRollbackPreflight").mockImplementation(async () => ({
+      run_id: "run_mock",
+      applied_wal_count: 10,
+      sequence_gap_warnings: [
+        "SEQUENCE GAP WARNING on 'Account': destination autoincrement IDs cannot be reclaimed.",
+      ],
+      requires_sequence_confirmation: true,
+    }));
+
+    // Defer probeConnection, compileMapping, approveGate, getRollbackPreflight, rollbackRun
+    let resolveProbe!: () => void;
+    const origProbe = transport.probeConnection.bind(transport);
+    const probeSpy = vi.spyOn(transport, "probeConnection").mockImplementation(async (req) => {
+      if (req.role === "source") {
+        await new Promise<void>((r) => {
+          resolveProbe = r;
+        });
+      }
+      return origProbe(req);
+    });
+
+    const continueResolvers: Array<() => void> = [];
+    const origCompile = transport.compileMapping.bind(transport);
+    const compileSpy = vi.spyOn(transport, "compileMapping").mockImplementation(async (req) => {
+      await new Promise<void>((r) => {
+        continueResolvers.push(r);
+      });
+      return origCompile(req);
+    });
+
+    let resolveApprove!: () => void;
+    const origApprove = transport.approveGate.bind(transport);
+    const approveSpy = vi.spyOn(transport, "approveGate").mockImplementation(async (runId, req) => {
+      if (req.gate === "hygiene_approval") {
+        await new Promise<void>((r) => {
+          resolveApprove = r;
+        });
+      }
+      return origApprove(runId, req);
+    });
+
+    let resolveRollback!: () => void;
+    const origRollback = transport.rollbackRun.bind(transport);
+    const rollbackSpy = vi.spyOn(transport, "rollbackRun").mockImplementation(async (runId, ack) => {
+      await new Promise<void>((r) => {
+        resolveRollback = r;
+      });
+      return origRollback(runId, ack);
+    });
+
+    const { container, unmount } = render(<StudioWorkspace transport={transport} />);
+
+    // Double-click source Connect rapidly -> only 1 probeConnection call
+    fireEvent.click(screen.getByTestId("source-tile-api"));
+    fireEvent.change(screen.getByTestId("source-endpoint-input"), {
+      target: { value: "https://api.example.com/v1" },
+    });
+    const srcConnectBtn = screen.getByTestId("source-connect-btn");
+    fireEvent.click(srcConnectBtn);
+    fireEvent.click(srcConnectBtn);
+    await waitFor(() => expect(probeSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      resolveProbe();
+    });
+    await screen.findByTestId("source-connected-banner");
+    // Toast stays cleanly above bottom sticky footer bar
+    expect(screen.getByTestId("studio-toast").className).toContain("bottom-24");
+
+    // Connect target Salesforce and double-click Continue rapidly -> compileMapping called only once per entity
+    fireEvent.click(await screen.findByTestId("target-change-btn"));
+    fireEvent.click(screen.getByTestId("target-tile-salesforce"));
+    fireEvent.change(screen.getByTestId("target-endpoint-input"), {
+      target: { value: "https://acme.my.salesforce.com" },
+    });
+    fireEvent.click(screen.getByTestId("target-connect-btn"));
+    await screen.findByTestId("target-connected-banner");
+    await waitFor(() => expect(screen.getByTestId("continue-to-match-btn")).not.toBeDisabled());
+
+    const contBtn = screen.getByTestId("continue-to-match-btn");
+    expect(container.querySelector(".pb-4")).toBeTruthy();
+    fireEvent.click(contBtn);
+    const expectedCompileCalls = compileSpy.mock.calls.length;
+    expect(expectedCompileCalls).toBeGreaterThan(0);
+    fireEvent.click(contBtn);
+    await waitFor(() => expect(compileSpy).toHaveBeenCalledTimes(expectedCompileCalls));
+    await act(async () => {
+      continueResolvers.splice(0).forEach((r) => r());
+    });
+    await screen.findByTestId("mapping-row-0");
+
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    await screen.findByTestId("card-duplicate-cleanup");
+
+    // Double-click Approve & Start Transfer -> only 1 approveGate(hygiene_approval)
+    const approveBtn = screen.getByTestId("approve-start-transfer-btn");
+    fireEvent.click(approveBtn);
+    fireEvent.click(approveBtn);
+    await waitFor(() =>
+      expect(
+        approveSpy.mock.calls.filter(([, body]) => body.gate === "hygiene_approval")
+      ).toHaveLength(1)
+    );
+    await act(async () => {
+      resolveApprove();
+    });
+
+    // Step 4 with ai_enabled=false: technical error collapsed inside toggle-fix-tech-btn
+    expect(await screen.findByTestId("fix-paused-records-card")).toBeInTheDocument();
+    expect(screen.getByTestId("ai-repair-disabled-note")).toBeInTheDocument();
+    expect(screen.queryByText(/CHECK constraint failed/i)).not.toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(container, "M5.5 Step 4 ai_enabled=false paused");
+    fireEvent.click(screen.getByTestId("toggle-fix-tech-btn"));
+    expect(screen.getByText(/CHECK constraint failed: budget >= 0/i)).toBeInTheDocument();
+
+    // View Report modal stays responsive within viewport
+    fireEvent.click(screen.getByTestId("view-report-btn"));
+    const reportModal = await screen.findByTestId("report-preview-modal");
+    expect(reportModal.firstElementChild?.className).toContain("max-h-[calc(100vh-2rem)]");
+    fireEvent.click(screen.getByTestId("close-report-modal-btn"));
+
+    // Undo dialog: plain-English sequence copy primary, raw SEQUENCE GAP WARNING hidden until toggle, double-click locked
+    fireEvent.click(screen.getByTestId("undo-transfer-btn"));
+    const undoModal = await screen.findByTestId("undo-transfer-modal");
+    expect(undoModal.firstElementChild?.className).toContain("max-h-[calc(100vh-2rem)]");
+    expect(screen.getByTestId("undo-sequence-note")).toHaveTextContent(
+      /auto-numbered IDs will keep their numbering gaps/i
+    );
+    expect(screen.queryByText(/SEQUENCE GAP WARNING/i)).not.toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(container, "M5.5 Step 4 Undo modal");
+    fireEvent.click(screen.getByTestId("toggle-undo-tech-btn"));
+    expect(screen.getByText(/SEQUENCE GAP WARNING on 'Account'/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("ack-seq-gap-checkbox"));
+    const confirmUndoBtn = screen.getByTestId("confirm-undo-btn");
+    fireEvent.click(confirmUndoBtn);
+    fireEvent.click(confirmUndoBtn);
+    await waitFor(() => expect(rollbackSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      resolveRollback();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Undone");
+    });
+    unmount();
+  });
 });

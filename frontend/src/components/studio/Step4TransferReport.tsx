@@ -123,7 +123,11 @@ export function Step4TransferReport({
   const [undoModalOpen, setUndoModalOpen] = useState(false);
   const [ackSeqGap, setAckSeqGap] = useState(false);
   const [undoing, setUndoing] = useState(false);
+  const [showUndoTech, setShowUndoTech] = useState(false);
   const [downloadingFile, setDownloadingFile] = useState(false);
+  const fixingRef = useRef(false);
+  const undoingRef = useRef(false);
+  const openingUndoRef = useRef(false);
 
   const refreshAll = useCallback(async () => {
     if (!runId) return;
@@ -177,7 +181,8 @@ export function Step4TransferReport({
   const [reportModalOpen, setReportModalOpen] = useState(false);
 
   const handleApplyFixAndRetry = async () => {
-    if (!runId) return;
+    if (!runId || fixingRef.current) return;
+    fixingRef.current = true;
     setFixing(true);
     setFixMessage(null);
     setActionError(null);
@@ -199,6 +204,7 @@ export function Step4TransferReport({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Could not apply fix.");
     } finally {
+      fixingRef.current = false;
       setFixing(false);
     }
   };
@@ -244,7 +250,10 @@ export function Step4TransferReport({
   };
 
   const handleOpenUndoModal = async () => {
+    if (openingUndoRef.current || undoingRef.current) return;
+    openingUndoRef.current = true;
     setActionError(null);
+    setShowUndoTech(false);
     try {
       const pre = await transport.getRollbackPreflight(runId);
       setRollbackPre(pre);
@@ -254,10 +263,14 @@ export function Step4TransferReport({
       setActionError(
         err instanceof Error ? err.message : "Could not check undo requirements."
       );
+    } finally {
+      openingUndoRef.current = false;
     }
   };
 
   const handleConfirmUndo = async () => {
+    if (undoingRef.current) return;
+    undoingRef.current = true;
     setUndoing(true);
     setActionError(null);
     try {
@@ -270,6 +283,7 @@ export function Step4TransferReport({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Could not undo transfer.");
     } finally {
+      undoingRef.current = false;
       setUndoing(false);
     }
   };
@@ -294,7 +308,7 @@ export function Step4TransferReport({
 
   return (
     <div className="flex-1 flex flex-col gap-8">
-      <div className="flex-1 space-y-8">
+      <div className="flex-1 space-y-8 pb-4">
         {/* Page Title */}
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-gt-ink tracking-tight">
@@ -463,11 +477,9 @@ export function Step4TransferReport({
                   {q.entity} #{q.source_id}
                 </div>
                 <div className="text-gt-ink">
-                  {q.human_summary ??
-                    q.error_message ??
-                    "Destination validation rule paused this record."}
+                  {q.human_summary ?? "Destination validation rule paused this record."}
                 </div>
-                {showFixTech && q.error_message && q.human_summary && (
+                {showFixTech && q.error_message && (
                   <div className="font-mono text-[11px] text-gt-slate pt-1">
                     {q.error_message}
                   </div>
@@ -497,28 +509,32 @@ export function Step4TransferReport({
                   <p className="text-gt-ink">{p.human_fix_summary ?? p.rationale}</p>
                 </div>
               ))}
+            </div>
+          )}
 
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setShowFixTech((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
-                >
-                  {showFixTech ? (
-                    <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  )}
-                  <span>Show technical details</span>
-                </button>
-                {showFixTech && (
-                  <pre className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
-                    {healPlan.proposals
-                      .map((p) => `${p.rationale}\nSET ${p.target_field} = ${p.repair_sql}`)
-                      .join("\n\n")}
-                  </pre>
+          {((quarantine?.quarantined.some((q) => Boolean(q.error_message))) ||
+            (aiEnabled && healPlan && healPlan.proposals.length > 0)) && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowFixTech((v) => !v)}
+                data-testid="toggle-fix-tech-btn"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
+              >
+                {showFixTech ? (
+                  <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
                 )}
-              </div>
+                <span>Show technical details</span>
+              </button>
+              {showFixTech && aiEnabled && healPlan && healPlan.proposals.length > 0 && (
+                <pre className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
+                  {healPlan.proposals
+                    .map((p) => `${p.rationale}\nSET ${p.target_field} = ${p.repair_sql}`)
+                    .join("\n\n")}
+                </pre>
+              )}
             </div>
           )}
         </section>
@@ -705,8 +721,8 @@ export function Step4TransferReport({
           data-testid="report-preview-modal"
           className="fixed inset-0 z-50 bg-gt-purpleDark/50 flex items-center justify-center p-4"
         >
-          <div className="bg-white border border-gt-border rounded-lg max-w-5xl w-full p-5 space-y-3">
-            <div className="flex items-center justify-between">
+          <div className="bg-white border border-gt-border rounded-lg max-w-5xl w-full max-h-[calc(100vh-2rem)] flex flex-col p-5 space-y-3 overflow-hidden">
+            <div className="flex items-center justify-between shrink-0">
               <h3 className="text-base font-semibold text-gt-ink">Final Migration Report</h3>
               <div className="flex items-center gap-2">
                 <button
@@ -733,7 +749,7 @@ export function Step4TransferReport({
               data-testid="report-preview-iframe"
               srcDoc={certData.html}
               sandbox=""
-              className="w-full h-[70vh] rounded-md border border-gt-border bg-white"
+              className="w-full h-[65vh] min-h-[320px] flex-1 rounded-md border border-gt-border bg-white"
             />
           </div>
         </div>
@@ -748,7 +764,7 @@ export function Step4TransferReport({
           data-testid="undo-transfer-modal"
           className="fixed inset-0 z-50 bg-gt-purpleDark/50 flex items-center justify-center p-4"
         >
-          <div className="bg-white border border-gt-border rounded-lg max-w-md w-full p-6 space-y-4">
+          <div className="bg-white border border-gt-border rounded-lg max-w-md w-full max-h-[calc(100vh-2rem)] overflow-y-auto p-6 space-y-4">
             <h3 className="text-base font-semibold text-gt-ink">Undo this transfer?</h3>
             <p className="text-sm text-gt-slate">
               This will safely remove {rollbackPre.applied_wal_count} transferred record
@@ -756,18 +772,46 @@ export function Step4TransferReport({
               dependency order.
             </p>
 
-            {rollbackPre.sequence_gap_warnings.map((w) => (
+            {rollbackPre.sequence_gap_warnings.length > 0 && (
               <div
-                key={w}
-                className="p-3 rounded-md border border-gt-amber bg-amber-50/70 text-xs text-gt-ink"
+                data-testid="undo-sequence-note"
+                className="p-3 rounded-md border border-gt-amber bg-amber-50/70 text-xs text-gt-ink space-y-1.5"
               >
-                {w}
+                <p>
+                  Destination tables that use auto-numbered IDs will keep their numbering gaps
+                  after removing these records. Future inserts will receive the next unused number
+                  instead of reusing removed IDs.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowUndoTech((v) => !v)}
+                  data-testid="toggle-undo-tech-btn"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
+                >
+                  {showUndoTech ? (
+                    <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  )}
+                  <span>Show technical details</span>
+                </button>
+                {showUndoTech && (
+                  <div className="pt-1 space-y-1 font-mono text-[11px] text-gt-slate">
+                    {rollbackPre.sequence_gap_warnings.map((w) => (
+                      <div key={w}>{w}</div>
+                    ))}
+                  </div>
+                )}
               </div>
-            ))}
+            )}
 
             {rollbackPre.requires_sequence_confirmation && (
-              <label className="flex items-start gap-2 text-xs text-gt-ink cursor-pointer">
+              <label
+                htmlFor="ack-seq-gap-checkbox"
+                className="flex items-start gap-2 text-xs text-gt-ink cursor-pointer"
+              >
                 <input
+                  id="ack-seq-gap-checkbox"
                   type="checkbox"
                   checked={ackSeqGap}
                   onChange={(e) => setAckSeqGap(e.target.checked)}

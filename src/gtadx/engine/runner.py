@@ -16,7 +16,11 @@ from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
 from gtadx.engine.state import RecordStatus, StateStore, WALAction
-from gtadx.engine.transform import DuckDBTransformer
+from gtadx.engine.transform import (
+    DuckDBTransformer,
+    _mask_pii_fields,
+    pad_missing_source_fields,
+)
 from gtadx.hitl.gates import (
     GateDecisionType,
     GateName,
@@ -53,6 +57,19 @@ class MigrationResult(BaseModel):
     succeeded_count: int = 0
     compensated_count: int = 0
     sequence_gap_warnings: list[str] = Field(default_factory=list)
+
+
+def redact_proposals_for_ui(proposals: list[MergeProposal]) -> list[dict[str, Any]]:
+    """Serialize MergeProposals with sensitive PII masked in before_records and golden_record."""
+    out: list[dict[str, Any]] = []
+    for p in proposals:
+        d = p.model_dump(mode="json")
+        if d.get("before_records"):
+            d["before_records"] = [_mask_pii_fields(r) for r in d["before_records"]]
+        if d.get("golden_record"):
+            d["golden_record"] = _mask_pii_fields(d["golden_record"])
+        out.append(d)
+    return out
 
 
 async def _read_all_batches(connector: ProtocolConnector, entity: str) -> pa.Table | None:
@@ -198,11 +215,12 @@ class MigrationRunner:
             )
             return None
 
+        run_info = self.state.get_run_info(run_id)
         self.state.upsert_run(
             run_id=run_id,
             state=paused_state,
-            source_name="source",
-            target_name="target",
+            source_name=str(run_info["source_name"]) if run_info else "source",
+            target_name=str(run_info["target_name"]) if run_info else "target",
         )
         self._emit_once(
             run_id,
@@ -316,12 +334,8 @@ class MigrationRunner:
                 merged_duplicate_counts[src_name] = 0
                 continue
 
+            raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
             raw_source_counts[src_name] = raw_tbl.num_rows
-            excluded_cnt = 0
-            if entity_map.business_rules:
-                rules = [BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules]
-                raw_tbl, excluded_cnt = rule_engine.apply_rules(table=raw_tbl, rules=rules)
-            excluded_by_rule_counts[src_name] = excluded_cnt
             if tgt_schema is not None:
                 raw_tbl, ent_clean_counts = standardize_table_for_mapping(
                     raw_tbl,
@@ -331,6 +345,11 @@ class MigrationRunner:
                 )
                 for k, v in ent_clean_counts.items():
                     total_clean_counts[k] = total_clean_counts.get(k, 0) + v
+            excluded_cnt = 0
+            if entity_map.business_rules:
+                rules = [BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules]
+                raw_tbl, excluded_cnt = rule_engine.apply_rules(table=raw_tbl, rules=rules)
+            excluded_by_rule_counts[src_name] = excluded_cnt
             target_to_source = {
                 fm.target_field: fm.source_field for fm in entity_map.field_mappings
             }
@@ -409,7 +428,7 @@ class MigrationRunner:
             "applied_rules": {
                 em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
             },
-            "proposals": [p.model_dump(mode="json") for p in all_proposals],
+            "proposals": redact_proposals_for_ui(all_proposals),
         }
         paused = self._check_or_auto_approve(
             run_id=active_run_id,
@@ -918,11 +937,14 @@ class MigrationRunner:
                 sequence_gap_warnings=seq_warnings,
             )
 
+        run_info = self.state.get_run_info(run_id)
+        src_name_label = str(run_info["source_name"]) if run_info else "source"
+        tgt_name_label = str(run_info["target_name"]) if run_info else "target"
         self.state.upsert_run(
             run_id=run_id,
             state=RunState.ROLLING_BACK,
-            source_name="source",
-            target_name="target",
+            source_name=src_name_label,
+            target_name=tgt_name_label,
         )
         entries = self.state.get_applied_wal_reverse(run_id)
         compensated = 0
@@ -955,8 +977,8 @@ class MigrationRunner:
         self.state.upsert_run(
             run_id=run_id,
             state=RunState.ROLLED_BACK,
-            source_name="source",
-            target_name="target",
+            source_name=src_name_label,
+            target_name=tgt_name_label,
         )
         self._emit(
             run_id,
@@ -985,13 +1007,14 @@ class MigrationRunner:
             state_store=self.state,
             ledger=self.ledger,
         )
-        self._emit(
+        self._emit_once(
             run_id,
             RunEventType.SELF_HEAL_PROPOSED,
             {
                 "proposal_count": len(plan.proposals),
                 "artifact_hash": plan.artifact_hash,
             },
+            match_keys=("artifact_hash",),
         )
         return plan
 

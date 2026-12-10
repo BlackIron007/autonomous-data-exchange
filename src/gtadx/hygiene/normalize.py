@@ -33,6 +33,41 @@ _COUNTRY_ALIASES: dict[str, str] = {
     "bharat": "IN",
     "india": "IN",
     "republic of india": "IN",
+    "deutschland": "DE",
+    "bundesrepublik deutschland": "DE",
+    "germany": "DE",
+    "allemagne": "DE",
+    "espana": "ES",
+    "españa": "ES",
+    "italia": "IT",
+    "nederland": "NL",
+    "belgie": "BE",
+    "belgië": "BE",
+    "belgique": "BE",
+    "schweiz": "CH",
+    "suisse": "CH",
+    "svizzera": "CH",
+    "osterreich": "AT",
+    "österreich": "AT",
+    "sverige": "SE",
+    "danmark": "DK",
+    "norge": "NO",
+    "suomi": "FI",
+    "polska": "PL",
+    "nippon": "JP",
+    "nihon": "JP",
+    "zhongguo": "CN",
+    "brasil": "BR",
+    "mexico": "MX",
+    "méxico": "MX",
+    "eire": "IE",
+    "éire": "IE",
+    "rossiya": "RU",
+    "turkiye": "TR",
+    "türkiye": "TR",
+    "france": "FR",
+    "republique francaise": "FR",
+    "république française": "FR",
     "united states": "US",
     "united states of america": "US",
     "usa": "US",
@@ -431,12 +466,21 @@ def standardize_table_for_mapping(
     columns_data: dict[str, list[Any]] = table.to_pydict()
     modified_any = False
 
+    customized_src_cols = {
+        src_col
+        for fm in mapping.field_mappings
+        if fm.mapping_kind in {"constant", "picklist", "split", "sql_expr"}
+        for src_col in fm.effective_source_fields()
+    }
+
     for fm in mapping.field_mappings:
+        if fm.mapping_kind in {"constant", "picklist", "split", "sql_expr"}:
+            continue
         tf = tgt_fields.get(fm.target_field)
         if tf is None:
             continue
         for src_col in fm.effective_source_fields():
-            if src_col not in columns_data:
+            if src_col in customized_src_cols or src_col not in columns_data:
                 continue
             vals = columns_data[src_col]
             src_meta = src_fields.get(src_col)
