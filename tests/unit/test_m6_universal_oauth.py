@@ -1066,3 +1066,220 @@ def test_universal_url_normalizer_and_302_canonical_probe(tmp_path: Path) -> Non
     assert body["detected_protocol"] == "openapi3"
     assert body["endpoint_url"] == "https://canonical.example.com"
     assert body["entities"][0]["name"] == "contacts"
+
+
+def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_prompt_login(
+    tmp_path: Path,
+) -> None:
+    """REGRESSION M6.1: prompt=login, /favicon.ico 204, probe_paths priority & 500+ SObjects."""
+    observed_calls: list[tuple[str, str | None]] = []
+
+    # Build 520 objects (standard CRM + custom + internal Share/History noise)
+    many_sobjects = [
+        {"name": "Account", "queryable": True, "createable": True, "updateable": True},
+        {"name": "Contact", "queryable": True, "createable": True, "updateable": True},
+        {"name": "Invoice__c", "queryable": True, "createable": True, "updateable": True},
+    ]
+    for i in range(1, 300):
+        many_sobjects.append(
+            {"name": f"Obj_{i:03d}__c", "queryable": True, "createable": True, "updateable": True}
+        )
+        many_sobjects.append(
+            {"name": f"Obj_{i:03d}__Share", "queryable": True, "createable": False}
+        )
+
+    async def sf_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        auth_hdr = request.headers.get("Authorization")
+        observed_calls.append((path, auth_hdr))
+
+        if path == "/services/oauth2/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "sf-live-tok-99",
+                    "refresh_token": "sf-live-ref-88",
+                    "instance_url": "https://acme.my.salesforce.com",
+                    "scope": "api refresh_token",
+                },
+            )
+
+        # Simulate Salesforce web portal returning 200 text/html login page on bare "/"
+        # EVEN when a valid Authorization: Bearer token is supplied!
+        if path in {"", "/"}:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text="<!doctype html><html><body><form>Salesforce Login</form></body></html>",
+            )
+
+        if path == "/services/data/v61.0/sobjects":
+            if auth_hdr != "Bearer sf-live-tok-99":
+                return httpx.Response(401, json=[{"errorCode": "INVALID_SESSION_ID"}])
+            return httpx.Response(200, json={"sobjects": many_sobjects})
+
+        if path.startswith("/services/data/v61.0/sobjects/") and path.endswith("/describe"):
+            if auth_hdr != "Bearer sf-live-tok-99":
+                return httpx.Response(401, json=[{"errorCode": "INVALID_SESSION_ID"}])
+            obj_name = path.split("/")[-2]
+            fields = [
+                {"name": "Id", "type": "id", "nillable": False, "createable": False},
+                {"name": "Name", "type": "string", "nillable": False, "createable": True},
+            ]
+            if obj_name == "Account":
+                fields.append(
+                    {
+                        "name": "Ext_Id__c",
+                        "type": "string",
+                        "nillable": True,
+                        "createable": True,
+                        "externalId": True,
+                    }
+                )
+            elif obj_name == "Contact":
+                fields.extend(
+                    [
+                        {"name": "Email", "type": "email", "nillable": True, "createable": True},
+                        {
+                            "name": "AccountId",
+                            "type": "reference",
+                            "nillable": True,
+                            "createable": True,
+                            "referenceTo": ["Account"],
+                        },
+                    ]
+                )
+            return httpx.Response(200, json={"name": obj_name, "fields": fields})
+
+        # Mock dual OpenAPI endpoint where "/" is HTML portal alongside valid /openapi.json
+        if request.url.host == "portal.example.com" and path == "/openapi.json":
+            return httpx.Response(
+                200,
+                json={
+                    "openapi": "3.0.0",
+                    "paths": {},
+                    "components": {
+                        "schemas": {
+                            "Ticket": {
+                                "type": "object",
+                                "properties": {"id": {"type": "string"}},
+                            }
+                        }
+                    },
+                },
+            )
+
+        return httpx.Response(404)
+
+    registry = OAuthProviderRegistry.from_env(
+        {
+            "GTADX_OAUTH_SALESFORCE_CLIENT_ID": "sf-pub-cid",
+            "GTADX_OAUTH_SALESFORCE_CLIENT_SECRET": "sf-csec",
+            "GTADX_OAUTH_SILENT_IDP_CLIENT_ID": "silent-cid",
+            "GTADX_OAUTH_SILENT_IDP_AUTHORIZE_URL": "https://silent.example.com/auth",
+            "GTADX_OAUTH_SILENT_IDP_TOKEN_URL": "https://silent.example.com/token",
+            "GTADX_OAUTH_SILENT_IDP_PROMPT": "",
+        }
+    )
+    mgr = ControlPlaneManager(
+        state_db_path=tmp_path / "m61.sqlite",
+        oauth_registry=registry,
+        transport_override=httpx.MockTransport(sf_handler),
+        resolver=_public_dns,
+    )
+    app = create_control_plane_app(mgr)
+
+    with TestClient(app) as client:
+        # 1. /favicon.ico silences popup tab log spam with 204
+        fav = client.get("/favicon.ico")
+        assert fav.status_code == 204
+
+        # 2. Salesforce start appends prompt=login universally; explicit PROMPT="" omits it
+        st_sf = client.post(
+            "/auth/oauth/start",
+            json={
+                "provider_id": "salesforce",
+                "side": "source",
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "frontend_origin": "http://localhost:3000",
+            },
+        )
+        assert st_sf.status_code == 200
+        sf_body = st_sf.json()
+        sf_qs = parse_qs(urlparse(sf_body["authorize_url"]).query)
+        assert sf_qs["prompt"] == ["login"]
+
+        st_silent = client.post(
+            "/auth/oauth/start",
+            json={
+                "provider_id": "silent_idp",
+                "side": "source",
+                "frontend_origin": "http://localhost:3000",
+            },
+        ).json()
+        silent_qs = parse_qs(urlparse(st_silent["authorize_url"]).query)
+        assert "prompt" not in silent_qs
+
+        # 3. Complete Salesforce callback -> hits /services/data/v61.0/sobjects WITH Bearer,
+        # ignores bare "/" HTML login trap, discovers capped live SObjects + FKs, returns connected!
+        cb = client.get(f"/auth/oauth/callback?code=sf-code-1&state={sf_body['state']}")
+        assert cb.status_code == 200
+        assert "sf-live-tok-99" not in cb.text
+        assert '"status":"connected"' in cb.text.replace("\\u002f", "/")
+        assert '"entity_count":50' in cb.text
+
+        status_resp = client.get(f"/auth/oauth/status/{sf_body['state']}").json()
+        assert status_resp["status"] == "connected"
+        assert status_resp["conn_id"] is not None
+        assert status_resp["auth_profile"] == sf_body["profile_name"]
+        assert status_resp["instance_url"] == "https://acme.my.salesforce.com"
+        assert status_resp["entity_count"] == 50
+
+        # Confirm root HTML trap was NOT hit and Bearer was forwarded to both /sobjects & /describe
+        assert all(p not in {"", "/"} for p, _ in observed_calls)
+        assert ("/services/data/v61.0/sobjects", "Bearer sf-live-tok-99") in observed_calls
+        assert (
+            "/services/data/v61.0/sobjects/Account/describe",
+            "Bearer sf-live-tok-99",
+        ) in observed_calls
+
+        # Confirm live discovered custom object & foreign key exist on registered connection
+        ents = client.get(
+            f"/connections/{status_resp['conn_id']}/entities?search=Invoice"
+        ).json()
+        assert ents["total"] == 1
+        assert ents["entities"][0]["name"] == "Invoice__c"
+
+        contact_detail = client.get(
+            f"/connections/{status_resp['conn_id']}/entities/Contact"
+        ).json()["entity"]
+        assert any(
+            fk["source_field"] == "AccountId" and fk["target_entity"] == "Account"
+            for fk in contact_detail["foreign_keys"]
+        )
+
+        # 4. Subsequent manual probeConnection using preserved auth_profile succeeds cleanly
+        reprobe = client.post(
+            "/connections/probe",
+            json={
+                "conn_id": status_resp["conn_id"],
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "endpoint_url": "https://acme.my.salesforce.com",
+                "auth_profile": status_resp["auth_profile"],
+            },
+        )
+        assert reprobe.status_code == 200
+        assert reprobe.json()["status"] == "connected"
+        assert reprobe.json()["summary"]["auth_profile"] == status_resp["auth_profile"]
+
+        # 5. Auto-probe where "/" returns HTML alongside valid /openapi.json succeeds cleanly
+        auto_ok = client.post(
+            "/connections/probe",
+            json={"protocol": "auto", "endpoint_url": "https://portal.example.com"},
+        )
+        assert auto_ok.status_code == 200
+        assert auto_ok.json()["detected_protocol"] == "openapi3"
+
+    mgr.close()

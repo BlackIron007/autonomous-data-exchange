@@ -343,6 +343,10 @@ def create_control_plane_app(
     async def health_live() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
+
     @app.get("/health/ready")
     async def health_ready() -> Response:
         try:
@@ -518,6 +522,9 @@ def create_control_plane_app(
             "state": outcome.get("state"),
             "conn_id": outcome.get("conn_id"),
             "profile_name": outcome.get("profile_name"),
+            "auth_profile": outcome.get("auth_profile") or outcome.get("profile_name"),
+            "protocol": outcome.get("protocol"),
+            "entity_count": outcome.get("entity_count"),
             "status": status_val,
             "error": outcome.get("error"),
             "instance_url": outcome.get("instance_url"),

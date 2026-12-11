@@ -45,6 +45,12 @@ def _parse_bool(raw: str | bool | None, default: bool = False) -> bool:
     return default
 
 
+def _normalize_prompt(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    return str(raw).strip() or None
+
+
 def _load_declarative_templates() -> dict[str, dict[str, Any]]:
     """Load optional non-secret public OAuth endpoint templates from package YAML."""
     try:
@@ -75,6 +81,7 @@ class OAuthPublicProvider(BaseModel):
     scopes: list[str] = Field(default_factory=list)
     default_protocol: str | None = None
     default_profile_template: str | None = None
+    prompt: str | None = "login"
     api_base_url: str | None = None
     requires_discovery: bool = False
 
@@ -96,6 +103,7 @@ class OAuthProviderConfig(BaseModel):
     tile_hints: list[str] = Field(default_factory=list)
     default_protocol: str | None = None
     default_profile_template: str | None = None
+    prompt: str | None = "login"
 
     def to_public(self) -> OAuthPublicProvider:
         return OAuthPublicProvider(
@@ -401,6 +409,12 @@ class OAuthProviderRegistry:
                 if not ((authorize_url and token_url) or issuer_url):
                     continue
                 default_label = pid.replace("_", " ").title()
+                if "prompt" in entry:
+                    json_prompt = _normalize_prompt(entry.get("prompt"))
+                elif "prompt" in tmpl:
+                    json_prompt = _normalize_prompt(tmpl.get("prompt"))
+                else:
+                    json_prompt = "login"
                 providers[pid] = OAuthProviderConfig(
                     id=pid,
                     label=str(entry.get("label") or tmpl.get("label") or default_label),
@@ -439,6 +453,7 @@ class OAuthProviderRegistry:
                         ).strip()
                         or None
                     ),
+                    prompt=json_prompt,
                 )
 
         # 2. Scan standardized GTADX_OAUTH_<ID>_CLIENT_ID env variables dynamically.
@@ -510,6 +525,16 @@ class OAuthProviderRegistry:
                 if existing
                 else tmpl.get("custom_domain_replaces_oauth_host", False),
             )
+            env_prompt_key = f"{prefix}PROMPT"
+            if env_prompt_key in environ:
+                env_prompt = environ[env_prompt_key].strip() or None
+            elif existing is not None:
+                env_prompt = existing.prompt
+            elif "prompt" in tmpl:
+                raw_prompt = tmpl.get("prompt")
+                env_prompt = str(raw_prompt).strip() or None if raw_prompt is not None else None
+            else:
+                env_prompt = "login"
             providers[pid] = OAuthProviderConfig(
                 id=pid,
                 label=str(
@@ -558,6 +583,7 @@ class OAuthProviderRegistry:
                     or ""
                 ).strip()
                 or None,
+                prompt=env_prompt,
             )
 
         return cls(providers)

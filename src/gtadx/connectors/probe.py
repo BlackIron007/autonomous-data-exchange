@@ -193,25 +193,24 @@ async def probe_declared_profile_reachability(
     auth_headers: dict[str, str],
     overall_timeout: float = _PROBE_OVERALL_SECONDS,
 ) -> tuple[httpx.Response, str]:
-    """Probe base URL plus optional declarative profile probe_paths (SSRF-guarded)."""
+    """Probe declarative profile probe_paths first (avoiding root HTML login traps), then base."""
     base_root = normalized.normalized_url.rstrip("/")
-    live_resp = await asyncio.wait_for(
-        probe_client.get(base_root or "/", headers=auth_headers),
-        timeout=overall_timeout,
-    )
-    resolved_base = _derive_canonical_base(live_resp, "", base_root)
-    if live_resp.status_code == 404 and probe_paths:
-        for path in probe_paths:
-            suffix = path if path.startswith("/") else f"/{path}"
-            target = _join_root(resolved_base or base_root, suffix)
-            candidate_resp = await asyncio.wait_for(
-                probe_client.get(target, headers=auth_headers),
-                timeout=overall_timeout,
-            )
-            live_resp = candidate_resp
-            resolved_base = _derive_canonical_base(
-                candidate_resp, suffix, resolved_base or base_root
-            )
-            if candidate_resp.status_code != 404:
-                break
+    targets: list[tuple[str, str]] = []
+    for path in probe_paths:
+        suffix = path if path.startswith("/") else f"/{path}"
+        targets.append((suffix, _join_root(base_root, suffix)))
+    targets.append(("", base_root or "/"))
+
+    live_resp: httpx.Response | None = None
+    resolved_base = base_root
+    for suffix, target in targets:
+        candidate_resp = await asyncio.wait_for(
+            probe_client.get(target, headers=auth_headers),
+            timeout=overall_timeout,
+        )
+        live_resp = candidate_resp
+        resolved_base = _derive_canonical_base(candidate_resp, suffix, base_root)
+        if candidate_resp.status_code != 404:
+            break
+    assert live_resp is not None
     return live_resp, resolved_base or base_root

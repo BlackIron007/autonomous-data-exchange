@@ -195,7 +195,10 @@ export interface OAuthStatusResult {
   status: "pending" | "connected" | "authenticated" | "error" | "expired";
   conn_id?: string | null;
   profile_name: string;
+  auth_profile?: string | null;
   instance_url?: string | null;
+  protocol?: string | null;
+  entity_count?: number | null;
   error?: string | null;
 }
 

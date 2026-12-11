@@ -2765,6 +2765,7 @@ class ControlPlaneManager:
             profile_template=req.profile_template or provider.default_profile_template,
             api_version=req.api_version,
             allow_private_network=effective_allow,
+            prompt=provider.prompt,
         )
         return OAuthStartResponse(
             state=session.state,
@@ -2858,13 +2859,19 @@ class ControlPlaneManager:
                 )
                 self.broker.mark_session_completed(
                     session.session_id,
+                    result_status="connected",
                     result_conn_id=probed.conn_id,
                     instance_url=norm_api.normalized_url,
+                    result_protocol=probed.detected_protocol,
+                    result_entity_count=probed.entity_count,
                 )
                 return {
                     "state": state,
                     "conn_id": probed.conn_id,
                     "profile_name": cred.profile_name,
+                    "auth_profile": cred.profile_name,
+                    "protocol": probed.detected_protocol,
+                    "entity_count": probed.entity_count,
                     "status": "connected",
                     "error": None,
                     "frontend_origin": frontend_origin,
@@ -2874,6 +2881,7 @@ class ControlPlaneManager:
 
             self.broker.mark_session_completed(
                 session.session_id,
+                result_status="authenticated",
                 result_conn_id=None,
                 instance_url=None,
             )
@@ -2881,6 +2889,9 @@ class ControlPlaneManager:
                 "state": state,
                 "conn_id": None,
                 "profile_name": cred.profile_name,
+                "auth_profile": cred.profile_name,
+                "protocol": None,
+                "entity_count": None,
                 "status": "authenticated",
                 "error": None,
                 "frontend_origin": frontend_origin,
@@ -2898,24 +2909,34 @@ class ControlPlaneManager:
                     "state": state,
                     "conn_id": None,
                     "profile_name": session.profile_name,
+                    "auth_profile": None,
+                    "protocol": None,
+                    "entity_count": None,
                     "status": "error",
                     "error": err_msg,
                     "frontend_origin": frontend_origin,
                     "instance_url": session.instance_url,
                 }
+            resolved_inst = cred.extra.get("instance_url") if cred else session.instance_url
+            resolved_prof = cred.profile_name if cred else session.profile_name
             self.broker.mark_session_completed(
                 session.session_id,
+                result_status="authenticated",
                 result_conn_id=None,
-                instance_url=cred.extra.get("instance_url") if cred else session.instance_url,
+                instance_url=resolved_inst,
+                result_error=err_msg,
             )
             return {
                 "state": state,
                 "conn_id": None,
-                "profile_name": cred.profile_name if cred else session.profile_name,
+                "profile_name": resolved_prof,
+                "auth_profile": resolved_prof,
+                "protocol": None,
+                "entity_count": None,
                 "status": "authenticated",
                 "error": err_msg,
                 "frontend_origin": frontend_origin,
-                "instance_url": cred.extra.get("instance_url") if cred else session.instance_url,
+                "instance_url": resolved_inst,
             }
         except Exception as exc:
             if cred is not None:
@@ -2927,6 +2948,9 @@ class ControlPlaneManager:
                 "state": state,
                 "conn_id": None,
                 "profile_name": session.profile_name,
+                "auth_profile": None,
+                "protocol": None,
+                "entity_count": None,
                 "status": "error",
                 "error": err_msg,
                 "frontend_origin": frontend_origin,
@@ -2952,7 +2976,14 @@ class ControlPlaneManager:
             status=status_label,
             conn_id=session.result_conn_id,
             profile_name=session.profile_name,
+            auth_profile=(
+                session.profile_name
+                if session.status == AuthSessionStatus.COMPLETED
+                else None
+            ),
             instance_url=session.instance_url,
+            protocol=session.result_protocol,
+            entity_count=session.result_entity_count,
             error=session.result_error,
         )
 
@@ -3664,6 +3695,31 @@ class ControlPlaneManager:
                                 overall_timeout=_PROBE_OVERALL_SECONDS,
                             )
                         )
+                        if (
+                            live_resp.status_code == 401
+                            and req.auth_profile
+                            and self.broker.can_auto_refresh(req.auth_profile)
+                        ):
+                            try:
+                                auth_headers = await asyncio.wait_for(
+                                    self.broker.force_refresh_auth_headers(
+                                        req.auth_profile,
+                                        probe_token_client,
+                                        failed_headers=auth_headers,
+                                    ),
+                                    timeout=_PROBE_OVERALL_SECONDS,
+                                )
+                                live_resp, resolved_endpoint_url = (
+                                    await probe_declared_profile_reachability(
+                                        probe_client,
+                                        normalized=normalized,
+                                        probe_paths=probe_paths,
+                                        auth_headers=auth_headers,
+                                        overall_timeout=_PROBE_OVERALL_SECONDS,
+                                    )
+                                )
+                            except CredentialExpiredError:
+                                pass
                     except SSRFResolutionError as exc:
                         self._fail_probe(
                             502,
@@ -3879,6 +3935,7 @@ class ControlPlaneManager:
                 discovery_client = extra_discovery_client
 
             probe_succeeded = False
+            last_responses.clear()
             try:
                 with skip_base_url_validation():
                     connector = self.build_connector(conn_id)

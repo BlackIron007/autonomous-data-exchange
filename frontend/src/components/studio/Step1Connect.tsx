@@ -421,6 +421,10 @@ export function Step1Connect({
 
   const targetTileRef = useRef<ConnectorTile>(target.tile);
   targetTileRef.current = target.tile;
+  const targetExportFormatRef = useRef<"xlsx" | "csv">(target.exportFormat);
+  targetExportFormatRef.current = target.exportFormat;
+  const targetConnIdRef = useRef<string | undefined>(target.conn?.conn_id);
+  targetConnIdRef.current = target.conn?.conn_id;
   const targetOpGenRef = useRef(0);
 
   const syncFileExportTarget = useCallback(
@@ -875,7 +879,7 @@ export function Step1Connect({
         protocol = "odata";
       } else if (side.tile === "salesforce") {
         protocol = "yaml_profile";
-        profileTemplate = "salesforce_composite_graph";
+        profileTemplate = side.conn?.profile_template ?? "salesforce_bulk_v2";
       }
 
       const res = await transport.probeConnection({
@@ -907,6 +911,7 @@ export function Step1Connect({
         probing: false,
         expanded: false,
         conn: res.summary,
+        oauthAuthProfile: res.summary.auth_profile ?? authProfile ?? prev.oauthAuthProfile,
         entities,
         entitiesTotal: listed?.total ?? res.entity_count ?? entities.length,
         totalRows,
@@ -994,30 +999,37 @@ export function Step1Connect({
     }
 
     if (outcome.status === "connected" && outcome.conn_id) {
+      const resolvedProfile = outcome.auth_profile ?? outcome.profile_name;
       try {
         const [listed, allConns] = await Promise.all([
           transport.listEntities(outcome.conn_id, { limit: 100, offset: 0 }).catch(() => null),
           transport.listConnections().catch(() => []),
         ]);
         const entities = listed?.entities ?? [];
-        const matchedConn: ConnectionSummary =
-          allConns.find((c) => c.conn_id === outcome.conn_id) ?? {
-            conn_id: outcome.conn_id,
-            protocol: "openapi3",
-            endpoint_url: outcome.instance_url ?? "",
-            auth_profile: outcome.profile_name,
-            allow_private_network: false,
-          };
+        const existingConn = allConns.find((c) => c.conn_id === outcome.conn_id);
+        const matchedConn: ConnectionSummary = existingConn
+          ? {
+              ...existingConn,
+              auth_profile: existingConn.auth_profile ?? resolvedProfile,
+              protocol: existingConn.protocol || outcome.protocol || "openapi3",
+            }
+          : {
+              conn_id: outcome.conn_id,
+              protocol: outcome.protocol || "openapi3",
+              endpoint_url: outcome.instance_url ?? "",
+              auth_profile: resolvedProfile,
+              allow_private_network: false,
+            };
         setSide((prev) => ({
           ...prev,
           probing: false,
           expanded: false,
           oauthPending: null,
-          oauthAuthProfile: outcome.profile_name,
+          oauthAuthProfile: resolvedProfile,
           endpointUrl: outcome.instance_url ?? prev.endpointUrl,
           conn: matchedConn,
           entities,
-          entitiesTotal: listed?.total ?? entities.length,
+          entitiesTotal: listed?.total ?? outcome.entity_count ?? entities.length,
           totalRows: null,
           steps: [
             { step: 1, name: "Network Reachability", status: "passed", detail: "Verified." },
@@ -1038,7 +1050,11 @@ export function Step1Connect({
           "success"
         );
         if (role === "source" && targetTileRef.current === "file") {
-          await syncFileExportTarget(outcome.conn_id, target.exportFormat, target.conn?.conn_id);
+          await syncFileExportTarget(
+            outcome.conn_id,
+            targetExportFormatRef.current,
+            targetConnIdRef.current
+          );
         }
         return;
       } catch (err) {
@@ -1047,7 +1063,8 @@ export function Step1Connect({
           ...prev,
           probing: false,
           oauthPending: null,
-          oauthAuthProfile: outcome.profile_name,
+          oauthAuthProfile: resolvedProfile,
+          endpointUrl: outcome.instance_url ?? prev.endpointUrl,
           errorDetail: {
             status: 502,
             errorTitle: "Signed in, but discovery failed",
@@ -1062,11 +1079,12 @@ export function Step1Connect({
     }
 
     // status === "authenticated": credentials stored, operator should enter API address and click Connect
+    const resolvedAuthOnlyProfile = outcome.auth_profile ?? outcome.profile_name;
     setSide((prev) => ({
       ...prev,
       probing: false,
       oauthPending: null,
-      oauthAuthProfile: outcome.profile_name,
+      oauthAuthProfile: resolvedAuthOnlyProfile,
       endpointUrl: outcome.instance_url ?? prev.endpointUrl,
       errorDetail: null,
     }));
@@ -1169,13 +1187,16 @@ export function Step1Connect({
         .map((s) => s.trim())
         .filter(Boolean);
       const protocol =
-        side.tile === "salesforce"
+        provider?.default_protocol ??
+        (side.tile === "salesforce"
           ? "yaml_profile"
           : side.tile === "sap"
             ? "odata"
-            : undefined;
+            : undefined);
       const profileTemplate =
-        side.tile === "salesforce" ? "salesforce_composite_graph" : undefined;
+        provider?.default_profile_template ??
+        (side.tile === "salesforce" ? "salesforce_bulk_v2" : undefined);
+      const oauthConnId = randomId(role === "source" ? "conn_src" : "conn_tgt");
 
       const startRes = await transport.startOAuth(
         provider
@@ -1183,7 +1204,7 @@ export function Step1Connect({
               provider_id: provider.id,
               instance_url: side.endpointUrl.trim() || undefined,
               side: role,
-              conn_id: side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt"),
+              conn_id: oauthConnId,
               protocol,
               profile_template: profileTemplate,
               api_version: "v61.0",
@@ -1202,7 +1223,7 @@ export function Step1Connect({
               },
               instance_url: side.endpointUrl.trim() || undefined,
               side: role,
-              conn_id: side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt"),
+              conn_id: oauthConnId,
               protocol,
               profile_template: profileTemplate,
               api_version: "v61.0",
@@ -1258,7 +1279,15 @@ export function Step1Connect({
           conn_id: typeof data.conn_id === "string" ? data.conn_id : null,
           profile_name:
             typeof data.profile_name === "string" ? data.profile_name : startRes.profile_name,
+          auth_profile:
+            typeof data.auth_profile === "string"
+              ? data.auth_profile
+              : typeof data.profile_name === "string"
+                ? data.profile_name
+                : startRes.profile_name,
           instance_url: typeof data.instance_url === "string" ? data.instance_url : null,
+          protocol: typeof data.protocol === "string" ? data.protocol : null,
+          entity_count: typeof data.entity_count === "number" ? data.entity_count : null,
           error: typeof data.error === "string" ? data.error : null,
         });
       };
@@ -2299,9 +2328,14 @@ export function Step1Connect({
                         name={`gtadx-${role}-credential`}
                         autoComplete="new-password"
                         value={side.credentialValue}
-                        onChange={(e) =>
-                          setSide((prev) => ({ ...prev, credentialValue: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSide((prev) => ({
+                            ...prev,
+                            credentialValue: val,
+                            ...(val.trim() ? { oauthAuthProfile: null } : {}),
+                          }));
+                        }}
                         data-testid={`${role}-credential-input`}
                         placeholder={
                           side.tile === "database"
@@ -2533,9 +2567,14 @@ export function Step1Connect({
                   name={`gtadx-${role}-retry-credential`}
                   autoComplete="new-password"
                   value={side.retryToken}
-                  onChange={(e) =>
-                    setSide((prev) => ({ ...prev, retryToken: e.target.value }))
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSide((prev) => ({
+                      ...prev,
+                      retryToken: val,
+                      ...(val.trim() ? { oauthAuthProfile: null } : {}),
+                    }));
+                  }}
                   data-testid={`${role}-auth-retry-input`}
                   placeholder="Enter access token or API key to sign in"
                   className="flex-1 min-w-[180px] border border-gt-border rounded px-2.5 py-1.5 text-xs bg-white"

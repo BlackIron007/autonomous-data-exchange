@@ -72,6 +72,8 @@ class AuthSession(BaseModel):
     allow_private_network: bool = False
     result_conn_id: str | None = None
     result_status: str | None = None
+    result_protocol: str | None = None
+    result_entity_count: int | None = None
     result_error: str | None = None
 
 
@@ -228,8 +230,12 @@ class ConnectionBroker:
         self,
         session_id: str,
         *,
+        result_status: str = "connected",
         result_conn_id: str | None = None,
         instance_url: str | None = None,
+        result_protocol: str | None = None,
+        result_entity_count: int | None = None,
+        result_error: str | None = None,
     ) -> AuthSession | None:
         with self._db_lock:
             row = self._conn.execute(
@@ -241,10 +247,12 @@ class ConnectionBroker:
             session = AuthSession.model_validate_json(row["payload_json"])
             updates: dict[str, Any] = {
                 "status": AuthSessionStatus.COMPLETED,
-                "result_status": "connected",
+                "result_status": result_status,
+                "result_conn_id": result_conn_id,
+                "result_protocol": result_protocol,
+                "result_entity_count": result_entity_count,
+                "result_error": result_error,
             }
-            if result_conn_id:
-                updates["result_conn_id"] = result_conn_id
             if instance_url:
                 updates["instance_url"] = instance_url
             updated = session.model_copy(update=updates)
@@ -352,12 +360,14 @@ class ConnectionBroker:
         profile_template: str | None = None,
         api_version: str = "v61.0",
         allow_private_network: bool = False,
+        prompt: str | None = "login",
     ) -> AuthSession:
         """Create a stateful OAuth 2.1 PKCE browser session usable by Web UI or CLI."""
         verifier, challenge = generate_pkce_pair()
         state = secrets.token_urlsafe(24)
         session_id = secrets.token_urlsafe(16)
         scope_list = scopes or []
+        clean_prompt = prompt.strip() if prompt else ""
         query = urlencode(
             {
                 "response_type": "code",
@@ -367,6 +377,7 @@ class ConnectionBroker:
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
                 **({"scope": " ".join(scope_list)} if scope_list else {}),
+                **({"prompt": clean_prompt} if clean_prompt else {}),
             }
         )
         sep = "&" if "?" in auth_url else "?"

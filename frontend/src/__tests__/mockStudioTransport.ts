@@ -100,16 +100,20 @@ export class MockStudioTransport implements StudioTransport {
     const state = `st_${Math.random().toString(36).slice(2, 10)}`;
     const profileName = `oauth_${input.provider_id ?? "custom"}_1`;
     const connId = input.conn_id ?? `${input.side}_oauth_1`;
+    if (!this.entitiesByConn.has(connId)) {
+      this.seedDefaultTargetSchema(connId);
+    }
+    const seededCount = this.entitiesByConn.get(connId)?.length ?? 0;
     this.oauthStatuses.set(state, {
       state,
       status: "connected",
       conn_id: connId,
       profile_name: profileName,
+      auth_profile: profileName,
       instance_url: input.instance_url ?? "https://api.example.com",
+      protocol: input.protocol ?? "openapi3",
+      entity_count: seededCount,
     });
-    if (!this.entitiesByConn.has(connId)) {
-      this.seedDefaultTargetSchema(connId);
-    }
     this.connections.set(connId, {
       conn_id: connId,
       protocol: input.protocol ?? "openapi3",

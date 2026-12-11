@@ -1491,4 +1491,123 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       window.open = origOpen;
     }
   });
+
+  it("completes 1-click OAuth immediately into green Connected card and preserves auth_profile across Change -> Connect", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+    transport.oauthProviders = [
+      {
+        id: "salesforce",
+        label: "Salesforce",
+        supports_custom_domain: true,
+        tile_hints: ["salesforce"],
+        scopes: ["api", "refresh_token"],
+        default_protocol: "yaml_profile",
+        default_profile_template: "salesforce_bulk_v2",
+      },
+    ];
+    const startOAuthSpy = vi.spyOn(transport, "startOAuth");
+    const probeSpy = vi.spyOn(transport, "probeConnection");
+    const popupMock = { location: { href: "" }, closed: false, close: vi.fn() };
+    const origOpen = window.open;
+    window.open = vi.fn().mockReturnValue(popupMock) as unknown as typeof window.open;
+
+    try {
+      const { unmount } = render(<StudioWorkspace transport={transport} />);
+      fireEvent.click(screen.getByTestId("source-tile-salesforce"));
+      const sfBtn = await screen.findByTestId("source-oauth-btn-salesforce");
+
+      // Prevent polling race so postMessage 1-click hydration is isolated
+      vi.spyOn(transport, "getOAuthStatus").mockImplementation(async (st) => ({
+        state: st,
+        status: "pending",
+        profile_name: "oauth_salesforce_1",
+      }));
+
+      fireEvent.click(sfBtn);
+      await waitFor(() => expect(startOAuthSpy).toHaveBeenCalledTimes(1));
+      const startResult = await startOAuthSpy.mock.results[0].value;
+      const startedState = startResult.state;
+      const startedConnId = startOAuthSpy.mock.calls[0][0].conn_id!;
+
+      // 1-click completion payload with status="connected" and verified conn_id + auth_profile
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          origin: window.location.origin,
+          data: {
+            type: "gtadx_oauth_complete",
+            state: startedState,
+            conn_id: startedConnId,
+            profile_name: startResult.profile_name,
+            auth_profile: startResult.profile_name,
+            protocol: "yaml_profile",
+            entity_count: 2,
+            status: "connected",
+            instance_url: "https://acme.my.salesforce.com",
+          },
+        })
+      );
+
+      // Must immediately show Connected banner, collapse into green card, and render Choose Data WITHOUT clicking Connect!
+      expect(await screen.findByTestId("source-connected-banner")).toHaveTextContent(
+        "Connected — 2 tables"
+      );
+      expect(await screen.findByTestId("target-connected-banner")).toBeInTheDocument();
+      expect(await screen.findByTestId("choose-data-card")).toBeInTheDocument();
+      expect(probeSpy).not.toHaveBeenCalled();
+
+      // Clicking Change -> leaving manual Credentials blank -> clicking Connect MUST preserve oauthAuthProfile!
+      fireEvent.click(await screen.findByTestId("source-change-btn"));
+      expect((screen.getByTestId("source-credential-input") as HTMLInputElement).value).toBe("");
+      fireEvent.click(screen.getByTestId("source-connect-btn"));
+      await waitFor(() =>
+        expect(probeSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            role: "source",
+            endpoint_url: "https://acme.my.salesforce.com",
+            auth_profile: startResult.profile_name,
+          })
+        )
+      );
+
+      // Next, simulate OAuth returning status="authenticated" (operator types URL manually then clicks Connect)
+      fireEvent.click(await screen.findByTestId("source-change-btn"));
+      fireEvent.click(screen.getByTestId("source-oauth-btn-salesforce"));
+      await waitFor(() => expect(startOAuthSpy).toHaveBeenCalledTimes(2));
+      const startResult2 = await startOAuthSpy.mock.results[1].value;
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          origin: window.location.origin,
+          data: {
+            type: "gtadx_oauth_complete",
+            state: startResult2.state,
+            conn_id: null,
+            profile_name: startResult2.profile_name,
+            auth_profile: startResult2.profile_name,
+            status: "authenticated",
+            instance_url: "https://sandbox.my.salesforce.com",
+          },
+        })
+      );
+      expect(await screen.findByTestId("source-oauth-ready-badge")).toHaveTextContent(
+        "Signed in with OAuth"
+      );
+      fireEvent.click(screen.getByTestId("source-connect-btn"));
+      await waitFor(() =>
+        expect(probeSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            role: "source",
+            endpoint_url: "https://sandbox.my.salesforce.com",
+            auth_profile: startResult2.profile_name,
+          })
+        )
+      );
+
+      unmount();
+    } finally {
+      window.open = origOpen;
+    }
+  });
 });

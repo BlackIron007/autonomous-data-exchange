@@ -89,7 +89,10 @@ class OAuthStatusResponse(BaseModel):
     status: str
     conn_id: str | None = None
     profile_name: str
+    auth_profile: str | None = None
     instance_url: str | None = None
+    protocol: str | None = None
+    entity_count: int | None = None
     error: str | None = None
 
 

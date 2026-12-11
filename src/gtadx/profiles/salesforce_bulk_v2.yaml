@@ -3,7 +3,28 @@ system_name: salesforce_bulk_v2
 base_url: ${base_url}
 auth_profile: ${auth_profile}
 probe_paths:
+  - /services/data/${api_version}/sobjects
   - /services/data/${api_version}
+metadata_discovery:
+  list_path: /services/data/${api_version}/sobjects
+  objects_jmespath: sobjects
+  object_name_field: name
+  describe_path_template: /services/data/${api_version}/sobjects/{object}/describe
+  fields_jmespath: fields
+  field_name_field: name
+  field_type_field: type
+  max_entities: 50
+  max_described_entities: 25
+  max_concurrent_describes: 8
+  priority_entities:
+    - Account
+    - Contact
+    - Lead
+    - Opportunity
+    - Case
+    - Contract
+    - Order
+    - Product2
 entities:
   Account:
     primary_key: Id

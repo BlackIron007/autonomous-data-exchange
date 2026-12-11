@@ -17,6 +17,7 @@ templates:
       - salesforce
     default_protocol: yaml_profile
     default_profile_template: salesforce_bulk_v2
+    prompt: login
 
   hubspot:
     label: HubSpot
@@ -33,6 +34,7 @@ templates:
       - api
       - salesforce
     default_protocol: openapi3
+    prompt: login
 
   microsoft:
     label: Microsoft Dynamics 365 / Entra ID
@@ -48,6 +50,7 @@ templates:
       - api
       - sap
     default_protocol: odata
+    prompt: login
 
   google:
     label: Google Cloud / Workspace
@@ -62,6 +65,7 @@ templates:
     tile_hints:
       - api
     default_protocol: openapi3
+    prompt: login
 
   servicenow:
     label: ServiceNow
@@ -74,3 +78,4 @@ templates:
     tile_hints:
       - api
     default_protocol: openapi3
+    prompt: login
