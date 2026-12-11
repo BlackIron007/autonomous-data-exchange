@@ -94,6 +94,7 @@ class OAuthStatusResponse(BaseModel):
     protocol: str | None = None
     entity_count: int | None = None
     error: str | None = None
+    error_detail: ProbeErrorDetail | None = None
 
 
 class OAuthProviderListResponse(BaseModel):
@@ -172,6 +173,7 @@ class EntityListItem(BaseModel):
     fk_count: int
     side_effect_count: int
     row_count: int | None = None
+    is_described: bool = True
 
 
 class ProbeStep(BaseModel):

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
-from gtadx.schema.ir import SchemaCatalog, SideEffectDescriptor
+from gtadx.schema.ir import EntitySchema, SchemaCatalog, SideEffectDescriptor
 
 
 class WriteOperationResult(BaseModel):
@@ -99,3 +99,11 @@ class ProtocolConnector(Protocol):
         patch_fields: dict[str, Any] | None = None,
     ) -> None:
         """Execute a compensating action during WAL saga rollback."""
+
+
+@runtime_checkable
+class LazyDescribingConnector(Protocol):
+    """Optional extension protocol for two-phase lazy entity metadata hydration."""
+
+    async def describe_entities(self, entity_names: list[str]) -> list[EntitySchema]:
+        """Hydrate full field and relationship schemas for selected entities on demand."""

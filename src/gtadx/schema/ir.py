@@ -21,6 +21,90 @@ class FieldType(StrEnum):
     BINARY = "binary"
 
 
+_FIELD_TYPE_ALIASES: dict[str, FieldType] = {
+    # Timestamps
+    "datetime": FieldType.TIMESTAMP_UTC,
+    "date-time": FieldType.TIMESTAMP_UTC,
+    "timestamp": FieldType.TIMESTAMP_UTC,
+    "timestamptz": FieldType.TIMESTAMP_UTC,
+    "timestamp_utc": FieldType.TIMESTAMP_UTC,
+    "datetime2": FieldType.TIMESTAMP_UTC,
+    "datetimeoffset": FieldType.TIMESTAMP_UTC,
+    "smalldatetime": FieldType.TIMESTAMP_UTC,
+    "edm.datetime": FieldType.TIMESTAMP_UTC,
+    "edm.datetimeoffset": FieldType.TIMESTAMP_UTC,
+    # Dates
+    "date": FieldType.DATE,
+    "edm.date": FieldType.DATE,
+    # Integers
+    "int": FieldType.INT64,
+    "integer": FieldType.INT64,
+    "long": FieldType.INT64,
+    "int64": FieldType.INT64,
+    "int32": FieldType.INT64,
+    "int16": FieldType.INT64,
+    "bigint": FieldType.INT64,
+    "smallint": FieldType.INT64,
+    "tinyint": FieldType.INT64,
+    "edm.int16": FieldType.INT64,
+    "edm.int32": FieldType.INT64,
+    "edm.int64": FieldType.INT64,
+    "edm.byte": FieldType.INT64,
+    "edm.sbyte": FieldType.INT64,
+    # Floating-point & monetary/decimal aliases
+    "double": FieldType.FLOAT64,
+    "float": FieldType.FLOAT64,
+    "float64": FieldType.FLOAT64,
+    "float32": FieldType.FLOAT64,
+    "currency": FieldType.FLOAT64,
+    "percent": FieldType.FLOAT64,
+    "decimal": FieldType.FLOAT64,
+    "numeric": FieldType.FLOAT64,
+    "number": FieldType.FLOAT64,
+    "real": FieldType.FLOAT64,
+    "money": FieldType.FLOAT64,
+    "single": FieldType.FLOAT64,
+    "edm.decimal": FieldType.FLOAT64,
+    "edm.double": FieldType.FLOAT64,
+    "edm.single": FieldType.FLOAT64,
+    # Booleans
+    "bool": FieldType.BOOLEAN,
+    "boolean": FieldType.BOOLEAN,
+    "bit": FieldType.BOOLEAN,
+    "checkbox": FieldType.BOOLEAN,
+    "edm.boolean": FieldType.BOOLEAN,
+    # Structured JSON
+    "json": FieldType.JSON,
+    "jsonb": FieldType.JSON,
+    "object": FieldType.JSON,
+    "array": FieldType.JSON,
+    "map": FieldType.JSON,
+    "struct": FieldType.JSON,
+    # Binary blobs
+    "base64": FieldType.BINARY,
+    "binary": FieldType.BINARY,
+    "blob": FieldType.BINARY,
+    "bytea": FieldType.BINARY,
+    "bytes": FieldType.BINARY,
+    "varbinary": FieldType.BINARY,
+    "edm.binary": FieldType.BINARY,
+}
+
+
+def normalize_field_type(raw_type: str | None) -> FieldType:
+    """Map arbitrary REST, OData, GraphQL, SQL, or SaaS type strings to a valid FieldType."""
+    if not raw_type:
+        return FieldType.STRING
+    norm = raw_type.strip().lower()
+    if norm in _FIELD_TYPE_ALIASES:
+        return _FIELD_TYPE_ALIASES[norm]
+    if "timestamp" in norm or "datetime" in norm:
+        return FieldType.TIMESTAMP_UTC
+    if norm.startswith("int") or norm.endswith("int64"):
+        return FieldType.INT64
+    return FieldType.STRING
+
+
 class SequenceStrategy(StrEnum):
     """Strategy for handling target Auto-Number / SERIAL / IDENTITY columns."""
 
@@ -47,6 +131,8 @@ class FieldSchema(BaseModel):
     semantic_hint: str | None = None
     picklist_values: list[str] = Field(default_factory=list)
     max_length: int | None = None
+    readable: bool = True
+    compound: bool = False
 
 
 class ForeignKeyEdge(BaseModel):
@@ -94,6 +180,7 @@ class EntitySchema(BaseModel):
     supports_patch: bool = True
     supports_delete: bool = True
     supports_upsert: bool = False
+    is_described: bool = True
 
     def effective_key_fields(self) -> list[str]:
         """Return ordered primary/composite key fields."""

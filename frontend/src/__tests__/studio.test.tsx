@@ -1610,4 +1610,93 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       window.open = origOpen;
     }
   });
+
+  it("renders discovery_failed error card instead of authenticated toast and keeps auth_profile for Retry Connection", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+    transport.oauthProviders = [
+      {
+        id: "salesforce",
+        label: "Salesforce",
+        supports_custom_domain: true,
+        tile_hints: ["salesforce"],
+        scopes: ["api", "refresh_token"],
+        default_protocol: "yaml_profile",
+        default_profile_template: "salesforce_bulk_v2",
+      },
+    ];
+    const startOAuthSpy = vi.spyOn(transport, "startOAuth");
+    const probeSpy = vi.spyOn(transport, "probeConnection");
+    const popupMock = { location: { href: "" }, closed: false, close: vi.fn() };
+    const origOpen = window.open;
+    window.open = vi.fn().mockReturnValue(popupMock) as unknown as typeof window.open;
+
+    try {
+      const { container, unmount } = render(<StudioWorkspace transport={transport} />);
+      fireEvent.click(screen.getByTestId("source-tile-salesforce"));
+      fireEvent.click(await screen.findByTestId("source-oauth-btn-salesforce"));
+      await waitFor(() => expect(startOAuthSpy).toHaveBeenCalledTimes(1));
+      const startRes = await startOAuthSpy.mock.results[0].value;
+
+      vi.spyOn(transport, "getOAuthStatus").mockImplementation(async (st) => ({
+        state: st,
+        status: "pending",
+        profile_name: startRes.profile_name,
+      }));
+
+      // Simulate callback returning discovery_failed cleanly with structured error_detail
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          origin: window.location.origin,
+          data: {
+            type: "gtadx_oauth_complete",
+            state: startRes.state,
+            conn_id: null,
+            profile_name: startRes.profile_name,
+            auth_profile: startRes.profile_name,
+            status: "discovery_failed",
+            instance_url: "https://broken.my.salesforce.com",
+            error: "Service temporarily unavailable",
+            error_detail: {
+              error_title: "Connected account, but schema check failed",
+              plain_english_reason: "Service temporarily unavailable",
+              suggested_fix: "Click Retry Connection once the API is available.",
+              technical_detail: "HTTP 503",
+              code: "UPSTREAM_ERROR",
+              steps: [
+                { step: 1, name: "Network Reachability", status: "passed", detail: "Reachable" },
+                { step: 2, name: "Protocol Detection", status: "failed", detail: "HTTP 503" },
+                { step: 3, name: "Auth & Discovery", status: "skipped", detail: "Skipped" },
+              ],
+            },
+          },
+        })
+      );
+
+      // Must render honest error card + Retry Connection button and NOT the wrong URL toast
+      const errCard = await screen.findByTestId("source-error-card");
+      expect(errCard).toHaveTextContent("Service temporarily unavailable");
+      expect(screen.queryByTestId("studio-toast")).toBeNull();
+      const retryBtn = screen.getByTestId("source-retry-connection-btn");
+      expect(retryBtn).toHaveTextContent("Retry Connection");
+      assertNoBannedJargonInPrimaryUI(container, "M6.2 Step 1 discovery_failed card");
+
+      // Clicking Retry Connection must preserve auth_profile!
+      fireEvent.click(retryBtn);
+      await waitFor(() =>
+        expect(probeSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            role: "source",
+            endpoint_url: "https://broken.my.salesforce.com",
+            auth_profile: startRes.profile_name,
+          })
+        )
+      );
+      expect(await screen.findByTestId("source-connected-banner")).toBeInTheDocument();
+      unmount();
+    } finally {
+      window.open = origOpen;
+    }
+  });
 });

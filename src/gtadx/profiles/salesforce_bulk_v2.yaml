@@ -13,7 +13,8 @@ metadata_discovery:
   fields_jmespath: fields
   field_name_field: name
   field_type_field: type
-  max_entities: 50
+  lazy_describe: true
+  max_entities: 250
   max_described_entities: 25
   max_concurrent_describes: 8
   priority_entities:
@@ -25,6 +26,56 @@ metadata_discovery:
     - Contract
     - Order
     - Product2
+side_effects_probe:
+  method: GET
+  path: /services/data/${api_version}/tooling/query
+  query_param: q
+  query_template: "SELECT Id, ValidationName FROM ValidationRule WHERE Active = true"
+  items_jmespath: records
+  id_jmespath: Id
+default_entity:
+  primary_key: Id
+  read:
+    method: GET
+    path: /services/data/${api_version}/query
+    query_param: q
+    query_template: "SELECT {fields} FROM {entity}"
+    items_jmespath: records
+    next_url_jmespath: nextRecordsUrl
+    id_jmespath: Id
+  insert:
+    method: POST
+    path: /services/data/${api_version}/sobjects/{entity}
+    id_jmespath: id
+  patch:
+    method: PATCH
+    path: /services/data/${api_version}/sobjects/{entity}/{id}
+  delete:
+    method: DELETE
+    path: /services/data/${api_version}/sobjects/{entity}/{id}
+  async_bulk_job:
+    create_job_path: /services/data/${api_version}/jobs/ingest
+    create_job_method: POST
+    create_job_body:
+      object: "{entity}"
+      operation: upsert
+      externalIdFieldName: ""
+      contentType: CSV
+    job_id_jmespath: id
+    upload_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/batches
+    upload_method: PUT
+    upload_format: csv
+    close_path_template: /services/data/${api_version}/jobs/ingest/{job_id}
+    close_method: PATCH
+    close_body:
+      state: UploadComplete
+    poll_path_template: /services/data/${api_version}/jobs/ingest/{job_id}
+    status_jmespath: state
+    succeeded_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/successfulResults
+    failed_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/failedResults
+    result_format: csv
+    result_id_field: sf__Id
+    result_error_field: sf__Error
 entities:
   Account:
     primary_key: Id
@@ -45,11 +96,29 @@ entities:
       - name: Phone
         field_type: string
         semantic_hint: phone
+    read:
+      method: GET
+      path: /services/data/${api_version}/query
+      query_param: q
+      query_template: "SELECT {fields} FROM Account"
+      items_jmespath: records
+      next_url_jmespath: nextRecordsUrl
+      id_jmespath: Id
+    insert:
+      method: POST
+      path: /services/data/${api_version}/sobjects/Account
+      id_jmespath: id
+    patch:
+      method: PATCH
+      path: /services/data/${api_version}/sobjects/Account/{id}
+    delete:
+      method: DELETE
+      path: /services/data/${api_version}/sobjects/Account/{id}
     async_bulk_job:
       create_job_path: /services/data/${api_version}/jobs/ingest
       create_job_method: POST
       create_job_body:
-        object: ${object_name}
+        object: Account
         operation: upsert
         externalIdFieldName: ${external_id_field}
         contentType: CSV

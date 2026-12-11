@@ -511,7 +511,15 @@ def create_control_plane_app(
 
         status_val = outcome.get("status", "error")
         is_ok = status_val in {"connected", "authenticated"}
-        heading = "Sign-in complete" if is_ok else "Sign-in could not be completed"
+        heading = (
+            "Sign-in complete"
+            if is_ok
+            else (
+                "Signed in, but connection check failed"
+                if status_val == "discovery_failed"
+                else "Sign-in could not be completed"
+            )
+        )
         body_text = (
             "You can close this window and return to GT-ADX Studio."
             if is_ok
@@ -527,6 +535,7 @@ def create_control_plane_app(
             "entity_count": outcome.get("entity_count"),
             "status": status_val,
             "error": outcome.get("error"),
+            "error_detail": outcome.get("error_detail"),
             "instance_url": outcome.get("instance_url"),
         }
         target_origin = str(outcome.get("frontend_origin") or "")

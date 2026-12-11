@@ -9,7 +9,11 @@ from typing import Any
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
-from gtadx.connectors.base import CredentialExpiredError, ProtocolConnector
+from gtadx.connectors.base import (
+    CredentialExpiredError,
+    LazyDescribingConnector,
+    ProtocolConnector,
+)
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
@@ -316,6 +320,26 @@ class MigrationRunner:
         )
         source_catalog = await source.discover_schema()
         target_catalog = await target.discover_schema()
+        if isinstance(source, LazyDescribingConnector):
+            src_needed = [
+                em.source_entity
+                for em in mapping.entities
+                if em.source_entity in source_catalog.entities
+                and not source_catalog.entities[em.source_entity].is_described
+            ]
+            if src_needed:
+                await source.describe_entities(src_needed)
+                source_catalog = await source.discover_schema()
+        if isinstance(target, LazyDescribingConnector):
+            tgt_needed = [
+                em.target_entity
+                for em in mapping.entities
+                if em.target_entity in target_catalog.entities
+                and not target_catalog.entities[em.target_entity].is_described
+            ]
+            if tgt_needed:
+                await target.describe_entities(tgt_needed)
+                target_catalog = await target.discover_schema()
         side_effects = await target.inspect_side_effects()
         target_entities = [em.target_entity for em in mapping.entities]
         plan = self.planner.build_plan(

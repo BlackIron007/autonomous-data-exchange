@@ -192,7 +192,7 @@ export interface OAuthStartResult {
 
 export interface OAuthStatusResult {
   state: string;
-  status: "pending" | "connected" | "authenticated" | "error" | "expired";
+  status: "pending" | "connected" | "authenticated" | "discovery_failed" | "error" | "expired";
   conn_id?: string | null;
   profile_name: string;
   auth_profile?: string | null;
@@ -200,6 +200,7 @@ export interface OAuthStatusResult {
   protocol?: string | null;
   entity_count?: number | null;
   error?: string | null;
+  error_detail?: ProbeErrorDetail | null;
 }
 
 export interface OAuthDiscoveryResult {
@@ -217,6 +218,7 @@ export interface EntityListItem {
   fk_count: number;
   side_effect_count: number;
   row_count?: number | null;
+  is_described?: boolean;
 }
 
 export interface PaginatedEntitiesResponse {

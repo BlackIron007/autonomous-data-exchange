@@ -35,6 +35,8 @@ _UI_CONSOLE_SEGMENTS = frozenset(
 _UI_FILE_SUFFIXES = (".do", ".html", ".htm", ".aspx", ".jsp")
 _PROBE_OVERALL_SECONDS = 5.5
 _PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
+DISCOVERY_OVERALL_SECONDS = 25.0
+DISCOVERY_TIMEOUT = httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0)
 
 
 class NormalizedEndpoint(BaseModel):

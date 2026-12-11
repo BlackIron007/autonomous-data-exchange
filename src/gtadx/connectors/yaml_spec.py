@@ -7,6 +7,7 @@ import csv
 import io
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 import httpx
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import BatchRetryableError, CredentialExpiredError, WriteOperationResult
+from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -27,8 +29,9 @@ from gtadx.schema.ir import (
     MappingSpec,
     SchemaCatalog,
     SideEffectDescriptor,
+    normalize_field_type,
 )
-from gtadx.security.ssrf import create_guarded_async_client
+from gtadx.security.ssrf import ResolverFn, create_guarded_async_client
 
 SleepFn = Callable[[float], Awaitable[None]]
 
@@ -38,8 +41,11 @@ class EndpointOpSpec(BaseModel):
 
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "GET"
     path: str
+    query_param: str | None = None
+    query_template: str | None = None
     items_jmespath: str = "@"
     next_cursor_jmespath: str | None = None
+    next_url_jmespath: str | None = None
     cursor_param: str = "cursor"
     id_jmespath: str = "id"
     depends_on: list[str] = Field(default_factory=list)
@@ -89,7 +95,8 @@ class MetadataDiscoverySpec(BaseModel):
     fields_jmespath: str = "fields"
     field_name_field: str = "name"
     field_type_field: str = "type"
-    max_entities: int = 50
+    lazy_describe: bool = True
+    max_entities: int = 250
     max_described_entities: int = 25
     max_concurrent_describes: int = 8
     priority_entities: list[str] = Field(default_factory=list)
@@ -102,7 +109,7 @@ class YAMLEntitySpec(BaseModel):
     primary_key: str = "id"
     external_id_field: str | None = None
     soft_delete_field: str | None = None
-    fields: list[FieldSchema]
+    fields: list[FieldSchema] = Field(default_factory=list)
     foreign_keys: list[ForeignKeyEdge] = Field(default_factory=list)
     read: EndpointOpSpec | None = None
     insert: EndpointOpSpec | None = None
@@ -123,6 +130,8 @@ class YAMLConnectorSpec(BaseModel):
     allow_private_network: bool = False
     probe_paths: list[str] = Field(default_factory=list)
     metadata_discovery: MetadataDiscoverySpec | None = None
+    side_effects_probe: EndpointOpSpec | None = None
+    default_entity: YAMLEntitySpec | None = None
     composite_graph: CompositeGraphSpec | None = None
     entities: dict[str, YAMLEntitySpec]
 
@@ -138,7 +147,13 @@ class YAMLConnectorSpec(BaseModel):
         if self.metadata_discovery is not None:
             jmespath.compile(self.metadata_discovery.objects_jmespath)
             jmespath.compile(self.metadata_discovery.fields_jmespath)
-        for ent in self.entities.values():
+        if self.side_effects_probe is not None:
+            jmespath.compile(self.side_effects_probe.items_jmespath)
+            jmespath.compile(self.side_effects_probe.id_jmespath)
+        all_specs = list(self.entities.values())
+        if self.default_entity is not None:
+            all_specs.append(self.default_entity)
+        for ent in all_specs:
             for op in (
                 ent.read,
                 ent.insert,
@@ -152,6 +167,8 @@ class YAMLConnectorSpec(BaseModel):
                     jmespath.compile(op.id_jmespath)
                     if op.next_cursor_jmespath:
                         jmespath.compile(op.next_cursor_jmespath)
+                    if op.next_url_jmespath:
+                        jmespath.compile(op.next_url_jmespath)
             if ent.async_bulk_job is not None:
                 jmespath.compile(ent.async_bulk_job.job_id_jmespath)
                 jmespath.compile(ent.async_bulk_job.status_jmespath)
@@ -166,6 +183,7 @@ class YAMLSpecConnector:
         *,
         broker: ConnectionBroker | None = None,
         inner_transport: httpx.AsyncBaseTransport | None = None,
+        resolver: ResolverFn | None = None,
         sleep_fn: SleepFn = asyncio.sleep,
     ) -> None:
         self.spec = spec
@@ -176,15 +194,69 @@ class YAMLSpecConnector:
             base_url=spec.base_url.rstrip("/"),
             allow_private_network=spec.allow_private_network,
             inner_transport=inner_transport,
+            resolver=resolver,
+            timeout=DISCOVERY_TIMEOUT,
         )
         self._token_client = create_guarded_async_client(
             base_url="",
             allow_private_network=spec.allow_private_network,
             inner_transport=inner_transport,
+            resolver=resolver,
             follow_redirects=False,
             validate_base_url=False,
+            timeout=DISCOVERY_TIMEOUT,
         )
         self._catalog: SchemaCatalog | None = None
+        self._catalog_seeded: bool = False
+        self._object_meta: dict[str, dict[str, Any]] = {}
+
+    def seed_catalog(self, catalog: SchemaCatalog) -> None:
+        """Pre-seed a hydrated SchemaCatalog (avoids re-running discovery/describe HTTP calls)."""
+        self._catalog = catalog.model_copy(deep=True)
+        self._catalog_seeded = True
+
+    def _resolve_entity_spec(self, entity: str) -> YAMLEntitySpec:
+        """Resolve an entity's endpoint specs from explicit YAML entities or default_entity."""
+        static_spec = self.spec.entities.get(entity)
+        tmpl = self.spec.default_entity
+        if static_spec is None and tmpl is None:
+            raise KeyError(f"Unknown entity {entity!r} in YAMLSpecConnector")
+
+        cat_ent = self._catalog.entities.get(entity) if self._catalog is not None else None
+        base = static_spec or tmpl
+        assert base is not None
+        pk = cat_ent.primary_key if cat_ent is not None else base.primary_key
+        ext_id = (
+            cat_ent.external_id_field
+            if cat_ent is not None
+            else base.external_id_field
+        )
+        return YAMLEntitySpec(
+            name=entity,
+            primary_key=pk,
+            external_id_field=ext_id,
+            soft_delete_field=(
+                (static_spec.soft_delete_field if static_spec else None)
+                or (tmpl.soft_delete_field if tmpl else None)
+            ),
+            fields=list(cat_ent.fields) if cat_ent is not None else list(base.fields),
+            foreign_keys=(
+                list(cat_ent.foreign_keys) if cat_ent is not None else list(base.foreign_keys)
+            ),
+            read=(static_spec.read if static_spec else None) or (tmpl.read if tmpl else None),
+            insert=(static_spec.insert if static_spec else None) or (tmpl.insert if tmpl else None),
+            patch=(static_spec.patch if static_spec else None) or (tmpl.patch if tmpl else None),
+            upsert=(static_spec.upsert if static_spec else None) or (tmpl.upsert if tmpl else None),
+            delete=(static_spec.delete if static_spec else None) or (tmpl.delete if tmpl else None),
+            async_bulk_job=(
+                (static_spec.async_bulk_job if static_spec else None)
+                or (tmpl.async_bulk_job if tmpl else None)
+            ),
+            soft_delete_probe=(
+                (static_spec.soft_delete_probe if static_spec else None)
+                or (tmpl.soft_delete_probe if tmpl else None)
+            ),
+        )
 
     async def _request(
         self,
@@ -322,7 +394,10 @@ class YAMLSpecConnector:
         return {}
 
     async def discover_schema(self) -> SchemaCatalog:
+        if self._catalog_seeded and self._catalog is not None:
+            return self._catalog
         entities: dict[str, EntitySchema] = {}
+        default_ent = self.spec.default_entity
         for name, ent in self.spec.entities.items():
             entities[name] = EntitySchema(
                 name=name,
@@ -331,12 +406,20 @@ class YAMLSpecConnector:
                 soft_delete_field=ent.soft_delete_field,
                 fields=ent.fields,
                 foreign_keys=ent.foreign_keys,
-                supports_patch=(ent.patch is not None),
-                supports_delete=(ent.delete is not None),
+                supports_patch=(
+                    ent.patch is not None
+                    or (default_ent is not None and default_ent.patch is not None)
+                ),
+                supports_delete=(
+                    ent.delete is not None
+                    or (default_ent is not None and default_ent.delete is not None)
+                ),
                 supports_upsert=(ent.upsert is not None or ent.async_bulk_job is not None),
+                is_described=True,
             )
+        ordered_names: list[str] = []
         if self.spec.metadata_discovery is not None:
-            entities = await self._discover_live_metadata(
+            entities, ordered_names = await self._discover_live_catalog_list(
                 md=self.spec.metadata_discovery,
                 static_entities=entities,
             )
@@ -345,18 +428,26 @@ class YAMLSpecConnector:
             protocol="yaml_spec",
             entities=entities,
         )
+        if (
+            self.spec.metadata_discovery is not None
+            and not self.spec.metadata_discovery.lazy_describe
+            and ordered_names
+        ):
+            await self.describe_entities(
+                ordered_names[: max(0, self.spec.metadata_discovery.max_described_entities)]
+            )
         return self._catalog
 
-    async def _discover_live_metadata(
+    async def _discover_live_catalog_list(
         self,
         *,
         md: MetadataDiscoverySpec,
         static_entities: dict[str, EntitySchema],
-    ) -> dict[str, EntitySchema]:
-        """Query live REST catalog and describe prioritized entities within strict latency caps."""
+    ) -> tuple[dict[str, EntitySchema], list[str]]:
+        """Phase 1 fast catalog listing (single HTTP request; no eager per-entity describes)."""
         resp = await self._request("GET", md.list_path)
         if resp.status_code == 404:
-            return static_entities
+            return static_entities, []
         if resp.status_code == 401:
             raise CredentialExpiredError(
                 "Authentication expired or rejected during metadata discovery.",
@@ -373,12 +464,12 @@ class YAMLSpecConnector:
         try:
             payload = resp.json()
         except ValueError:
-            return static_entities
+            return static_entities, []
         if not isinstance(payload, dict):
-            return static_entities
+            return static_entities, []
         raw_objects = jmespath.search(md.objects_jmespath, payload)
         if not isinstance(raw_objects, list) or not raw_objects:
-            return static_entities
+            return static_entities, []
 
         candidates: list[dict[str, Any]] = []
         for item in raw_objects:
@@ -388,7 +479,7 @@ class YAMLSpecConnector:
             if obj_name:
                 candidates.append(item)
         if not candidates:
-            return static_entities
+            return static_entities, []
 
         priority_rank = {name.lower(): idx for idx, name in enumerate(md.priority_entities)}
         static_lower = {name.lower() for name in static_entities}
@@ -424,163 +515,314 @@ class YAMLSpecConnector:
             return (3, 0, low)
 
         ordered = sorted(pool, key=_sort_key)[: max(1, md.max_entities)]
-        selected_names = {str(item[md.object_name_field]).strip() for item in ordered}
+        ordered_names = [str(item[md.object_name_field]).strip() for item in ordered]
 
+        default_patch = (
+            self.spec.default_entity is not None and self.spec.default_entity.patch is not None
+        )
+        default_del = (
+            self.spec.default_entity is not None and self.spec.default_entity.delete is not None
+        )
         entities: dict[str, EntitySchema] = {}
-        meta_by_name: dict[str, dict[str, Any]] = {}
+        self._object_meta.clear()
         for item in ordered:
             obj_name = str(item[md.object_name_field]).strip()
-            meta_by_name[obj_name] = item
+            self._object_meta[obj_name] = item
             static_ent = static_entities.get(obj_name)
+            has_describe = bool(md.describe_path_template)
             if static_ent is not None:
-                entities[obj_name] = static_ent.model_copy(deep=True)
+                entities[obj_name] = static_ent.model_copy(
+                    deep=True,
+                    update={"is_described": not has_describe},
+                )
             else:
                 entities[obj_name] = EntitySchema(
                     name=obj_name,
-                    primary_key="Id",
-                    fields=[
-                        FieldSchema(
-                            name="Id",
-                            field_type=FieldType.STRING,
-                            nullable=False,
-                            is_primary_key=True,
-                            read_only=True,
-                        )
-                    ],
-                    supports_patch=bool(item.get("updateable", False)),
-                    supports_delete=bool(item.get("deletable", False)),
+                    primary_key=self.spec.default_entity.primary_key
+                    if self.spec.default_entity
+                    else "Id",
+                    fields=[],
+                    supports_patch=default_patch or bool(item.get("updateable", False)),
+                    supports_delete=default_del or bool(item.get("deletable", False)),
                     supports_upsert=False,
+                    is_described=not has_describe,
                 )
+        return entities, ordered_names
 
-        describe_targets = ordered[: max(0, md.max_described_entities)]
-        if md.describe_path_template and describe_targets:
-            sem = asyncio.Semaphore(max(1, md.max_concurrent_describes))
+    async def describe_entities(self, entity_names: list[str]) -> list[EntitySchema]:
+        """Phase 2 lazy discovery: fetch /describe metadata ONLY for requested entities."""
+        catalog = self._catalog or await self.discover_schema()
+        md = self.spec.metadata_discovery
+        targets = [
+            name
+            for name in dict.fromkeys(entity_names)
+            if name in catalog.entities and not catalog.entities[name].is_described
+        ]
+        if not targets:
+            return [catalog.entities[n] for n in entity_names if n in catalog.entities]
 
-            async def _fetch_describe(obj_name: str) -> tuple[str, dict[str, Any] | None]:
-                path = md.describe_path_template.format(object=obj_name)  # type: ignore[union-attr]
-                async with sem:
-                    try:
-                        d_resp = await self._request("GET", path)
-                        if d_resp.status_code != 200 or _is_html_response(d_resp):
-                            return obj_name, None
-                        data = d_resp.json()
-                        return obj_name, data if isinstance(data, dict) else None
-                    except CredentialExpiredError:
-                        raise
-                    except Exception:
-                        return obj_name, None
-
-            try:
-                described_pairs = await asyncio.wait_for(
-                    asyncio.gather(
-                        *(
-                            _fetch_describe(str(item[md.object_name_field]).strip())
-                            for item in describe_targets
-                        )
-                    ),
-                    timeout=3.5,
+        if md is None or not md.describe_path_template:
+            updated: list[EntitySchema] = []
+            for name in targets:
+                catalog.entities[name] = catalog.entities[name].model_copy(
+                    update={"is_described": True}
                 )
-            except TimeoutError:
-                described_pairs = []
+                updated.append(catalog.entities[name])
+            return updated
 
-            for obj_name, d_payload in described_pairs:
-                if not d_payload:
-                    continue
-                parsed_fields = jmespath.search(md.fields_jmespath, d_payload)
-                if not isinstance(parsed_fields, list) or not parsed_fields:
-                    continue
-                built_fields: list[FieldSchema] = []
-                built_fks: list[ForeignKeyEdge] = []
-                pk_name = entities[obj_name].primary_key
-                ext_id: str | None = entities[obj_name].external_id_field
-                for f_item in parsed_fields:
-                    if not isinstance(f_item, dict):
-                        continue
-                    fname = str(f_item.get(md.field_name_field) or "").strip()
-                    if not fname:
-                        continue
-                    raw_ftype = str(f_item.get(md.field_type_field) or "string").strip().lower()
-                    is_pk = fname.lower() == "id" or raw_ftype == "id"
-                    is_auto = bool(f_item.get("autoNumber", False))
-                    is_ext = bool(f_item.get("externalId", False))
-                    createable = bool(f_item.get("createable", True))
-                    if is_pk:
-                        pk_name = fname
-                    if is_ext and ext_id is None:
-                        ext_id = fname
-                    built_fields.append(
-                        FieldSchema(
-                            name=fname,
-                            field_type=_map_remote_field_type(raw_ftype),
-                            nullable=bool(f_item.get("nillable", True)),
-                            is_primary_key=is_pk,
-                            is_external_id=is_ext,
-                            is_auto_number=is_auto,
-                            read_only=(not createable) or is_pk or is_auto,
-                            semantic_hint=_infer_semantic_hint(fname, raw_ftype),
-                        )
+        sem = asyncio.Semaphore(max(1, md.max_concurrent_describes))
+        known_names = set(catalog.entities.keys())
+
+        async def _fetch_describe(obj_name: str) -> tuple[str, dict[str, Any] | None]:
+            path = md.describe_path_template.format(object=obj_name)  # type: ignore[union-attr]
+            async with sem:
+                d_resp = await self._request("GET", path)
+                if d_resp.status_code == 401 or _is_html_response(d_resp):
+                    raise CredentialExpiredError(
+                        "Authentication expired or rejected while reading entity fields.",
+                        profile_name=self.spec.auth_profile or "",
+                        status_code=401,
                     )
-                    ref_targets = f_item.get("referenceTo")
-                    if isinstance(ref_targets, list):
-                        for ref_target in ref_targets:
-                            t_name = str(ref_target or "").strip()
-                            if t_name and t_name in selected_names:
-                                built_fks.append(
-                                    ForeignKeyEdge(
-                                        source_entity=obj_name,
-                                        source_field=fname,
-                                        target_entity=t_name,
-                                        target_field="Id",
-                                        nullable=bool(f_item.get("nillable", True)),
-                                    )
+                if d_resp.status_code >= 400:
+                    return obj_name, None
+                try:
+                    data = d_resp.json()
+                except ValueError:
+                    return obj_name, None
+                return obj_name, data if isinstance(data, dict) else None
+
+        described_pairs = await asyncio.wait_for(
+            asyncio.gather(*(_fetch_describe(name) for name in targets)),
+            timeout=20.0,
+        )
+
+        hydrated_results: list[EntitySchema] = []
+        for obj_name, d_payload in described_pairs:
+            prev_ent = catalog.entities[obj_name]
+            if not d_payload:
+                fallback = prev_ent.model_copy(update={"is_described": True})
+                catalog.entities[obj_name] = fallback
+                hydrated_results.append(fallback)
+                continue
+
+            parsed_fields = jmespath.search(md.fields_jmespath, d_payload)
+            if not isinstance(parsed_fields, list) or not parsed_fields:
+                fallback = prev_ent.model_copy(update={"is_described": True})
+                catalog.entities[obj_name] = fallback
+                hydrated_results.append(fallback)
+                continue
+
+            built_fields: list[FieldSchema] = []
+            built_fks: list[ForeignKeyEdge] = []
+            pk_name = prev_ent.primary_key or "Id"
+            ext_id: str | None = None
+            for f_item in parsed_fields:
+                if not isinstance(f_item, dict):
+                    continue
+                fname = str(f_item.get(md.field_name_field) or "").strip()
+                if not fname:
+                    continue
+                raw_ftype = str(f_item.get(md.field_type_field) or "string").strip()
+                ftype = normalize_field_type(raw_ftype)
+                low_raw = raw_ftype.lower()
+                is_compound = low_raw in {"address", "location", "complexvalue"} or bool(
+                    f_item.get("compound", False)
+                )
+                is_readable = (
+                    not is_compound
+                    and ftype != FieldType.BINARY
+                    and not bool(f_item.get("deprecatedAndHidden", False))
+                    and f_item.get("queryable") is not False
+                )
+                is_pk = fname.lower() == "id" or low_raw == "id"
+                is_auto = bool(f_item.get("autoNumber", False))
+                is_ext = bool(f_item.get("externalId", False))
+                createable = bool(f_item.get("createable", True))
+                if is_pk:
+                    pk_name = fname
+                if is_ext and ext_id is None:
+                    ext_id = fname
+
+                raw_picklist = f_item.get("picklistValues")
+                picklist_vals = (
+                    [
+                        str(pv.get("value"))
+                        for pv in raw_picklist
+                        if isinstance(pv, dict) and pv.get("active", True) and pv.get("value")
+                    ]
+                    if isinstance(raw_picklist, list)
+                    else []
+                )
+                max_len = f_item.get("length")
+                built_fields.append(
+                    FieldSchema(
+                        name=fname,
+                        field_type=ftype,
+                        nullable=bool(f_item.get("nillable", True)),
+                        is_primary_key=is_pk,
+                        is_external_id=is_ext,
+                        is_auto_number=is_auto,
+                        read_only=(not createable) or is_pk or is_auto,
+                        semantic_hint=_infer_semantic_hint(fname, low_raw),
+                        picklist_values=picklist_vals,
+                        max_length=(
+                            int(max_len) if isinstance(max_len, int) and max_len > 0 else None
+                        ),
+                        readable=is_readable,
+                        compound=is_compound,
+                    )
+                )
+                ref_targets = f_item.get("referenceTo")
+                if isinstance(ref_targets, list):
+                    for ref_target in ref_targets:
+                        t_name = str(ref_target or "").strip()
+                        if t_name and t_name in known_names:
+                            t_pk = catalog.entities[t_name].primary_key or "Id"
+                            built_fks.append(
+                                ForeignKeyEdge(
+                                    source_entity=obj_name,
+                                    source_field=fname,
+                                    target_entity=t_name,
+                                    target_field=t_pk,
+                                    nullable=bool(f_item.get("nillable", True)),
                                 )
-                if built_fields:
-                    obj_meta = meta_by_name.get(obj_name, {})
-                    prev_ent = entities[obj_name]
-                    entities[obj_name] = EntitySchema(
-                        name=obj_name,
-                        primary_key=pk_name,
-                        external_id_field=ext_id,
-                        soft_delete_field=prev_ent.soft_delete_field,
-                        fields=built_fields,
-                        foreign_keys=built_fks,
-                        supports_patch=prev_ent.supports_patch or bool(obj_meta.get("updateable")),
-                        supports_delete=prev_ent.supports_delete or bool(obj_meta.get("deletable")),
-                        supports_upsert=prev_ent.supports_upsert or bool(ext_id),
-                    )
-        return entities
+                            )
+            obj_meta = self._object_meta.get(obj_name, {})
+            new_ent = EntitySchema(
+                name=obj_name,
+                primary_key=pk_name,
+                external_id_field=ext_id,
+                soft_delete_field=prev_ent.soft_delete_field,
+                fields=built_fields or prev_ent.fields,
+                foreign_keys=built_fks,
+                supports_patch=prev_ent.supports_patch or bool(obj_meta.get("updateable")),
+                supports_delete=prev_ent.supports_delete or bool(obj_meta.get("deletable")),
+                supports_upsert=bool(ext_id),
+                is_described=True,
+            )
+            catalog.entities[obj_name] = new_ent
+            hydrated_results.append(new_ent)
+
+        return hydrated_results
 
     async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
-        return []
+        probe = self.spec.side_effects_probe
+        if probe is None:
+            return []
+        try:
+            params: dict[str, str] = {}
+            if probe.query_param and probe.query_template:
+                params[probe.query_param] = probe.query_template
+            resp = await self._request(probe.method, probe.path, params=params or None)
+            if resp.status_code == 401:
+                raise CredentialExpiredError(
+                    "Authentication expired while checking destination rules.",
+                    profile_name=self.spec.auth_profile or "",
+                    status_code=401,
+                )
+            # Restricted orgs (Tooling/Metadata 403/404/400) degrade cleanly to empty warnings
+            if resp.status_code >= 400 or _is_html_response(resp):
+                return []
+            payload = resp.json()
+            items = jmespath.search(probe.items_jmespath, payload) or []
+            out: list[SideEffectDescriptor] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                rule_name = str(
+                    item.get("ValidationName")
+                    or item.get("Name")
+                    or item.get("name")
+                    or item.get(probe.id_jmespath)
+                    or ""
+                ).strip()
+                if not rule_name:
+                    continue
+                out.append(
+                    SideEffectDescriptor(
+                        kind="validation_rule",
+                        name=rule_name,
+                        entity=str(item.get("EntityDefinitionId") or "*"),
+                        blocking=False,
+                        severity="medium",
+                        description=f"Active rule on destination org: {rule_name}",
+                    )
+                )
+            return out
+        except CredentialExpiredError:
+            raise
+        except Exception:
+            return []
 
     async def read_batches(
         self, entity: str, *, batch_size: int = 1000
     ) -> AsyncIterator[pa.Table]:
         catalog = self._catalog or await self.discover_schema()
-        ent_spec = self.spec.entities[entity]
-        if ent_spec.read is None:
+        if entity in catalog.entities and not catalog.entities[entity].is_described:
+            await self.describe_entities([entity])
+        ent_spec = self._resolve_entity_spec(entity)
+        read_op = ent_spec.read
+        if read_op is None:
             return
-        arrow_schema = entity_to_arrow_schema(catalog.entities[entity])
+        ent_schema = catalog.entities[entity]
+        readable_fields = [
+            f.name
+            for f in ent_schema.fields
+            if f.readable and not f.compound and f.field_type != FieldType.BINARY
+        ]
+        if ent_schema.primary_key and ent_schema.primary_key not in readable_fields:
+            readable_fields.insert(0, ent_schema.primary_key)
+        if not readable_fields:
+            readable_fields = [ent_schema.primary_key or "Id"]
+
+        arrow_schema = entity_to_arrow_schema(ent_schema)
+        field_types = {f.name: f.field_type for f in ent_schema.fields}
         cursor: str | None = None
+        next_url: str | None = None
 
         while True:
-            params = {ent_spec.read.cursor_param: cursor} if cursor else {}
-            resp = await self._request(
-                ent_spec.read.method,
-                ent_spec.read.path,
-                params=params,
-            )
+            if next_url:
+                resp = await self._request("GET", next_url)
+            else:
+                path = read_op.path.format(entity=entity)
+                params: dict[str, str] = {}
+                if read_op.query_param and read_op.query_template:
+                    params[read_op.query_param] = read_op.query_template.format(
+                        entity=entity,
+                        fields=", ".join(readable_fields),
+                    )
+                if cursor:
+                    params[read_op.cursor_param] = cursor
+                resp = await self._request(
+                    read_op.method,
+                    path,
+                    params=params or None,
+                )
             resp.raise_for_status()
             payload = resp.json()
-            records = jmespath.search(ent_spec.read.items_jmespath, payload) or []
+            records = jmespath.search(read_op.items_jmespath, payload) or []
             if records:
-                cols = set(arrow_schema.names)
-                norm = [{c: r.get(c) for c in cols} for r in records]
+                cols = list(arrow_schema.names)
+                norm = [
+                    {
+                        c: _coerce_arrow_value(r.get(c), field_types.get(c, FieldType.STRING))
+                        for c in cols
+                    }
+                    for r in records
+                    if isinstance(r, dict)
+                ]
                 for i in range(0, len(norm), batch_size):
                     yield pa.Table.from_pylist(norm[i : i + batch_size], schema=arrow_schema)
-            if not ent_spec.read.next_cursor_jmespath:
+            next_url = (
+                jmespath.search(read_op.next_url_jmespath, payload)
+                if read_op.next_url_jmespath
+                else None
+            )
+            if next_url:
+                continue
+            if not read_op.next_cursor_jmespath:
                 break
-            cursor = jmespath.search(ent_spec.read.next_cursor_jmespath, payload)
+            cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
             if not cursor:
                 break
 
@@ -588,12 +830,12 @@ class YAMLSpecConnector:
         self, entity: str, key_field: str, key_values: list[str]
     ) -> dict[str, str]:
         """Query soft-delete probe endpoint if declared in YAML spec."""
-        ent_spec = self.spec.entities[entity]
+        ent_spec = self._resolve_entity_spec(entity)
         if ent_spec.soft_delete_probe is None:
             return {}
         resp = await self._request(
             ent_spec.soft_delete_probe.method,
-            ent_spec.soft_delete_probe.path,
+            ent_spec.soft_delete_probe.path.format(entity=entity),
             params={"field": key_field, "values": ",".join(key_values), "include_deleted": "true"},
         )
         resp.raise_for_status()
@@ -616,13 +858,15 @@ class YAMLSpecConnector:
     ) -> list[WriteOperationResult]:
         if self._catalog is None:
             await self.discover_schema()
-        ent_spec = self.spec.entities[entity]
+        ent_spec = self._resolve_entity_spec(entity)
         if mode == "insert" and ent_spec.async_bulk_job is not None:
             return await self._execute_async_bulk_job(
+                entity=entity,
                 ent_spec=ent_spec,
                 batch=batch,
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
+                force_insert=True,
             )
 
         op = ent_spec.insert if mode == "insert" else ent_spec.patch
@@ -639,9 +883,9 @@ class YAMLSpecConnector:
             src_id = str(payload.pop(source_id_field, ""))
             if mode == "patch":
                 target_id = str(payload.pop(id_field))
-                path = op.path.format(id=target_id, **payload)
+                path = op.path.format(entity=entity, id=target_id, **payload)
             else:
-                path = op.path.format(**payload)
+                path = op.path.format(entity=entity, **payload)
             resp = await self._request(op.method, path, json=payload, headers=extra_headers)
             if resp.status_code in {429, 502, 503, 504}:
                 raise BatchRetryableError(
@@ -683,13 +927,17 @@ class YAMLSpecConnector:
         idempotency_key: str | None = None,
     ) -> list[WriteOperationResult]:
         """Execute declarative External-ID upsert or async bulk upsert job."""
-        ent_spec = self.spec.entities[entity]
+        if self._catalog is None:
+            await self.discover_schema()
+        ent_spec = self._resolve_entity_spec(entity)
         if ent_spec.async_bulk_job is not None:
             return await self._execute_async_bulk_job(
+                entity=entity,
                 ent_spec=ent_spec,
                 batch=batch,
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
+                explicit_external_id_field=external_id_field,
             )
         op = ent_spec.upsert or ent_spec.patch
         if op is None:
@@ -711,11 +959,18 @@ class YAMLSpecConnector:
             src_id = str(payload.pop(source_id_field, ""))
             ext_val = payload.get(external_id_field, payload.get(id_field, ""))
             path = op.path.format(
+                entity=entity,
                 id=payload.get(id_field, ext_val),
                 external_id=ext_val,
                 **payload,
             )
             resp = await self._request(op.method, path, json=payload, headers=extra_headers)
+            if resp.status_code in {429, 502, 503, 504}:
+                raise BatchRetryableError(
+                    f"YAML endpoint transient HTTP {resp.status_code}",
+                    status_code=resp.status_code,
+                    retry_after=resp.headers.get("Retry-After"),
+                )
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else ext_val
@@ -742,10 +997,13 @@ class YAMLSpecConnector:
     async def _execute_async_bulk_job(
         self,
         *,
+        entity: str,
         ent_spec: YAMLEntitySpec,
         batch: pa.Table,
         source_id_field: str,
         idempotency_key: str | None,
+        explicit_external_id_field: str | None = None,
+        force_insert: bool = False,
     ) -> list[WriteOperationResult]:
         """Run create_job -> upload_batch -> close_job -> poll_status -> fetch_results."""
         job_spec = ent_spec.async_bulk_job
@@ -756,33 +1014,61 @@ class YAMLSpecConnector:
 
         source_ids = [str(r.get(source_id_field, "")) for r in rows]
         clean_rows = [{k: v for k, v in r.items() if k != source_id_field} for r in rows]
+        fieldnames = list(clean_rows[0].keys())
+        ext_field = explicit_external_id_field or ent_spec.external_id_field
+        can_upsert = (not force_insert) and bool(ext_field and ext_field in fieldnames)
 
         base_extra: dict[str, str] = {}
         if idempotency_key:
             base_extra["Idempotency-Key"] = idempotency_key
 
+        job_body = {
+            k: (v.format(entity=entity) if isinstance(v, str) else v)
+            for k, v in job_spec.create_job_body.items()
+        }
+        if not can_upsert and job_body.get("operation") == "upsert":
+            job_body["operation"] = "insert"
+            job_body.pop("externalIdFieldName", None)
+        elif can_upsert and ext_field:
+            job_body["externalIdFieldName"] = ext_field
+
         # 1. Create async bulk job
         create_resp = await self._request(
             job_spec.create_job_method,
-            job_spec.create_job_path,
-            json=job_spec.create_job_body,
+            job_spec.create_job_path.format(entity=entity),
+            json=job_body,
             headers=base_extra,
         )
-        create_resp.raise_for_status()
+        if create_resp.status_code in {429, 502, 503, 504}:
+            raise BatchRetryableError(
+                f"Bulk job create transient HTTP {create_resp.status_code}",
+                status_code=create_resp.status_code,
+                retry_after=create_resp.headers.get("Retry-After"),
+            )
+        if create_resp.status_code >= 400:
+            return [
+                WriteOperationResult(
+                    source_id=sid,
+                    status="REJECTED",
+                    status_code=create_resp.status_code,
+                    error=f"HTTP {create_resp.status_code}: {create_resp.text}",
+                )
+                for sid in source_ids
+            ]
         job_id = str(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
 
         # 2. Upload batch payload (CSV, NDJSON, or JSON)
         upload_headers = dict(base_extra)
         if job_spec.upload_format == "csv":
             buf = io.StringIO()
-            fieldnames = list(clean_rows[0].keys())
             writer = csv.DictWriter(buf, fieldnames=fieldnames)
             writer.writeheader()
-            writer.writerows(clean_rows)
+            for r in clean_rows:
+                writer.writerow({k: _format_csv_cell(r.get(k)) for k in fieldnames})
             upload_headers["Content-Type"] = "text/csv"
             up_resp = await self._request(
                 job_spec.upload_method,
-                job_spec.upload_path_template.format(job_id=job_id),
+                job_spec.upload_path_template.format(job_id=job_id, entity=entity),
                 content=buf.getvalue().encode("utf-8"),
                 headers=upload_headers,
             )
@@ -791,26 +1077,47 @@ class YAMLSpecConnector:
             upload_headers["Content-Type"] = "application/x-ndjson"
             up_resp = await self._request(
                 job_spec.upload_method,
-                job_spec.upload_path_template.format(job_id=job_id),
+                job_spec.upload_path_template.format(job_id=job_id, entity=entity),
                 content=ndjson_body.encode("utf-8"),
                 headers=upload_headers,
             )
         else:
             up_resp = await self._request(
                 job_spec.upload_method,
-                job_spec.upload_path_template.format(job_id=job_id),
+                job_spec.upload_path_template.format(job_id=job_id, entity=entity),
                 json=clean_rows,
                 headers=upload_headers,
             )
-        up_resp.raise_for_status()
+        if up_resp.status_code in {429, 502, 503, 504}:
+            raise BatchRetryableError(
+                f"Bulk upload transient HTTP {up_resp.status_code}",
+                status_code=up_resp.status_code,
+                retry_after=up_resp.headers.get("Retry-After"),
+            )
+        if up_resp.status_code >= 400:
+            return [
+                WriteOperationResult(
+                    source_id=sid,
+                    status="REJECTED",
+                    status_code=up_resp.status_code,
+                    error=f"HTTP {up_resp.status_code}: {up_resp.text}",
+                )
+                for sid in source_ids
+            ]
 
         # 3. Close job to trigger server-side processing
         close_resp = await self._request(
             job_spec.close_method,
-            job_spec.close_path_template.format(job_id=job_id),
+            job_spec.close_path_template.format(job_id=job_id, entity=entity),
             json=job_spec.close_body,
             headers=base_extra,
         )
+        if close_resp.status_code in {429, 502, 503, 504}:
+            raise BatchRetryableError(
+                f"Bulk close transient HTTP {close_resp.status_code}",
+                status_code=close_resp.status_code,
+                retry_after=close_resp.headers.get("Retry-After"),
+            )
         close_resp.raise_for_status()
 
         # 4. Poll job status with exponential backoff
@@ -818,9 +1125,12 @@ class YAMLSpecConnector:
         for attempt in range(job_spec.max_poll_attempts):
             poll_resp = await self._request(
                 "GET",
-                job_spec.poll_path_template.format(job_id=job_id),
+                job_spec.poll_path_template.format(job_id=job_id, entity=entity),
                 headers=base_extra,
             )
+            if poll_resp.status_code in {429, 502, 503, 504}:
+                await self._sleep(min(5.0, job_spec.poll_interval_seconds * (1.5**attempt)))
+                continue
             poll_resp.raise_for_status()
             final_status = str(jmespath.search(job_spec.status_jmespath, poll_resp.json()))
             if final_status in job_spec.complete_statuses:
@@ -834,13 +1144,13 @@ class YAMLSpecConnector:
         # 5. Fetch both succeeded and failed row streams
         succ_resp = await self._request(
             "GET",
-            job_spec.succeeded_results_path_template.format(job_id=job_id),
+            job_spec.succeeded_results_path_template.format(job_id=job_id, entity=entity),
             headers=base_extra,
         )
         succ_resp.raise_for_status()
         fail_resp = await self._request(
             "GET",
-            job_spec.failed_results_path_template.format(job_id=job_id),
+            job_spec.failed_results_path_template.format(job_id=job_id, entity=entity),
             headers=base_extra,
         )
         fail_resp.raise_for_status()
@@ -848,70 +1158,15 @@ class YAMLSpecConnector:
         succ_rows = _parse_bulk_result_stream(succ_resp, job_spec.result_format)
         fail_rows = _parse_bulk_result_stream(fail_resp, job_spec.result_format)
 
-        # Match rows back by external_id / match field or positional order.
-        ext_field = ent_spec.external_id_field
-        results_by_ext: dict[str, WriteOperationResult] = {}
-        results_list: list[WriteOperationResult] = []
-
-        if ext_field:
-            for r in succ_rows:
-                ext_val = str(r.get(ext_field, ""))
-                results_by_ext[ext_val] = WriteOperationResult(
-                    source_id="",
-                    target_id=str(r.get(job_spec.result_id_field, "")),
-                    status="SUCCEEDED",
-                    status_code=200,
-                    created_payload=r,
-                )
-            for r in fail_rows:
-                ext_val = str(r.get(ext_field, ""))
-                results_by_ext[ext_val] = WriteOperationResult(
-                    source_id="",
-                    status="REJECTED",
-                    status_code=422,
-                    error=str(r.get(job_spec.result_error_field, "Bulk row failed")),
-                )
-            for sid, crow in zip(source_ids, clean_rows, strict=True):
-                ext_val = str(crow.get(ext_field, ""))
-                matched = results_by_ext.get(ext_val)
-                if matched is not None:
-                    results_list.append(matched.model_copy(update={"source_id": sid}))
-                else:
-                    results_list.append(
-                        WriteOperationResult(
-                            source_id=sid,
-                            status="REJECTED",
-                            error=f"Missing result row for {ext_field}={ext_val}",
-                        )
-                    )
-            return results_list
-
-        # Fallback: order-preserving merge if external_id_field not set
-        for idx, sid in enumerate(source_ids):
-            if idx < len(succ_rows):
-                r = succ_rows[idx]
-                results_list.append(
-                    WriteOperationResult(
-                        source_id=sid,
-                        target_id=str(r.get(job_spec.result_id_field, "")),
-                        status="SUCCEEDED",
-                        status_code=200,
-                        created_payload=r,
-                    )
-                )
-            else:
-                f_idx = idx - len(succ_rows)
-                err = (
-                    str(fail_rows[f_idx].get(job_spec.result_error_field, "Bulk row failed"))
-                    if f_idx < len(fail_rows)
-                    else "Unknown bulk failure"
-                )
-                results_list.append(
-                    WriteOperationResult(
-                        source_id=sid, status="REJECTED", status_code=422, error=err
-                    )
-                )
-        return results_list
+        return _correlate_bulk_results(
+            source_ids=source_ids,
+            clean_rows=clean_rows,
+            succ_rows=succ_rows,
+            fail_rows=fail_rows,
+            external_id_field=ext_field if can_upsert else None,
+            result_id_field=job_spec.result_id_field,
+            result_error_field=job_spec.result_error_field,
+        )
 
     async def compensate(
         self,
@@ -921,9 +1176,9 @@ class YAMLSpecConnector:
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
     ) -> None:
-        ent_spec = self.spec.entities[entity]
+        ent_spec = self._resolve_entity_spec(entity)
         if action == "patch_null" and ent_spec.patch and patch_fields:
-            path = ent_spec.patch.path.format(id=target_id)
+            path = ent_spec.patch.path.format(entity=entity, id=target_id)
             resp = await self._request(
                 ent_spec.patch.method,
                 path,
@@ -932,7 +1187,7 @@ class YAMLSpecConnector:
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
         elif action == "delete" and ent_spec.delete:
-            path = ent_spec.delete.path.format(id=target_id)
+            path = ent_spec.delete.path.format(entity=entity, id=target_id)
             resp = await self._request(ent_spec.delete.method, path)
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
@@ -956,19 +1211,187 @@ def _is_noise_object_name(name: str) -> bool:
     )
 
 
-def _map_remote_field_type(raw_type: str) -> FieldType:
-    low = raw_type.strip().lower()
-    if low in {"int", "integer", "long", "int64"}:
-        return FieldType.INT64
-    if low in {"double", "currency", "percent", "decimal", "float", "float64", "number"}:
-        return FieldType.FLOAT64
-    if low in {"boolean", "bool"}:
-        return FieldType.BOOLEAN
-    if low == "date":
-        return FieldType.DATE
-    if low in {"datetime", "timestamp"}:
-        return FieldType.DATETIME
-    return FieldType.STRING
+def _map_remote_field_type(raw_type: str | None) -> FieldType:
+    return normalize_field_type(raw_type)
+
+
+def _format_csv_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, default=str)
+    return str(val)
+
+
+def _coerce_arrow_value(val: Any, ft: FieldType) -> Any:
+    if val is None:
+        return None
+    if ft == FieldType.STRING:
+        if isinstance(val, str):
+            return val
+        if isinstance(val, (dict, list)):
+            return json.dumps(val, default=str)
+        return str(val)
+    if ft == FieldType.JSON:
+        return val if isinstance(val, str) else json.dumps(val, default=str)
+    if ft == FieldType.BOOLEAN:
+        if isinstance(val, bool):
+            return val
+        low = str(val).strip().lower()
+        return low in {"true", "1", "yes", "y"}
+    if ft == FieldType.INT64:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+    if ft == FieldType.FLOAT64:
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+    if ft == FieldType.DATE:
+        if isinstance(val, datetime):
+            return val.date()
+        if isinstance(val, date):
+            return val
+        try:
+            return date.fromisoformat(str(val).strip()[:10])
+        except ValueError:
+            return None
+    if ft == FieldType.TIMESTAMP_UTC:
+        if isinstance(val, datetime):
+            return val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)
+        txt = str(val).strip()
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        elif len(txt) >= 5 and txt[-5] in {"+", "-"} and txt[-4:].isdigit():
+            txt = f"{txt[:-2]}:{txt[-2:]}"
+        try:
+            dt = datetime.fromisoformat(txt)
+            return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+        except ValueError:
+            return None
+    if ft == FieldType.BINARY:
+        if isinstance(val, (bytes, bytearray)):
+            return bytes(val)
+        return str(val).encode("utf-8")
+    return val
+
+
+def _correlate_bulk_results(
+    *,
+    source_ids: list[str],
+    clean_rows: list[dict[str, Any]],
+    succ_rows: list[dict[str, Any]],
+    fail_rows: list[dict[str, Any]],
+    external_id_field: str | None,
+    result_id_field: str,
+    result_error_field: str,
+) -> list[WriteOperationResult]:
+    """Correlate async bulk job succeeded/failed results cleanly back to source_ids."""
+    if external_id_field:
+        by_ext: dict[str, WriteOperationResult] = {}
+        for r in succ_rows:
+            ext_val = str(r.get(external_id_field, ""))
+            by_ext[ext_val] = WriteOperationResult(
+                source_id="",
+                target_id=str(r.get(result_id_field, "")),
+                status="SUCCEEDED",
+                status_code=200,
+                created_payload=r,
+            )
+        for r in fail_rows:
+            ext_val = str(r.get(external_id_field, ""))
+            by_ext[ext_val] = WriteOperationResult(
+                source_id="",
+                status="REJECTED",
+                status_code=422,
+                error=str(r.get(result_error_field, "Bulk row failed")),
+            )
+        out: list[WriteOperationResult] = []
+        for sid, crow in zip(source_ids, clean_rows, strict=True):
+            ext_val = str(crow.get(external_id_field, ""))
+            matched = by_ext.get(ext_val)
+            if matched is not None:
+                out.append(matched.model_copy(update={"source_id": sid}))
+            else:
+                out.append(
+                    WriteOperationResult(
+                        source_id=sid,
+                        status="REJECTED",
+                        error=f"Missing result row for {external_id_field}={ext_val}",
+                    )
+                )
+        return out
+
+    # Fast exact path when every row succeeded or every row failed
+    if len(succ_rows) == len(source_ids) and not fail_rows:
+        return [
+            WriteOperationResult(
+                source_id=sid,
+                target_id=str(r.get(result_id_field, "")),
+                status="SUCCEEDED",
+                status_code=200,
+                created_payload=r,
+            )
+            for sid, r in zip(source_ids, succ_rows, strict=True)
+        ]
+    if len(fail_rows) == len(source_ids) and not succ_rows:
+        return [
+            WriteOperationResult(
+                source_id=sid,
+                status="REJECTED",
+                status_code=422,
+                error=str(r.get(result_error_field, "Bulk row failed")),
+            )
+            for sid, r in zip(source_ids, fail_rows, strict=True)
+        ]
+
+    # Mixed insert results without external ID: match via shared column values in FIFO queue
+    fieldnames = list(clean_rows[0].keys()) if clean_rows else []
+    buckets: dict[tuple[str, ...], list[WriteOperationResult]] = {}
+    for r in succ_rows:
+        sig = tuple(_format_csv_cell(r.get(k)) for k in fieldnames)
+        buckets.setdefault(sig, []).append(
+            WriteOperationResult(
+                source_id="",
+                target_id=str(r.get(result_id_field, "")),
+                status="SUCCEEDED",
+                status_code=200,
+                created_payload=r,
+            )
+        )
+    for r in fail_rows:
+        sig = tuple(_format_csv_cell(r.get(k)) for k in fieldnames)
+        buckets.setdefault(sig, []).append(
+            WriteOperationResult(
+                source_id="",
+                status="REJECTED",
+                status_code=422,
+                error=str(r.get(result_error_field, "Bulk row failed")),
+            )
+        )
+
+    correlated: list[WriteOperationResult] = []
+    for sid, crow in zip(source_ids, clean_rows, strict=True):
+        sig = tuple(_format_csv_cell(crow.get(k)) for k in fieldnames)
+        queue = buckets.get(sig)
+        if queue:
+            correlated.append(queue.pop(0).model_copy(update={"source_id": sid}))
+        else:
+            correlated.append(
+                WriteOperationResult(
+                    source_id=sid,
+                    status="REJECTED",
+                    status_code=422,
+                    error="Unmatched bulk result row",
+                )
+            )
+    return correlated
 
 
 def _infer_semantic_hint(fname: str, raw_ftype: str) -> str | None:

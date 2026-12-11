@@ -66,13 +66,20 @@ from gtadx.auth.vault import (
     SecretVault,
 )
 from gtadx.config import RuntimeSettings
-from gtadx.connectors.base import CredentialExpiredError, ProtocolConnector, WriteOperationResult
+from gtadx.connectors.base import (
+    CredentialExpiredError,
+    LazyDescribingConnector,
+    ProtocolConnector,
+    WriteOperationResult,
+)
 from gtadx.connectors.file_export import FileExportConnector
 from gtadx.connectors.file_upload import FileUploadConnector, FileUploadOptions
 from gtadx.connectors.graphql import GraphQLConnector
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.probe import (
+    DISCOVERY_OVERALL_SECONDS,
+    DISCOVERY_TIMEOUT,
     _derive_canonical_base,
     normalize_web_endpoint_url,
     probe_declared_profile_reachability,
@@ -305,37 +312,45 @@ class _OverlayConnectorProxy:
     def supports_atomic_graph(self) -> bool:
         return bool(getattr(self._inner, "supports_atomic_graph", False))
 
+    @staticmethod
+    def apply_entity_overlays(
+        ent: EntitySchema,
+        added_fields: list[FieldSchema],
+        added_fks: list[ForeignKeyEdge],
+    ) -> EntitySchema:
+        updated = ent.model_copy(deep=True)
+        existing = {f.name for f in updated.fields}
+        for fld in added_fields:
+            if fld.name not in existing:
+                updated.fields.append(fld.model_copy(deep=True))
+                if fld.is_external_id and not updated.external_id_field:
+                    updated.external_id_field = fld.name
+                if fld.is_primary_key:
+                    updated.primary_key = fld.name
+        existing_edges = {
+            (fk.source_entity, fk.source_field, fk.target_entity, fk.target_field)
+            for fk in updated.foreign_keys
+        }
+        for fk in added_fks:
+            key = (fk.source_entity, fk.source_field, fk.target_entity, fk.target_field)
+            if key not in existing_edges:
+                updated.foreign_keys.append(fk.model_copy(deep=True))
+                existing_edges.add(key)
+        return updated
+
     async def discover_schema(self) -> SchemaCatalog:
         base = await self._inner.discover_schema()
         merged = base.model_copy(deep=True)
         for ent_name, ent in self._custom_entities.items():
             if ent_name not in merged.entities:
                 merged.entities[ent_name] = ent.model_copy(deep=True)
-        for ent_name, added_fields in self._custom_fields.items():
-            ent = merged.entities.get(ent_name)
-            if ent is None:
-                continue
-            existing = {f.name for f in ent.fields}
-            for fld in added_fields:
-                if fld.name not in existing:
-                    ent.fields.append(fld.model_copy(deep=True))
-                    if fld.is_external_id and not ent.external_id_field:
-                        ent.external_id_field = fld.name
-                    if fld.is_primary_key:
-                        ent.primary_key = fld.name
-        for ent_name, added_fks in self._custom_fks.items():
-            ent = merged.entities.get(ent_name)
-            if ent is None:
-                continue
-            existing_edges = {
-                (fk.source_entity, fk.source_field, fk.target_entity, fk.target_field)
-                for fk in ent.foreign_keys
-            }
-            for fk in added_fks:
-                key = (fk.source_entity, fk.source_field, fk.target_entity, fk.target_field)
-                if key not in existing_edges:
-                    ent.foreign_keys.append(fk.model_copy(deep=True))
-                    existing_edges.add(key)
+        for ent_name in list(merged.entities.keys()):
+            added_f = self._custom_fields.get(ent_name, [])
+            added_fk = self._custom_fks.get(ent_name, [])
+            if added_f or added_fk:
+                merged.entities[ent_name] = self.apply_entity_overlays(
+                    merged.entities[ent_name], added_f, added_fk
+                )
         return merged
 
     async def inspect_side_effects(self):
@@ -467,6 +482,7 @@ class ControlPlaneManager:
         self._custom_fks: dict[str, dict[str, list[ForeignKeyEdge]]] = {}
         self._mappings: dict[str, MappingSpec] = {}
         self._catalog_cache: dict[str, SchemaCatalog] = {}
+        self._describe_locks: dict[str, asyncio.Lock] = {}
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._run_locks: dict[str, asyncio.Lock] = {}
         self._active_runs: set[str] = set()
@@ -499,6 +515,7 @@ class ControlPlaneManager:
         self._custom_fields.pop(conn_id, None)
         self._custom_fks.pop(conn_id, None)
         self._catalog_cache.pop(conn_id, None)
+        self._describe_locks.pop(conn_id, None)
 
     def cleanup_expired_sessions(self, ttl_seconds: int | None = None) -> int:
         """Close and evict idle sessions + staging directories past TTL."""
@@ -808,6 +825,22 @@ class ControlPlaneManager:
                 self._export_connectors[tgt_cid].configure_from_source(source_catalog)
                 self._catalog_cache.pop(tgt_cid, None)
 
+    def _sync_mirroring_exports_entities(
+        self, source_conn_id: str, updated_entities: dict[str, EntitySchema]
+    ) -> None:
+        if not updated_entities:
+            return
+        src_owner = self._conn_session.get(source_conn_id, "default")
+        for tgt_cid, tgt_req in list(self._connections.items()):
+            if (
+                self._conn_session.get(tgt_cid, "default") == src_owner
+                and tgt_req.protocol == "file_export"
+                and tgt_req.target_mirror_conn_id == source_conn_id
+                and tgt_cid in self._export_connectors
+            ):
+                self._export_connectors[tgt_cid].sync_entities(updated_entities)
+                self._catalog_cache.pop(tgt_cid, None)
+
     def register_file_upload(
         self,
         *,
@@ -1063,6 +1096,7 @@ class ControlPlaneManager:
                         spec,
                         broker=self.broker,
                         inner_transport=self._transport_override,
+                        resolver=self._resolver,
                     )
             elif req.protocol == "yaml_spec":
                 if not req.yaml_spec_text:
@@ -1072,9 +1106,15 @@ class ControlPlaneManager:
                     spec,
                     broker=self.broker,
                     inner_transport=self._transport_override,
+                    resolver=self._resolver,
                 )
             else:
                 raise ValueError(f"Unsupported protocol: {req.protocol!r}")
+        cached_cat = self._catalog_cache.get(conn_id)
+        if cached_cat is not None:
+            seed_fn = getattr(conn, "seed_catalog", None)
+            if callable(seed_fn):
+                seed_fn(cached_cat)
         return self._wrap_overlays(conn_id, conn)
 
     def _entity_row_counts(self, conn_id: str, entity_names: list[str]) -> dict[str, int | None]:
@@ -1158,15 +1198,67 @@ class ControlPlaneManager:
                     fk_count=len(ent.foreign_keys),
                     side_effect_count=len(ent.side_effects),
                     row_count=row_counts.get(ent.name),
+                    is_described=ent.is_described,
                 )
                 for ent in sliced
             ],
         )
 
+    async def ensure_entities_described(
+        self, conn_id: str, entity_names: list[str], *, session_id: str = "default"
+    ) -> list[EntitySchema]:
+        """Phase 2 lazy discovery: hydrate fields/FKs on demand for selected entities only."""
+        sid = self._assert_conn_access(conn_id, session_id)
+        lock = self._describe_locks.setdefault(conn_id, asyncio.Lock())
+        async with lock:
+            catalog = await self.get_catalog(conn_id, session_id=sid)
+            pending = [
+                name
+                for name in dict.fromkeys(entity_names)
+                if name in catalog.entities and not catalog.entities[name].is_described
+            ]
+            if not pending:
+                return [catalog.entities[n] for n in entity_names if n in catalog.entities]
+
+            conn = self.build_connector(conn_id)
+            ephemeral = (
+                conn_id not in self._file_connectors
+                and conn_id not in self._export_connectors
+                and conn_id not in self._injected_connectors
+            )
+            inner_conn = getattr(conn, "_inner", conn)
+            updated_map: dict[str, EntitySchema] = {}
+            try:
+                if isinstance(inner_conn, LazyDescribingConnector):
+                    with use_ssrf_resolver(self._resolver):
+                        hydrated = await asyncio.wait_for(
+                            inner_conn.describe_entities(pending),
+                            timeout=DISCOVERY_OVERALL_SECONDS,
+                        )
+                    for ent in hydrated:
+                        with_overlays = _OverlayConnectorProxy.apply_entity_overlays(
+                            ent,
+                            self._custom_fields.get(conn_id, {}).get(ent.name, []),
+                            self._custom_fks.get(conn_id, {}).get(ent.name, []),
+                        )
+                        catalog.entities[ent.name] = with_overlays
+                        updated_map[ent.name] = with_overlays
+            finally:
+                if ephemeral:
+                    if hasattr(inner_conn, "aclose"):
+                        await inner_conn.aclose()
+                    elif hasattr(conn, "close"):
+                        conn.close()
+
+            if updated_map:
+                self._sync_mirroring_exports_entities(conn_id, updated_map)
+            return [catalog.entities[n] for n in entity_names if n in catalog.entities]
+
     async def get_entity_detail(
         self, conn_id: str, entity_name: str, *, session_id: str = "default"
     ) -> EntitySchema:
         sid = self._assert_conn_access(conn_id, session_id)
+        await self.ensure_entities_described(conn_id, [entity_name], session_id=sid)
         catalog = await self.get_catalog(conn_id, session_id=sid)
         ent = catalog.entities.get(entity_name)
         if ent is None:
@@ -1177,6 +1269,12 @@ class ControlPlaneManager:
         self, req: CompileMappingRequest, *, session_id: str = "default"
     ) -> CompiledMappingProposal:
         sid = self._touch_session(session_id)
+        await self.ensure_entities_described(
+            req.source_conn_id, [req.source_entity], session_id=sid
+        )
+        await self.ensure_entities_described(
+            req.target_conn_id, [req.target_entity], session_id=sid
+        )
         src_ent = await self.get_entity_detail(
             req.source_conn_id, req.source_entity, session_id=sid
         )
@@ -1266,16 +1364,27 @@ class ControlPlaneManager:
                 "mapping": mapping,
             }
             try:
-                source = self.build_connector(source_conn_id)
-                target = self.build_connector(target_conn_id)
-                return await self.runner.run(
-                    source=source,
-                    target=target,
-                    mapping=mapping,
-                    run_id=run_id,
-                    auto_approve=auto_approve,
+                await self.ensure_entities_described(
+                    source_conn_id,
+                    [em.source_entity for em in mapping.entities],
                     session_id=sid,
                 )
+                await self.ensure_entities_described(
+                    target_conn_id,
+                    [em.target_entity for em in mapping.entities],
+                    session_id=sid,
+                )
+                source = self.build_connector(source_conn_id)
+                target = self.build_connector(target_conn_id)
+                with use_ssrf_resolver(self._resolver):
+                    return await self.runner.run(
+                        source=source,
+                        target=target,
+                        mapping=mapping,
+                        run_id=run_id,
+                        auto_approve=auto_approve,
+                        session_id=sid,
+                    )
             finally:
                 self._active_runs.discard(run_id)
 
@@ -1432,13 +1541,14 @@ class ControlPlaneManager:
             raise KeyError(f"Unknown run_id={run_id!r}")
         target = self.build_connector(cfg["target_conn_id"])
         target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
-        return await self.runner.apply_self_heal(
-            run_id=run_id,
-            target=target,
-            target_catalog=target_catalog,
-            mapping=cfg["mapping"],
-            auto_approve=auto_approve,
-        )
+        with use_ssrf_resolver(self._resolver):
+            return await self.runner.apply_self_heal(
+                run_id=run_id,
+                target=target,
+                target_catalog=target_catalog,
+                mapping=cfg["mapping"],
+                auto_approve=auto_approve,
+            )
 
     async def rollback_run(
         self,
@@ -1452,12 +1562,13 @@ class ControlPlaneManager:
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         target = self.build_connector(cfg["target_conn_id"])
-        return await self.runner.rollback(
-            run_id=run_id,
-            target=target,
-            mapping=cfg["mapping"],
-            confirm_sequence_gaps=confirm_sequence_gaps,
-        )
+        with use_ssrf_resolver(self._resolver):
+            return await self.runner.rollback(
+                run_id=run_id,
+                target=target,
+                mapping=cfg["mapping"],
+                confirm_sequence_gaps=confirm_sequence_gaps,
+            )
 
     def generate_certificate(
         self, run_id: str, *, session_id: str = "default"
@@ -1701,11 +1812,12 @@ class ControlPlaneManager:
         )
         rows: list[dict[str, Any]] = []
         try:
-            async for batch in conn.read_batches(entity_name, batch_size=min(limit, 1000)):
-                rows.extend(batch.to_pylist())
-                if len(rows) >= limit:
-                    rows = rows[:limit]
-                    break
+            with use_ssrf_resolver(self._resolver):
+                async for batch in conn.read_batches(entity_name, batch_size=min(limit, 1000)):
+                    rows.extend(batch.to_pylist())
+                    if len(rows) >= limit:
+                        rows = rows[:limit]
+                        break
         finally:
             if ephemeral and hasattr(conn, "close"):
                 conn.close()
@@ -1724,6 +1836,13 @@ class ControlPlaneManager:
     ) -> tuple[list[ProposedForeignKeyEdge], str | None, int, list[str]]:
         sid = self._assert_conn_access(conn_id, session_id)
         catalog = await self.get_catalog(conn_id, session_id=sid)
+        to_describe = [
+            name for name, ent in catalog.entities.items() if not ent.is_described
+        ][:15]
+        if to_describe:
+            with contextlib.suppress(Exception):
+                await self.ensure_entities_described(conn_id, to_describe, session_id=sid)
+            catalog = await self.get_catalog(conn_id, session_id=sid)
         tables: dict[str, pa.Table] = {}
         skipped_entities: list[str] = []
 
@@ -2874,6 +2993,7 @@ class ControlPlaneManager:
                     "entity_count": probed.entity_count,
                     "status": "connected",
                     "error": None,
+                    "error_detail": None,
                     "frontend_origin": frontend_origin,
                     "instance_url": norm_api.normalized_url,
                     "probe": probed.model_dump(mode="json"),
@@ -2884,6 +3004,7 @@ class ControlPlaneManager:
                 result_status="authenticated",
                 result_conn_id=None,
                 instance_url=None,
+                result_error_detail=None,
             )
             return {
                 "state": state,
@@ -2894,11 +3015,12 @@ class ControlPlaneManager:
                 "entity_count": None,
                 "status": "authenticated",
                 "error": None,
+                "error_detail": None,
                 "frontend_origin": frontend_origin,
                 "instance_url": None,
             }
         except ConnectionProbeError as exc:
-            # Credentials succeeded, but endpoint probing needs user guidance (keep vaulted creds!).
+            err_detail = exc.error_detail.model_dump(mode="json")
             err_msg = redact_text(exc.error_detail.plain_english_reason)
             if exc.error_detail.code in {"SSRF_BLOCKED", "PRIVATE_NETWORK_DISABLED"}:
                 if cred is not None:
@@ -2914,17 +3036,22 @@ class ControlPlaneManager:
                     "entity_count": None,
                     "status": "error",
                     "error": err_msg,
+                    "error_detail": err_detail,
                     "frontend_origin": frontend_origin,
                     "instance_url": session.instance_url,
                 }
-            resolved_inst = cred.extra.get("instance_url") if cred else session.instance_url
+            # Preserve vaulted OAuth credentials cleanly and report explicit discovery_failed!
+            resolved_inst = (
+                (cred.extra.get("instance_url") if cred else None) or session.instance_url
+            )
             resolved_prof = cred.profile_name if cred else session.profile_name
             self.broker.mark_session_completed(
                 session.session_id,
-                result_status="authenticated",
+                result_status="discovery_failed",
                 result_conn_id=None,
                 instance_url=resolved_inst,
                 result_error=err_msg,
+                result_error_detail=err_detail,
             )
             return {
                 "state": state,
@@ -2933,16 +3060,54 @@ class ControlPlaneManager:
                 "auth_profile": resolved_prof,
                 "protocol": None,
                 "entity_count": None,
-                "status": "authenticated",
+                "status": "discovery_failed",
                 "error": err_msg,
+                "error_detail": err_detail,
                 "frontend_origin": frontend_origin,
                 "instance_url": resolved_inst,
             }
         except Exception as exc:
+            err_msg = redact_text(str(exc)) or "OAuth sign-in could not complete."
+            resolved_inst = (
+                (cred.extra.get("instance_url") if cred else None) or session.instance_url
+            )
+            if cred is not None and resolved_inst and not isinstance(
+                exc, (SSRFBlockedError, SSRFResolutionError, ValueError)
+            ):
+                err_detail = ProbeErrorDetail(
+                    error_title="Connected account, but schema check failed",
+                    plain_english_reason=err_msg,
+                    suggested_fix=(
+                        "Verify your instance address and permissions, then click Retry Connection."
+                    ),
+                    technical_detail=err_msg,
+                    code="DISCOVERY_FAILED",
+                    steps=[],
+                ).model_dump(mode="json")
+                self.broker.mark_session_completed(
+                    session.session_id,
+                    result_status="discovery_failed",
+                    result_conn_id=None,
+                    instance_url=resolved_inst,
+                    result_error=err_msg,
+                    result_error_detail=err_detail,
+                )
+                return {
+                    "state": state,
+                    "conn_id": None,
+                    "profile_name": cred.profile_name,
+                    "auth_profile": cred.profile_name,
+                    "protocol": None,
+                    "entity_count": None,
+                    "status": "discovery_failed",
+                    "error": err_msg,
+                    "error_detail": err_detail,
+                    "frontend_origin": frontend_origin,
+                    "instance_url": resolved_inst,
+                }
             if cred is not None:
                 with contextlib.suppress(Exception):
                     self.broker.vault.delete(cred.profile_name)
-            err_msg = redact_text(str(exc)) or "OAuth sign-in could not complete."
             self.broker.mark_session_failed(session.session_id, err_msg)
             return {
                 "state": state,
@@ -2953,6 +3118,7 @@ class ControlPlaneManager:
                 "entity_count": None,
                 "status": "error",
                 "error": err_msg,
+                "error_detail": None,
                 "frontend_origin": frontend_origin,
                 "instance_url": session.instance_url,
             }
@@ -2971,6 +3137,12 @@ class ControlPlaneManager:
             if session.status == AuthSessionStatus.FAILED
             else "pending"
         )
+        raw_detail = session.result_error_detail
+        parsed_detail = (
+            ProbeErrorDetail.model_validate(raw_detail)
+            if isinstance(raw_detail, dict)
+            else None
+        )
         return OAuthStatusResponse(
             state=session.state,
             status=status_label,
@@ -2985,6 +3157,7 @@ class ControlPlaneManager:
             protocol=session.result_protocol,
             entity_count=session.result_entity_count,
             error=session.result_error,
+            error_detail=parsed_detail,
         )
 
     async def _probe_http_connection(
@@ -3905,7 +4078,7 @@ class ControlPlaneManager:
                     allow_private_network=req.allow_private_network,
                     inner_transport=self._transport_override,
                     resolver=self._resolver,
-                    timeout=_PROBE_TIMEOUT,
+                    timeout=DISCOVERY_TIMEOUT,
                 )
                 if exact_gql_client is not None:
                     exact_gql_client.event_hooks["response"] = [_capture_response]
@@ -3917,7 +4090,7 @@ class ControlPlaneManager:
                         allow_private_network=req.allow_private_network,
                         inner_transport=self._transport_override,
                         resolver=self._resolver,
-                        timeout=_PROBE_TIMEOUT,
+                        timeout=DISCOVERY_TIMEOUT,
                         validate_base_url=False,
                     )
                     discovery_client.event_hooks["response"] = [_capture_response]
@@ -3928,7 +4101,7 @@ class ControlPlaneManager:
                     allow_private_network=req.allow_private_network,
                     inner_transport=self._transport_override,
                     resolver=self._resolver,
-                    timeout=_PROBE_TIMEOUT,
+                    timeout=DISCOVERY_TIMEOUT,
                     validate_base_url=False,
                 )
                 extra_discovery_client.event_hooks["response"] = [_capture_response]
@@ -3936,6 +4109,7 @@ class ControlPlaneManager:
 
             probe_succeeded = False
             last_responses.clear()
+            self._catalog_cache.pop(conn_id, None)
             try:
                 with skip_base_url_validation():
                     connector = self.build_connector(conn_id)
@@ -3946,7 +4120,7 @@ class ControlPlaneManager:
                     with contextlib.suppress(Exception):
                         await old_inner_client.aclose()
                 catalog = await asyncio.wait_for(
-                    connector.discover_schema(), timeout=_PROBE_OVERALL_SECONDS
+                    connector.discover_schema(), timeout=DISCOVERY_OVERALL_SECONDS
                 )
                 if any(
                     r.status_code == 200 and self._is_html_login_response(r)
@@ -4119,6 +4293,7 @@ class ControlPlaneManager:
                     fk_count=len(ent.foreign_keys),
                     side_effect_count=len(ent.side_effects),
                     row_count=None,
+                    is_described=ent.is_described,
                 )
                 for _, ent in sorted(catalog.entities.items())
             ]

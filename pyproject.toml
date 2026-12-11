@@ -31,6 +31,7 @@ dependencies = [
     "rich>=13.7.0",
     "sqlalchemy>=2.0.30",
     "typer>=0.12.3",
+    "tzdata>=2024.1",
     "uvicorn[standard]>=0.30.0",
     "xlrd>=2.0.1",
 ]

@@ -36,6 +36,7 @@ from gtadx.engine.events import RunEventType
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.hitl.gates import RunState
+from gtadx.profiles.loader import load_yaml_profile_spec
 from gtadx.schema.ir import (
     EntityMapping,
     EntitySchema,
@@ -45,6 +46,7 @@ from gtadx.schema.ir import (
     MappingSpec,
     SchemaCatalog,
     SideEffectDescriptor,
+    normalize_field_type,
 )
 from gtadx.security.ssrf import SSRFBlockedError, use_ssrf_resolver
 
@@ -1222,34 +1224,32 @@ def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_pr
         assert "prompt" not in silent_qs
 
         # 3. Complete Salesforce callback -> hits /services/data/v61.0/sobjects WITH Bearer,
-        # ignores bare "/" HTML login trap, discovers capped live SObjects + FKs, returns connected!
+        # skips eager per-entity /describe calls (2-phase lazy discovery) and returns connected!
         cb = client.get(f"/auth/oauth/callback?code=sf-code-1&state={sf_body['state']}")
         assert cb.status_code == 200
         assert "sf-live-tok-99" not in cb.text
         assert '"status":"connected"' in cb.text.replace("\\u002f", "/")
-        assert '"entity_count":50' in cb.text
+        assert '"entity_count":250' in cb.text
 
         status_resp = client.get(f"/auth/oauth/status/{sf_body['state']}").json()
         assert status_resp["status"] == "connected"
         assert status_resp["conn_id"] is not None
         assert status_resp["auth_profile"] == sf_body["profile_name"]
         assert status_resp["instance_url"] == "https://acme.my.salesforce.com"
-        assert status_resp["entity_count"] == 50
+        assert status_resp["entity_count"] == 250
 
-        # Confirm root HTML trap was NOT hit and Bearer was forwarded to both /sobjects & /describe
+        # Confirm root HTML trap was NOT hit and 0 /describe calls happened during Step 1 connect
         assert all(p not in {"", "/"} for p, _ in observed_calls)
         assert ("/services/data/v61.0/sobjects", "Bearer sf-live-tok-99") in observed_calls
-        assert (
-            "/services/data/v61.0/sobjects/Account/describe",
-            "Bearer sf-live-tok-99",
-        ) in observed_calls
+        assert not any(p.endswith("/describe") for p, _ in observed_calls)
 
-        # Confirm live discovered custom object & foreign key exist on registered connection
+        # Confirm live discovered custom object & lazy Contact /describe FK resolution
         ents = client.get(
             f"/connections/{status_resp['conn_id']}/entities?search=Invoice"
         ).json()
         assert ents["total"] == 1
         assert ents["entities"][0]["name"] == "Invoice__c"
+        assert ents["entities"][0]["is_described"] is False
 
         contact_detail = client.get(
             f"/connections/{status_resp['conn_id']}/entities/Contact"
@@ -1258,6 +1258,11 @@ def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_pr
             fk["source_field"] == "AccountId" and fk["target_entity"] == "Account"
             for fk in contact_detail["foreign_keys"]
         )
+        assert (
+            "/services/data/v61.0/sobjects/Contact/describe",
+            "Bearer sf-live-tok-99",
+        ) in observed_calls
+        assert not any("/Account/describe" in p for p, _ in observed_calls)
 
         # 4. Subsequent manual probeConnection using preserved auth_profile succeeds cleanly
         reprobe = client.post(
@@ -1283,3 +1288,455 @@ def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_pr
         assert auto_ok.json()["detected_protocol"] == "openapi3"
 
     mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_m6_2_normalize_field_type_all_enterprise_types() -> None:
+    expected = {
+        "datetime": FieldType.TIMESTAMP_UTC,
+        "dateTime": FieldType.TIMESTAMP_UTC,
+        "timestamp": FieldType.TIMESTAMP_UTC,
+        "timestamptz": FieldType.TIMESTAMP_UTC,
+        "date": FieldType.DATE,
+        "time": FieldType.STRING,
+        "int": FieldType.INT64,
+        "integer": FieldType.INT64,
+        "long": FieldType.INT64,
+        "int64": FieldType.INT64,
+        "double": FieldType.FLOAT64,
+        "currency": FieldType.FLOAT64,
+        "percent": FieldType.FLOAT64,
+        "decimal": FieldType.FLOAT64,
+        "number": FieldType.FLOAT64,
+        "boolean": FieldType.BOOLEAN,
+        "bool": FieldType.BOOLEAN,
+        "json": FieldType.JSON,
+        "object": FieldType.JSON,
+        "array": FieldType.JSON,
+        "base64": FieldType.BINARY,
+        "binary": FieldType.BINARY,
+        "blob": FieldType.BINARY,
+        "string": FieldType.STRING,
+        "id": FieldType.STRING,
+        "reference": FieldType.STRING,
+        "picklist": FieldType.STRING,
+        "multipicklist": FieldType.STRING,
+        "email": FieldType.STRING,
+        "phone": FieldType.STRING,
+        "textarea": FieldType.STRING,
+        "unknown_custom_type": FieldType.STRING,
+    }
+    for raw_t, canonical in expected.items():
+        mapped = normalize_field_type(raw_t)
+        assert isinstance(mapped, FieldType)
+        assert mapped == canonical
+
+    describe_fields = [
+        {"name": "Id", "type": "id", "nillable": False, "createable": False},
+        {"name": "CreatedDate", "type": "datetime", "nillable": False, "createable": False},
+        {"name": "CloseDate", "type": "date", "nillable": True, "createable": True},
+        {"name": "PreferredTime", "type": "time", "nillable": True, "createable": True},
+        {"name": "AnnualRevenue", "type": "currency", "nillable": True, "createable": True},
+        {"name": "WinProbability", "type": "percent", "nillable": True, "createable": True},
+        {"name": "Score", "type": "double", "nillable": True, "createable": True},
+        {"name": "Employees", "type": "int", "nillable": True, "createable": True},
+        {"name": "IsActive", "type": "boolean", "nillable": False, "createable": True},
+        {"name": "Stage", "type": "picklist", "nillable": True, "createable": True},
+        {"name": "ParentId", "type": "reference", "nillable": True, "createable": True},
+        {"name": "ContactEmail", "type": "email", "nillable": True, "createable": True},
+        {"name": "PhoneNum", "type": "phone", "nillable": True, "createable": True},
+        {"name": "Notes", "type": "textarea", "nillable": True, "createable": True},
+        {"name": "RawAttachment", "type": "base64", "nillable": True, "createable": True},
+        {"name": "BillingAddress", "type": "address", "nillable": True, "createable": False},
+        {"name": "VendorWeirdType__x", "type": "unknown_custom_type", "nillable": True},
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/services/data/v61.0/sobjects":
+            return httpx.Response(
+                200, json={"sobjects": [{"name": "Account", "queryable": True}]}
+            )
+        if request.url.path == "/services/data/v61.0/sobjects/Account/describe":
+            return httpx.Response(200, json={"name": "Account", "fields": describe_fields})
+        return httpx.Response(404)
+
+    spec = load_yaml_profile_spec(
+        "salesforce_bulk_v2",
+        base_url="https://api.example.com",
+        allow_private_network=True,
+    )
+    conn = YAMLSpecConnector(spec, inner_transport=httpx.MockTransport(handler))
+    cat = await conn.discover_schema()
+    assert cat.entities["Account"].is_described is False
+    hydrated = await conn.describe_entities(["Account"])
+    assert len(hydrated) == 1
+    by_name = {f.name: f for f in hydrated[0].fields}
+    assert by_name["CreatedDate"].field_type == FieldType.TIMESTAMP_UTC
+    assert by_name["CloseDate"].field_type == FieldType.DATE
+    assert by_name["AnnualRevenue"].field_type == FieldType.FLOAT64
+    assert by_name["RawAttachment"].field_type == FieldType.BINARY
+    assert by_name["RawAttachment"].readable is False
+    assert by_name["BillingAddress"].compound is True
+    assert by_name["BillingAddress"].readable is False
+    assert by_name["VendorWeirdType__x"].field_type == FieldType.STRING
+    await conn.aclose()
+
+
+def test_m6_2_lazy_discovery_two_phase_file_export_and_cache(tmp_path: Path) -> None:
+    describe_calls: list[str] = []
+
+    async def sf_handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/services/data/v61.0/sobjects":
+            return httpx.Response(
+                200,
+                json={
+                    "sobjects": [
+                        {"name": "Account", "queryable": True, "createable": True},
+                        {"name": "Contact", "queryable": True, "createable": True},
+                        {"name": "Lead", "queryable": True, "createable": True},
+                    ]
+                },
+            )
+        if p.startswith("/services/data/v61.0/sobjects/") and p.endswith("/describe"):
+            obj = p.split("/")[-2]
+            describe_calls.append(obj)
+            return httpx.Response(
+                200,
+                json={
+                    "name": obj,
+                    "fields": [
+                        {"name": "Id", "type": "id", "nillable": False, "createable": False},
+                        {"name": "Name", "type": "string", "nillable": False, "createable": True},
+                        {
+                            "name": "Revenue",
+                            "type": "currency",
+                            "nillable": True,
+                            "createable": True,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    mgr = ControlPlaneManager(
+        state_db_path=tmp_path / "lazy.sqlite",
+        transport_override=httpx.MockTransport(sf_handler),
+        resolver=_public_dns,
+    )
+    app = create_control_plane_app(mgr)
+    with TestClient(app) as client:
+        probe = client.post(
+            "/connections/probe",
+            json={
+                "conn_id": "sf_src",
+                "role": "source",
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "endpoint_url": "https://lazy.my.salesforce.com",
+            },
+        )
+        assert probe.status_code == 200
+        assert probe.json()["entity_count"] == 3
+        assert describe_calls == []  # 0 /describe calls on Connect!
+
+        # Register mirroring file_export destination
+        reg_tgt = client.post(
+            "/connections",
+            json={
+                "conn_id": "exp_tgt",
+                "role": "target",
+                "protocol": "file_export",
+                "endpoint_url": "export://cleaned.xlsx",
+                "export_format": "xlsx",
+                "target_mirror_conn_id": "sf_src",
+            },
+        )
+        assert reg_tgt.status_code == 200
+
+        # Compile mapping for ONLY Account -> describes ONLY Account once & mirrors to exp_tgt
+        compiled = client.post(
+            "/mappings/compile",
+            json={
+                "source_conn_id": "sf_src",
+                "source_entity": "Account",
+                "target_conn_id": "exp_tgt",
+                "target_entity": "Account",
+            },
+        )
+        assert compiled.status_code == 200, compiled.text
+        assert describe_calls == ["Account"]
+        field_pairs = {
+            (fm["source_field"], fm["target_field"])
+            for fm in compiled.json()["mapping_spec"]["entities"][0]["field_mappings"]
+        }
+        assert ("Name", "Name") in field_pairs
+        assert ("Revenue", "Revenue") in field_pairs
+
+        # Repeat get_entity_detail + compile_mapping hits cache (0 extra /describe calls!)
+        ent_detail = client.get("/connections/sf_src/entities/Account")
+        assert ent_detail.status_code == 200
+        assert describe_calls == ["Account"]
+
+        tgt_detail = client.get("/connections/exp_tgt/entities/Account")
+        assert tgt_detail.status_code == 200
+        assert any(f["name"] == "Revenue" for f in tgt_detail.json()["entity"]["fields"])
+
+    mgr.close()
+
+
+def test_m6_2_oauth_callback_discovery_failed_preserves_auth_profile(tmp_path: Path) -> None:
+    discovery_healthy = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/services/oauth2/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "tok-recovery-1",
+                    "refresh_token": "ref-recovery-1",
+                    "instance_url": "https://flaky.my.salesforce.com",
+                },
+            )
+        if not discovery_healthy:
+            return httpx.Response(503, json={"message": "Service temporarily unavailable"})
+        if request.url.path == "/services/data/v61.0/sobjects":
+            assert request.headers.get("Authorization") == "Bearer tok-recovery-1"
+            return httpx.Response(
+                200,
+                json={"sobjects": [{"name": "Account", "queryable": True, "createable": True}]},
+            )
+        return httpx.Response(404)
+
+    registry = OAuthProviderRegistry.from_env(
+        {
+            "GTADX_OAUTH_SALESFORCE_CLIENT_ID": "sf-cid",
+            "GTADX_OAUTH_SALESFORCE_CLIENT_SECRET": "sf-csec",
+        }
+    )
+    mgr = ControlPlaneManager(
+        state_db_path=tmp_path / "disc_fail.sqlite",
+        oauth_registry=registry,
+        transport_override=httpx.MockTransport(handler),
+        resolver=_public_dns,
+    )
+    app = create_control_plane_app(mgr)
+    with TestClient(app) as client:
+        start = client.post(
+            "/auth/oauth/start",
+            json={
+                "provider_id": "salesforce",
+                "side": "source",
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "frontend_origin": "http://localhost:3000",
+            },
+        ).json()
+
+        cb = client.get(f"/auth/oauth/callback?code=c1&state={start['state']}")
+        assert cb.status_code == 200
+        assert '"status":"discovery_failed"' in cb.text.replace("\\u002f", "/")
+        assert '"status":"authenticated"' not in cb.text
+
+        st = client.get(f"/auth/oauth/status/{start['state']}").json()
+        assert st["status"] == "discovery_failed"
+        assert st["auth_profile"] == start["profile_name"]
+        assert st["instance_url"] == "https://flaky.my.salesforce.com"
+        assert st["error_detail"] is not None
+        assert st["error_detail"]["code"] == "UPSTREAM_ERROR"
+
+        # Now upstream recovers; retrying with preserved auth_profile connects seamlessly!
+        discovery_healthy = True
+        retry = client.post(
+            "/connections/probe",
+            json={
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "endpoint_url": st["instance_url"],
+                "auth_profile": st["auth_profile"],
+            },
+        )
+        assert retry.status_code == 200
+        assert retry.json()["status"] == "connected"
+
+    mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_m6_2_yaml_spec_full_lifecycle_read_bulk_write_quarantine_and_undo() -> None:
+    deleted_ids: list[str] = []
+    soql_queries: list[str] = []
+    job_counter = 0
+    uploaded_csvs: list[str] = []
+
+    async def sf_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal job_counter
+        path = request.url.path
+        if path == "/services/data/v61.0/sobjects":
+            return httpx.Response(
+                200,
+                json={
+                    "sobjects": [
+                        {
+                            "name": "Account",
+                            "queryable": True,
+                            "createable": True,
+                            "updateable": True,
+                            "deletable": True,
+                        }
+                    ]
+                },
+            )
+        if path == "/services/data/v61.0/sobjects/Account/describe":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Account",
+                    "fields": [
+                        {"name": "Id", "type": "id", "nillable": False, "createable": False},
+                        {"name": "Name", "type": "string", "nillable": False, "createable": True},
+                        {
+                            "name": "CreatedDate",
+                            "type": "datetime",
+                            "nillable": True,
+                            "createable": False,
+                        },
+                        {
+                            "name": "AnnualRevenue",
+                            "type": "currency",
+                            "nillable": True,
+                            "createable": True,
+                        },
+                        {
+                            "name": "BillingAddress",
+                            "type": "address",
+                            "nillable": True,
+                            "createable": False,
+                        },
+                        {
+                            "name": "LogoBlob",
+                            "type": "base64",
+                            "nillable": True,
+                            "createable": True,
+                        },
+                    ],
+                },
+            )
+        if path == "/services/data/v61.0/tooling/query":
+            return httpx.Response(403, json=[{"errorCode": "INSUFFICIENT_ACCESS"}])
+        if path == "/services/data/v61.0/query":
+            q = request.url.params.get("q", "")
+            soql_queries.append(q)
+            return httpx.Response(
+                200,
+                json={
+                    "done": False,
+                    "nextRecordsUrl": "/services/data/v61.0/query/page2",
+                    "records": [
+                        {
+                            "attributes": {"type": "Account"},
+                            "Id": "001SRC1",
+                            "Name": "Northwind",
+                            "CreatedDate": "2026-12-01T10:15:30.000+0000",
+                            "AnnualRevenue": 150000.5,
+                        }
+                    ],
+                },
+            )
+        if path == "/services/data/v61.0/query/page2":
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "records": [
+                        {
+                            "attributes": {"type": "Account"},
+                            "Id": "001SRC2",
+                            "Name": "Globex",
+                            "CreatedDate": "2026-12-02T08:00:00Z",
+                            "AnnualRevenue": 42000.0,
+                        }
+                    ],
+                },
+            )
+        if request.method == "POST" and path == "/services/data/v61.0/jobs/ingest":
+            job_counter += 1
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["object"] == "Account"
+            assert body["operation"] == "insert"  # Dynamically switches when no externalIdField
+            assert "externalIdFieldName" not in body
+            return httpx.Response(201, json={"id": f"bulk-{job_counter}", "state": "Open"})
+        if (
+            request.method == "PUT"
+            and path.startswith("/services/data/v61.0/jobs/ingest/")
+            and path.endswith("/batches")
+        ):
+            uploaded_csvs.append(request.content.decode("utf-8"))
+            return httpx.Response(201)
+        if request.method == "PATCH" and path.startswith("/services/data/v61.0/jobs/ingest/"):
+            return httpx.Response(200, json={"id": "bulk-1", "state": "UploadComplete"})
+        if request.method == "GET" and path == "/services/data/v61.0/jobs/ingest/bulk-1":
+            return httpx.Response(200, json={"id": "bulk-1", "state": "JobComplete"})
+        if request.method == "GET" and path.endswith("/successfulResults"):
+            return httpx.Response(
+                200, text="sf__Id,Name,AnnualRevenue\n001TGT2,Globex,42000.0\n"
+            )
+        if request.method == "GET" and path.endswith("/failedResults"):
+            return httpx.Response(
+                200, text="sf__Error,Name,AnnualRevenue\nREQUIRED_FIELD_MISSING,BadRow,10.0\n"
+            )
+        if request.method == "DELETE" and path.startswith("/services/data/v61.0/sobjects/Account/"):
+            deleted_ids.append(path.split("/")[-1])
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    async def noop_sleep(_: float) -> None:
+        return None
+
+    spec = load_yaml_profile_spec(
+        "salesforce_bulk_v2",
+        base_url="https://api.example.com",
+        allow_private_network=True,
+    )
+    conn = YAMLSpecConnector(
+        spec,
+        inner_transport=httpx.MockTransport(sf_handler),
+        sleep_fn=noop_sleep,
+    )
+    try:
+        cat = await conn.discover_schema()
+        assert cat.entities["Account"].is_described is False
+
+        # Restricted Tooling API 403 must degrade gracefully to empty warnings
+        side_effects = await conn.inspect_side_effects()
+        assert side_effects == []
+
+        # read_batches lazy-describes, excludes compound/binary, parses ISO timestamps
+        batches = [b async for b in conn.read_batches("Account", batch_size=10)]
+        assert len(batches) == 2
+        assert len(soql_queries) == 1
+        assert "BillingAddress" not in soql_queries[0]
+        assert "LogoBlob" not in soql_queries[0]
+        assert "CreatedDate" in soql_queries[0]
+        rows = [r for b in batches for r in b.to_pylist()]
+        assert [r["Name"] for r in rows] == ["Northwind", "Globex"]
+
+        # Mixed partial failure insert without external_id correlates exact target IDs!
+        in_batch = pa.Table.from_pylist(
+            [
+                {"__source_id": "s_bad", "Name": "BadRow", "AnnualRevenue": 10.0},
+                {"__source_id": "s_ok", "Name": "Globex", "AnnualRevenue": 42000.0},
+            ]
+        )
+        write_res = await conn.write_batch("Account", in_batch, mode="insert")
+        by_sid = {r.source_id: r for r in write_res}
+        assert by_sid["s_bad"].status == "REJECTED"
+        assert "REQUIRED_FIELD_MISSING" in (by_sid["s_bad"].error or "")
+        assert by_sid["s_ok"].status == "SUCCEEDED"
+        assert by_sid["s_ok"].target_id == "001TGT2"
+
+        # Compensate (Undo Transfer) sends DELETE with the minted target ID
+        await conn.compensate("Account", action="delete", target_id="001TGT2")
+        assert deleted_ids == ["001TGT2"]
+    finally:
+        await conn.aclose()

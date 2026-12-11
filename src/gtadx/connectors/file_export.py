@@ -124,38 +124,42 @@ class FileExportConnector:
         slug = re.sub(r"[^A-Za-z0-9_]", "_", entity_name).strip("_") or f"entity_{idx}"
         return f"exp_{idx}_{slug}"
 
+    def _clone_entity_for_export(self, ent: EntitySchema) -> EntitySchema:
+        fields = [
+            f.model_copy(
+                deep=True,
+                update={"read_only": False, "is_auto_number": False},
+            )
+            for f in ent.fields
+            if f.name != "__row_id"
+        ]
+        fks = [
+            fk.model_copy(deep=True)
+            for fk in ent.foreign_keys
+            if fk.source_field != "__row_id" and fk.target_field != "__row_id"
+        ]
+        return EntitySchema(
+            name=ent.name,
+            primary_key=ent.primary_key,
+            key_fields=list(ent.key_fields),
+            natural_keys=list(ent.natural_keys),
+            external_id_field=ent.external_id_field,
+            soft_delete_field=ent.soft_delete_field,
+            fields=fields,
+            foreign_keys=fks,
+            side_effects=[],
+            supports_patch=True,
+            supports_delete=True,
+            supports_upsert=False,
+            is_described=ent.is_described,
+        )
+
     def configure_schema(self, catalog: SchemaCatalog) -> SchemaCatalog:
         """Initialize target schema and empty DuckDB staging tables from an explicit catalog."""
         self._written_entities.clear()
         cloned_entities: dict[str, EntitySchema] = {}
         for idx, (ent_name, ent) in enumerate(catalog.entities.items(), start=1):
-            fields = [
-                f.model_copy(
-                    deep=True,
-                    update={"read_only": False, "is_auto_number": False},
-                )
-                for f in ent.fields
-                if f.name != "__row_id"
-            ]
-            fks = [
-                fk.model_copy(deep=True)
-                for fk in ent.foreign_keys
-                if fk.source_field != "__row_id" and fk.target_field != "__row_id"
-            ]
-            cloned_entities[ent_name] = EntitySchema(
-                name=ent_name,
-                primary_key=ent.primary_key,
-                key_fields=list(ent.key_fields),
-                natural_keys=list(ent.natural_keys),
-                external_id_field=ent.external_id_field,
-                soft_delete_field=ent.soft_delete_field,
-                fields=fields,
-                foreign_keys=fks,
-                side_effects=[],
-                supports_patch=True,
-                supports_delete=True,
-                supports_upsert=False,
-            )
+            cloned_entities[ent_name] = self._clone_entity_for_export(ent)
             self._create_or_replace_duckdb_table(ent_name, cloned_entities[ent_name], idx)
 
         self._catalog = SchemaCatalog(
@@ -164,6 +168,16 @@ class FileExportConnector:
             entities=cloned_entities,
         )
         return self._catalog.model_copy(deep=True)
+
+    def sync_entities(self, entities: dict[str, EntitySchema]) -> None:
+        """Update schemas for newly hydrated entities cleanly without disturbing siblings."""
+        next_idx = len(self._catalog.entities) + 1
+        for ent_name, ent in entities.items():
+            cloned = self._clone_entity_for_export(ent)
+            self._catalog.entities[ent_name] = cloned
+            if ent_name not in self._written_entities:
+                self._create_or_replace_duckdb_table(ent_name, cloned, next_idx)
+                next_idx += 1
 
     def configure_from_source(self, source_catalog: SchemaCatalog) -> SchemaCatalog:
         """Clone source catalog entities into writable file_export target schemas."""

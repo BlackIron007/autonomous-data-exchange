@@ -13,7 +13,8 @@ metadata_discovery:
   fields_jmespath: fields
   field_name_field: name
   field_type_field: type
-  max_entities: 50
+  lazy_describe: true
+  max_entities: 250
   max_described_entities: 25
   max_concurrent_describes: 8
   priority_entities:
@@ -25,6 +26,33 @@ metadata_discovery:
     - Contract
     - Order
     - Product2
+side_effects_probe:
+  method: GET
+  path: /services/data/${api_version}/tooling/query
+  query_param: q
+  query_template: "SELECT Id, ValidationName FROM ValidationRule WHERE Active = true"
+  items_jmespath: records
+  id_jmespath: Id
+default_entity:
+  primary_key: Id
+  read:
+    method: GET
+    path: /services/data/${api_version}/query
+    query_param: q
+    query_template: "SELECT {fields} FROM {entity}"
+    items_jmespath: records
+    next_url_jmespath: nextRecordsUrl
+    id_jmespath: Id
+  insert:
+    method: POST
+    path: /services/data/${api_version}/sobjects/{entity}
+    id_jmespath: id
+  patch:
+    method: PATCH
+    path: /services/data/${api_version}/sobjects/{entity}/{id}
+  delete:
+    method: DELETE
+    path: /services/data/${api_version}/sobjects/{entity}/{id}
 composite_graph:
   path: /services/data/${api_version}/composite/graph
   max_subrequests: 500
@@ -50,9 +78,24 @@ entities:
         target_entity: Contact
         target_field: id
         nullable: false
+    read:
+      method: GET
+      path: /services/data/${api_version}/query
+      query_param: q
+      query_template: "SELECT {fields} FROM Account"
+      items_jmespath: records
+      next_url_jmespath: nextRecordsUrl
+      id_jmespath: Id
     insert:
       method: POST
       path: /services/data/${api_version}/sobjects/Account
+      id_jmespath: id
+    patch:
+      method: PATCH
+      path: /services/data/${api_version}/sobjects/Account/{id}
+    delete:
+      method: DELETE
+      path: /services/data/${api_version}/sobjects/Account/{id}
   Contact:
     primary_key: id
     fields:
@@ -72,6 +115,21 @@ entities:
         target_entity: Account
         target_field: id
         nullable: false
+    read:
+      method: GET
+      path: /services/data/${api_version}/query
+      query_param: q
+      query_template: "SELECT {fields} FROM Contact"
+      items_jmespath: records
+      next_url_jmespath: nextRecordsUrl
+      id_jmespath: Id
     insert:
       method: POST
       path: /services/data/${api_version}/sobjects/Contact
+      id_jmespath: id
+    patch:
+      method: PATCH
+      path: /services/data/${api_version}/sobjects/Contact/{id}
+    delete:
+      method: DELETE
+      path: /services/data/${api_version}/sobjects/Contact/{id}

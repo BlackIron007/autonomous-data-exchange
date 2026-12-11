@@ -75,6 +75,7 @@ class AuthSession(BaseModel):
     result_protocol: str | None = None
     result_entity_count: int | None = None
     result_error: str | None = None
+    result_error_detail: dict[str, Any] | None = None
 
 
 class ConnectionBroker:
@@ -236,6 +237,7 @@ class ConnectionBroker:
         result_protocol: str | None = None,
         result_entity_count: int | None = None,
         result_error: str | None = None,
+        result_error_detail: dict[str, Any] | None = None,
     ) -> AuthSession | None:
         with self._db_lock:
             row = self._conn.execute(
@@ -252,6 +254,7 @@ class ConnectionBroker:
                 "result_protocol": result_protocol,
                 "result_entity_count": result_entity_count,
                 "result_error": result_error,
+                "result_error_detail": result_error_detail,
             }
             if instance_url:
                 updates["instance_url"] = instance_url

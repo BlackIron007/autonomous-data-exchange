@@ -998,6 +998,41 @@ export function Step1Connect({
       return;
     }
 
+    if (outcome.status === "discovery_failed") {
+      const resolvedFailedProfile = outcome.auth_profile ?? outcome.profile_name;
+      const errInfo = outcome.error_detail;
+      const reason =
+        errInfo?.plain_english_reason ||
+        outcome.error ||
+        "We signed you in, but could not load tables from the server.";
+      setSide((prev) => ({
+        ...prev,
+        probing: false,
+        expanded: true,
+        oauthPending: null,
+        oauthAuthProfile: resolvedFailedProfile,
+        endpointUrl: outcome.instance_url ?? prev.endpointUrl,
+        conn: null,
+        entities: [],
+        steps:
+          errInfo && Array.isArray(errInfo.steps) && errInfo.steps.length > 0
+            ? errInfo.steps
+            : prev.steps,
+        needsAuthRetry: false,
+        errorDetail: {
+          status: 502,
+          errorTitle: errInfo?.error_title || "Signed in, but could not load tables",
+          reason,
+          suggestedFix:
+            errInfo?.suggested_fix ||
+            "Verify your instance address or permissions, then click Retry Connection.",
+          technicalDetail: errInfo?.technical_detail || reason,
+          code: errInfo?.code || "DISCOVERY_FAILED",
+        },
+      }));
+      return;
+    }
+
     if (outcome.status === "connected" && outcome.conn_id) {
       const resolvedProfile = outcome.auth_profile ?? outcome.profile_name;
       try {
@@ -1289,6 +1324,10 @@ export function Step1Connect({
           protocol: typeof data.protocol === "string" ? data.protocol : null,
           entity_count: typeof data.entity_count === "number" ? data.entity_count : null,
           error: typeof data.error === "string" ? data.error : null,
+          error_detail:
+            data.error_detail && typeof data.error_detail === "object"
+              ? (data.error_detail as OAuthStatusResult["error_detail"])
+              : null,
         });
       };
 
@@ -2556,6 +2595,20 @@ export function Step1Connect({
               </div>
             </div>
 
+            {side.oauthAuthProfile && !side.needsAuthRetry && (
+              <div className="pt-1 flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={side.probing}
+                  onClick={() => void handleProbeSide(role)}
+                  data-testid={`${role}-retry-connection-btn`}
+                  className="px-3 py-1.5 rounded bg-gt-purple hover:bg-gt-purpleDark text-white font-medium disabled:opacity-50"
+                >
+                  {side.probing ? "Checking..." : "Retry Connection"}
+                </button>
+              </div>
+            )}
+
             {side.needsAuthRetry && (
               <div
                 data-testid={`${role}-auth-retry-box`}
@@ -2711,7 +2764,9 @@ export function Step1Connect({
                         )}
                       </div>
                       <div className="text-xs text-gt-slate">
-                        {ent.field_count} columns
+                        {ent.is_described === false
+                          ? "Fields load when selected"
+                          : `${ent.field_count} columns`}
                         {typeof ent.row_count === "number"
                           ? ` • ${ent.row_count.toLocaleString()} rows`
                           : ""}
