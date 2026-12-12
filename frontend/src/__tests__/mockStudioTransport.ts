@@ -370,6 +370,7 @@ export class MockStudioTransport implements StudioTransport {
       protocol: input.protocol === "sql" ? "sql" : "openapi3",
       endpoint_url: input.endpoint_url,
       auth_profile: input.auth_profile ?? null,
+      profile_template: input.profile_template ?? null,
       allow_private_network: Boolean(input.allow_private_network),
     };
     this.connections.set(connId, summary);
@@ -460,7 +461,10 @@ export class MockStudioTransport implements StudioTransport {
     params: { search?: string; limit?: number; offset?: number } = {}
   ): Promise<PaginatedEntitiesResponse> {
     this.record("listEntities", connId, params);
-    const ents = this.entitiesByConn.get(connId) ?? [];
+    const needle = (params.search ?? "").trim().toLowerCase();
+    const ents = (this.entitiesByConn.get(connId) ?? []).filter(
+      (e) => !needle || e.name.toLowerCase().includes(needle)
+    );
     const items: EntityListItem[] = ents.map((e) => ({
       name: e.name,
       primary_key: e.primary_key,
@@ -468,6 +472,7 @@ export class MockStudioTransport implements StudioTransport {
       fk_count: e.foreign_keys.length,
       side_effect_count: e.side_effects.length,
       row_count: this.rowCountsByConnEntity.get(`${connId}:${e.name}`) ?? 6,
+      is_described: e.fields.length > 0,
     }));
     const offset = params.offset ?? 0;
     const limit = params.limit ?? 50;

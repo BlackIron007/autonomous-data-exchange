@@ -305,7 +305,7 @@ def test_universal_pkce_popup_callback_status_replay_and_security(tmp_path: Path
         con.close()
         assert "demo-csec-confidential" not in row_dump
 
-        # 3. Complete callback -> exchanges code, vaults tokens, discovers Customer, postMessage
+        # 3. Complete callback -> exchanges code & vaults tokens cleanly (no discovery here)
         cb = client.get(
             f"/auth/oauth/callback?code=auth-code-777&state={state}",
         )
@@ -316,6 +316,7 @@ def test_universal_pkce_popup_callback_status_replay_and_security(tmp_path: Path
         assert "demo-csec-confidential" not in html_doc
         assert '"https://studio.example.com"' in html_doc.replace("\\u002f", "/")
         assert '"*"' not in html_doc
+        assert '"status":"ready_to_probe"' in html_doc.replace("\\u002f", "/")
 
         assert len(seen_token_forms) == 1
         assert seen_token_forms[0]["client_secret"] == ["demo-csec-confidential"]
@@ -335,8 +336,23 @@ def test_universal_pkce_popup_callback_status_replay_and_security(tmp_path: Path
         # 5. Polling status works for owning session A, returns 404 for session B
         st_a = client.get(f"/auth/oauth/status/{state}", headers=hdr_a)
         assert st_a.status_code == 200
-        assert st_a.json()["status"] == "connected"
-        assert st_a.json()["conn_id"] is not None
+        assert st_a.json()["status"] == "ready_to_probe"
+        assert st_a.json()["conn_id"] is None
+        assert st_a.json()["auth_profile"] == start_body["profile_name"]
+        assert st_a.json()["instance_url"] == "https://api.tenant.example.com"
+
+        # Auto-probe triggered by frontend connects using auth_profile cleanly
+        probed_a = client.post(
+            "/connections/probe",
+            headers=hdr_a,
+            json={
+                "protocol": "auto",
+                "endpoint_url": st_a.json()["instance_url"],
+                "auth_profile": st_a.json()["auth_profile"],
+            },
+        )
+        assert probed_a.status_code == 200
+        assert probed_a.json()["status"] == "connected"
 
         st_b = client.get(f"/auth/oauth/status/{state}", headers=hdr_b)
         assert st_b.status_code == 404
@@ -1223,20 +1239,37 @@ def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_pr
         silent_qs = parse_qs(urlparse(st_silent["authorize_url"]).query)
         assert "prompt" not in silent_qs
 
-        # 3. Complete Salesforce callback -> hits /services/data/v61.0/sobjects WITH Bearer,
-        # skips eager per-entity /describe calls (2-phase lazy discovery) and returns connected!
+        # 3. Complete Salesforce callback -> exchanges code cleanly (0 API probe/describe calls)
+        # returns ready_to_probe with auth_profile + instance_url + protocol + profile_template!
         cb = client.get(f"/auth/oauth/callback?code=sf-code-1&state={sf_body['state']}")
         assert cb.status_code == 200
         assert "sf-live-tok-99" not in cb.text
-        assert '"status":"connected"' in cb.text.replace("\\u002f", "/")
-        assert '"entity_count":250' in cb.text
+        assert '"status":"ready_to_probe"' in cb.text.replace("\\u002f", "/")
+        assert observed_calls == [("/services/oauth2/token", None)]
 
         status_resp = client.get(f"/auth/oauth/status/{sf_body['state']}").json()
-        assert status_resp["status"] == "connected"
-        assert status_resp["conn_id"] is not None
+        assert status_resp["status"] == "ready_to_probe"
+        assert status_resp["conn_id"] is None
         assert status_resp["auth_profile"] == sf_body["profile_name"]
         assert status_resp["instance_url"] == "https://acme.my.salesforce.com"
-        assert status_resp["entity_count"] == 250
+        assert status_resp["protocol"] == "yaml_profile"
+        assert status_resp["profile_template"] == "salesforce_bulk_v2"
+
+        # Auto-probe (triggered on ready_to_probe) hits /sobjects WITH Bearer, skips "/" & describe
+        probed = client.post(
+            "/connections/probe",
+            json={
+                "protocol": status_resp["protocol"],
+                "profile_template": status_resp["profile_template"],
+                "endpoint_url": status_resp["instance_url"],
+                "auth_profile": status_resp["auth_profile"],
+            },
+        )
+        assert probed.status_code == 200
+        probed_json = probed.json()
+        assert probed_json["status"] == "connected"
+        assert probed_json["entity_count"] == 250
+        conn_id = probed_json["conn_id"]
 
         # Confirm root HTML trap was NOT hit and 0 /describe calls happened during Step 1 connect
         assert all(p not in {"", "/"} for p, _ in observed_calls)
@@ -1245,14 +1278,14 @@ def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_pr
 
         # Confirm live discovered custom object & lazy Contact /describe FK resolution
         ents = client.get(
-            f"/connections/{status_resp['conn_id']}/entities?search=Invoice"
+            f"/connections/{conn_id}/entities?search=Invoice"
         ).json()
         assert ents["total"] == 1
         assert ents["entities"][0]["name"] == "Invoice__c"
         assert ents["entities"][0]["is_described"] is False
 
         contact_detail = client.get(
-            f"/connections/{status_resp['conn_id']}/entities/Contact"
+            f"/connections/{conn_id}/entities/Contact"
         ).json()["entity"]
         assert any(
             fk["source_field"] == "AccountId" and fk["target_entity"] == "Account"
@@ -1268,7 +1301,7 @@ def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_pr
         reprobe = client.post(
             "/connections/probe",
             json={
-                "conn_id": status_resp["conn_id"],
+                "conn_id": conn_id,
                 "protocol": "yaml_profile",
                 "profile_template": "salesforce_bulk_v2",
                 "endpoint_url": "https://acme.my.salesforce.com",
@@ -1535,15 +1568,25 @@ def test_m6_2_oauth_callback_discovery_failed_preserves_auth_profile(tmp_path: P
 
         cb = client.get(f"/auth/oauth/callback?code=c1&state={start['state']}")
         assert cb.status_code == 200
-        assert '"status":"discovery_failed"' in cb.text.replace("\\u002f", "/")
-        assert '"status":"authenticated"' not in cb.text
+        assert '"status":"ready_to_probe"' in cb.text.replace("\\u002f", "/")
 
         st = client.get(f"/auth/oauth/status/{start['state']}").json()
-        assert st["status"] == "discovery_failed"
+        assert st["status"] == "ready_to_probe"
         assert st["auth_profile"] == start["profile_name"]
         assert st["instance_url"] == "https://flaky.my.salesforce.com"
-        assert st["error_detail"] is not None
-        assert st["error_detail"]["code"] == "UPSTREAM_ERROR"
+
+        # Auto-probe surfaces 502 UPSTREAM_ERROR cleanly while preserving vaulted auth_profile!
+        first_probe = client.post(
+            "/connections/probe",
+            json={
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "endpoint_url": st["instance_url"],
+                "auth_profile": st["auth_profile"],
+            },
+        )
+        assert first_probe.status_code == 502
+        assert first_probe.json()["code"] == "UPSTREAM_ERROR"
 
         # Now upstream recovers; retrying with preserved auth_profile connects seamlessly!
         discovery_healthy = True
@@ -1740,3 +1783,281 @@ async def test_m6_2_yaml_spec_full_lifecycle_read_bulk_write_quarantine_and_undo
         assert deleted_ids == ["001TGT2"]
     finally:
         await conn.aclose()
+
+
+def test_m6_3_oauth_callback_decoupled_ready_to_probe_and_needs_url_light_html(
+    tmp_path: Path,
+) -> None:
+    async def oauth_only_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token-with-instance":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "secret-tok-m63",
+                    "refresh_token": "secret-ref-m63",
+                    "instance_url": "https://tenant.my.salesforce.com",
+                },
+            )
+        if request.url.path == "/token-no-instance":
+            return httpx.Response(
+                200,
+                json={"access_token": "secret-tok-noinst"},
+            )
+        raise AssertionError(f"Callback unexpectedly hit upstream API path: {request.url}")
+
+    registry = OAuthProviderRegistry.from_env(
+        {
+            "GTADX_OAUTH_DEMO_ID": "ignored",
+            "GTADX_OAUTH_READY_CLIENT_ID": "cid-1",
+            "GTADX_OAUTH_READY_AUTHORIZE_URL": "https://idp.example.com/auth",
+            "GTADX_OAUTH_READY_TOKEN_URL": "https://idp.example.com/token-with-instance",
+            "GTADX_OAUTH_NOINST_CLIENT_ID": "cid-2",
+            "GTADX_OAUTH_NOINST_AUTHORIZE_URL": "https://idp2.example.com/auth",
+            "GTADX_OAUTH_NOINST_TOKEN_URL": "https://idp2.example.com/token-no-instance",
+        }
+    )
+    mgr = ControlPlaneManager(
+        state_db_path=tmp_path / "m63_cb.sqlite",
+        oauth_registry=registry,
+        transport_override=httpx.MockTransport(oauth_only_handler),
+        resolver=_public_dns,
+    )
+
+    async def _forbid_probe(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("probe_connection must NOT execute inside /auth/oauth/callback")
+
+    mgr.probe_connection = _forbid_probe  # type: ignore[method-assign]
+    app = create_control_plane_app(mgr)
+
+    with TestClient(app) as client:
+        s1 = client.post(
+            "/auth/oauth/start",
+            json={
+                "provider_id": "ready",
+                "side": "source",
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "frontend_origin": "http://localhost:3000",
+            },
+        ).json()
+        cb1 = client.get(f"/auth/oauth/callback?code=ok-code&state={s1['state']}")
+        assert cb1.status_code == 200
+        body = cb1.text
+        assert "#f7f6f4" in body
+        assert "#2b144d" in body
+        assert "Sign-in complete" in body
+        assert "Close window" in body
+        assert "window.close()" in body
+        assert "secret-tok-m63" not in body
+        assert "secret-ref-m63" not in body
+        normalized = body.replace("\\u002f", "/")
+        assert '"http://localhost:3000"' in normalized
+        assert '"status":"ready_to_probe"' in normalized
+
+        st1 = client.get(f"/auth/oauth/status/{s1['state']}").json()
+        assert st1["status"] == "ready_to_probe"
+        assert st1["auth_profile"] == s1["profile_name"]
+        assert st1["instance_url"] == "https://tenant.my.salesforce.com"
+        assert st1["protocol"] == "yaml_profile"
+        assert st1["profile_template"] == "salesforce_bulk_v2"
+        assert st1["side"] == "source"
+
+        s2 = client.post(
+            "/auth/oauth/start",
+            json={
+                "provider_id": "noinst",
+                "side": "target",
+                "frontend_origin": "http://localhost:3000",
+            },
+        ).json()
+        cb2 = client.get(f"/auth/oauth/callback?code=ok-code-2&state={s2['state']}")
+        assert cb2.status_code == 200
+        assert '"status":"needs_url"' in cb2.text.replace("\\u002f", "/")
+        st2 = client.get(f"/auth/oauth/status/{s2['state']}").json()
+        assert st2["status"] == "needs_url"
+        assert st2["instance_url"] is None
+        assert st2["auth_profile"] == s2["profile_name"]
+
+    mgr.close()
+
+
+def test_m6_3_connection_slot_replacement_and_same_conn_id_no_429(tmp_path: Path) -> None:
+    mgr = ControlPlaneManager(
+        state_db_path=tmp_path / "m63_slots.sqlite",
+        resolver=_public_dns,
+    )
+    app = create_control_plane_app(mgr)
+    hdr_a = {"X-GTADX-Session": "sess_slot_a"}
+    hdr_b = {"X-GTADX-Session": "sess_slot_b"}
+
+    with TestClient(app) as client:
+        # First create an export connection belonging to session B
+        res_b = client.post(
+            "/connections",
+            headers=hdr_b,
+            json={
+                "conn_id": "conn_b_only",
+                "protocol": "file_export",
+                "endpoint_url": "export://b.xlsx",
+            },
+        )
+        assert res_b.status_code == 200
+
+        # Cross-session replace_conn_id must reject with 404 without deleting B's slot!
+        cross = client.post(
+            "/connections",
+            headers=hdr_a,
+            json={
+                "conn_id": "conn_a_steal",
+                "replace_conn_id": "conn_b_only",
+                "protocol": "file_export",
+                "endpoint_url": "export://a.xlsx",
+            },
+        )
+        assert cross.status_code == 404
+        assert len(client.get("/connections", headers=hdr_b).json()) == 1
+
+        # 12 consecutive rotating replacements using replace_conn_id NEVER hit 429 (max limit = 10)
+        prev_id: str | None = None
+        for i in range(12):
+            cid = f"conn_rot_{i}"
+            r = client.post(
+                "/connections",
+                headers=hdr_a,
+                json={
+                    "conn_id": cid,
+                    "replace_conn_id": prev_id,
+                    "protocol": "file_export",
+                    "endpoint_url": f"export://rot_{i}.xlsx",
+                    "export_format": "csv" if i % 2 else "xlsx",
+                },
+            )
+            assert r.status_code == 200
+            prev_id = cid
+
+        # Re-registering same conn_id 12 times also succeeds without consuming slots
+        for i in range(12):
+            r = client.post(
+                "/connections",
+                headers=hdr_a,
+                json={
+                    "conn_id": "conn_same_slot",
+                    "protocol": "file_export",
+                    "endpoint_url": "export://same.xlsx",
+                    "export_format": "csv" if i % 2 else "xlsx",
+                },
+            )
+            assert r.status_code == 200
+
+        # Same-session probe_connection replacing slot via replace_conn_id succeeds cleanly
+        pr = client.post(
+            "/connections/probe",
+            headers=hdr_a,
+            json={
+                "conn_id": "conn_probe_new",
+                "replace_conn_id": prev_id,
+                "role": "target",
+                "protocol": "file_export",
+                "endpoint_url": "export://probed.csv",
+                "export_format": "csv",
+            },
+        )
+        assert pr.status_code == 200
+        active_a = client.get("/connections", headers=hdr_a).json()
+        assert len(active_a) == 2
+
+    mgr.close()
+
+
+def test_m6_3_file_export_mirrors_100_lazy_entities_and_hydrates_selected_entity(
+    tmp_path: Path,
+) -> None:
+    sobjects = [
+        {"name": "Account" if i == 0 else f"Obj_{i:03d}", "queryable": True, "createable": True}
+        for i in range(100)
+    ]
+
+    async def sf_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/services/data/v61.0/sobjects":
+            return httpx.Response(200, json={"sobjects": sobjects})
+        if request.url.path == "/services/data/v61.0/sobjects/Account/describe":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Account",
+                    "fields": [
+                        {"name": "Id", "type": "id", "nillable": False, "createable": False},
+                        {"name": "Name", "type": "string", "nillable": False, "createable": True},
+                        {
+                            "name": "Industry",
+                            "type": "picklist",
+                            "nillable": True,
+                            "createable": True,
+                        },
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected call: {request.url.path}")
+
+    mgr = ControlPlaneManager(
+        state_db_path=tmp_path / "m63_lazy100.sqlite",
+        transport_override=httpx.MockTransport(sf_handler),
+        resolver=_public_dns,
+    )
+    app = create_control_plane_app(mgr)
+
+    with TestClient(app) as client:
+        client.post(
+            "/auth/static",
+            json={"profile_name": "sf_tok", "auth_type": "bearer", "access_token": "tok-100"},
+        )
+        probe_src = client.post(
+            "/connections/probe",
+            json={
+                "conn_id": "src_100",
+                "role": "source",
+                "protocol": "yaml_profile",
+                "profile_template": "salesforce_bulk_v2",
+                "endpoint_url": "https://hundred.my.salesforce.com",
+                "auth_profile": "sf_tok",
+            },
+        )
+        assert probe_src.status_code == 200
+        assert probe_src.json()["entity_count"] == 100
+
+        exp_reg = client.post(
+            "/connections",
+            json={
+                "conn_id": "exp_100",
+                "role": "target",
+                "protocol": "file_export",
+                "endpoint_url": "export://cleaned.xlsx",
+                "export_format": "xlsx",
+                "target_mirror_conn_id": "src_100",
+            },
+        )
+        assert exp_reg.status_code == 200
+
+        listed = client.get("/connections/exp_100/entities?limit=100").json()
+        assert listed["total"] == 100
+        assert listed["entities"][0]["name"] == "Account"
+        assert listed["entities"][0]["is_described"] is False
+        obj1 = next(e for e in listed["entities"] if e["name"] == "Obj_001")
+        assert obj1["is_described"] is False
+        assert obj1["field_count"] == 0
+
+        # Selecting & compiling Account hydrates ONLY Account (1 /describe call) and syncs exp_100
+        compiled = client.post(
+            "/mappings/compile",
+            json={
+                "source_conn_id": "src_100",
+                "source_entity": "Account",
+                "target_conn_id": "exp_100",
+                "target_entity": "Account",
+            },
+        )
+        assert compiled.status_code == 200
+        exp_account = client.get("/connections/exp_100/entities/Account").json()["entity"]
+        assert any(f["name"] == "Industry" for f in exp_account["fields"])
+
+    mgr.close()

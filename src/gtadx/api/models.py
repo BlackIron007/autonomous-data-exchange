@@ -92,6 +92,8 @@ class OAuthStatusResponse(BaseModel):
     auth_profile: str | None = None
     instance_url: str | None = None
     protocol: str | None = None
+    profile_template: str | None = None
+    side: str | None = None
     entity_count: int | None = None
     error: str | None = None
     error_detail: ProbeErrorDetail | None = None
@@ -127,6 +129,7 @@ class RegisterConnectionRequest(BaseModel):
     """Register a source or target connection endpoint (references auth_profile, never secrets)."""
 
     conn_id: str
+    replace_conn_id: str | None = None
     protocol: Literal[
         "sql",
         "openapi3",
@@ -200,6 +203,7 @@ class ProbeConnectionRequest(BaseModel):
     """Request to run a live 3-step connection probe and optionally register the connection."""
 
     conn_id: str | None = None
+    replace_conn_id: str | None = None
     role: Literal["source", "target"] = "source"
     protocol: Literal[
         "auto",

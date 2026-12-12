@@ -356,6 +356,23 @@ export class LiveEngineTransport implements StudioTransport {
       if (err instanceof ProbeError) {
         throw err;
       }
+      if (err instanceof ApiHttpError) {
+        const isQuota = err.status === 429;
+        throw new ProbeError(err.status, {
+          error_title: isQuota ? "Too many active connections" : "Connection check failed",
+          plain_english_reason:
+            err.message ||
+            (isQuota
+              ? "Maximum active connections for this session reached."
+              : "Could not complete connection check."),
+          suggested_fix: isQuota
+            ? "Refresh or close unused connections and try again."
+            : "Verify the web address or database path and try again.",
+          technical_detail: err.message,
+          code: err.code ?? (isQuota ? "QUOTA_EXCEEDED" : "CONNECTION_FAILED"),
+          steps: [],
+        });
+      }
       const message = err instanceof Error ? err.message : String(err);
       throw new ProbeError(502, {
         error_title: "Could not reach the server",

@@ -510,18 +510,14 @@ def create_control_plane_app(
             )
 
         status_val = outcome.get("status", "error")
-        is_ok = status_val in {"connected", "authenticated"}
+        is_ok = status_val in {"ready_to_probe", "needs_url", "connected", "authenticated"}
         heading = (
-            "Sign-in complete"
+            "Sign-in complete — returning to GT-ADX..."
             if is_ok
-            else (
-                "Signed in, but connection check failed"
-                if status_val == "discovery_failed"
-                else "Sign-in could not be completed"
-            )
+            else "Sign-in could not be completed"
         )
         body_text = (
-            "You can close this window and return to GT-ADX Studio."
+            "You can close this window if it does not close automatically."
             if is_ok
             else str(outcome.get("error") or "Please return to GT-ADX Studio and try again.")
         )
@@ -532,6 +528,8 @@ def create_control_plane_app(
             "profile_name": outcome.get("profile_name"),
             "auth_profile": outcome.get("auth_profile") or outcome.get("profile_name"),
             "protocol": outcome.get("protocol"),
+            "profile_template": outcome.get("profile_template"),
+            "side": outcome.get("side"),
             "entity_count": outcome.get("entity_count"),
             "status": status_val,
             "error": outcome.get("error"),
@@ -542,16 +540,23 @@ def create_control_plane_app(
         html_doc = (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<title>GT-ADX Sign-In</title></head>"
-            "<body style='font-family:system-ui,-apple-system,sans-serif;"
-            "padding:24px;color:#111827'>"
-            f"<h1 style='font-size:18px;margin:0 0 8px'>{html.escape(heading)}</h1>"
-            f"<p style='font-size:14px;color:#4b5563'>{html.escape(body_text)}</p>"
+            "<body style='margin:0;min-height:100vh;display:flex;align-items:center;"
+            "justify-content:center;background:#f7f6f4;color:#2b144d;"
+            "font-family:system-ui,-apple-system,sans-serif;padding:24px;'>"
+            "<div style='max-width:420px;text-align:center;'>"
+            f"<h1 style='font-size:18px;margin:0 0 8px;color:#2b144d'>{html.escape(heading)}</h1>"
+            f"<p style='font-size:14px;color:#4b5563;margin:0 0 16px'>{html.escape(body_text)}</p>"
+            "<button type='button' onclick='window.close()' "
+            "style='padding:8px 14px;border-radius:6px;border:1px solid #d1d5db;"
+            "background:#ffffff;color:#2b144d;font-size:13px;font-weight:600;cursor:pointer'>"
+            "Close window</button>"
+            "</div>"
             "<script>(function(){"
             f"var msg={_safe_json_for_html(msg_payload)};"
             f"var targetOrigin={_safe_json_for_html(target_origin)};"
             "try{if(window.opener&&targetOrigin){window.opener.postMessage(msg,targetOrigin);}}"
             "catch(e){}"
-            "setTimeout(function(){window.close();},350);"
+            "try{window.close();}catch(e){}"
             "})();</script>"
             "</body></html>"
         )

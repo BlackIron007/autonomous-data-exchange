@@ -158,9 +158,14 @@ class FileExportConnector:
         """Initialize target schema and empty DuckDB staging tables from an explicit catalog."""
         self._written_entities.clear()
         cloned_entities: dict[str, EntitySchema] = {}
-        for idx, (ent_name, ent) in enumerate(catalog.entities.items(), start=1):
-            cloned_entities[ent_name] = self._clone_entity_for_export(ent)
-            self._create_or_replace_duckdb_table(ent_name, cloned_entities[ent_name], idx)
+        con = open_duckdb(self._db_path)
+        try:
+            for idx, (ent_name, ent) in enumerate(catalog.entities.items(), start=1):
+                cloned = self._clone_entity_for_export(ent)
+                cloned_entities[ent_name] = cloned
+                self._create_or_replace_duckdb_table(ent_name, cloned, idx, con=con)
+        finally:
+            con.close()
 
         self._catalog = SchemaCatalog(
             system_name=self.system_name,
@@ -171,20 +176,31 @@ class FileExportConnector:
 
     def sync_entities(self, entities: dict[str, EntitySchema]) -> None:
         """Update schemas for newly hydrated entities cleanly without disturbing siblings."""
+        if not entities:
+            return
         next_idx = len(self._catalog.entities) + 1
-        for ent_name, ent in entities.items():
-            cloned = self._clone_entity_for_export(ent)
-            self._catalog.entities[ent_name] = cloned
-            if ent_name not in self._written_entities:
-                self._create_or_replace_duckdb_table(ent_name, cloned, next_idx)
-                next_idx += 1
+        con = open_duckdb(self._db_path)
+        try:
+            for ent_name, ent in entities.items():
+                cloned = self._clone_entity_for_export(ent)
+                self._catalog.entities[ent_name] = cloned
+                if ent_name not in self._written_entities:
+                    self._create_or_replace_duckdb_table(ent_name, cloned, next_idx, con=con)
+                    next_idx += 1
+        finally:
+            con.close()
 
     def configure_from_source(self, source_catalog: SchemaCatalog) -> SchemaCatalog:
         """Clone source catalog entities into writable file_export target schemas."""
         return self.configure_schema(source_catalog)
 
     def _create_or_replace_duckdb_table(
-        self, entity_name: str, entity_schema: EntitySchema, idx: int
+        self,
+        entity_name: str,
+        entity_schema: EntitySchema,
+        idx: int,
+        *,
+        con: duckdb.DuckDBPyConnection | None = None,
     ) -> None:
         duck_table = self._table_map.get(entity_name) or self._safe_table_name(entity_name, idx)
         self._table_map[entity_name] = duck_table
@@ -199,13 +215,15 @@ class FileExportConnector:
             seen.add(fld.name)
             col_defs.append(f"{_quote_ident(fld.name)} {_field_type_to_duckdb(fld.field_type)}")
 
-        con = open_duckdb(self._db_path)
+        owns_con = con is None
+        conn = con or open_duckdb(self._db_path)
         try:
-            con.execute(
+            conn.execute(
                 f"CREATE OR REPLACE TABLE {_quote_ident(duck_table)} ({', '.join(col_defs)})"
             )
         finally:
-            con.close()
+            if owns_con:
+                conn.close()
 
     def _ensure_duckdb_columns(
         self, con: duckdb.DuckDBPyConnection, duck_table: str, batch: pa.Table

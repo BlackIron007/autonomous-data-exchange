@@ -668,11 +668,40 @@ class ControlPlaneManager:
             return Path(clean.replace("sqlite:////", "/").replace("sqlite:///", "")).name or conn_id
         return redact_url(req.endpoint_url)
 
+    def _release_connection_slot(self, replace_conn_id: str | None, *, session_id: str) -> None:
+        """Close and release a session-owned connection slot prior to quota checks."""
+        if not replace_conn_id:
+            return
+        if (
+            replace_conn_id in self._connections
+            and self._conn_session.get(replace_conn_id, "default") != session_id
+        ):
+            raise KeyError(f"Unknown connection id: {replace_conn_id!r}")
+        old_exp = self._export_connectors.pop(replace_conn_id, None)
+        if old_exp is not None:
+            with contextlib.suppress(Exception):
+                old_exp.close()
+        old_file = self._file_connectors.pop(replace_conn_id, None)
+        if old_file is not None:
+            with contextlib.suppress(Exception):
+                old_file.close()
+        old_inj = self._injected_connectors.pop(replace_conn_id, None)
+        if old_inj is not None and hasattr(old_inj, "close"):
+            with contextlib.suppress(Exception):
+                old_inj.close()
+        self._connections.pop(replace_conn_id, None)
+        self._conn_session.pop(replace_conn_id, None)
+        self._catalog_cache.pop(replace_conn_id, None)
+        self._conn_storage_bytes.pop(replace_conn_id, None)
+        self._clear_connection_overlays(replace_conn_id)
+
     def register_connection(
         self, req: RegisterConnectionRequest, *, session_id: str = "default"
     ) -> ConnectionSummary:
         """Validate SSRF rules / SQL URIs and register a connection profile."""
         sid = self._assert_conn_write_owner(req.conn_id, session_id)
+        if req.replace_conn_id and req.replace_conn_id != req.conn_id:
+            self._release_connection_slot(req.replace_conn_id, session_id=sid)
         self._enforce_connection_quota(sid, req.conn_id)
         self._clear_connection_overlays(req.conn_id)
         if req.protocol == "file_export":
@@ -2323,6 +2352,8 @@ class ControlPlaneManager:
         """Execute 3-step live handshake (Reachability -> Protocol -> Auth & Discovery)."""
         conn_id = req.conn_id or f"conn_{uuid.uuid4().hex[:8]}"
         sid = self._assert_conn_write_owner(conn_id, session_id)
+        if req.replace_conn_id and req.replace_conn_id != conn_id:
+            self._release_connection_slot(req.replace_conn_id, session_id=sid)
         self._enforce_connection_quota(sid, conn_id)
 
         if req.protocol == "file_export":
@@ -2959,51 +2990,37 @@ class ControlPlaneManager:
                     allow_private_network=effective_allow,
                     resolver=self._resolver,
                 )
-                probe_proto: Any = session.protocol or (
-                    "yaml_profile" if session.profile_template else "auto"
-                )
-                probed = await self.probe_connection(
-                    ProbeConnectionRequest(
-                        conn_id=session.conn_id,
-                        role="target" if session.side == "target" else "source",
-                        protocol=probe_proto,
-                        endpoint_url=norm_api.normalized_url,
-                        auth_profile=cred.profile_name,
-                        profile_template=session.profile_template,
-                        api_version=session.api_version,
-                        allow_private_network=effective_allow,
-                        register_on_success=True,
-                    ),
-                    session_id=session.owner_session_id,
-                )
                 self.broker.mark_session_completed(
                     session.session_id,
-                    result_status="connected",
-                    result_conn_id=probed.conn_id,
+                    result_status="ready_to_probe",
+                    result_conn_id=None,
                     instance_url=norm_api.normalized_url,
-                    result_protocol=probed.detected_protocol,
-                    result_entity_count=probed.entity_count,
+                    result_protocol=session.protocol,
+                    result_entity_count=None,
                 )
                 return {
                     "state": state,
-                    "conn_id": probed.conn_id,
+                    "conn_id": None,
                     "profile_name": cred.profile_name,
                     "auth_profile": cred.profile_name,
-                    "protocol": probed.detected_protocol,
-                    "entity_count": probed.entity_count,
-                    "status": "connected",
+                    "protocol": session.protocol,
+                    "profile_template": session.profile_template,
+                    "side": session.side,
+                    "entity_count": None,
+                    "status": "ready_to_probe",
                     "error": None,
                     "error_detail": None,
                     "frontend_origin": frontend_origin,
                     "instance_url": norm_api.normalized_url,
-                    "probe": probed.model_dump(mode="json"),
                 }
 
             self.broker.mark_session_completed(
                 session.session_id,
-                result_status="authenticated",
+                result_status="needs_url",
                 result_conn_id=None,
                 instance_url=None,
+                result_protocol=session.protocol,
+                result_entity_count=None,
                 result_error_detail=None,
             )
             return {
@@ -3011,100 +3028,18 @@ class ControlPlaneManager:
                 "conn_id": None,
                 "profile_name": cred.profile_name,
                 "auth_profile": cred.profile_name,
-                "protocol": None,
+                "protocol": session.protocol,
+                "profile_template": session.profile_template,
+                "side": session.side,
                 "entity_count": None,
-                "status": "authenticated",
+                "status": "needs_url",
                 "error": None,
                 "error_detail": None,
                 "frontend_origin": frontend_origin,
                 "instance_url": None,
             }
-        except ConnectionProbeError as exc:
-            err_detail = exc.error_detail.model_dump(mode="json")
-            err_msg = redact_text(exc.error_detail.plain_english_reason)
-            if exc.error_detail.code in {"SSRF_BLOCKED", "PRIVATE_NETWORK_DISABLED"}:
-                if cred is not None:
-                    with contextlib.suppress(Exception):
-                        self.broker.vault.delete(cred.profile_name)
-                self.broker.mark_session_failed(session.session_id, err_msg)
-                return {
-                    "state": state,
-                    "conn_id": None,
-                    "profile_name": session.profile_name,
-                    "auth_profile": None,
-                    "protocol": None,
-                    "entity_count": None,
-                    "status": "error",
-                    "error": err_msg,
-                    "error_detail": err_detail,
-                    "frontend_origin": frontend_origin,
-                    "instance_url": session.instance_url,
-                }
-            # Preserve vaulted OAuth credentials cleanly and report explicit discovery_failed!
-            resolved_inst = (
-                (cred.extra.get("instance_url") if cred else None) or session.instance_url
-            )
-            resolved_prof = cred.profile_name if cred else session.profile_name
-            self.broker.mark_session_completed(
-                session.session_id,
-                result_status="discovery_failed",
-                result_conn_id=None,
-                instance_url=resolved_inst,
-                result_error=err_msg,
-                result_error_detail=err_detail,
-            )
-            return {
-                "state": state,
-                "conn_id": None,
-                "profile_name": resolved_prof,
-                "auth_profile": resolved_prof,
-                "protocol": None,
-                "entity_count": None,
-                "status": "discovery_failed",
-                "error": err_msg,
-                "error_detail": err_detail,
-                "frontend_origin": frontend_origin,
-                "instance_url": resolved_inst,
-            }
         except Exception as exc:
             err_msg = redact_text(str(exc)) or "OAuth sign-in could not complete."
-            resolved_inst = (
-                (cred.extra.get("instance_url") if cred else None) or session.instance_url
-            )
-            if cred is not None and resolved_inst and not isinstance(
-                exc, (SSRFBlockedError, SSRFResolutionError, ValueError)
-            ):
-                err_detail = ProbeErrorDetail(
-                    error_title="Connected account, but schema check failed",
-                    plain_english_reason=err_msg,
-                    suggested_fix=(
-                        "Verify your instance address and permissions, then click Retry Connection."
-                    ),
-                    technical_detail=err_msg,
-                    code="DISCOVERY_FAILED",
-                    steps=[],
-                ).model_dump(mode="json")
-                self.broker.mark_session_completed(
-                    session.session_id,
-                    result_status="discovery_failed",
-                    result_conn_id=None,
-                    instance_url=resolved_inst,
-                    result_error=err_msg,
-                    result_error_detail=err_detail,
-                )
-                return {
-                    "state": state,
-                    "conn_id": None,
-                    "profile_name": cred.profile_name,
-                    "auth_profile": cred.profile_name,
-                    "protocol": None,
-                    "entity_count": None,
-                    "status": "discovery_failed",
-                    "error": err_msg,
-                    "error_detail": err_detail,
-                    "frontend_origin": frontend_origin,
-                    "instance_url": resolved_inst,
-                }
             if cred is not None:
                 with contextlib.suppress(Exception):
                     self.broker.vault.delete(cred.profile_name)
@@ -3114,7 +3049,9 @@ class ControlPlaneManager:
                 "conn_id": None,
                 "profile_name": session.profile_name,
                 "auth_profile": None,
-                "protocol": None,
+                "protocol": session.protocol,
+                "profile_template": session.profile_template,
+                "side": session.side,
                 "entity_count": None,
                 "status": "error",
                 "error": err_msg,
@@ -3154,7 +3091,9 @@ class ControlPlaneManager:
                 else None
             ),
             instance_url=session.instance_url,
-            protocol=session.result_protocol,
+            protocol=session.result_protocol or session.protocol,
+            profile_template=session.profile_template,
+            side=session.side,
             entity_count=session.result_entity_count,
             error=session.result_error,
             error_detail=parsed_detail,

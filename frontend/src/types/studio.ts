@@ -72,6 +72,7 @@ export class ProbeError extends Error {
 
 export interface ProbeConnectionRequest {
   conn_id?: string;
+  replace_conn_id?: string;
   role: "source" | "target";
   protocol?: ConnectorProtocol;
   endpoint_url: string;
@@ -111,6 +112,7 @@ export interface ConnectionSummary {
 
 export interface RegisterConnectionInput {
   conn_id: string;
+  replace_conn_id?: string;
   role?: "source" | "target";
   protocol:
     | "sql"
@@ -192,12 +194,22 @@ export interface OAuthStartResult {
 
 export interface OAuthStatusResult {
   state: string;
-  status: "pending" | "connected" | "authenticated" | "discovery_failed" | "error" | "expired";
+  status:
+    | "pending"
+    | "ready_to_probe"
+    | "needs_url"
+    | "connected"
+    | "authenticated"
+    | "discovery_failed"
+    | "error"
+    | "expired";
   conn_id?: string | null;
   profile_name: string;
   auth_profile?: string | null;
   instance_url?: string | null;
   protocol?: string | null;
+  profile_template?: string | null;
+  side?: "source" | "target" | null;
   entity_count?: number | null;
   error?: string | null;
   error_detail?: ProbeErrorDetail | null;

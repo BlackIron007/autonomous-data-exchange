@@ -342,18 +342,21 @@ export function Step1Connect({
 
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
+  const [entitySearch, setEntitySearch] = useState("");
   const [oauthProviders, setOAuthProviders] = useState<OAuthProviderInfo[]>([]);
   const [oauthByoaEnabled, setOAuthByoaEnabled] = useState(true);
   const oauthCleanupsRef = useRef<Record<"source" | "target", (() => void) | null>>({
     source: null,
     target: null,
   });
+  const handledOAuthStatesRef = useRef<Set<string>>(new Set());
   const probingRef = useRef<{ source: boolean; target: boolean }>({
     source: false,
     target: false,
   });
   const continuingRef = useRef(false);
   const lastSourceConnIdRef = useRef<string | null>(initialState.sourceConn?.conn_id ?? null);
+  const entitySearchGenRef = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -382,22 +385,24 @@ export function Step1Connect({
     const connChanged = Boolean(curConnId && curConnId !== lastSourceConnIdRef.current);
     if (connChanged) {
       lastSourceConnIdRef.current = curConnId;
+      setEntitySearch("");
       setLinkProposals([]);
       setLinksMessage(null);
       setLinksOpen(false);
     }
     if (source.entities.length === 0) return;
+    const totalCatalog = Math.max(source.entitiesTotal, source.entities.length);
+    const autoSelectSmallCatalog = totalCatalog <= 10;
     setCheckedSources((prev) => {
       const next: Record<string, boolean> = connChanged ? {} : { ...prev };
-      const hasAnyChecked = Object.values(next).some(Boolean);
       for (const ent of source.entities) {
         if (!(ent.name in next)) {
-          next[ent.name] = !hasAnyChecked || source.entities.length <= 5;
+          next[ent.name] = autoSelectSmallCatalog ? ent.row_count !== 0 : false;
         }
       }
       return next;
     });
-  }, [source.conn?.conn_id, source.entities]);
+  }, [source.conn?.conn_id, source.entities, source.entitiesTotal]);
 
   useEffect(() => {
     const curConnId = source.conn?.conn_id ?? null;
@@ -425,12 +430,25 @@ export function Step1Connect({
   targetExportFormatRef.current = target.exportFormat;
   const targetConnIdRef = useRef<string | undefined>(target.conn?.conn_id);
   targetConnIdRef.current = target.conn?.conn_id;
+  const targetConnectedRef = useRef<boolean>(Boolean(initialState.targetConn));
+  targetConnectedRef.current = Boolean(target.conn);
+  const exportSyncInFlightRef = useRef(false);
+  const lastExportSyncKeyRef = useRef<string | null>(null);
   const targetOpGenRef = useRef(0);
 
   const syncFileExportTarget = useCallback(
-    async (sourceConnId: string | null, format: "xlsx" | "csv", existingTgtConnId?: string) => {
+    async (sourceConnId: string | null, format: "xlsx" | "csv", force = false) => {
       if (targetTileRef.current !== "file") return;
+      const key = `${sourceConnId ?? "standalone"}:${format}`;
+      if (
+        exportSyncInFlightRef.current ||
+        (!force && lastExportSyncKeyRef.current === key && targetConnectedRef.current)
+      ) {
+        return;
+      }
+      exportSyncInFlightRef.current = true;
       const gen = ++targetOpGenRef.current;
+      const existingTgtConnId = targetConnIdRef.current;
       const connId = existingTgtConnId ?? randomId("conn_tgt");
       setTarget((prev) => ({
         ...prev,
@@ -444,6 +462,7 @@ export function Step1Connect({
       try {
         const created = await transport.registerConnection({
           conn_id: connId,
+          replace_conn_id: existingTgtConnId ?? undefined,
           role: "target",
           protocol: "file_export",
           endpoint_url: `export://cleaned.${format}`,
@@ -452,13 +471,18 @@ export function Step1Connect({
         });
         if (targetOpGenRef.current !== gen || targetTileRef.current !== "file") return;
         let ents: EntityListItem[] = [];
+        let total = 0;
         if (sourceConnId) {
           const listed = await transport
             .listEntities(created.conn_id, { limit: 100, offset: 0 })
             .catch(() => null);
           if (targetOpGenRef.current !== gen || targetTileRef.current !== "file") return;
           ents = listed?.entities ?? [];
+          total = listed?.total ?? ents.length;
         }
+        lastExportSyncKeyRef.current = key;
+        targetConnectedRef.current = true;
+        targetConnIdRef.current = created.conn_id;
         setTarget((prev) => {
           if (prev.tile !== "file") return prev;
           return {
@@ -467,7 +491,7 @@ export function Step1Connect({
             expanded: false,
             conn: created,
             entities: ents,
-            entitiesTotal: ents.length,
+            entitiesTotal: total,
             exportFormat: format,
             errorDetail: null,
             steps: [
@@ -494,19 +518,22 @@ export function Step1Connect({
         });
       } catch (err) {
         if (targetOpGenRef.current !== gen || targetTileRef.current !== "file") return;
+        const errStatus = getErrorStatus(err) ?? 400;
         setTarget((prev) => ({
           ...prev,
           probing: false,
           conn: null,
           errorDetail: {
-            status: 400,
+            status: errStatus,
             errorTitle: "Could not prepare export file",
             reason: err instanceof Error ? err.message : "Export setup failed.",
             suggestedFix: "Select .xlsx or .csv format and try again.",
             technicalDetail: err instanceof Error ? err.message : String(err),
-            code: "EXPORT_SETUP_FAILED",
+            code: errStatus === 429 ? "QUOTA_EXCEEDED" : "EXPORT_SETUP_FAILED",
           },
         }));
+      } finally {
+        exportSyncInFlightRef.current = false;
       }
     },
     [transport]
@@ -611,8 +638,8 @@ export function Step1Connect({
       if (targetTileRef.current === "file") {
         await syncFileExportTarget(
           summary.conn_id,
-          target.exportFormat,
-          isSameFile ? target.conn?.conn_id : undefined
+          targetExportFormatRef.current,
+          isSameFile
         );
       }
     } catch (err) {
@@ -715,7 +742,7 @@ export function Step1Connect({
         "success"
       );
       if (isSource && targetTileRef.current === "file") {
-        await syncFileExportTarget(summary.conn_id, target.exportFormat, target.conn?.conn_id);
+        await syncFileExportTarget(summary.conn_id, targetExportFormatRef.current, isSameFile);
       }
     } catch (err) {
       if (!isSource && targetOpGenRef.current !== targetGen) return;
@@ -743,13 +770,24 @@ export function Step1Connect({
     }
   };
 
-  const handleProbeSide = async (role: "source" | "target", overrideCredential?: string) => {
+  const handleConnect = async (
+    role: "source" | "target",
+    options?: {
+      overrideCredential?: string;
+      endpointUrlOverride?: string;
+      authProfileOverride?: string;
+      protocolOverride?: ConnectorProtocol;
+      profileTemplateOverride?: string;
+    }
+  ) => {
     if (probingRef.current[role]) return;
     const side = role === "source" ? source : target;
     const setSide = role === "source" ? setSource : setTarget;
+    const overrideCredential = options?.overrideCredential;
 
-    const isServerForm = side.tile === "database" && side.dbMode === "server_form";
-    let resolvedEndpoint = side.endpointUrl.trim();
+    const isServerForm =
+      !options?.endpointUrlOverride && side.tile === "database" && side.dbMode === "server_form";
+    let resolvedEndpoint = (options?.endpointUrlOverride ?? side.endpointUrl).trim();
     let formSecretUri: string | null = null;
 
     if (isServerForm) {
@@ -794,12 +832,14 @@ export function Step1Connect({
     }
 
     const targetGen = role === "target" ? ++targetOpGenRef.current : 0;
-    const connId = side.conn?.conn_id ?? randomId(role === "source" ? "conn_src" : "conn_tgt");
+    const existingConnId = side.conn?.conn_id;
+    const connId = existingConnId ?? randomId(role === "source" ? "conn_src" : "conn_tgt");
     const secretToSave = (overrideCredential ?? formSecretUri ?? side.credentialValue).trim();
 
     if (
       side.credentialType === "client_credentials" &&
       !overrideCredential &&
+      !options?.authProfileOverride &&
       (!side.tokenUrl.trim() || !side.clientId.trim() || !side.clientSecret.trim())
     ) {
       setSide((prev) => ({
@@ -833,12 +873,16 @@ export function Step1Connect({
 
     try {
       let authProfile: string | undefined =
-        side.oauthAuthProfile ?? side.conn?.auth_profile ?? undefined;
+        options?.authProfileOverride ?? side.oauthAuthProfile ?? side.conn?.auth_profile ?? undefined;
       // Guard against browser password autofill accidentally overwriting database endpoint URIs
       const shouldSaveDbUri =
         (side.tile === "database" || side.credentialType === "db_uri") &&
         secretToSave.includes("://");
-      if (side.credentialType === "client_credentials" && !overrideCredential) {
+      if (
+        side.credentialType === "client_credentials" &&
+        !overrideCredential &&
+        !options?.authProfileOverride
+      ) {
         const profileName = randomId("auth");
         const parsedScopes = side.oauthScopes
           .split(/[\s,]+/)
@@ -854,7 +898,11 @@ export function Step1Connect({
           allow_private_network: privateNetworkAllowed ? side.allowPrivate : false,
         });
         authProfile = profileName;
-      } else if (secretToSave && (side.tile !== "database" || shouldSaveDbUri)) {
+      } else if (
+        secretToSave &&
+        !options?.authProfileOverride &&
+        (side.tile !== "database" || shouldSaveDbUri)
+      ) {
         const profileName = randomId("auth");
         await transport.registerStaticAuth({
           profile_name: profileName,
@@ -871,19 +919,22 @@ export function Step1Connect({
         authProfile = profileName;
       }
 
-      let protocol: ConnectorProtocol = "auto";
-      let profileTemplate: string | undefined;
-      if (side.tile === "database") {
-        protocol = "sql";
-      } else if (side.tile === "sap") {
-        protocol = "odata";
-      } else if (side.tile === "salesforce") {
-        protocol = "yaml_profile";
-        profileTemplate = side.conn?.profile_template ?? "salesforce_bulk_v2";
+      let protocol: ConnectorProtocol = options?.protocolOverride ?? "auto";
+      let profileTemplate: string | undefined = options?.profileTemplateOverride;
+      if (!options?.protocolOverride) {
+        if (side.tile === "database") {
+          protocol = "sql";
+        } else if (side.tile === "sap") {
+          protocol = "odata";
+        } else if (side.tile === "salesforce") {
+          protocol = "yaml_profile";
+          profileTemplate = profileTemplate ?? side.conn?.profile_template ?? "salesforce_bulk_v2";
+        }
       }
 
       const res = await transport.probeConnection({
         conn_id: connId,
+        replace_conn_id: existingConnId ?? undefined,
         role,
         protocol,
         endpoint_url: resolvedEndpoint,
@@ -905,6 +956,10 @@ export function Step1Connect({
           : null);
 
       if (role === "target" && targetOpGenRef.current !== targetGen) return;
+      if (role === "target") {
+        targetConnIdRef.current = res.summary.conn_id;
+        targetConnectedRef.current = true;
+      }
 
       setSide((prev) => ({
         ...prev,
@@ -922,12 +977,12 @@ export function Step1Connect({
       }));
       onConnectionReset?.();
       onToast?.(
-        `${role === "source" ? "Source" : "Destination"} connected (${entities.length} table${entities.length === 1 ? "" : "s"})`,
+        `${role === "source" ? "Source" : "Destination"} connected (${listed?.total ?? res.entity_count ?? entities.length} table${(listed?.total ?? res.entity_count ?? entities.length) === 1 ? "" : "s"})`,
         "success"
       );
 
       if (role === "source" && targetTileRef.current === "file") {
-        await syncFileExportTarget(res.conn_id, target.exportFormat, target.conn?.conn_id);
+        await syncFileExportTarget(res.conn_id, targetExportFormatRef.current);
       }
     } catch (err) {
       if (role === "target" && targetOpGenRef.current !== targetGen) return;
@@ -1033,6 +1088,25 @@ export function Step1Connect({
       return;
     }
 
+    if (outcome.status === "ready_to_probe") {
+      const resolvedProfile = outcome.auth_profile ?? outcome.profile_name;
+      const resolvedInstanceUrl = outcome.instance_url ?? undefined;
+      setSide((prev) => ({
+        ...prev,
+        oauthPending: null,
+        oauthAuthProfile: resolvedProfile,
+        endpointUrl: resolvedInstanceUrl ?? prev.endpointUrl,
+        errorDetail: null,
+      }));
+      await handleConnect(role, {
+        endpointUrlOverride: resolvedInstanceUrl,
+        authProfileOverride: resolvedProfile,
+        protocolOverride: (outcome.protocol as ConnectorProtocol | null) ?? undefined,
+        profileTemplateOverride: outcome.profile_template ?? undefined,
+      });
+      return;
+    }
+
     if (outcome.status === "connected" && outcome.conn_id) {
       const resolvedProfile = outcome.auth_profile ?? outcome.profile_name;
       try {
@@ -1055,6 +1129,10 @@ export function Step1Connect({
               auth_profile: resolvedProfile,
               allow_private_network: false,
             };
+        if (role === "target") {
+          targetConnIdRef.current = matchedConn.conn_id;
+          targetConnectedRef.current = true;
+        }
         setSide((prev) => ({
           ...prev,
           probing: false,
@@ -1085,11 +1163,7 @@ export function Step1Connect({
           "success"
         );
         if (role === "source" && targetTileRef.current === "file") {
-          await syncFileExportTarget(
-            outcome.conn_id,
-            targetExportFormatRef.current,
-            targetConnIdRef.current
-          );
+          await syncFileExportTarget(outcome.conn_id, targetExportFormatRef.current);
         }
         return;
       } catch (err) {
@@ -1113,7 +1187,7 @@ export function Step1Connect({
       }
     }
 
-    // status === "authenticated": credentials stored, operator should enter API address and click Connect
+    // status === "needs_url" (or "authenticated"): provider omitted instance URL
     const resolvedAuthOnlyProfile = outcome.auth_profile ?? outcome.profile_name;
     setSide((prev) => ({
       ...prev,
@@ -1124,7 +1198,7 @@ export function Step1Connect({
       errorDetail: null,
     }));
     onToast?.(
-      outcome.error || "Sign-in succeeded. Enter or confirm the web address below and click Connect.",
+      outcome.error || "Sign-in succeeded. Enter your server address below and click Connect.",
       "info"
     );
   };
@@ -1204,12 +1278,25 @@ export function Step1Connect({
     // Open popup synchronously on click to avoid browser async pop-up blockers.
     const popup =
       typeof window !== "undefined"
-        ? window.open(
-            "about:blank",
-            `gtadx_oauth_${role}`,
-            "width=560,height=700,menubar=no,toolbar=no"
-          )
+        ? window.open("about:blank", "gtadx_oauth", "width=540,height=680,noopener=false")
         : null;
+    if (popup && !popup.closed) {
+      try {
+        if ("document" in popup && popup.document) {
+          popup.document.open();
+          popup.document.write(
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'><title>GT-ADX Sign-In</title></head>" +
+              "<body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;" +
+              "background:#f7f6f4;color:#2b144d;font-family:system-ui,-apple-system,sans-serif;'>" +
+              "<p style='font-size:15px;font-weight:500;'>Redirecting to sign-in...</p>" +
+              "</body></html>"
+          );
+          popup.document.close();
+        }
+      } catch {
+        // Ignore cross-origin/mock popup document write limitations
+      }
+    }
     const popupBlocked = !popup || popup.closed;
 
     setSide((prev) => ({ ...prev, errorDetail: null }));
@@ -1292,9 +1379,17 @@ export function Step1Connect({
       };
 
       const finish = (outcome: OAuthStatusResult) => {
-        if (completed) return;
+        if (completed || handledOAuthStatesRef.current.has(outcome.state)) return;
+        handledOAuthStatesRef.current.add(outcome.state);
         completed = true;
         cleanup();
+        try {
+          if (popup && !popup.closed) {
+            popup.close();
+          }
+        } catch {
+          // Ignore popup close errors
+        }
         void applyConnectedOAuthResult(role, outcome);
       };
 
@@ -1322,6 +1417,9 @@ export function Step1Connect({
                 : startRes.profile_name,
           instance_url: typeof data.instance_url === "string" ? data.instance_url : null,
           protocol: typeof data.protocol === "string" ? data.protocol : null,
+          profile_template:
+            typeof data.profile_template === "string" ? data.profile_template : null,
+          side: data.side === "source" || data.side === "target" ? data.side : null,
           entity_count: typeof data.entity_count === "number" ? data.entity_count : null,
           error: typeof data.error === "string" ? data.error : null,
           error_detail:
@@ -1442,12 +1540,47 @@ export function Step1Connect({
     }
   };
 
+  const handleEntitySearchChange = (value: string) => {
+    setEntitySearch(value);
+    const connId = source.conn?.conn_id;
+    if (!connId) return;
+    const totalCount = Math.max(source.entitiesTotal, source.entities.length);
+    if (totalCount <= source.entities.length && totalCount <= 10) return;
+    const gen = ++entitySearchGenRef.current;
+    void transport
+      .listEntities(connId, { search: value.trim(), limit: 100, offset: 0 })
+      .then((res) => {
+        if (entitySearchGenRef.current !== gen) return;
+        if (!res.entities.length) return;
+        setSource((prev) => {
+          if (prev.conn?.conn_id !== connId) return prev;
+          const seen = new Set(prev.entities.map((e) => e.name));
+          const extras = res.entities.filter((e) => !seen.has(e.name));
+          if (extras.length === 0) return prev;
+          return {
+            ...prev,
+            entities: [...prev.entities, ...extras],
+          };
+        });
+      })
+      .catch(() => {
+        // Keep client-side filtering responsive even if search fetch fails transiently
+      });
+  };
+
   const selectedPairs: SelectedEntityPair[] = source.entities
     .filter((ent) => checkedSources[ent.name])
     .map((ent) => ({
       sourceEntity: ent.name,
       targetEntity: pairMap[ent.name] || defaultTargetMatch(ent.name, target.entities),
     }));
+
+  const totalCatalogCount = Math.max(source.entitiesTotal, source.entities.length);
+  const isLargeCatalog = totalCatalogCount > 10;
+  const searchNeedle = entitySearch.trim().toLowerCase();
+  const displayedEntities = searchNeedle
+    ? source.entities.filter((ent) => ent.name.toLowerCase().includes(searchNeedle))
+    : source.entities;
 
   const bothConnected = Boolean(source.conn && target.conn);
   const canContinue = bothConnected && selectedPairs.length > 0 && !continuing;
@@ -1643,6 +1776,9 @@ export function Step1Connect({
                   if (!isSource) {
                     targetTileRef.current = tile.id;
                     targetOpGenRef.current += 1;
+                    targetConnectedRef.current = false;
+                    lastExportSyncKeyRef.current = null;
+                    targetConnIdRef.current = undefined;
                   }
                   setSide((prev) => ({
                     ...prev,
@@ -1823,7 +1959,7 @@ export function Step1Connect({
                     data-testid={`target-export-format-${fmt}`}
                     onClick={() => {
                       setTarget((prev) => ({ ...prev, exportFormat: fmt }));
-                      void syncFileExportTarget(source.conn?.conn_id ?? null, fmt, target.conn?.conn_id);
+                      void syncFileExportTarget(source.conn?.conn_id ?? null, fmt);
                     }}
                     className={`p-3 rounded-md border text-left transition-colors ${
                       side.exportFormat === fmt
@@ -1847,7 +1983,7 @@ export function Step1Connect({
                   type="button"
                   data-testid="target-file-ready-btn"
                   onClick={() =>
-                    void syncFileExportTarget(source.conn?.conn_id ?? null, side.exportFormat)
+                    void syncFileExportTarget(source.conn?.conn_id ?? null, side.exportFormat, true)
                   }
                   className="px-4 py-2 rounded-md bg-gt-purple text-white text-xs font-medium hover:bg-gt-purpleDark"
                 >
@@ -2055,7 +2191,7 @@ export function Step1Connect({
                   <button
                     type="button"
                     disabled={side.probing}
-                    onClick={() => void handleProbeSide(role)}
+                    onClick={() => void handleConnect(role)}
                     data-testid={`${role}-connect-btn`}
                     className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50"
                   >
@@ -2498,7 +2634,7 @@ export function Step1Connect({
                   <button
                     type="button"
                     disabled={side.probing}
-                    onClick={() => void handleProbeSide(role)}
+                    onClick={() => void handleConnect(role)}
                     data-testid={`${role}-connect-btn`}
                     className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50"
                   >
@@ -2600,7 +2736,7 @@ export function Step1Connect({
                 <button
                   type="button"
                   disabled={side.probing}
-                  onClick={() => void handleProbeSide(role)}
+                  onClick={() => void handleConnect(role)}
                   data-testid={`${role}-retry-connection-btn`}
                   className="px-3 py-1.5 rounded bg-gt-purple hover:bg-gt-purpleDark text-white font-medium disabled:opacity-50"
                 >
@@ -2635,7 +2771,7 @@ export function Step1Connect({
                 <button
                   type="button"
                   disabled={side.probing || !side.retryToken.trim()}
-                  onClick={() => void handleProbeSide(role, side.retryToken)}
+                  onClick={() => void handleConnect(role, { overrideCredential: side.retryToken })}
                   data-testid={`${role}-auth-retry-btn`}
                   className="px-3 py-1.5 rounded bg-gt-purple text-white font-medium disabled:opacity-50"
                 >
@@ -2718,6 +2854,24 @@ export function Step1Connect({
             )}
           </div>
 
+          {isLargeCatalog && (
+            <div className="space-y-2">
+              <input
+                type="text"
+                value={entitySearch}
+                onChange={(e) => handleEntitySearchChange(e.target.value)}
+                data-testid="entity-search-input"
+                placeholder="Search tables (e.g. Account, Contact)..."
+                className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+              />
+              <div data-testid="entity-selection-counter" className="text-xs text-gt-slate">
+                {selectedPairs.length === 0
+                  ? `0 of ${totalCatalogCount} tables selected — select at least 1 table to continue`
+                  : `${selectedPairs.length} of ${totalCatalogCount} tables selected`}
+              </div>
+            </div>
+          )}
+
           {source.entities.some((ent) => checkedSources[ent.name] && ent.row_count === 0) && (
             <div
               data-testid="zero-row-selection-warning"
@@ -2728,7 +2882,12 @@ export function Step1Connect({
           )}
 
           <div className="divide-y divide-gt-border border border-gt-border rounded-md">
-            {source.entities.map((ent) => {
+            {displayedEntities.length === 0 && searchNeedle && (
+              <div className="px-4 py-4 text-xs text-gt-slate bg-white">
+                No tables matching &ldquo;{entitySearch.trim()}&rdquo;.
+              </div>
+            )}
+            {displayedEntities.map((ent) => {
               const checked = Boolean(checkedSources[ent.name]);
               const matchedTarget =
                 pairMap[ent.name] || defaultTargetMatch(ent.name, target.entities);

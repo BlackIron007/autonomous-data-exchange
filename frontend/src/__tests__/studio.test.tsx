@@ -773,7 +773,8 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     await screen.findByTestId("entity-switcher");
     fireEvent.click(screen.getByTestId("add-mapping-row-btn"));
     const allSelects = screen.getAllByTestId(/^target-col-select-/);
-    fireEvent.change(allSelects[allSelects.length - 1], { target: { value: "DEPT_CODE" } });
+    const firstTarget = (allSelects[0] as HTMLSelectElement).value;
+    fireEvent.change(allSelects[allSelects.length - 1], { target: { value: firstTarget } });
     expect(await screen.findByTestId("mapping-continue-guard-hint")).toBeInTheDocument();
     expect(screen.getByTestId("continue-to-clean-btn")).toBeDisabled();
     fireEvent.click(screen.getByTestId("undo-mapping-btn"));
@@ -1694,6 +1695,152 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
         )
       );
       expect(await screen.findByTestId("source-connected-banner")).toBeInTheDocument();
+      unmount();
+    } finally {
+      window.open = origOpen;
+    }
+  });
+
+  it("decouples OAuth ready_to_probe auto-probe, prevents export sync loop, and filters >10 lazy tables via search", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+    transport.oauthProviders = [
+      {
+        id: "salesforce",
+        label: "Salesforce",
+        supports_custom_domain: true,
+        tile_hints: ["salesforce"],
+        scopes: ["api", "refresh_token"],
+        default_protocol: "yaml_profile",
+        default_profile_template: "salesforce_bulk_v2",
+      },
+    ];
+
+    const catalog100 = Array.from({ length: 100 }, (_, i) => ({
+      name: i === 0 ? "Account" : i === 1 ? "Contact" : `Object_${String(i).padStart(3, "0")}`,
+      primary_key: "Id",
+      natural_keys: ["Name"],
+      fields: [],
+      foreign_keys: [],
+      side_effects: [],
+      supports_patch: true,
+      supports_delete: true,
+      supports_upsert: true,
+    }));
+
+    const startOAuthSpy = vi.spyOn(transport, "startOAuth");
+    const registerSpy = vi.spyOn(transport, "registerConnection");
+    const origProbe = transport.probeConnection.bind(transport);
+    const probeSpy = vi.spyOn(transport, "probeConnection").mockImplementation(async (req) => {
+      if (req.conn_id) {
+        transport.entitiesByConn.set(req.conn_id, catalog100);
+      }
+      return origProbe(req);
+    });
+
+    const docWriteSpy = vi.fn();
+    const popupMock = {
+      location: { href: "" },
+      closed: false,
+      close: vi.fn(() => {
+        popupMock.closed = true;
+      }),
+      document: {
+        open: vi.fn(),
+        write: docWriteSpy,
+        close: vi.fn(),
+      },
+    };
+    const origOpen = window.open;
+    const openSpy = vi.fn().mockReturnValue(popupMock);
+    window.open = openSpy as unknown as typeof window.open;
+
+    try {
+      const { container, unmount } = render(<StudioWorkspace transport={transport} />);
+      fireEvent.click(screen.getByTestId("source-tile-salesforce"));
+      fireEvent.click(await screen.findByTestId("source-oauth-btn-salesforce"));
+      await waitFor(() => expect(startOAuthSpy).toHaveBeenCalledTimes(1));
+      const startRes = await startOAuthSpy.mock.results[0].value;
+
+      expect(openSpy).toHaveBeenCalledWith(
+        "about:blank",
+        "gtadx_oauth",
+        "width=540,height=680,noopener=false"
+      );
+      expect(docWriteSpy).toHaveBeenCalledWith(expect.stringContaining("#f7f6f4"));
+
+      // Simulate concurrent poll + postMessage both returning ready_to_probe for the same state
+      vi.spyOn(transport, "getOAuthStatus").mockResolvedValue({
+        state: startRes.state,
+        status: "ready_to_probe",
+        profile_name: startRes.profile_name,
+        auth_profile: startRes.profile_name,
+        instance_url: "https://acme100.my.salesforce.com",
+        protocol: "yaml_profile",
+        profile_template: "salesforce_bulk_v2",
+        side: "source",
+      });
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          origin: window.location.origin,
+          data: {
+            type: "gtadx_oauth_complete",
+            state: startRes.state,
+            status: "ready_to_probe",
+            profile_name: startRes.profile_name,
+            auth_profile: startRes.profile_name,
+            instance_url: "https://acme100.my.salesforce.com",
+            protocol: "yaml_profile",
+            profile_template: "salesforce_bulk_v2",
+            side: "source",
+          },
+        })
+      );
+
+      // Popup closes and probeConnection fires automatically strictly once WITHOUT clicking Connect
+      expect(await screen.findByTestId("source-connected-banner")).toHaveTextContent(
+        "Connected — 100 tables"
+      );
+      expect(await screen.findByTestId("target-connected-banner")).toBeInTheDocument();
+      expect(popupMock.close).toHaveBeenCalled();
+      expect(probeSpy).toHaveBeenCalledTimes(1);
+      expect(probeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          role: "source",
+          endpoint_url: "https://acme100.my.salesforce.com",
+          auth_profile: startRes.profile_name,
+          protocol: "yaml_profile",
+          profile_template: "salesforce_bulk_v2",
+        })
+      );
+
+      // Zero infinite POST /connections loop: registerConnection for file_export fires strictly once!
+      expect(registerSpy).toHaveBeenCalledTimes(1);
+
+      // Large catalog UX (>10 tables): unchecked by default, search input + counter visible
+      expect(await screen.findByTestId("choose-data-card")).toBeInTheDocument();
+      const searchInput = screen.getByTestId("entity-search-input");
+      const counter = screen.getByTestId("entity-selection-counter");
+      expect(counter).toHaveTextContent(
+        "0 of 100 tables selected — select at least 1 table to continue"
+      );
+      expect(screen.getByTestId("continue-to-match-btn")).toBeDisabled();
+
+      // Search filters cleanly without losing catalog count and enables Continue once Account is checked
+      fireEvent.change(searchInput, { target: { value: "Account" } });
+      expect(await screen.findByTestId("entity-row-Account")).toBeInTheDocument();
+      expect(screen.queryByTestId("entity-row-Object_050")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("entity-checkbox-Account"));
+      await waitFor(() => {
+        expect(screen.getByTestId("entity-selection-counter")).toHaveTextContent(
+          "1 of 100 tables selected"
+        );
+        expect(screen.getByTestId("continue-to-match-btn")).not.toBeDisabled();
+      });
+
+      assertNoBannedJargonInPrimaryUI(container, "M6.3 large catalog Choose Data to Transfer");
       unmount();
     } finally {
       window.open = origOpen;
