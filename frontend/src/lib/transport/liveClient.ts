@@ -6,6 +6,8 @@ import {
   AuditCertificatePayload,
   BlastRadiusReport,
   BusinessRuleSpec,
+  CompileBatchRequest,
+  CompileBatchResponse,
   CompiledMappingProposal,
   ConnectionSummary,
   CreateRunInput,
@@ -434,6 +436,13 @@ export class LiveEngineTransport implements StudioTransport {
     target_entity: string;
   }) {
     return this.request<CompiledMappingProposal>("/mappings/compile", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  compileBatch(input: CompileBatchRequest): Promise<CompileBatchResponse> {
+    return this.request<CompileBatchResponse>("/mappings/compile-batch", {
       method: "POST",
       body: JSON.stringify(input),
     });

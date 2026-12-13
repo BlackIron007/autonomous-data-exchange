@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from difflib import SequenceMatcher
@@ -31,6 +32,75 @@ _UNSAFE_SQL_RE = re.compile(
     r"read_[a-z0-9_]*|write_[a-z0-9_]*|http_[a-z0-9_]*)\b|;|--|/\*",
     re.IGNORECASE,
 )
+logger = logging.getLogger(__name__)
+
+
+def _normalize_col_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+def _compute_exact_normalized_matches(
+    src_ent: EntitySchema, tgt_ent: EntitySchema
+) -> tuple[list[dict[str, Any]], set[str], float]:
+    """Deterministically match exact, case-insensitive, and normalized source->target columns."""
+    src_non_row = [f for f in src_ent.fields if f.name != "__row_id"]
+    src_exact = {f.name: f.name for f in src_non_row}
+    src_lower: dict[str, str] = {}
+    src_norm: dict[str, str] = {}
+    for f in src_non_row:
+        src_lower.setdefault(f.name.lower(), f.name)
+        norm_k = _normalize_col_key(f.name)
+        if norm_k:
+            src_norm.setdefault(norm_k, f.name)
+
+    writable_targets = [
+        f
+        for f in tgt_ent.fields
+        if f.name != "__row_id" and not f.read_only and not f.is_auto_number
+    ]
+    eval_targets = writable_targets or [f for f in tgt_ent.fields if f.name != "__row_id"]
+    if not eval_targets:
+        return [], set(), 1.0 if src_non_row else 0.0
+
+    matched_items: list[dict[str, Any]] = []
+    matched_targets: set[str] = set()
+    used_sources: set[str] = set()
+    for tf in eval_targets:
+        matched_src: str | None = None
+        conf = 0.0
+        rationale = ""
+        cand_exact = src_exact.get(tf.name)
+        if cand_exact and cand_exact not in used_sources:
+            matched_src, conf, rationale = cand_exact, 1.0, f"Exact match for {tf.name!r}"
+        else:
+            cand_lower = src_lower.get(tf.name.lower())
+            if cand_lower and cand_lower not in used_sources:
+                matched_src = cand_lower
+                conf = 0.99
+                rationale = f"Case-insensitive match between {cand_lower!r} and {tf.name!r}"
+            else:
+                cand_norm = src_norm.get(_normalize_col_key(tf.name))
+                if cand_norm and cand_norm not in used_sources:
+                    matched_src = cand_norm
+                    conf = 0.97
+                    rationale = (
+                        f"Normalized column match between {cand_norm!r} and {tf.name!r}"
+                    )
+        if matched_src is not None:
+            used_sources.add(matched_src)
+            matched_targets.add(tf.name)
+            matched_items.append(
+                {
+                    "source_field": matched_src,
+                    "target_field": tf.name,
+                    "mapping_kind": "direct",
+                    "confidence": conf,
+                    "rationale": rationale,
+                }
+            )
+
+    coverage = len(matched_targets) / max(1, len(eval_targets))
+    return matched_items, matched_targets, coverage
 
 
 class PicklistValueMapping(BaseModel):
@@ -656,11 +726,101 @@ class AIMetadataCompiler:
                 )
             redacted_samples[ent_name] = [redact_dict(r) for r in rows]
 
-        raw = await self.llm.propose_mappings(
-            source_catalog=source_catalog,
-            target_catalog=target_catalog,
-            redacted_samples=redacted_samples,
+        prematched_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        short_circuit_entities: list[dict[str, Any]] = []
+        llm_src_entities: dict[str, EntitySchema] = {}
+        llm_tgt_entities: dict[str, EntitySchema] = {}
+
+        single_pair = (
+            len(source_catalog.entities) == 1 and len(target_catalog.entities) == 1
         )
+        single_tgt_name = next(iter(target_catalog.entities), None) if single_pair else None
+
+        for src_name, src_ent in source_catalog.entities.items():
+            cand_tgt_name = single_tgt_name or (
+                src_name if src_name in target_catalog.entities else None
+            )
+            tgt_ent = (
+                target_catalog.entities.get(cand_tgt_name) if cand_tgt_name else None
+            )
+            if tgt_ent is not None:
+                matched_items, matched_targets, coverage = _compute_exact_normalized_matches(
+                    src_ent, tgt_ent
+                )
+                prematched_by_pair[(src_name, tgt_ent.name)] = matched_items
+                if coverage >= 0.95:
+                    short_circuit_entities.append(
+                        {
+                            "source_entity": src_name,
+                            "target_entity": tgt_ent.name,
+                            "fields": matched_items,
+                        }
+                    )
+                    continue
+                unmatched_src_fields = [
+                    f
+                    for f in src_ent.fields
+                    if f.name != "__row_id"
+                    and f.name not in {str(m["source_field"]) for m in matched_items}
+                ]
+                unmatched_tgt_fields = [
+                    f
+                    for f in tgt_ent.fields
+                    if f.name != "__row_id" and f.name not in matched_targets
+                ]
+                llm_src_entities[src_name] = src_ent.model_copy(
+                    update={"fields": unmatched_src_fields or src_ent.fields}
+                )
+                llm_tgt_entities[tgt_ent.name] = tgt_ent.model_copy(
+                    update={"fields": unmatched_tgt_fields or tgt_ent.fields}
+                )
+            else:
+                llm_src_entities[src_name] = src_ent
+
+        if llm_src_entities:
+            if not llm_tgt_entities:
+                llm_tgt_entities = dict(target_catalog.entities)
+            llm_src_cat = SchemaCatalog(
+                system_name=source_catalog.system_name,
+                protocol=source_catalog.protocol,
+                entities=llm_src_entities,
+            )
+            llm_tgt_cat = SchemaCatalog(
+                system_name=target_catalog.system_name,
+                protocol=target_catalog.protocol,
+                entities=llm_tgt_entities,
+            )
+            llm_samples = {
+                k: v for k, v in redacted_samples.items() if k in llm_src_entities
+            }
+            raw_llm = await self.llm.propose_mappings(
+                source_catalog=llm_src_cat,
+                target_catalog=llm_tgt_cat,
+                redacted_samples=llm_samples,
+            )
+            merged_entities: list[dict[str, Any]] = list(short_circuit_entities)
+            for ent_item in raw_llm.get("entities", []):
+                s_name = str(ent_item["source_entity"])
+                t_name = str(ent_item["target_entity"])
+                pre = prematched_by_pair.get((s_name, t_name), [])
+                pre_targets = {str(m["target_field"]) for m in pre}
+                pre_sources = {str(m["source_field"]) for m in pre}
+                filtered_llm = [
+                    f
+                    for f in ent_item.get("fields", [])
+                    if str(f.get("target_field", "")) not in pre_targets
+                    and str(f.get("source_field", "")) not in pre_sources
+                ]
+                merged_entities.append(
+                    {
+                        "source_entity": s_name,
+                        "target_entity": t_name,
+                        "fields": [*pre, *filtered_llm],
+                    }
+                )
+            raw = {"entities": merged_entities}
+        else:
+            raw = {"entities": short_circuit_entities}
 
         entity_mappings: list[EntityMapping] = []
         field_proposals_by_entity: dict[str, list[FieldMappingProposal]] = {}
@@ -680,31 +840,57 @@ class AIMetadataCompiler:
 
             fms: list[FieldMapping] = []
             proposals: list[FieldMappingProposal] = []
+            used_tgt: set[str] = set()
             for f_item in ent_item.get("fields", []):
                 mapping_kind = str(f_item.get("mapping_kind", "direct"))
                 sf_name = str(f_item.get("source_field", ""))
                 sf_list = [str(s) for s in f_item.get("source_fields", [])]
-                tf_name = str(f_item["target_field"])
+                tf_name = str(f_item.get("target_field", ""))
                 referenced_sources = sf_list or ([sf_name] if sf_name else [])
 
                 # Silently omit synthetic __row_id if target has no __row_id column
                 if (tf_name == "__row_id" or sf_name == "__row_id") and tf_name not in tgt_fields:
                     continue
 
-                if tf_name not in tgt_fields:
-                    raise ValueError(
-                        f"Hallucinated target field rejected: {tgt_name}.{tf_name}"
+                if not tf_name or tf_name not in tgt_fields or tf_name in used_tgt:
+                    logger.warning(
+                        "Skipping unknown or duplicate LLM target field mapping: %s -> %s.%s",
+                        src_name,
+                        tgt_name,
+                        tf_name,
                     )
+                    continue
                 if mapping_kind != "constant" and (
                     not referenced_sources or any(s not in src_fields for s in referenced_sources)
                 ):
-                    raise ValueError(
-                        f"Hallucinated field mapping rejected: "
-                        f"{src_name}.{referenced_sources} -> {tgt_name}.{tf_name}"
+                    logger.warning(
+                        "Skipping LLM field mapping with invalid source column(s): "
+                        "%s.%s -> %s.%s",
+                        src_name,
+                        referenced_sources,
+                        tgt_name,
+                        tf_name,
                     )
+                    continue
                 t_sql = f_item.get("transform_sql")
                 if t_sql:
-                    validate_safe_scalar_sql(str(t_sql))
+                    try:
+                        validate_safe_scalar_sql(str(t_sql))
+                    except ValueError as exc:
+                        logger.warning(
+                            "Cleared unsafe LLM transform_sql on %s.%s -> %s.%s: %s",
+                            src_name,
+                            sf_name,
+                            tgt_name,
+                            tf_name,
+                            exc,
+                        )
+                        if mapping_kind in {"direct", "picklist"} and sf_name in src_fields:
+                            t_sql = None
+                        else:
+                            continue
+
+                used_tgt.add(tf_name)
 
                 conf = float(f_item.get("confidence", 0.0))
                 needs_review = conf < self.confidence_threshold

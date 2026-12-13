@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -14,6 +14,7 @@ import {
   Plus,
   Redo2,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Trash2,
   Undo2,
@@ -32,6 +33,7 @@ import {
   StaleArtifactHashError,
   StudioTransport,
 } from "@/types/studio";
+import { FooterErrorBanner, splitErrorMessage } from "./FooterErrorBanner";
 
 interface Step2MatchFieldsProps {
   transport: StudioTransport;
@@ -53,6 +55,10 @@ interface Step2MatchFieldsProps {
 }
 
 type Step2Tab = "match" | "preview" | "relationships";
+type ColumnFilterMode = "all" | "customized" | "issues";
+type PreviewViewMode = "formatted" | "source" | "compare";
+
+const COLUMN_PAGE_SIZE = 25;
 
 const CUSTOMIZE_OPTIONS: Array<{ value: MappingKind; label: string }> = [
   { value: "direct", label: "Direct match" },
@@ -123,6 +129,10 @@ export function Step2MatchFields({
   const [activeTab, setActiveTab] = useState<Step2Tab>("match");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [entitySwitcherFilter, setEntitySwitcherFilter] = useState("");
+  const [columnSearch, setColumnSearch] = useState("");
+  const [columnFilter, setColumnFilter] = useState<ColumnFilterMode>("all");
+  const [columnPage, setColumnPage] = useState(0);
+  const schemaCacheRef = useRef<Map<string, EntitySchema>>(new Map());
 
   // Per-entity undo/redo history stacks
   const [historyByEntity, setHistoryByEntity] = useState<
@@ -169,6 +179,7 @@ export function Step2MatchFields({
   const [previewData, setPreviewData] = useState<MappingPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewViewMode, setPreviewViewMode] = useState<PreviewViewMode>("formatted");
   const [maskPii, setMaskPii] = useState(true);
 
   // Relationships / hidden links
@@ -178,15 +189,29 @@ export function Step2MatchFields({
 
   // Save & Advance
   const [advancing, setAdvancing] = useState(false);
-  const [advanceError, setAdvanceError] = useState<string | null>(null);
+  const [advanceError, setAdvanceError] = useState<{
+    summary: string;
+    technical: string | null;
+  } | null>(null);
 
   const loadSchemasAndPlan = useCallback(async () => {
     if (!activeSourceName || !activeTargetName) return;
+    const srcKey = `${sourceConnId}:${activeSourceName}`;
+    const tgtKey = `${targetConnId}:${activeTargetName}`;
+    const cachedSrc = schemaCacheRef.current.get(srcKey) ?? null;
+    const cachedTgt = schemaCacheRef.current.get(tgtKey) ?? null;
+
     const [sDetail, tDetail, gate1] = await Promise.all([
-      transport.getEntityDetail(sourceConnId, activeSourceName).catch(() => null),
-      transport.getEntityDetail(targetConnId, activeTargetName).catch(() => null),
+      cachedSrc
+        ? Promise.resolve(cachedSrc)
+        : transport.getEntityDetail(sourceConnId, activeSourceName).catch(() => null),
+      cachedTgt
+        ? Promise.resolve(cachedTgt)
+        : transport.getEntityDetail(targetConnId, activeTargetName).catch(() => null),
       runId ? transport.getGateArtifact(runId, "schema_approval").catch(() => null) : Promise.resolve(null),
     ]);
+    if (sDetail) schemaCacheRef.current.set(srcKey, sDetail);
+    if (tDetail) schemaCacheRef.current.set(tgtKey, tDetail);
     setSourceSchema(sDetail);
     setTargetSchema(tDetail);
     if (gate1?.payload?.plan) {
@@ -198,6 +223,12 @@ export function Step2MatchFields({
     void loadSchemasAndPlan();
     setCustomizingRow(null);
   }, [loadSchemasAndPlan]);
+
+  useEffect(() => {
+    setColumnPage(0);
+    setColumnSearch("");
+    setColumnFilter("all");
+  }, [activeSourceName]);
 
   const pushEntityMappings = (nextRows: EditableFieldMapping[]) => {
     if (!activeSourceName) return;
@@ -289,8 +320,10 @@ export function Step2MatchFields({
       setAddFieldSnippets(res);
       setAddFieldSnippetsSide(addFieldSide);
       if (addFieldSide === "source") {
+        schemaCacheRef.current.set(`${sourceConnId}:${targetEntityName}`, res.entity);
         setSourceSchema(res.entity);
       } else {
+        schemaCacheRef.current.set(`${targetConnId}:${targetEntityName}`, res.entity);
         setTargetSchema(res.entity);
       }
       setNewFieldName("");
@@ -387,6 +420,7 @@ export function Step2MatchFields({
         nullable: true,
         run_id: runId || null,
       });
+      schemaCacheRef.current.delete(`${sourceConnId}:${activeSourceName}`);
       setLinkProposals((prev) =>
         prev.filter(
           (p) =>
@@ -444,9 +478,12 @@ export function Step2MatchFields({
         runSummary: summary,
       });
     } catch (err) {
-      setAdvanceError(
-        err instanceof Error ? err.message : "Could not save field matches and continue."
+      const split = splitErrorMessage(
+        err,
+        "Could not save field matches and continue."
       );
+      setAdvanceError(split);
+      onToast?.(split.summary, "error");
     } finally {
       setAdvancing(false);
     }
@@ -490,12 +527,73 @@ export function Step2MatchFields({
       Boolean(targetProfileTemplate?.includes("salesforce"))) ||
     (!effectiveAddFieldProtocol && addFieldSnippetsSide === "target");
 
-  const srcFieldNames = (sourceSchema?.fields ?? [])
-    .map((f) => f.name)
-    .filter((name) => name !== "__row_id");
-  const tgtFieldNames = (targetSchema?.fields ?? [])
-    .map((f) => f.name)
-    .filter((name) => name !== "__row_id");
+  const srcFieldNames = useMemo(
+    () => (sourceSchema?.fields ?? []).map((f) => f.name).filter((name) => name !== "__row_id"),
+    [sourceSchema]
+  );
+  const tgtFieldNames = useMemo(
+    () => (targetSchema?.fields ?? []).map((f) => f.name).filter((name) => name !== "__row_id"),
+    [targetSchema]
+  );
+
+  const isRowCustomized = useCallback((row: EditableFieldMapping) => {
+    return Boolean(
+      row.editedManually ||
+        (row.mapping_kind && row.mapping_kind !== "direct") ||
+        (row.transform_sql && row.transform_sql.trim())
+    );
+  }, []);
+
+  const isRowIssue = useCallback(
+    (row: EditableFieldMapping) =>
+      Boolean(
+        (row.target_field && (targetCounts.get(row.target_field) ?? 0) > 1) ||
+          row.needs_review
+      ),
+    [targetCounts]
+  );
+
+  const customizedColCount = useMemo(
+    () => activeMappings.filter((r) => isRowCustomized(r)).length,
+    [activeMappings, isRowCustomized]
+  );
+  const issueColCount = useMemo(
+    () => activeMappings.filter((r) => isRowIssue(r)).length,
+    [activeMappings, isRowIssue]
+  );
+
+  const filteredMappingEntries = useMemo(() => {
+    const needle = columnSearch.trim().toLowerCase();
+    const out: Array<{ row: EditableFieldMapping; idx: number }> = [];
+    activeMappings.forEach((row, idx) => {
+      if (columnFilter === "customized" && !isRowCustomized(row)) return;
+      if (columnFilter === "issues" && !isRowIssue(row)) return;
+      if (needle) {
+        const srcText = (
+          row.source_fields && row.source_fields.length > 0
+            ? row.source_fields.join(" ")
+            : row.source_field ?? ""
+        ).toLowerCase();
+        const tgtText = (row.target_field ?? "").toLowerCase();
+        if (!srcText.includes(needle) && !tgtText.includes(needle)) return;
+      }
+      out.push({ row, idx });
+    });
+    return out;
+  }, [activeMappings, columnSearch, columnFilter, isRowCustomized, isRowIssue]);
+
+  const totalColPages = Math.max(1, Math.ceil(filteredMappingEntries.length / COLUMN_PAGE_SIZE));
+  const currentColPage = Math.min(columnPage, totalColPages - 1);
+  const pagedMappingEntries = filteredMappingEntries.slice(
+    currentColPage * COLUMN_PAGE_SIZE,
+    (currentColPage + 1) * COLUMN_PAGE_SIZE
+  );
+  const pageStartNum =
+    filteredMappingEntries.length === 0 ? 0 : currentColPage * COLUMN_PAGE_SIZE + 1;
+  const pageEndNum = Math.min(
+    (currentColPage + 1) * COLUMN_PAGE_SIZE,
+    filteredMappingEntries.length
+  );
 
   const previewTargetCols = activeMappings.map((m) => m.target_field);
   const previewSourceCols = Array.from(
@@ -509,6 +607,62 @@ export function Step2MatchFields({
       )
     )
   );
+
+  const previewCompareCols = useMemo(() => {
+    const rows = previewData?.rows ?? [];
+    const out: Array<{
+      targetCol: string;
+      sourceLabel: string;
+      sourceCol: string | null;
+    }> = [];
+    for (const m of activeMappings) {
+      const tc = m.target_field;
+      if (!tc) continue;
+      const sc =
+        m.source_fields && m.source_fields.length > 0
+          ? m.source_fields[0]
+          : m.source_field || null;
+      const hasChangeOrRule =
+        (m.mapping_kind && m.mapping_kind !== "direct") ||
+        Boolean(m.transform_sql && m.transform_sql.trim()) ||
+        rows.some((r) => {
+          const warns = r.cell_warnings[tc];
+          if (warns && warns.length > 0) return true;
+          const sv = sc && r.source_row[sc] != null ? String(r.source_row[sc]) : "";
+          const tv = r.target_row[tc] != null ? String(r.target_row[tc]) : "";
+          return sc ? sv !== tv : tv !== "";
+        });
+      if (hasChangeOrRule) {
+        out.push({
+          targetCol: tc,
+          sourceLabel:
+            m.mapping_kind === "constant" ? `${tc} (Before)` : `${sc ?? tc} (Before)`,
+          sourceCol: sc,
+        });
+      }
+    }
+    return out;
+  }, [activeMappings, previewData]);
+
+  const discoveredFkLinks = useMemo(() => {
+    const seen = new Set<string>();
+    const links: string[] = [];
+    for (const fk of sourceSchema?.foreign_keys ?? []) {
+      const label = `${activeSourceName}.${fk.source_field} → ${fk.target_entity}.${fk.target_field}`;
+      if (!seen.has(label)) {
+        seen.add(label);
+        links.push(label);
+      }
+    }
+    for (const fk of targetSchema?.foreign_keys ?? []) {
+      const label = `${activeTargetName}.${fk.source_field} → ${fk.target_entity}.${fk.target_field}`;
+      if (!seen.has(label)) {
+        seen.add(label);
+        links.push(label);
+      }
+    }
+    return links;
+  }, [sourceSchema, targetSchema, activeSourceName, activeTargetName]);
 
   return (
     <div className="flex-1 flex flex-col gap-8">
@@ -842,15 +996,127 @@ export function Step2MatchFields({
         {/* TAB 1: Match Fields */}
         {activeTab === "match" && (
           <div className="space-y-4">
-            <div className="border border-gt-border rounded-md overflow-hidden divide-y divide-gt-border">
-              <div className="hidden sm:grid grid-cols-12 gap-3 px-4 py-2.5 bg-gt-canvas/60 text-xs font-semibold text-gt-slate">
+            {/* Compact Column Toolbar */}
+            <div
+              data-testid="column-toolbar"
+              className="flex flex-wrap items-center justify-between gap-2.5 bg-gt-canvas/40 border border-gt-border rounded-md px-3 py-2"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search
+                    className="w-3.5 h-3.5 text-gt-slate absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    strokeWidth={1.5}
+                  />
+                  <input
+                    type="text"
+                    value={columnSearch}
+                    onChange={(e) => {
+                      setColumnSearch(e.target.value);
+                      setColumnPage(0);
+                    }}
+                    placeholder="Search columns..."
+                    data-testid="column-search-input"
+                    className="pl-8 pr-2.5 py-1.5 border border-gt-border rounded-md bg-white text-xs text-gt-ink w-48 sm:w-56"
+                  />
+                </div>
+                <div className="inline-flex rounded-md border border-gt-border bg-white p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setColumnFilter("all");
+                      setColumnPage(0);
+                    }}
+                    data-testid="column-filter-all"
+                    className={`px-2.5 py-1 rounded font-medium ${
+                      columnFilter === "all"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-slate hover:text-gt-ink"
+                    }`}
+                  >
+                    All ({activeMappings.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setColumnFilter("customized");
+                      setColumnPage(0);
+                    }}
+                    data-testid="column-filter-customized"
+                    className={`px-2.5 py-1 rounded font-medium ${
+                      columnFilter === "customized"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-slate hover:text-gt-ink"
+                    }`}
+                  >
+                    Customized ({customizedColCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setColumnFilter("issues");
+                      setColumnPage(0);
+                    }}
+                    data-testid="column-filter-issues"
+                    className={`px-2.5 py-1 rounded font-medium ${
+                      columnFilter === "issues"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-slate hover:text-gt-ink"
+                    }`}
+                  >
+                    Issues ({issueColCount})
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 text-xs text-gt-slate">
+                <span data-testid="columns-page-summary">
+                  Showing {pageStartNum}–{pageEndNum} of {filteredMappingEntries.length} columns
+                </span>
+                {totalColPages > 1 && (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={currentColPage <= 0}
+                      onClick={() => setColumnPage((p) => Math.max(0, p - 1))}
+                      data-testid="columns-prev-btn"
+                      className="px-2 py-1 rounded border border-gt-border bg-white text-[11px] font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
+                    >
+                      Prev
+                    </button>
+                    <button
+                      type="button"
+                      disabled={currentColPage >= totalColPages - 1}
+                      onClick={() =>
+                        setColumnPage((p) => Math.min(totalColPages - 1, p + 1))
+                      }
+                      data-testid="columns-next-btn"
+                      className="px-2 py-1 rounded border border-gt-border bg-white text-[11px] font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
+                    >
+                      Next
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="border border-gt-border rounded-md overflow-hidden">
+              <div className="hidden sm:grid grid-cols-12 gap-3 px-4 py-2.5 bg-gt-canvas/60 text-xs font-semibold text-gt-slate border-b border-gt-border">
                 <div className="col-span-4">Source Column</div>
                 <div className="col-span-4">Destination Column</div>
                 <div className="col-span-2">Status</div>
                 <div className="col-span-2 text-right">Actions</div>
               </div>
 
-              {activeMappings.map((row, idx) => {
+              <div
+                data-testid="mapping-rows-scroll"
+                className="max-h-[540px] overflow-y-auto divide-y divide-gt-border"
+              >
+              {pagedMappingEntries.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-gt-slate">
+                  No matching columns found.
+                </div>
+              ) : (
+              pagedMappingEntries.map(({ row, idx }) => {
                 const kind = row.mapping_kind ?? "direct";
                 const confidence = row.confidence ?? 1.0;
                 const isDuplicateTarget = Boolean(
@@ -1275,7 +1541,9 @@ export function Step2MatchFields({
                     )}
                   </div>
                 );
-              })}
+              })
+              )}
+              </div>
             </div>
 
             <button
@@ -1294,8 +1562,52 @@ export function Step2MatchFields({
         {activeTab === "preview" && (
           <div className="space-y-4" data-testid="preview-data-panel">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-gt-slate">
-                Showing up to 10 real sample rows before and after formatting.
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="text-xs text-gt-slate">
+                  Showing up to 10 sample rows.
+                </div>
+                <div
+                  role="tablist"
+                  aria-label="Preview view mode"
+                  className="inline-flex rounded-md border border-gt-border bg-gt-canvas/60 p-0.5 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPreviewViewMode("formatted")}
+                    data-testid="preview-mode-formatted"
+                    className={`px-2.5 py-1 rounded font-medium ${
+                      previewViewMode === "formatted"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-slate hover:text-gt-ink"
+                    }`}
+                  >
+                    Formatted Output
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewViewMode("source")}
+                    data-testid="preview-mode-source"
+                    className={`px-2.5 py-1 rounded font-medium ${
+                      previewViewMode === "source"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-slate hover:text-gt-ink"
+                    }`}
+                  >
+                    Original Source
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewViewMode("compare")}
+                    data-testid="preview-mode-compare"
+                    className={`px-2.5 py-1 rounded font-medium ${
+                      previewViewMode === "compare"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-slate hover:text-gt-ink"
+                    }`}
+                  >
+                    Compare Changes
+                  </button>
+                </div>
               </div>
               <div className="flex items-center gap-3">
                 <label className="inline-flex items-center gap-1.5 text-xs text-gt-slate cursor-pointer">
@@ -1328,112 +1640,217 @@ export function Step2MatchFields({
               </div>
             )}
 
-            <div className="border border-gt-border rounded-md overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs" data-testid="preview-data-table">
-                <thead>
-                  <tr className="border-b border-gt-border text-[11px] font-semibold">
-                    <th className="px-3 py-2 border-r border-gt-border bg-[#f5f3f0] text-gt-slate">
-                      #
-                    </th>
-                    {previewSourceCols.map((sc) => (
-                      <th
-                        key={`s-${sc}`}
-                        className="px-3 py-2 border-r border-gt-border bg-[#f5f3f0] text-gt-slate whitespace-nowrap"
-                      >
-                        Source: {sc}
+            {previewViewMode === "compare" && previewCompareCols.length === 0 && !previewLoading ? (
+              <div
+                data-testid="preview-compare-unchanged"
+                className="border border-gt-teal/40 bg-teal-50/40 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+                <span>All values pass through unchanged</span>
+              </div>
+            ) : (
+              <div className="border border-gt-border rounded-md overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs" data-testid="preview-data-table">
+                  <thead>
+                    <tr className="border-b border-gt-border text-[11px] font-semibold">
+                      <th className="px-3 py-2 border-r border-gt-border bg-[#f5f3f0] text-gt-slate">
+                        #
                       </th>
-                    ))}
-                    {previewTargetCols.map((tc, i) => (
-                      <th
-                        key={`t-${i}-${tc}`}
-                        className={`px-3 py-2 border-r border-gt-border bg-[#f4f1f9] text-gt-purpleDark whitespace-nowrap ${
-                          i === 0 ? "border-l-2 border-l-gt-purple/30" : ""
-                        }`}
-                      >
-                        Destination: {tc}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gt-border">
-                  {(previewData?.rows ?? []).map((row) => (
-                    <tr key={row.row_index} className="hover:bg-gt-canvas/40">
-                      <td className="px-3 py-2 border-r border-gt-border text-gt-slate">
-                        {row.row_index}
-                      </td>
-                      {previewSourceCols.map((sc) => (
-                        <td
-                          key={`sv-${row.row_index}-${sc}`}
-                          className="px-3 py-2 border-r border-gt-border text-gt-ink"
-                        >
-                          {row.source_row[sc] == null ? (
-                            <span className="text-gt-slate/60">Empty</span>
-                          ) : (
-                            String(row.source_row[sc])
-                          )}
-                        </td>
-                      ))}
-                      {previewTargetCols.map((tc, i) => {
-                        const warns = row.cell_warnings[tc] ?? [];
-                        const hasIssue = warns.length > 0;
-                        const mappedSpec = mappingByTarget.get(tc);
-                        const rawSrc =
-                          mappedSpec?.source_field && row.source_row[mappedSpec.source_field] != null
-                            ? String(row.source_row[mappedSpec.source_field])
-                            : null;
-                        const rawTgt = row.target_row[tc] != null ? String(row.target_row[tc]) : null;
-                        const isChanged =
-                          !hasIssue &&
-                          rawTgt !== null &&
-                          (mappedSpec?.mapping_kind === "merge" ||
-                            mappedSpec?.mapping_kind === "constant" ||
-                            mappedSpec?.mapping_kind === "split" ||
-                            mappedSpec?.mapping_kind === "picklist" ||
-                            (rawSrc !== null && rawSrc !== rawTgt));
-                        return (
-                          <td
-                            key={`tv-${row.row_index}-${i}-${tc}`}
-                            title={warns.map((w) => w.message).join("; ")}
-                            className={`px-3 py-2 border-r border-gt-border ${
-                              i === 0 ? "border-l-2 border-l-gt-purple/30" : ""
-                            } ${
-                              hasIssue
-                                ? "bg-amber-50 text-amber-900 font-medium"
-                                : isChanged
-                                  ? "bg-[#eefafb] text-gt-ink font-medium"
-                                  : "text-gt-ink"
-                            }`}
+                      {previewViewMode === "source" &&
+                        previewSourceCols.map((sc) => (
+                          <th
+                            key={`s-${sc}`}
+                            className="px-3 py-2 border-r border-gt-border bg-[#f5f3f0] text-gt-slate whitespace-nowrap"
                           >
-                            <div>
-                              {row.target_row[tc] == null ? (
-                                <span className="text-gt-slate/60">Empty</span>
-                              ) : (
-                                String(row.target_row[tc])
-                              )}
-                            </div>
-                            {hasIssue && (
-                              <div className="text-[10px] text-amber-800 mt-0.5">
-                                {warns[0].message}
-                              </div>
-                            )}
-                          </td>
-                        );
-                      })}
+                            {sc}
+                          </th>
+                        ))}
+                      {previewViewMode === "formatted" &&
+                        previewTargetCols.map((tc, i) => (
+                          <th
+                            key={`t-${i}-${tc}`}
+                            className="px-3 py-2 border-r border-gt-border bg-[#f4f1f9] text-gt-purpleDark whitespace-nowrap"
+                          >
+                            {tc}
+                          </th>
+                        ))}
+                      {previewViewMode === "compare" &&
+                        previewCompareCols.map((pair, i) => (
+                          <th
+                            key={`cmp-h-${i}-${pair.targetCol}`}
+                            colSpan={2}
+                            className="px-3 py-2 border-r border-gt-border bg-[#f4f1f9] text-gt-purpleDark whitespace-nowrap"
+                          >
+                            {pair.sourceLabel} / {pair.targetCol} (After)
+                          </th>
+                        ))}
                     </tr>
-                  ))}
-                  {(!previewData || previewData.rows.length === 0) && (
-                    <tr>
-                      <td
-                        colSpan={1 + previewSourceCols.length + previewTargetCols.length}
-                        className="px-4 py-6 text-center text-gt-slate"
-                      >
-                        {previewLoading ? "Loading sample rows..." : "No sample rows available."}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-gt-border">
+                    {(previewData?.rows ?? []).map((row) => (
+                      <tr key={row.row_index} className="hover:bg-gt-canvas/40">
+                        <td className="px-3 py-2 border-r border-gt-border text-gt-slate whitespace-nowrap">
+                          {row.row_index}
+                        </td>
+                        {previewViewMode === "source" &&
+                          previewSourceCols.map((sc) => {
+                            const fullText =
+                              row.source_row[sc] == null ? "" : String(row.source_row[sc]);
+                            return (
+                              <td
+                                key={`sv-${row.row_index}-${sc}`}
+                                title={fullText || "Empty"}
+                                className="px-3 py-2 border-r border-gt-border text-gt-ink max-w-[240px] truncate whitespace-nowrap"
+                              >
+                                {row.source_row[sc] == null ? (
+                                  <span className="text-gt-slate/60">Empty</span>
+                                ) : (
+                                  fullText
+                                )}
+                              </td>
+                            );
+                          })}
+                        {previewViewMode === "formatted" &&
+                          previewTargetCols.map((tc, i) => {
+                            const warns = row.cell_warnings[tc] ?? [];
+                            const hasIssue = warns.length > 0;
+                            const mappedSpec = mappingByTarget.get(tc);
+                            const rawSrc =
+                              mappedSpec?.source_field && row.source_row[mappedSpec.source_field] != null
+                                ? String(row.source_row[mappedSpec.source_field])
+                                : null;
+                            const rawTgt = row.target_row[tc] != null ? String(row.target_row[tc]) : null;
+                            const isChanged =
+                              !hasIssue &&
+                              rawTgt !== null &&
+                              (mappedSpec?.mapping_kind === "merge" ||
+                                mappedSpec?.mapping_kind === "constant" ||
+                                mappedSpec?.mapping_kind === "split" ||
+                                mappedSpec?.mapping_kind === "picklist" ||
+                                (rawSrc !== null && rawSrc !== rawTgt));
+                            const cellTooltip = hasIssue
+                              ? warns.map((w) => w.message).join("; ")
+                              : rawSrc !== null && rawSrc !== rawTgt
+                                ? `Original: ${rawSrc}${rawTgt ? ` -> ${rawTgt}` : ""}`
+                                : rawTgt ?? "Empty";
+                            return (
+                              <td
+                                key={`tv-${row.row_index}-${i}-${tc}`}
+                                title={cellTooltip}
+                                className={`px-3 py-2 border-r border-gt-border max-w-[240px] truncate whitespace-nowrap ${
+                                  hasIssue
+                                    ? "bg-amber-50 text-amber-900 font-medium"
+                                    : isChanged
+                                      ? "bg-[#eefafb] text-gt-ink font-medium"
+                                      : "text-gt-ink"
+                                }`}
+                              >
+                                <div className="truncate">
+                                  {rawTgt === null ? (
+                                    <span className="text-gt-slate/60">Empty</span>
+                                  ) : (
+                                    rawTgt
+                                  )}
+                                </div>
+                                {hasIssue && (
+                                  <div className="text-[10px] text-amber-800 mt-0.5 truncate">
+                                    {warns[0].message}
+                                  </div>
+                                )}
+                              </td>
+                            );
+                          })}
+                        {previewViewMode === "compare" &&
+                          previewCompareCols.map((pair, i) => {
+                            const beforeVal =
+                              pair.sourceCol && row.source_row[pair.sourceCol] != null
+                                ? String(row.source_row[pair.sourceCol])
+                                : null;
+                            const afterVal =
+                              row.target_row[pair.targetCol] != null
+                                ? String(row.target_row[pair.targetCol])
+                                : null;
+                            const warns = row.cell_warnings[pair.targetCol] ?? [];
+                            const hasIssue = warns.length > 0;
+                            const changed =
+                              !hasIssue &&
+                              beforeVal !== null &&
+                              afterVal !== null &&
+                              beforeVal !== afterVal;
+                            return (
+                              <td
+                                key={`cb-${row.row_index}-${i}-${pair.targetCol}`}
+                                title={beforeVal ?? "Empty"}
+                                className="px-3 py-2 border-r border-gt-border bg-[#f5f3f0]/40 text-gt-slate max-w-[240px] truncate whitespace-nowrap"
+                              >
+                                {beforeVal === null ? (
+                                  <span className="text-gt-slate/60">Empty</span>
+                                ) : (
+                                  beforeVal
+                                )}
+                              </td>
+                            );
+                          })}
+                        {previewViewMode === "compare" &&
+                          previewCompareCols.map((pair, i) => {
+                            const beforeVal =
+                              pair.sourceCol && row.source_row[pair.sourceCol] != null
+                                ? String(row.source_row[pair.sourceCol])
+                                : null;
+                            const afterVal =
+                              row.target_row[pair.targetCol] != null
+                                ? String(row.target_row[pair.targetCol])
+                                : null;
+                            const warns = row.cell_warnings[pair.targetCol] ?? [];
+                            const hasIssue = warns.length > 0;
+                            const changed =
+                              !hasIssue &&
+                              beforeVal !== null &&
+                              afterVal !== null &&
+                              beforeVal !== afterVal;
+                            return (
+                              <td
+                                key={`ca-${row.row_index}-${i}-${pair.targetCol}`}
+                                title={hasIssue ? warns.map((w) => w.message).join("; ") : afterVal ?? "Empty"}
+                                className={`px-3 py-2 border-r border-gt-border max-w-[240px] truncate whitespace-nowrap ${
+                                  hasIssue
+                                    ? "bg-amber-50 text-amber-900 font-medium"
+                                    : changed
+                                      ? "bg-[#eefafb] text-gt-ink font-medium"
+                                      : "text-gt-ink"
+                                }`}
+                              >
+                                {afterVal === null ? (
+                                  <span className="text-gt-slate/60">Empty</span>
+                                ) : (
+                                  afterVal
+                                )}
+                              </td>
+                            );
+                          })}
+                      </tr>
+                    ))}
+                    {(!previewData || previewData.rows.length === 0) && (
+                      <tr>
+                        <td
+                          colSpan={
+                            1 +
+                            (previewViewMode === "source"
+                              ? previewSourceCols.length
+                              : previewViewMode === "compare"
+                                ? previewCompareCols.length * 2
+                                : previewTargetCols.length)
+                          }
+                          className="px-4 py-6 text-center text-gt-slate"
+                        >
+                          {previewLoading ? "Loading sample rows..." : "No sample rows available."}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
 
@@ -1449,20 +1866,65 @@ export function Step2MatchFields({
             </div>
 
             {plan && plan.phases.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {plan.phases.map((phase) => (
+              <div className="space-y-3" data-testid="relationships-transfer-order">
+                {(() => {
+                  const basePhases = plan.phases.filter((p) => p.mode !== "patch");
+                  const patchPhases = plan.phases.filter((p) => p.mode === "patch");
+                  const passes = [
+                    ...(basePhases.length > 0
+                      ? [
+                          {
+                            title: "Pass 1 — Create base records",
+                            entities: Array.from(new Set(basePhases.map((p) => p.entity))),
+                            badgeCls: "bg-teal-50 border-gt-teal/50 text-gt-teal",
+                          },
+                        ]
+                      : []),
+                    ...(patchPhases.length > 0
+                      ? [
+                          {
+                            title: "Pass 2 — Link cross-references",
+                            entities: Array.from(new Set(patchPhases.map((p) => p.entity))),
+                            badgeCls: "bg-amber-50 border-gt-amber text-amber-800",
+                          },
+                        ]
+                      : []),
+                  ];
+                  return (
+                    <ol className="space-y-2.5">
+                      {passes.map((pass, idx) => (
+                        <li
+                          key={pass.title}
+                          className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40 flex items-start gap-3 text-xs"
+                        >
+                          <span className="w-6 h-6 rounded-full bg-gt-purple text-white text-[11px] font-semibold flex items-center justify-center shrink-0">
+                            {idx + 1}
+                          </span>
+                          <div className="space-y-1">
+                            <div className="font-semibold text-gt-ink">{pass.title}</div>
+                            <div className="text-gt-slate">
+                              Tables: {pass.entities.join(", ")}
+                            </div>
+                          </div>
+                        </li>
+                      ))}
+                    </ol>
+                  );
+                })()}
+
+                {discoveredFkLinks.length > 0 && (
                   <div
-                    key={phase.phase_index}
-                    className="border border-gt-border rounded-md p-3 bg-gt-canvas/40 text-xs"
+                    data-testid="relationships-fk-links"
+                    className="border border-gt-border rounded-md p-3.5 bg-white space-y-2 text-xs"
                   >
-                    <div className="text-[11px] font-medium text-gt-teal">
-                      {phase.mode === "patch"
-                        ? "Step 2: Link circular references"
-                        : "Create records"}
-                    </div>
-                    <div className="font-semibold text-gt-ink mt-1">{phase.entity}</div>
+                    <div className="font-semibold text-gt-ink">Discovered table links</div>
+                    <ul className="space-y-1 text-gt-slate">
+                      {discoveredFkLinks.map((link) => (
+                        <li key={link}>{link}</li>
+                      ))}
+                    </ul>
                   </div>
-                ))}
+                )}
               </div>
             ) : (
               <div
@@ -1485,9 +1947,10 @@ export function Step2MatchFields({
                   type="button"
                   disabled={scanningLinks}
                   onClick={() => void handleScanRelationships()}
-                  className="px-3 py-1.5 rounded-md border border-gt-purple text-gt-purple text-xs font-medium hover:bg-purple-50"
+                  data-testid="scan-hidden-links-btn"
+                  className="px-3 py-1.5 rounded-md border border-gt-purple text-gt-purple text-xs font-medium hover:bg-purple-50 disabled:opacity-50"
                 >
-                  {scanningLinks ? "Scanning..." : "Find hidden links"}
+                  {scanningLinks ? "Scanning..." : "Scan for hidden links"}
                 </button>
               </div>
               {relMessage && <p className="text-xs text-gt-slate">{relMessage}</p>}
@@ -1513,21 +1976,25 @@ export function Step2MatchFields({
           </div>
         )}
       </section>
+      </div>
 
-      {advanceError && (
-        <div
-          data-testid="step2-error"
-          className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
-        >
-          <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
-          <span>{advanceError}</span>
-        </div>
-      )}
+      {/* Bottom Action Bar */}
+      <div
+        data-testid="step2-footer-bar"
+        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex flex-col gap-2.5"
+      >
+        {advanceError && (
+          <FooterErrorBanner
+            testId="step2-footer-error"
+            message={advanceError.summary}
+            technicalDetail={advanceError.technical}
+          />
+        )}
 
         {(hasDuplicateTargets || hasEmptyMappings) && (
           <div
             data-testid="mapping-continue-guard-hint"
-            className="border border-gt-coral/50 bg-red-50/50 rounded-md px-4 py-2.5 text-xs text-gt-coral font-medium flex items-center gap-2"
+            className="border border-gt-coral/50 bg-red-50/50 rounded-md px-4 py-2 text-xs text-gt-coral font-medium flex items-center gap-2"
           >
             <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
             <span>
@@ -1537,33 +2004,29 @@ export function Step2MatchFields({
             </span>
           </div>
         )}
-      </div>
 
-      {/* Bottom Action Bar */}
-      <div
-        data-testid="step2-footer-bar"
-        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex items-center justify-between"
-      >
-        <button
-          type="button"
-          onClick={onBack}
-          data-testid="step2-back-btn"
-          className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
-          <span>Back</span>
-        </button>
+        <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={onBack}
+            data-testid="step2-back-btn"
+            className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
+          >
+            <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
+            <span>Back</span>
+          </button>
 
-        <button
-          type="button"
-          disabled={advancing || hasDuplicateTargets || hasEmptyMappings}
-          onClick={() => void handleContinue()}
-          data-testid="continue-to-clean-btn"
-          className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
-        >
-          {advancing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
-          <span>Continue to Clean &amp; Review →</span>
-        </button>
+          <button
+            type="button"
+            disabled={advancing || hasDuplicateTargets || hasEmptyMappings}
+            onClick={() => void handleContinue()}
+            data-testid="continue-to-clean-btn"
+            className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+          >
+            {advancing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
+            <span>Continue to Clean &amp; Review →</span>
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -264,6 +264,33 @@ class CompileMappingRequest(BaseModel):
     sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=3)
 
 
+class BatchCompilePair(BaseModel):
+    source_entity: str
+    target_entity: str
+
+
+class CompileBatchRequest(BaseModel):
+    source_conn_id: str
+    target_conn_id: str
+    pairs: list[BatchCompilePair] = Field(min_length=1)
+    mapping_id: str | None = None
+    sample_rows_by_entity: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+
+
+class SkippedEntityInfo(BaseModel):
+    entity: str
+    reason: str
+
+
+class CompileBatchResponse(BaseModel):
+    mapping_spec: MappingSpec
+    field_proposals: dict[str, list[Any]] = Field(default_factory=dict)
+    compiled_count: int
+    skipped_entities: list[SkippedEntityInfo] = Field(default_factory=list)
+    requires_hitl_review: bool = False
+    llm_tokens_at_runtime: int = 0
+
+
 class CreateRunRequest(BaseModel):
     run_id: str | None = None
     source_conn_id: str

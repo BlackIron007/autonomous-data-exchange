@@ -77,7 +77,12 @@ class ProtocolConnector(Protocol):
         """Inspect target triggers, flows, validation rules, webhooks, and permissions."""
 
     def read_batches(
-        self, entity: str, *, batch_size: int = 1000, max_rows: int | None = None
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
+        columns: list[str] | None = None,
     ) -> AsyncIterator[pa.Table]:
         """Stream records from an entity as Apache Arrow Tables."""
 

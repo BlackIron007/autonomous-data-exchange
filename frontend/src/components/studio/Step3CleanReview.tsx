@@ -21,6 +21,7 @@ import {
   StaleArtifactHashError,
   StudioTransport,
 } from "@/types/studio";
+import { FooterErrorBanner, splitErrorMessage } from "./FooterErrorBanner";
 
 interface Step3CleanReviewProps {
   transport: StudioTransport;
@@ -94,7 +95,10 @@ export function Step3CleanReview({
 
   // Approve & start transfer
   const [starting, setStarting] = useState(false);
-  const [startError, setStartError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<{
+    summary: string;
+    technical: string | null;
+  } | null>(null);
   const startingRef = useRef(false);
 
   useEffect(() => {
@@ -295,9 +299,9 @@ export function Step3CleanReview({
 
       onCompleteStep3(current);
     } catch (err) {
-      setStartError(
-        err instanceof Error ? err.message : "Could not start the data transfer."
-      );
+      const split = splitErrorMessage(err, "Could not start the data transfer.");
+      setStartError(split);
+      onToast?.(split.summary, "error");
     } finally {
       startingRef.current = false;
       setStarting(false);
@@ -782,43 +786,42 @@ export function Step3CleanReview({
           <div className="text-xs text-gt-slate">Loading safety check...</div>
         )}
       </section>
-
-        {startError && (
-          <div
-            data-testid="step3-error"
-            className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
-          >
-            <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
-            <span>{startError}</span>
-          </div>
-        )}
       </div>
 
       {/* Bottom Action Bar */}
       <div
         data-testid="step3-footer-bar"
-        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex items-center justify-between"
+        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex flex-col gap-2.5"
       >
-        <button
-          type="button"
-          onClick={onBack}
-          data-testid="step3-back-btn"
-          className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
-          <span>Back</span>
-        </button>
+        {startError && (
+          <FooterErrorBanner
+            testId="step3-footer-error"
+            message={startError.summary}
+            technicalDetail={startError.technical}
+          />
+        )}
+        <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={onBack}
+            data-testid="step3-back-btn"
+            className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
+          >
+            <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
+            <span>Back</span>
+          </button>
 
-        <button
-          type="button"
-          disabled={starting}
-          onClick={() => void handleApproveAndStart()}
-          data-testid="approve-start-transfer-btn"
-          className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
-        >
-          {starting && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
-          <span>Approve &amp; Start Transfer →</span>
-        </button>
+          <button
+            type="button"
+            disabled={starting}
+            onClick={() => void handleApproveAndStart()}
+            data-testid="approve-start-transfer-btn"
+            className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+          >
+            {starting && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
+            <span>Approve &amp; Start Transfer →</span>
+          </button>
+        </div>
       </div>
     </div>
   );

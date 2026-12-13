@@ -78,17 +78,22 @@ def _arrow_type_to_duckdb(dt: pa.DataType) -> str:
     return "VARCHAR"
 
 
-def _safe_sheet_title(name: str, used: set[str]) -> str:
-    cleaned = re.sub(r"[\[\]:*?/\\]", "_", name).strip() or "Sheet"
+def _unique_excel_sheet_name(raw_name: str, used: set[str]) -> str:
+    """Sanitize and deduplicate Excel sheet names to <= 31 characters cleanly."""
+    cleaned = re.sub(r"[\[\]:*?/\\]", "_", raw_name).strip() or "Sheet"
     base = cleaned[:31]
+    used_lower = {u.lower() for u in used}
     candidate = base
     idx = 2
-    while candidate in used:
+    while candidate.lower() in used_lower:
         suffix = f"_{idx}"
         candidate = f"{base[: 31 - len(suffix)]}{suffix}"
         idx += 1
     used.add(candidate)
     return candidate
+
+
+_safe_sheet_title = _unique_excel_sheet_name
 
 
 class FileExportConnector:
@@ -552,7 +557,7 @@ class FileExportConnector:
                 wb.remove(default_ws)
                 for ent_name in entity_names:
                     cols, rows = self._read_entity_rows_for_export(ent_name)
-                    ws = wb.create_sheet(title=_safe_sheet_title(ent_name, used_titles))
+                    ws = wb.create_sheet(title=_unique_excel_sheet_name(ent_name, used_titles))
                     if cols:
                         ws.append([sanitize_formula_cell(c) for c in cols])
                         for row in rows:

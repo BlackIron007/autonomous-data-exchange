@@ -629,16 +629,34 @@ class ODataConnector:
         *,
         batch_size: int = 1000,
         max_rows: int | None = None,
+        columns: list[str] | None = None,
     ) -> AsyncIterator[pa.Table]:
         """Stream OData EntitySet records following @odata.nextLink / V2 d.__next."""
         catalog = self._catalog or await self.discover_schema()
         ent_schema = catalog.entities[entity]
-        arrow_schema = entity_to_arrow_schema(ent_schema)
-        field_types = {f.name: f.field_type for f in ent_schema.fields}
+        if columns:
+            col_set = set(columns)
+            if ent_schema.primary_key:
+                col_set.add(ent_schema.primary_key)
+            selected_fields = [
+                f for f in ent_schema.fields if f.name in col_set
+            ] or ent_schema.fields
+            scoped_schema = ent_schema.model_copy(update={"fields": selected_fields})
+        else:
+            scoped_schema = ent_schema
+        arrow_schema = entity_to_arrow_schema(scoped_schema)
+        field_types = {f.name: f.field_type for f in scoped_schema.fields}
 
         cap = max(1, int(max_rows)) if max_rows is not None else None
         yielded = 0
-        next_url: str | None = f"/{entity}?$top={cap}" if cap is not None else f"/{entity}"
+        query_parts: list[str] = []
+        if columns and scoped_schema.fields:
+            query_parts.append(f"$select={','.join(f.name for f in scoped_schema.fields)}")
+        if cap is not None:
+            query_parts.append(f"$top={cap}")
+        next_url: str | None = (
+            f"/{entity}?{'&'.join(query_parts)}" if query_parts else f"/{entity}"
+        )
         while next_url:
             resp = await self._request("GET", next_url)
             resp.raise_for_status()

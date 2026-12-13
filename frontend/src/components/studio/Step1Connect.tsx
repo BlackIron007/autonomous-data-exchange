@@ -34,6 +34,7 @@ import {
   StudioTransport,
 } from "@/types/studio";
 import { getErrorStatus } from "@/lib/transport/liveClient";
+import { FooterErrorBanner, splitErrorMessage } from "./FooterErrorBanner";
 
 export type ConnectorTile = "file" | "salesforce" | "sap" | "database" | "api";
 
@@ -246,6 +247,17 @@ function summarizeSideLabel(side: SidePanelState, isSource: boolean): string {
   return raw.replace(/^https?:\/\//, "").slice(0, 48) || "Connected system";
 }
 
+function formatConnectedSummary(side: SidePanelState, isSource: boolean): string {
+  if (!isSource && side.tile === "file") {
+    return `Connected — Cleaned ${side.exportFormat.toUpperCase()} export ready`;
+  }
+  const count = Math.max(side.entitiesTotal, side.entities.length);
+  if (count <= 0) return "Connected";
+  return `Connected — ${count.toLocaleString()} table${count === 1 ? "" : "s"}${
+    side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
+  }`;
+}
+
 function formatStepDisplay(
   st: ProbeStep,
   tile: ConnectorTile,
@@ -341,7 +353,10 @@ export function Step1Connect({
   const [promotingLinkKey, setPromotingLinkKey] = useState<string | null>(null);
 
   const [continuing, setContinuing] = useState(false);
-  const [continueError, setContinueError] = useState<string | null>(null);
+  const [continueError, setContinueError] = useState<{
+    summary: string;
+    technical: string | null;
+  } | null>(null);
   const [entitySearch, setEntitySearch] = useState("");
   const [entityFilterMode, setEntityFilterMode] = useState<"all" | "selected">("all");
   const [oauthProviders, setOAuthProviders] = useState<OAuthProviderInfo[]>([]);
@@ -480,7 +495,7 @@ export function Step1Connect({
         let total = 0;
         if (sourceConnId) {
           const listed = await transport
-            .listEntities(created.conn_id, { limit: 100, offset: 0 })
+            .listEntities(created.conn_id, { limit: 250, offset: 0 })
             .catch(() => null);
           if (targetOpGenRef.current !== gen || targetTileRef.current !== "file") return;
           ents = listed?.entities ?? [];
@@ -1608,22 +1623,58 @@ export function Step1Connect({
     setContinuing(true);
     setContinueError(null);
     try {
-      const compiledList = await Promise.all(
-        selectedPairs.map((pair) =>
-          transport.compileMapping({
-            source_conn_id: source.conn!.conn_id,
-            source_entity: pair.sourceEntity,
-            target_conn_id: target.conn!.conn_id,
-            target_entity: pair.targetEntity,
-          })
-        )
-      );
-
-      const entitiesSpec = compiledList.flatMap((c) => c.mapping_spec.entities);
+      let entitiesSpec: CompiledMappingProposal["mapping_spec"]["entities"] = [];
       const proposalsByEntity: Record<string, CompiledMappingProposal["field_proposals"]> = {};
-      selectedPairs.forEach((pair, idx) => {
-        proposalsByEntity[pair.sourceEntity] = compiledList[idx].field_proposals;
-      });
+      let skippedEntities: Array<{ entity: string; reason: string }> = [];
+
+      if (typeof transport.compileBatch === "function") {
+        const batchRes = await transport.compileBatch({
+          source_conn_id: source.conn.conn_id,
+          target_conn_id: target.conn.conn_id,
+          pairs: selectedPairs.map((pair) => ({
+            source_entity: pair.sourceEntity,
+            target_entity: pair.targetEntity,
+          })),
+        });
+        entitiesSpec = batchRes.mapping_spec.entities;
+        for (const em of entitiesSpec) {
+          const perEntity = batchRes.field_proposals[em.source_entity];
+          proposalsByEntity[em.source_entity] = perEntity
+            ? { [em.source_entity]: perEntity }
+            : batchRes.field_proposals;
+        }
+        skippedEntities = batchRes.skipped_entities ?? [];
+      } else {
+        const compiledList = await Promise.all(
+          selectedPairs.map((pair) =>
+            transport.compileMapping({
+              source_conn_id: source.conn!.conn_id,
+              source_entity: pair.sourceEntity,
+              target_conn_id: target.conn!.conn_id,
+              target_entity: pair.targetEntity,
+            })
+          )
+        );
+        entitiesSpec = compiledList.flatMap((c) => c.mapping_spec.entities);
+        selectedPairs.forEach((pair, idx) => {
+          proposalsByEntity[pair.sourceEntity] = compiledList[idx].field_proposals;
+        });
+      }
+
+      if (skippedEntities.length > 0) {
+        onToast?.(
+          `${skippedEntities.length} table${skippedEntities.length === 1 ? "" : "s"} could not be prepared and ${
+            skippedEntities.length === 1 ? "was" : "were"
+          } skipped.`,
+          "info"
+        );
+      }
+
+      if (entitiesSpec.length === 0) {
+        throw new Error(
+          "None of the selected tables could be prepared for transfer. Try selecting different tables."
+        );
+      }
 
       const mappingSpec: CompiledMappingProposal["mapping_spec"] = {
         entities: entitiesSpec,
@@ -1650,11 +1701,12 @@ export function Step1Connect({
         proposalsByEntity,
       });
     } catch (err) {
-      setContinueError(
-        err instanceof Error
-          ? err.message
-          : "Could not prepare field matches for the selected tables."
+      const split = splitErrorMessage(
+        err,
+        "Could not prepare field matches for the selected tables."
       );
+      setContinueError(split);
+      onToast?.(split.summary, "error");
     } finally {
       continuingRef.current = false;
       setContinuing(false);
@@ -1700,19 +1752,7 @@ export function Step1Connect({
           >
             <div className="flex items-center gap-2 text-gt-ink font-medium min-w-0">
               <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
-              <span className="truncate">
-                Connected
-                {Math.max(side.entitiesTotal, side.entities.length) > 0
-                  ? (() => {
-                      const count = Math.max(side.entitiesTotal, side.entities.length);
-                      return ` — ${count.toLocaleString()} table${count === 1 ? "" : "s"}${
-                        side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
-                      }`;
-                    })()
-                  : side.tile === "file" && !isSource
-                    ? ` — ${side.exportFormat.toUpperCase()} export ready`
-                    : ""}
-              </span>
+              <span className="truncate">{formatConnectedSummary(side, isSource)}</span>
             </div>
             {side.uploadNote && (
               <div
@@ -2721,19 +2761,7 @@ export function Step1Connect({
           >
             <div className="flex items-center gap-2 text-gt-ink font-medium">
               <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
-              <span>
-                Connected
-                {Math.max(side.entitiesTotal, side.entities.length) > 0
-                  ? (() => {
-                      const count = Math.max(side.entitiesTotal, side.entities.length);
-                      return ` — ${count.toLocaleString()} table${count === 1 ? "" : "s"}${
-                        side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
-                      }`;
-                    })()
-                  : side.tile === "file" && !isSource
-                    ? ` — ${side.exportFormat.toUpperCase()} export ready`
-                    : ""}
-              </span>
+              <span>{formatConnectedSummary(side, isSource)}</span>
             </div>
           </div>
         )}
@@ -3137,32 +3165,32 @@ export function Step1Connect({
         </section>
       )}
 
-        {continueError && (
-          <div
-            data-testid="step1-continue-error"
-            className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
-          >
-            <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
-            <span>{continueError}</span>
-          </div>
-        )}
       </div>
 
       {/* Bottom Action Bar */}
       <div
         data-testid="step1-footer-bar"
-        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex items-center justify-end"
+        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex flex-col gap-2.5"
       >
-        <button
-          type="button"
-          disabled={!canContinue}
-          onClick={() => void handleContinue()}
-          data-testid="continue-to-match-btn"
-          className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          {continuing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
-          <span>Continue to Match Fields →</span>
-        </button>
+        {continueError && (
+          <FooterErrorBanner
+            testId="step1-footer-error"
+            message={continueError.summary}
+            technicalDetail={continueError.technical}
+          />
+        )}
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            disabled={!canContinue}
+            onClick={() => void handleContinue()}
+            data-testid="continue-to-match-btn"
+            className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {continuing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
+            <span>Continue to Match Fields →</span>
+          </button>
+        </div>
       </div>
     </div>
   );

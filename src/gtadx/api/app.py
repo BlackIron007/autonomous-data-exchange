@@ -49,6 +49,7 @@ from gtadx.api.models import (
     ApplyRuleResponse,
     ApplySelfHealRequest,
     ApproveGateRequest,
+    CompileBatchRequest,
     CompileMappingRequest,
     ConnectionSummary,
     CreateRunRequest,
@@ -994,6 +995,29 @@ def create_control_plane_app(
             compiled = await mgr.compile_mapping(req, session_id=session_id)
             return compiled.model_dump(mode="json")
         except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.post("/mappings/compile-batch", dependencies=auth_dep)
+    async def compile_mapping_batch(
+        req: CompileBatchRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> dict[str, Any]:
+        try:
+            res = await mgr.compile_mapping_batch(req, session_id=session_id)
+            return res.model_dump(mode="json")
+        except CredentialExpiredError as exc:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": redact_text(str(exc)),
+                    "code": "CREDENTIAL_EXPIRED",
+                    "reauth_required": True,
+                    "profile_name": exc.profile_name,
+                },
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.put("/mappings/{mapping_id}", response_model=UpdateMappingResponse, dependencies=auth_dep)

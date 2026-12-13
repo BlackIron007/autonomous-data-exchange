@@ -646,6 +646,7 @@ class AuditCertificateGenerator:
             fontSize=9.5,
             leading=13,
             textColor=slate,
+            wordWrap="CJK",
         )
         h2_style = ParagraphStyle(
             "GTH2",
@@ -662,6 +663,7 @@ class AuditCertificateGenerator:
             fontSize=8.5,
             leading=11,
             textColor=ink,
+            wordWrap="CJK",
         )
         kpi_label_style = ParagraphStyle(
             "GTKpiLbl",
@@ -845,10 +847,10 @@ class AuditCertificateGenerator:
                 gov_rows.append(
                     [
                         Paragraph(p_esc(_GATE_LABELS.get(d.gate, d.gate.value)), cell_style),
-                        d.decision.value.title(),
+                        Paragraph(p_esc(d.decision.value.title()), cell_style),
                         Paragraph(p_esc(d.approver), cell_style),
-                        d.artifact_hash[:12],
-                        _format_utc_timestamp(d.decided_at_utc),
+                        Paragraph(p_esc(d.artifact_hash[:12]), cell_style),
+                        Paragraph(p_esc(_format_utc_timestamp(d.decided_at_utc)), cell_style),
                     ]
                 )
         else:

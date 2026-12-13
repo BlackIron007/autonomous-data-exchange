@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, CheckCircle2, Info, Loader2, Lock, X } from "lucide-react";
+import { AlertCircle, ArrowRight, CheckCircle2, Info, Loader2, Lock, X } from "lucide-react";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
 import {
@@ -600,6 +600,8 @@ export function StudioWorkspace({
         >
           {toast.tone === "success" ? (
             <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
+          ) : toast.tone === "error" ? (
+            <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
           ) : (
             <Info className="w-4 h-4 text-white/80 shrink-0" strokeWidth={1.75} />
           )}

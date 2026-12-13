@@ -495,13 +495,12 @@ export class MockStudioTransport implements StudioTransport {
     return found;
   }
 
-  async compileMapping(input: {
+  private async _compileSingle(input: {
     source_conn_id: string;
     source_entity: string;
     target_conn_id: string;
     target_entity: string;
   }): Promise<CompiledMappingProposal> {
-    this.record("compileMapping", input);
     const src = await this.getEntityDetail(input.source_conn_id, input.source_entity);
     const fieldMappings = src.fields.map((f, idx) => ({
       source_field: f.name,
@@ -536,6 +535,47 @@ export class MockStudioTransport implements StudioTransport {
         })),
       },
       requires_hitl_review: true,
+      llm_tokens_at_runtime: 0,
+    };
+  }
+
+  async compileMapping(input: {
+    source_conn_id: string;
+    source_entity: string;
+    target_conn_id: string;
+    target_entity: string;
+  }): Promise<CompiledMappingProposal> {
+    this.record("compileMapping", input);
+    return this._compileSingle(input);
+  }
+
+  async compileBatch(input: {
+    source_conn_id: string;
+    target_conn_id: string;
+    pairs: Array<{ source_entity: string; target_entity: string }>;
+  }) {
+    this.record("compileBatch", input);
+    const results = await Promise.all(
+      input.pairs.map((p) =>
+        this._compileSingle({
+          source_conn_id: input.source_conn_id,
+          source_entity: p.source_entity,
+          target_conn_id: input.target_conn_id,
+          target_entity: p.target_entity,
+        })
+      )
+    );
+    const entities = results.flatMap((r) => r.mapping_spec.entities);
+    const fieldProposals: Record<string, CompiledMappingProposal["field_proposals"][string]> = {};
+    results.forEach((r) => {
+      Object.assign(fieldProposals, r.field_proposals);
+    });
+    return {
+      mapping_spec: { entities },
+      field_proposals: fieldProposals,
+      compiled_count: entities.length,
+      skipped_entities: [],
+      requires_hitl_review: results.some((r) => r.requires_hitl_review),
       llm_tokens_at_runtime: 0,
     };
   }

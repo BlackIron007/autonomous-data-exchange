@@ -5,6 +5,7 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-li
 import { describe, expect, it, vi } from "vitest";
 import { ErrorBoundary } from "@/components/studio/ErrorBoundary";
 import { Step2MatchFields } from "@/components/studio/Step2MatchFields";
+import { Step3CleanReview } from "@/components/studio/Step3CleanReview";
 import { Step4TransferReport } from "@/components/studio/Step4TransferReport";
 import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
@@ -1095,7 +1096,7 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       };
     });
     const uploadSpy = vi.spyOn(transport, "uploadConnectionFile");
-    const compileMappingSpy = vi.spyOn(transport, "compileMapping");
+    const compileBatchSpy = vi.spyOn(transport, "compileBatch");
 
     const { container, unmount } = render(<StudioWorkspace transport={transport} />);
     uploadSpy.mockRejectedValueOnce(new Error("Could not read 'fake.xlsx' as a valid Excel workbook."));
@@ -1160,7 +1161,7 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     await screen.findByTestId("source-connected-banner");
     expect(uploadSpy).toHaveBeenCalledTimes(3);
     expect(uploadSpy.mock.calls[2]?.[0]?.conn_id).not.toBe(firstConnId);
-    expect(compileMappingSpy).toHaveBeenCalled();
+    expect(compileBatchSpy).toHaveBeenCalled();
     unmount();
   });
 
@@ -1213,8 +1214,8 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     });
 
     const continueResolvers: Array<() => void> = [];
-    const origCompile = transport.compileMapping.bind(transport);
-    const compileSpy = vi.spyOn(transport, "compileMapping").mockImplementation(async (req) => {
+    const origCompile = transport.compileBatch.bind(transport);
+    const compileSpy = vi.spyOn(transport, "compileBatch").mockImplementation(async (req) => {
       await new Promise<void>((r) => {
         continueResolvers.push(r);
       });
@@ -1259,7 +1260,7 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     // Toast stays cleanly above bottom sticky footer bar
     expect(screen.getByTestId("studio-toast").className).toContain("bottom-24");
 
-    // Connect target Salesforce and double-click Continue rapidly -> compileMapping called only once per entity
+    // Connect target Salesforce and double-click Continue rapidly -> compileBatch called strictly once
     fireEvent.click(await screen.findByTestId("target-change-btn"));
     fireEvent.click(screen.getByTestId("target-tile-salesforce"));
     fireEvent.change(screen.getByTestId("target-endpoint-input"), {
@@ -1272,10 +1273,9 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     const contBtn = screen.getByTestId("continue-to-match-btn");
     expect(container.querySelector(".pb-4")).toBeTruthy();
     fireEvent.click(contBtn);
-    const expectedCompileCalls = compileSpy.mock.calls.length;
-    expect(expectedCompileCalls).toBeGreaterThan(0);
+    await waitFor(() => expect(compileSpy).toHaveBeenCalledTimes(1));
     fireEvent.click(contBtn);
-    await waitFor(() => expect(compileSpy).toHaveBeenCalledTimes(expectedCompileCalls));
+    await waitFor(() => expect(compileSpy).toHaveBeenCalledTimes(1));
     await act(async () => {
       continueResolvers.splice(0).forEach((r) => r());
     });
@@ -2140,5 +2140,334 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       URL.createObjectURL = origCreateObjectUrl;
       URL.revokeObjectURL = origRevokeObjectUrl;
     }
+  });
+
+  it("M6.5: Step 1 uses single batch compile, shows Cleaned XLSX export ready badge, and pins compile error in footer", async () => {
+    const transport = new MockStudioTransport();
+    const compileBatchSpy = vi.spyOn(transport, "compileBatch");
+    const compileSingleSpy = vi.spyOn(transport, "compileMapping");
+
+    const { container } = render(<StudioWorkspace transport={transport} />);
+    const csvFile = new File(["ID,DEPT_CODE,DEPT_NAME\n1,FIN,Finance\n"], "company.csv", {
+      type: "text/csv",
+    });
+    fireEvent.change(screen.getByTestId("source-file-input"), {
+      target: { files: [csvFile] },
+    });
+
+    const targetBanner = await screen.findByTestId("target-connected-banner");
+    expect(targetBanner).toHaveTextContent("Connected — Cleaned XLSX export ready");
+    expect(targetBanner).not.toHaveTextContent("0 rows");
+
+    // 1. Failing batch compile shows pinned footer error banner + toast + expandable technical trace
+    compileBatchSpy.mockRejectedValueOnce(
+      new Error(
+        `HTTP 502: Upstream schema compile failed.\nTraceback: simulated backend trace ${"x".repeat(160)}`
+      )
+    );
+    fireEvent.click(await screen.findByTestId("continue-to-match-btn"));
+    const footerErr = await screen.findByTestId("step1-footer-error");
+    expect(screen.getByTestId("step1-footer-bar")).toContainElement(footerErr);
+    expect(footerErr).toHaveTextContent("Upstream schema compile failed");
+    expect(screen.getByTestId("studio-toast")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("step1-footer-error-tech-toggle"));
+    expect(screen.getByTestId("step1-footer-error-tech-detail")).toHaveTextContent("Traceback");
+    expect(compileSingleSpy).toHaveBeenCalledTimes(0);
+
+    // 2. Retry succeeds via single compileBatch call (0 per-table compileMapping calls)
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+    expect(await screen.findByTestId("entity-switcher")).toBeInTheDocument();
+    expect(compileBatchSpy).toHaveBeenCalledTimes(2);
+    expect(compileSingleSpy).toHaveBeenCalledTimes(0);
+    assertNoBannedJargonInPrimaryUI(container, "M6.5 Step 1 batch compile");
+  });
+
+  it("M6.5: Step 2 paginates 60 columns, caches entity fetches, clamps/switches Preview Data, and shows plain-English Relationships", async () => {
+    const transport = new MockStudioTransport();
+    const wideFields = Array.from({ length: 60 }, (_, idx) => ({
+      name: `Col_${String(idx).padStart(2, "0")}`,
+      field_type: "string",
+      nullable: true,
+      is_primary_key: idx === 0,
+      is_natural_key: false,
+      is_auto_number: false,
+      read_only: false,
+    }));
+    const wideEntityA = {
+      name: "Wide_A",
+      primary_key: "Col_00",
+      natural_keys: [],
+      fields: wideFields,
+      foreign_keys: [
+        {
+          source_entity: "Wide_A",
+          source_field: "OwnerRef",
+          target_entity: "Wide_B",
+          target_field: "Id",
+          nullable: true,
+        },
+      ],
+      side_effects: [],
+    };
+    const wideEntityB = {
+      name: "Wide_B",
+      primary_key: "Id",
+      natural_keys: [],
+      fields: [
+        {
+          name: "Id",
+          field_type: "string",
+          nullable: false,
+          is_primary_key: true,
+          is_natural_key: false,
+          is_auto_number: false,
+          read_only: false,
+        },
+      ],
+      foreign_keys: [],
+      side_effects: [],
+    };
+    transport.entitiesByConn.set("conn_wide_s", [wideEntityA, wideEntityB]);
+    transport.entitiesByConn.set("conn_wide_t", [wideEntityA, wideEntityB]);
+
+    const detailSpy = vi.spyOn(transport, "getEntityDetail");
+    const forensicsSpy = vi.spyOn(transport, "analyzeForensics");
+    vi.spyOn(transport, "previewMapping").mockResolvedValue({
+      rows: [
+        {
+          row_index: 1,
+          source_row: {
+            Col_00: `VeryLongUnbrokenLine_${"A".repeat(260)}`,
+            Col_01: "bharat",
+          },
+          target_row: {
+            Col_00: `VeryLongUnbrokenLine_${"A".repeat(260)}`,
+            Col_01: "India",
+          },
+          cell_warnings: {},
+        },
+      ],
+      warning_count: 0,
+      error_count: 0,
+      llm_tokens_at_runtime: 0,
+    });
+    const toastSpy = vi.fn();
+
+    const makeMappings = (count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const col = `Col_${String(idx).padStart(2, "0")}`;
+        return {
+          source_field: col,
+          source_fields: [col],
+          target_field: col,
+          mapping_kind: "direct" as const,
+          confidence: 1,
+          rationale: "Exact",
+          needs_review: false,
+        };
+      });
+
+    const twoPassPlan = {
+      sccs: [],
+      phases: [
+        {
+          phase_index: 0,
+          mode: "insert" as const,
+          entity: "Wide_B",
+          cluster_entities: [],
+          deferred_fk_fields: [],
+          depends_on_entities: [],
+        },
+        {
+          phase_index: 1,
+          mode: "patch" as const,
+          entity: "Wide_A",
+          cluster_entities: [],
+          deferred_fk_fields: ["OwnerRef"],
+          depends_on_entities: ["Wide_B"],
+        },
+      ],
+      rollback_order: ["Wide_A", "Wide_B"],
+      blocking_warnings: [],
+    };
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m65_step2",
+      gate: "schema_approval",
+      artifact_hash: "h_m65_s2",
+      approved: false,
+      payload: { plan: twoPassPlan },
+    });
+
+    const { container } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m65_step2"
+        sourceConnId="conn_wide_s"
+        targetConnId="conn_wide_t"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "Wide_A",
+              target_entity: "Wide_A",
+              field_mappings: makeMappings(60),
+              match_keys: ["Col_00"],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+            {
+              source_entity: "Wide_B",
+              target_entity: "Wide_B",
+              field_mappings: [
+                {
+                  source_field: "Id",
+                  source_fields: ["Id"],
+                  target_field: "Id",
+                  mapping_kind: "direct" as const,
+                  confidence: 1,
+                  rationale: "PK",
+                  needs_review: false,
+                },
+              ],
+              match_keys: ["Id"],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={twoPassPlan}
+        onBack={vi.fn()}
+        onToast={toastSpy}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    // 1. Paginated 25 rows out of 60 + column search preserves global row indices
+    expect(await screen.findByTestId("columns-page-summary")).toHaveTextContent(
+      "Showing 1–25 of 60 columns"
+    );
+    expect(screen.getByTestId("mapping-row-0")).toBeInTheDocument();
+    expect(screen.queryByTestId("mapping-row-25")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("columns-next-btn"));
+    expect(screen.getByTestId("columns-page-summary")).toHaveTextContent(
+      "Showing 26–50 of 60 columns"
+    );
+    expect(screen.getByTestId("mapping-row-25")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("column-search-input"), { target: { value: "Col_59" } });
+    expect(screen.getByTestId("columns-page-summary")).toHaveTextContent(
+      "Showing 1–1 of 1 columns"
+    );
+    expect(screen.getByTestId("mapping-row-59")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("column-search-input"), { target: { value: "" } });
+
+    // 2. Entity schema caching avoids redundant getEntityDetail fetches on switching back
+    await waitFor(() => expect(detailSpy).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByTestId("switch-entity-Wide_B"));
+    await waitFor(() => expect(detailSpy).toHaveBeenCalledTimes(4));
+    fireEvent.click(screen.getByTestId("switch-entity-Wide_A"));
+    expect(await screen.findByTestId("columns-page-summary")).toHaveTextContent(
+      "Showing 1–25 of 60 columns"
+    );
+    expect(detailSpy).toHaveBeenCalledTimes(4);
+
+    // 3. Preview Data clamps cells cleanly and switches Formatted / Original / Compare views
+    fireEvent.click(screen.getByTestId("tab-preview-data"));
+    const previewTable = await screen.findByTestId("preview-data-table");
+    expect(previewTable).toHaveTextContent("India");
+    const clampedTd = previewTable.querySelector("tbody td.max-w-\\[240px\\].truncate");
+    expect(clampedTd).not.toBeNull();
+
+    fireEvent.click(screen.getByTestId("preview-mode-source"));
+    expect(previewTable).toHaveTextContent("bharat");
+
+    fireEvent.click(screen.getByTestId("preview-mode-compare"));
+    expect(previewTable).toHaveTextContent("Col_01 (Before) / Col_01 (After)");
+    expect(previewTable).toHaveTextContent("bharat");
+    expect(previewTable).toHaveTextContent("India");
+
+    // 4. Relationships renders numbered passes + FK links and NEVER auto-calls analyzeForensics
+    fireEvent.click(screen.getByTestId("tab-relationships"));
+    const orderPanel = await screen.findByTestId("relationships-transfer-order");
+    expect(orderPanel).toHaveTextContent("Pass 1 — Create base records");
+    expect(orderPanel).toHaveTextContent("Pass 2 — Link cross-references");
+    expect(screen.getByTestId("relationships-fk-links")).toHaveTextContent("Wide_A.OwnerRef → Wide_B.Id");
+    expect(forensicsSpy).toHaveBeenCalledTimes(0);
+
+    fireEvent.click(screen.getByTestId("scan-hidden-links-btn"));
+    await waitFor(() => expect(forensicsSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("scan-hidden-links-btn")).toHaveTextContent("Scan for hidden links")
+    );
+
+    // 5. Sticky Step 2 footer error banner + toast
+    vi.spyOn(transport, "updateMapping").mockRejectedValueOnce(new Error("Validation error on mapping"));
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    const step2Err = await screen.findByTestId("step2-footer-error");
+    expect(screen.getByTestId("step2-footer-bar")).toContainElement(step2Err);
+    expect(toastSpy).toHaveBeenCalledWith("Validation error on mapping", "error");
+    assertNoBannedJargonInPrimaryUI(container, "M6.5 Step 2 UI");
+  });
+
+  it("M6.5: Step 3 and Step 4 pin action errors inside sticky footer bars with error toasts", async () => {
+    const transport = new MockStudioTransport();
+    const s3Toast = vi.fn();
+    vi.spyOn(transport, "getRunSummary").mockResolvedValueOnce({
+      run_id: "run_err_s3",
+      state: "AWAITING_HYGIENE_APPROVAL",
+      record_counts: {},
+      decisions: [],
+      reconciliation: null,
+    });
+    vi.spyOn(transport, "approveGate").mockRejectedValueOnce(new Error("Gate expired on server"));
+
+    const { container: c3 } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_err_s3"
+        sourceConnId="conn_src_csv"
+        entityNames={["Departments"]}
+        onBack={vi.fn()}
+        onToast={s3Toast}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("approve-start-transfer-btn"));
+    const s3Err = await screen.findByTestId("step3-footer-error");
+    expect(screen.getByTestId("step3-footer-bar")).toContainElement(s3Err);
+    expect(s3Toast).toHaveBeenCalledWith("Gate expired on server", "error");
+    assertNoBannedJargonInPrimaryUI(c3, "M6.5 Step 3 footer error");
+
+    const s4Toast = vi.fn();
+    vi.spyOn(transport, "downloadExportFile").mockRejectedValueOnce(
+      new Error("Download link timed out")
+    );
+    const { container: c4 } = render(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_err_s4"
+        targetConnId="conn_tgt_export"
+        targetProtocol="file_export"
+        targetExportFormat="xlsx"
+        events={[]}
+        wsStatus="closed"
+        initialRunSummary={{
+          run_id: "run_err_s4",
+          state: "COMPLETED",
+          record_counts: { SUCCEEDED: 5, QUARANTINED: 0, BLOCKED_ON_PARENT: 0 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onToast={s4Toast}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("download-cleaned-file-btn"));
+    const s4Err = await screen.findByTestId("step4-footer-error");
+    expect(screen.getByTestId("step4-footer-bar")).toContainElement(s4Err);
+    expect(s4Toast).toHaveBeenCalledWith("Download link timed out", "error");
+    assertNoBannedJargonInPrimaryUI(c4, "M6.5 Step 4 footer error");
   });
 });

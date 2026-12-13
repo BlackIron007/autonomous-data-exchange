@@ -510,6 +510,27 @@ export interface CompiledMappingProposal {
   llm_tokens_at_runtime: number;
 }
 
+export interface CompileBatchPair {
+  source_entity: string;
+  target_entity: string;
+}
+
+export interface CompileBatchRequest {
+  source_conn_id: string;
+  target_conn_id: string;
+  pairs: CompileBatchPair[];
+  mapping_id?: string | null;
+}
+
+export interface CompileBatchResponse {
+  mapping_spec: CompiledMappingProposal["mapping_spec"];
+  field_proposals: Record<string, FieldMappingProposal[]>;
+  compiled_count: number;
+  skipped_entities: Array<{ entity: string; reason: string }>;
+  requires_hitl_review: boolean;
+  llm_tokens_at_runtime: number;
+}
+
 export interface CreateRunInput {
   run_id?: string;
   source_conn_id: string;
@@ -713,6 +734,7 @@ export interface StudioTransport {
     target_conn_id: string;
     target_entity: string;
   }): Promise<CompiledMappingProposal>;
+  compileBatch?(input: CompileBatchRequest): Promise<CompileBatchResponse>;
   createRun(input: CreateRunInput): Promise<MigrationResult>;
   getRunSummary(runId: string): Promise<RunSummary>;
   getGateArtifact(runId: string, gate: GateName): Promise<GateArtifactSnapshot>;

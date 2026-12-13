@@ -26,6 +26,8 @@ from gtadx.api.models import (
     AddFieldResponse,
     ApplyRuleRequest,
     ApplyRuleResponse,
+    CompileBatchRequest,
+    CompileBatchResponse,
     CompileMappingRequest,
     ConnectionSummary,
     CreateVirtualEntityRequest,
@@ -50,6 +52,7 @@ from gtadx.api.models import (
     RuleCompilePreviewRequest,
     RuleCompilePreviewResponse,
     SafetyPreviewResponse,
+    SkippedEntityInfo,
     UpdateMappingRequest,
     UpdateMappingResponse,
 )
@@ -93,8 +96,8 @@ from gtadx.engine.events import EventBus, RunEvent
 from gtadx.engine.runner import (
     MigrationResult,
     MigrationRunner,
+    build_hygiene_gate_artifact,
     build_schema_gate_artifact,
-    redact_proposals_for_ui,
 )
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan, humanize_quarantine_error
 from gtadx.engine.state import RecordStatus, StateStore
@@ -102,7 +105,6 @@ from gtadx.engine.transform import build_field_projection_sql, pad_missing_sourc
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
 from gtadx.hygiene.normalize import (
     cleanse_table,
-    format_auto_clean_summary,
     standardize_table_for_mapping,
 )
 from gtadx.hygiene.rule_compiler import (
@@ -224,19 +226,25 @@ async def _call_read_batches(
     *,
     batch_size: int = 1000,
     max_rows: int | None = None,
+    columns: list[str] | None = None,
 ) -> AsyncIterator[pa.Table]:
-    """Invoke inner.read_batches forwarding max_rows only when supported by the connector."""
+    """Invoke inner.read_batches forwarding max_rows/columns only when supported."""
     params = inspect.signature(inner.read_batches).parameters
-    accepts_max_rows = "max_rows" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
-    if accepts_max_rows:
-        it = inner.read_batches(entity, batch_size=batch_size, max_rows=max_rows)
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {"batch_size": batch_size}
+    if "max_rows" in params or has_varkw:
+        kwargs["max_rows"] = max_rows
+    if columns is not None and ("columns" in params or has_varkw):
+        kwargs["columns"] = columns
+
+    if "max_rows" in params or has_varkw:
+        it = inner.read_batches(entity, **kwargs)
         async for batch in it:
             yield batch
         return
+
     yielded = 0
-    async for batch in inner.read_batches(entity, batch_size=batch_size):
+    async for batch in inner.read_batches(entity, **kwargs):
         if max_rows is not None and yielded >= max_rows:
             break
         if max_rows is not None and yielded + batch.num_rows > max_rows:
@@ -268,12 +276,14 @@ class _SQLiteAutoincrementProxy:
         *,
         batch_size: int = 1000,
         max_rows: int | None = None,
+        columns: list[str] | None = None,
     ) -> AsyncIterator[pa.Table]:
         return _call_read_batches(
             self._inner,
             entity,
             batch_size=batch_size,
             max_rows=max_rows,
+            columns=columns,
         )
 
     async def write_batch(
@@ -399,12 +409,14 @@ class _OverlayConnectorProxy:
         *,
         batch_size: int = 1000,
         max_rows: int | None = None,
+        columns: list[str] | None = None,
     ) -> AsyncIterator[pa.Table]:
         return _call_read_batches(
             self._inner,
             entity,
             batch_size=batch_size,
             max_rows=max_rows,
+            columns=columns,
         )
 
     async def write_batch(
@@ -531,7 +543,9 @@ class ControlPlaneManager:
         self._mappings: dict[str, MappingSpec] = {}
         self._catalog_cache: dict[str, SchemaCatalog] = {}
         self._pooled_connectors: dict[str, ProtocolConnector] = {}
-        self._preview_sample_cache: dict[tuple[str, str, str], pa.Table] = {}
+        self._preview_sample_cache: dict[
+            tuple[str, str, str], tuple[pa.Table, frozenset[str]]
+        ] = {}
         self._describe_locks: dict[str, asyncio.Lock] = {}
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._run_locks: dict[str, asyncio.Lock] = {}
@@ -1362,7 +1376,10 @@ class ControlPlaneManager:
                     with use_ssrf_resolver(self._resolver):
                         hydrated = await asyncio.wait_for(
                             inner_conn.describe_entities(pending),
-                            timeout=_probe_mod.DISCOVERY_OVERALL_SECONDS,
+                            timeout=max(
+                                _probe_mod.DISCOVERY_OVERALL_SECONDS,
+                                min(90.0, len(pending) * 1.5),
+                            ),
                         )
                     for ent in hydrated:
                         with_overlays = _OverlayConnectorProxy.apply_entity_overlays(
@@ -1393,6 +1410,50 @@ class ControlPlaneManager:
         if ent is None:
             raise KeyError(f"Entity {entity_name!r} not found on connection {conn_id!r}")
         return ent
+
+    def _finalize_file_export_mappings(
+        self,
+        compiled: CompiledMappingProposal,
+        *,
+        target_conn_id: str,
+        src_ent: EntitySchema,
+        tgt_ent: EntitySchema,
+    ) -> None:
+        tgt_req = self._connections.get(target_conn_id)
+        is_file_export = target_conn_id in self._export_connectors or (
+            tgt_req is not None and tgt_req.protocol == "file_export"
+        )
+        if not is_file_export or not compiled.mapping_spec.entities:
+            return
+        em = compiled.mapping_spec.entities[0]
+        mapped_targets = {fm.target_field for fm in em.field_mappings}
+        mapped_sources = {fm.source_field for fm in em.field_mappings if fm.source_field}
+        tgt_field_names = {f.name for f in tgt_ent.fields}
+        proposals = compiled.field_proposals.setdefault(em.source_entity, [])
+        for sf in src_ent.fields:
+            if sf.name == "__row_id":
+                continue
+            if (
+                sf.name in tgt_field_names
+                and sf.name not in mapped_targets
+                and sf.name not in mapped_sources
+            ):
+                em.field_mappings.append(
+                    FieldMapping(
+                        source_field=sf.name,
+                        target_field=sf.name,
+                        mapping_kind="direct",
+                    )
+                )
+                proposals.append(
+                    FieldMappingProposal(
+                        source_field=sf.name,
+                        target_field=sf.name,
+                        confidence=1.0,
+                        rationale=f"Direct 1:1 file-export column mapping for {sf.name!r}",
+                        needs_review=False,
+                    )
+                )
 
     async def compile_mapping(
         self, req: CompileMappingRequest, *, session_id: str = "default"
@@ -1426,42 +1487,131 @@ class ControlPlaneManager:
             target_catalog=tgt_sub,
             sample_rows_by_entity=samples,
         )
-
-        tgt_req = self._connections.get(req.target_conn_id)
-        is_file_export = req.target_conn_id in self._export_connectors or (
-            tgt_req is not None and tgt_req.protocol == "file_export"
+        self._finalize_file_export_mappings(
+            compiled,
+            target_conn_id=req.target_conn_id,
+            src_ent=src_ent,
+            tgt_ent=tgt_ent,
         )
-        if is_file_export and compiled.mapping_spec.entities:
-            em = compiled.mapping_spec.entities[0]
-            mapped_targets = {fm.target_field for fm in em.field_mappings}
-            mapped_sources = {fm.source_field for fm in em.field_mappings if fm.source_field}
-            tgt_field_names = {f.name for f in tgt_ent.fields}
-            proposals = compiled.field_proposals.setdefault(em.source_entity, [])
-            for sf in src_ent.fields:
-                if sf.name == "__row_id":
-                    continue
-                if (
-                    sf.name in tgt_field_names
-                    and sf.name not in mapped_targets
-                    and sf.name not in mapped_sources
-                ):
-                    em.field_mappings.append(
-                        FieldMapping(
-                            source_field=sf.name,
-                            target_field=sf.name,
-                            mapping_kind="direct",
-                        )
-                    )
-                    proposals.append(
-                        FieldMappingProposal(
-                            source_field=sf.name,
-                            target_field=sf.name,
-                            confidence=1.0,
-                            rationale=f"Direct 1:1 file-export column mapping for {sf.name!r}",
-                            needs_review=False,
-                        )
-                    )
         return compiled
+
+    async def compile_mapping_batch(
+        self, req: CompileBatchRequest, *, session_id: str = "default"
+    ) -> CompileBatchResponse:
+        """Hydrate and compile multiple entity pairs in 1 round-trip with fault isolation."""
+        sid = self._touch_session(session_id)
+        src_names = list(dict.fromkeys(p.source_entity for p in req.pairs))
+        tgt_names = list(dict.fromkeys(p.target_entity for p in req.pairs))
+
+        await self.ensure_entities_described(req.source_conn_id, src_names, session_id=sid)
+        await self.ensure_entities_described(req.target_conn_id, tgt_names, session_id=sid)
+
+        src_cat = await self.get_catalog(req.source_conn_id, session_id=sid)
+        tgt_cat = await self.get_catalog(req.target_conn_id, session_id=sid)
+
+        sem = asyncio.Semaphore(8)
+
+        async def _compile_one(
+            pair_idx: int, source_entity: str, target_entity: str
+        ) -> tuple[int, CompiledMappingProposal | None, SkippedEntityInfo | None]:
+            async with sem:
+                src_ent = src_cat.entities.get(source_entity)
+                tgt_ent = tgt_cat.entities.get(target_entity)
+                if src_ent is None or tgt_ent is None:
+                    return (
+                        pair_idx,
+                        None,
+                        SkippedEntityInfo(
+                            entity=source_entity,
+                            reason=(
+                                f"Table {source_entity!r} or {target_entity!r} could not be read."
+                            ),
+                        ),
+                    )
+                if not src_ent.fields or not tgt_ent.fields:
+                    return (
+                        pair_idx,
+                        None,
+                        SkippedEntityInfo(
+                            entity=source_entity,
+                            reason=f"Table {source_entity!r} returned no readable columns.",
+                        ),
+                    )
+                try:
+                    samples = (
+                        {source_entity: req.sample_rows_by_entity[source_entity][:3]}
+                        if source_entity in req.sample_rows_by_entity
+                        else {}
+                    )
+                    compiled = await self.compiler.compile_mapping(
+                        source_catalog=SchemaCatalog(
+                            system_name=req.source_conn_id,
+                            protocol="ir",
+                            entities={src_ent.name: src_ent},
+                        ),
+                        target_catalog=SchemaCatalog(
+                            system_name=req.target_conn_id,
+                            protocol="ir",
+                            entities={tgt_ent.name: tgt_ent},
+                        ),
+                        sample_rows_by_entity=samples,
+                    )
+                    self._finalize_file_export_mappings(
+                        compiled,
+                        target_conn_id=req.target_conn_id,
+                        src_ent=src_ent,
+                        tgt_ent=tgt_ent,
+                    )
+                    return pair_idx, compiled, None
+                except CredentialExpiredError:
+                    raise
+                except Exception as exc:
+                    return (
+                        pair_idx,
+                        None,
+                        SkippedEntityInfo(entity=source_entity, reason=redact_text(str(exc))),
+                    )
+
+        outcomes = await asyncio.gather(
+            *(
+                _compile_one(idx, pair.source_entity, pair.target_entity)
+                for idx, pair in enumerate(req.pairs)
+            )
+        )
+        outcomes.sort(key=lambda item: item[0])
+
+        entities_spec: list[EntityMapping] = []
+        proposals_by_entity: dict[str, list[Any]] = {}
+        skipped: list[SkippedEntityInfo] = []
+        any_review = False
+
+        for _idx, compiled, skip in outcomes:
+            if skip is not None:
+                skipped.append(skip)
+                continue
+            if compiled is None:
+                continue
+            entities_spec.extend(compiled.mapping_spec.entities)
+            for s_name, props in compiled.field_proposals.items():
+                proposals_by_entity[s_name] = [p.model_dump(mode="json") for p in props]
+            if compiled.requires_hitl_review:
+                any_review = True
+
+        if not entities_spec and skipped:
+            raise ValueError(skipped[0].reason)
+
+        spec = MappingSpec(entities=entities_spec)
+        if req.mapping_id:
+            self._mappings[req.mapping_id] = spec
+
+        return CompileBatchResponse(
+            mapping_spec=spec,
+            field_proposals=proposals_by_entity,
+            compiled_count=len(entities_spec),
+            skipped_entities=skipped,
+            requires_hitl_review=any_review,
+            llm_tokens_at_runtime=0,
+        )
 
     async def start_or_resume_run(
         self,
@@ -1887,40 +2037,76 @@ class ControlPlaneManager:
         )
 
         limit = max(1, min(50, int(req.sample_size)))
+        needed_cols_list: list[str] = []
+        if src_ent.primary_key and src_ent.primary_key != "__row_id":
+            needed_cols_list.append(src_ent.primary_key)
+        src_field_names = {f.name for f in src_ent.fields if f.name != "__row_id"}
+        for fm in req.entity_mapping.field_mappings:
+            for s in (fm.source_fields or []) or ([fm.source_field] if fm.source_field else []):
+                if s in src_field_names and s not in needed_cols_list:
+                    needed_cols_list.append(s)
+            if fm.transform_sql:
+                for qcol in re.findall(r'"([^"]+)"', fm.transform_sql):
+                    if qcol in src_field_names and qcol not in needed_cols_list:
+                        needed_cols_list.append(qcol)
+                for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", fm.transform_sql):
+                    if tok in src_field_names and tok not in needed_cols_list:
+                        needed_cols_list.append(tok)
+        if not needed_cols_list:
+            needed_cols_list = [f.name for f in src_ent.fields if f.name != "__row_id"]
+        needed_cols_set = frozenset(needed_cols_list)
+
         cache_key = (sid, req.source_conn_id, req.entity_mapping.source_entity)
         rows: list[dict[str, Any]]
+        cached_entry = self._preview_sample_cache.get(cache_key)
         if req.sample_rows:
             rows = [dict(r) for r in req.sample_rows[:limit]]
         elif (
             not req.refresh
-            and cache_key in self._preview_sample_cache
+            and cached_entry is not None
             and (
-                self._preview_sample_cache[cache_key].num_rows >= limit
-                or self._preview_sample_cache[cache_key].num_rows == 0
+                not cached_entry[1]
+                or needed_cols_set.issubset(cached_entry[1])
+            )
+            and (
+                cached_entry[0].num_rows >= limit
+                or cached_entry[0].num_rows == 0
                 or limit <= 10
             )
         ):
-            rows = self._preview_sample_cache[cache_key].to_pylist()[:limit]
+            rows = cached_entry[0].to_pylist()[:limit]
         elif req.source_conn_id in self._file_connectors:
             rows = self._file_connectors[req.source_conn_id].sample_rows(
                 req.entity_mapping.source_entity, limit=limit
             )
+            tbl = pa.Table.from_pylist(rows) if rows else pa.table({})
             self._preview_sample_cache[cache_key] = (
-                pa.Table.from_pylist(rows) if rows else pa.table({})
+                tbl,
+                frozenset(src_field_names),
             )
         else:
+            fetch_cols = (
+                sorted(needed_cols_set | cached_entry[1])
+                if cached_entry is not None and not req.refresh
+                else needed_cols_list
+            )
             src_conn = self.build_connector(req.source_conn_id)
             rows = []
             with use_ssrf_resolver(self._resolver):
                 async for batch in src_conn.read_batches(
-                    req.entity_mapping.source_entity, batch_size=limit, max_rows=limit
+                    req.entity_mapping.source_entity,
+                    batch_size=limit,
+                    max_rows=limit,
+                    columns=fetch_cols,
                 ):
                     rows.extend(batch.to_pylist())
                     if len(rows) >= limit:
                         rows = rows[:limit]
                         break
+            tbl = pa.Table.from_pylist(rows) if rows else pa.table({})
             self._preview_sample_cache[cache_key] = (
-                pa.Table.from_pylist(rows) if rows else pa.table({})
+                tbl,
+                frozenset(fetch_cols),
             )
 
         if not rows:
@@ -2173,24 +2359,15 @@ class ControlPlaneManager:
             merged_counts[src_name] = dedup.input_row_count - dedup.output_row_count
             proposals.extend(dedup.proposals)
 
-        active_groups = sum(1 for p in proposals if not p.excluded)
-        auto_clean_summary = format_auto_clean_summary(
-            total_clean_counts, duplicate_groups=active_groups
+        hygiene_artifact = build_hygiene_gate_artifact(
+            raw_counts=raw_counts,
+            excluded_by_rule=excluded_counts,
+            merged_duplicates=merged_counts,
+            mapping=mapping,
+            auto_clean_counts=total_clean_counts,
+            proposals=proposals,
+            entity_warnings=list((artifact.get("payload") or {}).get("entity_warnings") or []),
         )
-        hygiene_artifact = {
-            "raw_counts": raw_counts,
-            "excluded_by_rule": excluded_counts,
-            "merged_duplicates": merged_counts,
-            "excluded_cluster_ids": sorted(
-                {cid for em in mapping.entities for cid in em.excluded_cluster_ids}
-            ),
-            "auto_clean_counts": total_clean_counts,
-            "auto_clean_summary": auto_clean_summary,
-            "applied_rules": {
-                em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
-            },
-            "proposals": redact_proposals_for_ui(proposals),
-        }
         new_hash = compute_artifact_hash(hygiene_artifact)
         self.runner.ledger.save_gate_artifact(
             run_id=run_id,
@@ -2385,6 +2562,7 @@ class ControlPlaneManager:
 
         estimated_row_counts: dict[str, int] = {}
         hygiene_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+        sampling_warnings: list[str] = []
         if hygiene_art is not None:
             payload = hygiene_art["payload"]
             raw_counts = payload.get("raw_counts", {})
@@ -2396,18 +2574,46 @@ class ControlPlaneManager:
                 excl_n = int(excl_counts.get(src, 0))
                 merged_n = int(merged_counts.get(src, 0))
                 estimated_row_counts[src] = max(0, raw_n - excl_n - merged_n)
+            for w_item in payload.get("entity_warnings", []) or []:
+                if isinstance(w_item, dict) and w_item.get("reason"):
+                    sampling_warnings.append(
+                        f"{w_item.get('entity', 'Table')}: {w_item['reason']}"
+                    )
         else:
             src_counts = self._entity_row_counts(
                 source_conn_id, [em.source_entity for em in mapping.entities]
             )
-            for em in mapping.entities:
-                cnt = src_counts.get(em.source_entity)
-                if cnt is None:
-                    tbl = await self._sample_entity_table(
-                        source_conn_id, em.source_entity, limit=5000
-                    )
-                    cnt = tbl.num_rows if tbl is not None else 0
-                estimated_row_counts[em.source_entity] = cnt
+            sample_sem = asyncio.Semaphore(6)
+
+            async def _safe_count_entity(src_ent_name: str) -> tuple[str, int, str | None]:
+                cnt = src_counts.get(src_ent_name)
+                if cnt is not None:
+                    return src_ent_name, cnt, None
+                async with sample_sem:
+                    try:
+                        tbl = await self._sample_entity_table(
+                            source_conn_id, src_ent_name, limit=5000
+                        )
+                        return src_ent_name, (tbl.num_rows if tbl is not None else 0), None
+                    except CredentialExpiredError:
+                        raise
+                    except Exception as exc:
+                        return (
+                            src_ent_name,
+                            0,
+                            (
+                                f"{src_ent_name}: skipped during safety preview "
+                                f"({redact_text(str(exc))})"
+                            ),
+                        )
+
+            count_outcomes = await asyncio.gather(
+                *(_safe_count_entity(em.source_entity) for em in mapping.entities)
+            )
+            for ent_name, cnt, warn in count_outcomes:
+                estimated_row_counts[ent_name] = cnt
+                if warn:
+                    sampling_warnings.append(warn)
 
         report = self.runner.blast_analyzer.analyze(
             target_catalog=target_catalog,
@@ -2415,6 +2621,9 @@ class ControlPlaneManager:
             estimated_row_counts=estimated_row_counts,
             extra_side_effects=side_effects,
         )
+        for sw in sampling_warnings:
+            if sw not in report.warnings:
+                report.warnings.append(sw)
 
         total_writes = sum(report.estimated_inserts.values())
         summary_items: list[str] = [

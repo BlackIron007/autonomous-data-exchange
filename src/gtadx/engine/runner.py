@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import uuid
 from typing import Any
 
+import httpx
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
@@ -14,6 +17,7 @@ from gtadx.connectors.base import (
     LazyDescribingConnector,
     ProtocolConnector,
 )
+from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
@@ -103,6 +107,37 @@ def build_schema_gate_artifact(
         "target_catalog": target_catalog.model_dump(mode="json"),
         "mapping": mapping_payload,
         "plan": plan.model_dump(mode="json"),
+    }
+
+
+def build_hygiene_gate_artifact(
+    *,
+    raw_counts: dict[str, int],
+    excluded_by_rule: dict[str, int],
+    merged_duplicates: dict[str, int],
+    mapping: MappingSpec,
+    auto_clean_counts: dict[str, int],
+    proposals: list[MergeProposal],
+    entity_warnings: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Build Gate 2 HYGIENE_APPROVAL payload identically across runner and live rehash."""
+    active_proposal_count = sum(1 for p in proposals if not p.excluded)
+    return {
+        "raw_counts": raw_counts,
+        "excluded_by_rule": excluded_by_rule,
+        "merged_duplicates": merged_duplicates,
+        "excluded_cluster_ids": sorted(
+            {cid for em in mapping.entities for cid in em.excluded_cluster_ids}
+        ),
+        "auto_clean_counts": auto_clean_counts,
+        "auto_clean_summary": format_auto_clean_summary(
+            auto_clean_counts, duplicate_groups=active_proposal_count
+        ),
+        "applied_rules": {
+            em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
+        },
+        "entity_warnings": list(entity_warnings or []),
+        "proposals": redact_proposals_for_ui(proposals),
     }
 
 
@@ -393,13 +428,40 @@ class MigrationRunner:
             "dates_standardized": 0,
         }
         all_proposals: list[MergeProposal] = []
+        entity_warnings: list[dict[str, str]] = []
         rule_engine = BusinessRuleEngine()
+        read_sem = asyncio.Semaphore(6)
+
+        async def _safe_read_source(src_name: str) -> tuple[str, pa.Table | None, str | None]:
+            async with read_sem:
+                try:
+                    tbl = await _read_all_batches(source, src_name)
+                    return src_name, tbl, None
+                except CredentialExpiredError:
+                    raise
+                except (httpx.HTTPStatusError, UpstreamNetworkError) as exc:
+                    msg = f"Could not read source table {src_name!r}: {exc}"
+                    logging.getLogger(__name__).warning(msg)
+                    return src_name, None, msg
+                except Exception as exc:
+                    msg = f"Skipped restricted or unreadable table {src_name!r}: {exc}"
+                    logging.getLogger(__name__).warning(msg)
+                    return src_name, None, msg
+
+        source_read_results = await asyncio.gather(
+            *(_safe_read_source(em.source_entity) for em in mapping.entities)
+        )
+        raw_by_source: dict[str, pa.Table | None] = {}
+        for s_name, raw_tbl, warn_msg in source_read_results:
+            raw_by_source[s_name] = raw_tbl
+            if warn_msg:
+                entity_warnings.append({"entity": s_name, "reason": warn_msg})
 
         for entity_map in mapping.entities:
             src_name = entity_map.source_entity
             src_schema = source_catalog.entities[src_name]
             tgt_schema = target_catalog.entities.get(entity_map.target_entity)
-            raw_tbl = await _read_all_batches(source, src_name)
+            raw_tbl = raw_by_source.get(src_name)
             if raw_tbl is None:
                 raw_source_counts[src_name] = 0
                 excluded_by_rule_counts[src_name] = 0
@@ -484,24 +546,15 @@ class MigrationRunner:
                 golden_to_merged=dedup_out.golden_to_merged,
             )
 
-        active_proposal_count = sum(1 for p in all_proposals if not p.excluded)
-        auto_clean_summary = format_auto_clean_summary(
-            total_clean_counts, duplicate_groups=active_proposal_count
+        hygiene_artifact = build_hygiene_gate_artifact(
+            raw_counts=raw_source_counts,
+            excluded_by_rule=excluded_by_rule_counts,
+            merged_duplicates=merged_duplicate_counts,
+            mapping=mapping,
+            auto_clean_counts=total_clean_counts,
+            proposals=all_proposals,
+            entity_warnings=entity_warnings,
         )
-        hygiene_artifact = {
-            "raw_counts": raw_source_counts,
-            "excluded_by_rule": excluded_by_rule_counts,
-            "merged_duplicates": merged_duplicate_counts,
-            "excluded_cluster_ids": sorted(
-                {cid for em in mapping.entities for cid in em.excluded_cluster_ids}
-            ),
-            "auto_clean_counts": total_clean_counts,
-            "auto_clean_summary": auto_clean_summary,
-            "applied_rules": {
-                em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
-            },
-            "proposals": redact_proposals_for_ui(all_proposals),
-        }
         paused = self._check_or_auto_approve(
             run_id=active_run_id,
             gate=GateName.HYGIENE_APPROVAL,

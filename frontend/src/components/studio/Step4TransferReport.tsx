@@ -25,6 +25,7 @@ import {
   SelfHealPlan,
   StudioTransport,
 } from "@/types/studio";
+import { FooterErrorBanner, splitErrorMessage } from "./FooterErrorBanner";
 
 interface Step4TransferReportProps {
   transport: StudioTransport;
@@ -122,7 +123,16 @@ export function Step4TransferReport({
   const [showFixTech, setShowFixTech] = useState(false);
   const [fixing, setFixing] = useState(false);
   const [fixMessage, setFixMessage] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{
+    summary: string;
+    technical: string | null;
+  } | null>(null);
+
+  const reportActionError = (err: unknown, fallback: string) => {
+    const split = splitErrorMessage(err, fallback);
+    setActionError(split);
+    onToast?.(split.summary, "error");
+  };
 
   const [undoModalOpen, setUndoModalOpen] = useState(false);
   const [ackSeqGap, setAckSeqGap] = useState(false);
@@ -207,7 +217,7 @@ export function Step4TransferReport({
       );
       await refreshAll();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Could not apply fix.");
+      reportActionError(err, "Could not apply fix.");
     } finally {
       fixingRef.current = false;
       setFixing(false);
@@ -233,9 +243,7 @@ export function Step4TransferReport({
       );
       triggerBlobDownload(blob, filename);
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : "Could not download cleaned file."
-      );
+      reportActionError(err, "Could not download cleaned file.");
     } finally {
       setDownloadingFile(false);
     }
@@ -254,9 +262,7 @@ export function Step4TransferReport({
         triggerBlobDownload(blob, `${runId}-final-report.html`);
       }
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : "Could not download assurance report PDF."
-      );
+      reportActionError(err, "Could not download assurance report PDF.");
     } finally {
       setDownloadingPdf(false);
     }
@@ -281,9 +287,7 @@ export function Step4TransferReport({
       setAckSeqGap(!pre.requires_sequence_confirmation);
       setUndoModalOpen(true);
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : "Could not check undo requirements."
-      );
+      reportActionError(err, "Could not check undo requirements.");
     } finally {
       openingUndoRef.current = false;
     }
@@ -302,7 +306,7 @@ export function Step4TransferReport({
       );
       await refreshAll();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Could not undo transfer.");
+      reportActionError(err, "Could not undo transfer.");
     } finally {
       undoingRef.current = false;
       setUndoing(false);
@@ -441,16 +445,6 @@ export function Step4TransferReport({
         >
           <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
           <span>{fixMessage}</span>
-        </div>
-      )}
-
-      {actionError && (
-        <div
-          data-testid="step4-error-banner"
-          className="border border-gt-coral/60 bg-red-50/60 rounded-md p-4 text-xs text-gt-ink flex items-center gap-2"
-        >
-          <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
-          <span>{actionError}</span>
         </div>
       )}
 
@@ -668,19 +662,27 @@ export function Step4TransferReport({
       {/* Bottom Action Bar */}
       <div
         data-testid="step4-footer-bar"
-        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex flex-wrap items-center justify-between gap-4"
+        className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex flex-col gap-2.5"
       >
-        <button
-          type="button"
-          onClick={onBack}
-          data-testid="step4-back-btn"
-          className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
-          <span>Back</span>
-        </button>
+        {actionError && (
+          <FooterErrorBanner
+            testId="step4-footer-error"
+            message={actionError.summary}
+            technicalDetail={actionError.technical}
+          />
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={onBack}
+            data-testid="step4-back-btn"
+            className="px-4 py-2 rounded-md border border-gt-border bg-white text-sm font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
+          >
+            <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
+            <span>Back</span>
+          </button>
 
-        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
           {targetProtocol === "file_export" && (
             <button
               type="button"
@@ -758,6 +760,7 @@ export function Step4TransferReport({
               </button>
             </div>
           )}
+          </div>
         </div>
       </div>
 

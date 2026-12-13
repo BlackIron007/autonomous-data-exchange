@@ -6,6 +6,7 @@ import asyncio
 import csv
 import io
 import json
+import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -594,7 +595,7 @@ class YAMLSpecConnector:
 
         described_pairs = await asyncio.wait_for(
             asyncio.gather(*(_fetch_describe(name) for name in targets)),
-            timeout=20.0,
+            timeout=max(20.0, min(60.0, len(targets) * 1.5)),
         )
 
         hydrated_results: list[EntitySchema] = []
@@ -761,6 +762,7 @@ class YAMLSpecConnector:
         *,
         batch_size: int = 1000,
         max_rows: int | None = None,
+        columns: list[str] | None = None,
     ) -> AsyncIterator[pa.Table]:
         catalog = self._catalog or await self.discover_schema()
         if entity in catalog.entities and not catalog.entities[entity].is_described:
@@ -770,76 +772,212 @@ class YAMLSpecConnector:
         if read_op is None:
             return
         ent_schema = catalog.entities[entity]
-        readable_fields = [
+        pk_name = ent_schema.primary_key or "Id"
+        all_readable = [
             f.name
             for f in ent_schema.fields
             if f.readable and not f.compound and f.field_type != FieldType.BINARY
         ]
-        if ent_schema.primary_key and ent_schema.primary_key not in readable_fields:
-            readable_fields.insert(0, ent_schema.primary_key)
-        if not readable_fields:
-            readable_fields = [ent_schema.primary_key or "Id"]
+        if pk_name and pk_name not in all_readable:
+            all_readable.insert(0, pk_name)
+        if not all_readable:
+            all_readable = [pk_name]
 
-        arrow_schema = entity_to_arrow_schema(ent_schema)
-        field_types = {f.name: f.field_type for f in ent_schema.fields}
-        cursor: str | None = None
-        next_url: str | None = None
-        cap = max(1, int(max_rows)) if max_rows is not None else None
-        yielded = 0
-
-        while True:
-            if next_url:
-                resp = await self._request("GET", next_url)
-            else:
-                path = read_op.path.format(entity=entity)
-                params: dict[str, str] = {}
-                if read_op.query_param and read_op.query_template:
-                    query_str = read_op.query_template.format(
-                        entity=entity,
-                        fields=", ".join(readable_fields),
-                    )
-                    if cap is not None and " limit " not in query_str.lower():
-                        query_str = f"{query_str} LIMIT {cap}"
-                    params[read_op.query_param] = query_str
-                if cursor:
-                    params[read_op.cursor_param] = cursor
-                resp = await self._request(
-                    read_op.method,
-                    path,
-                    params=params or None,
-                )
-            resp.raise_for_status()
-            payload = resp.json()
-            records = jmespath.search(read_op.items_jmespath, payload) or []
-            if records:
-                if cap is not None:
-                    records = records[: max(0, cap - yielded)]
-                cols = list(arrow_schema.names)
-                norm = [
-                    {
-                        c: _coerce_arrow_value(r.get(c), field_types.get(c, FieldType.STRING))
-                        for c in cols
-                    }
-                    for r in records
-                    if isinstance(r, dict)
-                ]
-                for i in range(0, len(norm), batch_size):
-                    yield pa.Table.from_pylist(norm[i : i + batch_size], schema=arrow_schema)
-                yielded += len(norm)
-            if cap is not None and yielded >= cap:
-                break
-            next_url = (
-                jmespath.search(read_op.next_url_jmespath, payload)
-                if read_op.next_url_jmespath
-                else None
+        if columns:
+            readable_set = set(all_readable)
+            selected_cols: list[str] = [pk_name] if pk_name in readable_set else []
+            for c in columns:
+                if c in readable_set and c not in selected_cols:
+                    selected_cols.append(c)
+            if not selected_cols:
+                selected_cols = list(all_readable)
+            fields_by_name = {f.name: f for f in ent_schema.fields}
+            scoped_fields = [
+                fields_by_name.get(c, FieldSchema(name=c, field_type=FieldType.STRING))
+                for c in selected_cols
+            ]
+            arrow_schema = entity_to_arrow_schema(
+                ent_schema.model_copy(update={"fields": scoped_fields})
             )
-            if next_url:
-                continue
-            if not read_op.next_cursor_jmespath:
-                break
-            cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
-            if not cursor:
-                break
+            field_types = {f.name: f.field_type for f in scoped_fields}
+        else:
+            selected_cols = list(all_readable)
+            arrow_schema = entity_to_arrow_schema(ent_schema)
+            field_types = {f.name: f.field_type for f in ent_schema.fields}
+
+        cap = max(1, int(max_rows)) if max_rows is not None else None
+        path = read_op.path.format(entity=entity)
+
+        def _build_query_str(field_list: list[str], extra_where: str | None = None) -> str:
+            assert read_op.query_template is not None
+            q = read_op.query_template.format(entity=entity, fields=", ".join(field_list))
+            if extra_where:
+                if " where " in q.lower():
+                    q = f"{q} AND {extra_where}"
+                else:
+                    q = f"{q} WHERE {extra_where}"
+            if cap is not None and " limit " not in q.lower():
+                q = f"{q} LIMIT {cap}"
+            return q
+
+        def _encoded_url_len(field_list: list[str], extra_where: str | None = None) -> int:
+            if not (read_op.query_param and read_op.query_template):
+                return len(path)
+            q_str = _build_query_str(field_list, extra_where)
+            q_enc = urllib.parse.quote(q_str, safe="")
+            return len(path) + 1 + len(read_op.query_param) + 1 + len(q_enc)
+
+        max_url_chars = 5500
+        if (
+            read_op.query_param
+            and read_op.query_template
+            and len(selected_cols) > 1
+            and _encoded_url_len(selected_cols) > max_url_chars
+        ):
+            non_pk = [c for c in selected_cols if c != pk_name]
+            chunks: list[list[str]] = []
+            cur_chunk: list[str] = [pk_name]
+            for col in non_pk:
+                candidate = [*cur_chunk, col]
+                if len(cur_chunk) > 1 and _encoded_url_len(candidate) > max_url_chars:
+                    chunks.append(cur_chunk)
+                    cur_chunk = [pk_name, col]
+                else:
+                    cur_chunk = candidate
+            if cur_chunk:
+                chunks.append(cur_chunk)
+        else:
+            chunks = [selected_cols]
+
+        if len(chunks) == 1:
+            cursor: str | None = None
+            next_url: str | None = None
+            yielded = 0
+            while True:
+                if next_url:
+                    resp = await self._request("GET", next_url)
+                else:
+                    params: dict[str, str] = {}
+                    if read_op.query_param and read_op.query_template:
+                        params[read_op.query_param] = _build_query_str(chunks[0])
+                    if cursor:
+                        params[read_op.cursor_param] = cursor
+                    resp = await self._request(
+                        read_op.method,
+                        path,
+                        params=params or None,
+                    )
+                resp.raise_for_status()
+                payload = resp.json()
+                records = jmespath.search(read_op.items_jmespath, payload) or []
+                if records:
+                    if cap is not None:
+                        records = records[: max(0, cap - yielded)]
+                    cols = list(arrow_schema.names)
+                    norm = [
+                        {
+                            c: _coerce_arrow_value(r.get(c), field_types.get(c, FieldType.STRING))
+                            for c in cols
+                        }
+                        for r in records
+                        if isinstance(r, dict)
+                    ]
+                    for i in range(0, len(norm), batch_size):
+                        yield pa.Table.from_pylist(norm[i : i + batch_size], schema=arrow_schema)
+                    yielded += len(norm)
+                if cap is not None and yielded >= cap:
+                    break
+                next_url = (
+                    jmespath.search(read_op.next_url_jmespath, payload)
+                    if read_op.next_url_jmespath
+                    else None
+                )
+                if next_url:
+                    continue
+                if not read_op.next_cursor_jmespath:
+                    break
+                cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
+                if not cursor:
+                    break
+            return
+
+        # Wide-object chunked read (>5,500 chars): execute field chunks cleanly and merge by PK
+        merged_order: list[str] = []
+        merged_by_pk: dict[str, dict[str, Any]] = {}
+        for chunk_idx, chunk_cols in enumerate(chunks):
+            extra_where: str | None = None
+            if chunk_idx > 0 and merged_order and len(merged_order) <= 100:
+                escaped = ", ".join(
+                    "'" + pk_v.replace("'", "''") + "'" for pk_v in merged_order
+                )
+                cand_where = f"{pk_name} IN ({escaped})"
+                if _encoded_url_len(chunk_cols, cand_where) <= max_url_chars:
+                    extra_where = cand_where
+
+            cursor = None
+            next_url = None
+            chunk_yielded = 0
+            while True:
+                if next_url:
+                    resp = await self._request("GET", next_url)
+                else:
+                    params = {}
+                    if read_op.query_param and read_op.query_template:
+                        params[read_op.query_param] = _build_query_str(chunk_cols, extra_where)
+                    if cursor:
+                        params[read_op.cursor_param] = cursor
+                    resp = await self._request(
+                        read_op.method,
+                        path,
+                        params=params or None,
+                    )
+                resp.raise_for_status()
+                payload = resp.json()
+                records = jmespath.search(read_op.items_jmespath, payload) or []
+                if records:
+                    if cap is not None:
+                        records = records[: max(0, cap - chunk_yielded)]
+                    for row_i, rec in enumerate(records):
+                        if not isinstance(rec, dict):
+                            continue
+                        raw_pk = rec.get(pk_name)
+                        pk_key = (
+                            str(raw_pk)
+                            if raw_pk is not None and str(raw_pk) != ""
+                            else f"__idx_{chunk_yielded + row_i}"
+                        )
+                        if pk_key not in merged_by_pk:
+                            merged_by_pk[pk_key] = {}
+                            merged_order.append(pk_key)
+                        merged_by_pk[pk_key].update(rec)
+                    chunk_yielded += len(records)
+                if cap is not None and chunk_yielded >= cap:
+                    break
+                next_url = (
+                    jmespath.search(read_op.next_url_jmespath, payload)
+                    if read_op.next_url_jmespath
+                    else None
+                )
+                if next_url:
+                    continue
+                if not read_op.next_cursor_jmespath:
+                    break
+                cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
+                if not cursor:
+                    break
+
+        cols = list(arrow_schema.names)
+        merged_norm = [
+            {
+                c: _coerce_arrow_value(
+                    merged_by_pk[pk_k].get(c), field_types.get(c, FieldType.STRING)
+                )
+                for c in cols
+            }
+            for pk_k in merged_order
+        ]
+        for i in range(0, len(merged_norm), batch_size):
+            yield pa.Table.from_pylist(merged_norm[i : i + batch_size], schema=arrow_schema)
 
     async def probe_soft_deleted(
         self, entity: str, key_field: str, key_values: list[str]
