@@ -9,8 +9,8 @@ import httpx
 import pyarrow as pa
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.http_resilience import request_with_transient_retry
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -108,7 +108,7 @@ class OpenAPIConnector:
         headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        return await execute_with_auth_refresh(
+        return await request_with_transient_retry(
             self._client,
             method,
             url,
@@ -307,9 +307,13 @@ class OpenAPIConnector:
         return effects
 
     async def read_batches(
-        self, entity: str, *, batch_size: int = 1000
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
     ) -> AsyncIterator[pa.Table]:
-        """Read all records from GET /{entity} and yield Arrow Table chunks."""
+        """Read records from GET /{entity} and yield Arrow Table chunks (optionally bounded)."""
         catalog = self._catalog or await self.discover_schema()
         path = self._entity_paths.get(entity, f"/{entity}")
         resp = await self._request("GET", path)
@@ -318,11 +322,13 @@ class OpenAPIConnector:
         records = payload.get("items", payload) if isinstance(payload, dict) else payload
         if not records:
             return
+        if max_rows is not None:
+            records = records[: max(1, int(max_rows))]
         arrow_schema = entity_to_arrow_schema(catalog.entities[entity])
+        col_names = set(arrow_schema.names)
         for i in range(0, len(records), batch_size):
             chunk = records[i : i + batch_size]
             # Restrict keys to known schema fields to build clean Arrow table.
-            col_names = set(arrow_schema.names)
             normalized_chunk = [{k: row.get(k) for k in col_names} for row in chunk]
             yield pa.Table.from_pylist(normalized_chunk, schema=arrow_schema)
 

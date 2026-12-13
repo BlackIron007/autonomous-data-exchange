@@ -293,14 +293,23 @@ class MCPBridgeConnector:
             )
         return await session.call_tool(tool_name, arguments)
 
-    async def read_batches(self, entity: str, *, batch_size: int = 1000):
+    async def read_batches(
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
+    ):
         catalog = self._catalog or await self.discover_schema()
         tool_name = self.entity_tool_bindings.get(entity, {}).get("read", entity)
+        req_limit = min(batch_size, max(1, int(max_rows))) if max_rows is not None else batch_size
         async with self._session_ctx() as session:
-            res = await self._verify_and_call_tool(session, tool_name, {"limit": batch_size})
+            res = await self._verify_and_call_tool(session, tool_name, {"limit": req_limit})
         records = _extract_tool_json_records(res)
         if not records:
             return
+        if max_rows is not None:
+            records = records[: max(1, int(max_rows))]
         arrow_schema = entity_to_arrow_schema(catalog.entities[entity])
         cols = set(arrow_schema.names)
         for i in range(0, len(records), batch_size):

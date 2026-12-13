@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import re
 import secrets
 import shutil
@@ -13,7 +14,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, ClassVar, Literal, NoReturn
 from urllib.parse import urlparse
 
 import httpx
@@ -66,6 +67,7 @@ from gtadx.auth.vault import (
     SecretVault,
 )
 from gtadx.config import RuntimeSettings
+from gtadx.connectors import probe as _probe_mod
 from gtadx.connectors.base import (
     CredentialExpiredError,
     LazyDescribingConnector,
@@ -75,11 +77,10 @@ from gtadx.connectors.base import (
 from gtadx.connectors.file_export import FileExportConnector
 from gtadx.connectors.file_upload import FileUploadConnector, FileUploadOptions
 from gtadx.connectors.graphql import GraphQLConnector
+from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.probe import (
-    DISCOVERY_OVERALL_SECONDS,
-    DISCOVERY_TIMEOUT,
     _derive_canonical_base,
     normalize_web_endpoint_url,
     probe_declared_profile_reachability,
@@ -147,8 +148,6 @@ from gtadx.security.ssrf import (
     validate_url_async,
 )
 
-_PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
-_PROBE_OVERALL_SECONDS = 5.5
 _SQL_SCHEMES = ("sqlite", "postgresql", "postgres", "mysql", "mariadb", "mssql", "oracle")
 
 
@@ -219,6 +218,33 @@ def _build_exact_graphql_client(
     )
 
 
+async def _call_read_batches(
+    inner: Any,
+    entity: str,
+    *,
+    batch_size: int = 1000,
+    max_rows: int | None = None,
+) -> AsyncIterator[pa.Table]:
+    """Invoke inner.read_batches forwarding max_rows only when supported by the connector."""
+    params = inspect.signature(inner.read_batches).parameters
+    accepts_max_rows = "max_rows" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_max_rows:
+        it = inner.read_batches(entity, batch_size=batch_size, max_rows=max_rows)
+        async for batch in it:
+            yield batch
+        return
+    yielded = 0
+    async for batch in inner.read_batches(entity, batch_size=batch_size):
+        if max_rows is not None and yielded >= max_rows:
+            break
+        if max_rows is not None and yielded + batch.num_rows > max_rows:
+            batch = batch.slice(0, max_rows - yielded)
+        yield batch
+        yielded += batch.num_rows
+
+
 class _SQLiteAutoincrementProxy:
     """Enriches SQLConnector discovery with SQLite AUTOINCREMENT sequence metadata."""
 
@@ -236,8 +262,19 @@ class _SQLiteAutoincrementProxy:
     async def inspect_side_effects(self):
         return await self._inner.inspect_side_effects()
 
-    def read_batches(self, entity: str, *, batch_size: int = 1000) -> AsyncIterator[pa.Table]:
-        return self._inner.read_batches(entity, batch_size=batch_size)
+    def read_batches(
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
+    ) -> AsyncIterator[pa.Table]:
+        return _call_read_batches(
+            self._inner,
+            entity,
+            batch_size=batch_size,
+            max_rows=max_rows,
+        )
 
     async def write_batch(
         self,
@@ -356,8 +393,19 @@ class _OverlayConnectorProxy:
     async def inspect_side_effects(self):
         return await self._inner.inspect_side_effects()
 
-    def read_batches(self, entity: str, *, batch_size: int = 1000) -> AsyncIterator[pa.Table]:
-        return self._inner.read_batches(entity, batch_size=batch_size)
+    def read_batches(
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
+    ) -> AsyncIterator[pa.Table]:
+        return _call_read_batches(
+            self._inner,
+            entity,
+            batch_size=batch_size,
+            max_rows=max_rows,
+        )
 
     async def write_batch(
         self,
@@ -482,6 +530,8 @@ class ControlPlaneManager:
         self._custom_fks: dict[str, dict[str, list[ForeignKeyEdge]]] = {}
         self._mappings: dict[str, MappingSpec] = {}
         self._catalog_cache: dict[str, SchemaCatalog] = {}
+        self._pooled_connectors: dict[str, ProtocolConnector] = {}
+        self._preview_sample_cache: dict[tuple[str, str, str], pa.Table] = {}
         self._describe_locks: dict[str, asyncio.Lock] = {}
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._run_locks: dict[str, asyncio.Lock] = {}
@@ -668,6 +718,33 @@ class ControlPlaneManager:
             return Path(clean.replace("sqlite:////", "/").replace("sqlite:///", "")).name or conn_id
         return redact_url(req.endpoint_url)
 
+    _CLOSE_TASKS: ClassVar[set[asyncio.Task[Any]]] = set()
+
+    @classmethod
+    def _close_connector_sync(cls, conn: Any) -> None:
+        if conn is None:
+            return
+        inner = getattr(conn, "_inner", conn)
+        if hasattr(inner, "aclose"):
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(inner.aclose())
+                cls._CLOSE_TASKS.add(task)
+                task.add_done_callback(cls._CLOSE_TASKS.discard)
+            except RuntimeError:
+                with contextlib.suppress(Exception):
+                    asyncio.run(inner.aclose())
+        elif hasattr(conn, "close"):
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def _invalidate_conn_caches(self, conn_id: str) -> None:
+        pooled = self._pooled_connectors.pop(conn_id, None)
+        if pooled is not None:
+            self._close_connector_sync(pooled)
+        for key in [k for k in self._preview_sample_cache if k[1] == conn_id]:
+            self._preview_sample_cache.pop(key, None)
+
     def _release_connection_slot(self, replace_conn_id: str | None, *, session_id: str) -> None:
         """Close and release a session-owned connection slot prior to quota checks."""
         if not replace_conn_id:
@@ -677,6 +754,7 @@ class ControlPlaneManager:
             and self._conn_session.get(replace_conn_id, "default") != session_id
         ):
             raise KeyError(f"Unknown connection id: {replace_conn_id!r}")
+        self._invalidate_conn_caches(replace_conn_id)
         old_exp = self._export_connectors.pop(replace_conn_id, None)
         if old_exp is not None:
             with contextlib.suppress(Exception):
@@ -703,6 +781,7 @@ class ControlPlaneManager:
         if req.replace_conn_id and req.replace_conn_id != req.conn_id:
             self._release_connection_slot(req.replace_conn_id, session_id=sid)
         self._enforce_connection_quota(sid, req.conn_id)
+        self._invalidate_conn_caches(req.conn_id)
         self._clear_connection_overlays(req.conn_id)
         if req.protocol == "file_export":
             old_exp = self._export_connectors.pop(req.conn_id, None)
@@ -909,6 +988,7 @@ class ControlPlaneManager:
         )
         self._conn_session[conn_id] = sid
         self._conn_storage_bytes[conn_id] = len(payload)
+        self._invalidate_conn_caches(conn_id)
         self._catalog_cache.pop(conn_id, None)
         self._sync_mirroring_exports(conn_id, connector._catalog)
         return ConnectionSummary(
@@ -981,6 +1061,7 @@ class ControlPlaneManager:
             self._conn_session[conn_id] = sid
             self._conn_storage_bytes[conn_id] = len(payload)
             self._sqlite_staging_dirs[conn_id] = staging_dir
+            self._invalidate_conn_caches(conn_id)
             self._catalog_cache.pop(conn_id, None)
             catalog = await self.get_catalog(conn_id, session_id=sid)
             row_counts = self._entity_row_counts(conn_id, sorted(catalog.entities.keys()))
@@ -1037,8 +1118,8 @@ class ControlPlaneManager:
             return conn
         return _OverlayConnectorProxy(conn, custom_ents, custom_flds, custom_fks)
 
-    def build_connector(self, conn_id: str) -> ProtocolConnector:
-        """Instantiate the protocol connector for conn_id on demand (with custom overlays)."""
+    def build_connector(self, conn_id: str, *, use_pool: bool = True) -> ProtocolConnector:
+        """Instantiate or reuse a pooled protocol connector for conn_id (with overlays)."""
         if conn_id in self._export_connectors:
             return self._wrap_overlays(conn_id, self._export_connectors[conn_id])
         if conn_id in self._injected_connectors:
@@ -1047,6 +1128,16 @@ class ControlPlaneManager:
         if req is None:
             raise KeyError(f"Unknown connection id: {conn_id!r}")
 
+        if use_pool and conn_id in self._pooled_connectors:
+            pooled = self._pooled_connectors[conn_id]
+            cached_cat = self._catalog_cache.get(conn_id)
+            if cached_cat is not None:
+                seed_fn = getattr(pooled, "seed_catalog", None)
+                if callable(seed_fn):
+                    seed_fn(cached_cat)
+            return self._wrap_overlays(conn_id, pooled)
+
+        poolable = False
         with use_ssrf_resolver(self._resolver):
             conn: ProtocolConnector
             if req.protocol == "sql":
@@ -1068,6 +1159,7 @@ class ControlPlaneManager:
                     broker=self.broker,
                     inner_transport=self._transport_override,
                 )
+                poolable = True
             elif req.protocol == "odata":
                 conn = ODataConnector(
                     req.endpoint_url,
@@ -1077,6 +1169,7 @@ class ControlPlaneManager:
                     broker=self.broker,
                     inner_transport=self._transport_override,
                 )
+                poolable = True
             elif req.protocol == "graphql":
                 conn = GraphQLConnector(
                     req.endpoint_url,
@@ -1096,6 +1189,7 @@ class ControlPlaneManager:
                 )
                 if exact_client is not None:
                     conn._client = exact_client
+                poolable = True
             elif req.protocol == "yaml_profile":
                 if not req.profile_template:
                     raise ValueError("yaml_profile connection requires profile_template")
@@ -1127,6 +1221,7 @@ class ControlPlaneManager:
                         inner_transport=self._transport_override,
                         resolver=self._resolver,
                     )
+                poolable = True
             elif req.protocol == "yaml_spec":
                 if not req.yaml_spec_text:
                     raise ValueError("yaml_spec connection requires yaml_spec_text")
@@ -1137,8 +1232,11 @@ class ControlPlaneManager:
                     inner_transport=self._transport_override,
                     resolver=self._resolver,
                 )
+                poolable = True
             else:
                 raise ValueError(f"Unsupported protocol: {req.protocol!r}")
+        if use_pool and poolable:
+            self._pooled_connectors[conn_id] = conn
         cached_cat = self._catalog_cache.get(conn_id)
         if cached_cat is not None:
             seed_fn = getattr(conn, "seed_catalog", None)
@@ -1187,6 +1285,7 @@ class ControlPlaneManager:
                 conn_id not in self._file_connectors
                 and conn_id not in self._export_connectors
                 and conn_id not in self._injected_connectors
+                and conn_id not in self._pooled_connectors
             )
             try:
                 self._catalog_cache[conn_id] = await conn.discover_schema()
@@ -1254,6 +1353,7 @@ class ControlPlaneManager:
                 conn_id not in self._file_connectors
                 and conn_id not in self._export_connectors
                 and conn_id not in self._injected_connectors
+                and conn_id not in self._pooled_connectors
             )
             inner_conn = getattr(conn, "_inner", conn)
             updated_map: dict[str, EntitySchema] = {}
@@ -1262,7 +1362,7 @@ class ControlPlaneManager:
                     with use_ssrf_resolver(self._resolver):
                         hydrated = await asyncio.wait_for(
                             inner_conn.describe_entities(pending),
-                            timeout=DISCOVERY_OVERALL_SECONDS,
+                            timeout=_probe_mod.DISCOVERY_OVERALL_SECONDS,
                         )
                     for ent in hydrated:
                         with_overlays = _OverlayConnectorProxy.apply_entity_overlays(
@@ -1786,38 +1886,58 @@ class ControlPlaneManager:
             req.target_conn_id, req.entity_mapping.target_entity, session_id=sid
         )
 
+        limit = max(1, min(50, int(req.sample_size)))
+        cache_key = (sid, req.source_conn_id, req.entity_mapping.source_entity)
         rows: list[dict[str, Any]]
         if req.sample_rows:
-            rows = [dict(r) for r in req.sample_rows[:10]]
+            rows = [dict(r) for r in req.sample_rows[:limit]]
+        elif (
+            not req.refresh
+            and cache_key in self._preview_sample_cache
+            and (
+                self._preview_sample_cache[cache_key].num_rows >= limit
+                or self._preview_sample_cache[cache_key].num_rows == 0
+                or limit <= 10
+            )
+        ):
+            rows = self._preview_sample_cache[cache_key].to_pylist()[:limit]
         elif req.source_conn_id in self._file_connectors:
             rows = self._file_connectors[req.source_conn_id].sample_rows(
-                req.entity_mapping.source_entity, limit=10
+                req.entity_mapping.source_entity, limit=limit
+            )
+            self._preview_sample_cache[cache_key] = (
+                pa.Table.from_pylist(rows) if rows else pa.table({})
             )
         else:
             src_conn = self.build_connector(req.source_conn_id)
             rows = []
-            async for batch in src_conn.read_batches(
-                req.entity_mapping.source_entity, batch_size=10
-            ):
-                rows.extend(batch.to_pylist())
-                if len(rows) >= 10:
-                    rows = rows[:10]
-                    break
+            with use_ssrf_resolver(self._resolver):
+                async for batch in src_conn.read_batches(
+                    req.entity_mapping.source_entity, batch_size=limit, max_rows=limit
+                ):
+                    rows.extend(batch.to_pylist())
+                    if len(rows) >= limit:
+                        rows = rows[:limit]
+                        break
+            self._preview_sample_cache[cache_key] = (
+                pa.Table.from_pylist(rows) if rows else pa.table({})
+            )
 
         if not rows:
             return MappingPreviewResponse(rows=[], warning_count=0, error_count=0)
 
         # Ensure any user-added source fields exist on sample dicts with default/None so SQL builds
+        copied_rows = [dict(r) for r in rows[:limit]]
         for fld in src_ent.fields:
-            for r in rows:
+            for r in copied_rows:
                 r.setdefault(fld.name, fld.default)
 
-        src_table = pa.Table.from_pylist(rows)
+        src_table = pa.Table.from_pylist(copied_rows)
         xray = self.runner.transformer.preview_transform(
             source_table=src_table,
             mapping=req.entity_mapping,
             target_schema=tgt_ent,
-            limit=10,
+            limit=limit,
             redact_pii=req.redact_pii,
         )
         return MappingPreviewResponse(
@@ -1838,11 +1958,16 @@ class ControlPlaneManager:
             conn_id not in self._file_connectors
             and conn_id not in self._export_connectors
             and conn_id not in self._injected_connectors
+            and conn_id not in self._pooled_connectors
         )
         rows: list[dict[str, Any]] = []
         try:
             with use_ssrf_resolver(self._resolver):
-                async for batch in conn.read_batches(entity_name, batch_size=min(limit, 1000)):
+                async for batch in conn.read_batches(
+                    entity_name,
+                    batch_size=min(limit, 1000),
+                    max_rows=limit,
+                ):
                     rows.extend(batch.to_pylist())
                     if len(rows) >= limit:
                         rows = rows[:limit]
@@ -2355,6 +2480,7 @@ class ControlPlaneManager:
         if req.replace_conn_id and req.replace_conn_id != conn_id:
             self._release_connection_slot(req.replace_conn_id, session_id=sid)
         self._enforce_connection_quota(sid, conn_id)
+        self._invalidate_conn_caches(conn_id)
 
         if req.protocol == "file_export":
             if req.target_mirror_conn_id and req.target_mirror_conn_id in self._connections:
@@ -2538,7 +2664,7 @@ class ControlPlaneManager:
                     must_exist_sqlite=(req.role == "source"),
                     resolver=self._resolver,
                 ),
-                timeout=_PROBE_OVERALL_SECONDS,
+                timeout=_probe_mod._PROBE_OVERALL_SECONDS,
             )
         except TimeoutError as exc:
             self._fail_probe(
@@ -2676,7 +2802,7 @@ class ControlPlaneManager:
         sql_conn = SQLConnector(db_uri, system_name=conn_id)
         try:
             catalog = await asyncio.wait_for(
-                sql_conn.discover_schema(), timeout=_PROBE_OVERALL_SECONDS
+                sql_conn.discover_schema(), timeout=_probe_mod._PROBE_OVERALL_SECONDS
             )
             catalog = _enrich_sqlite_autonumber(sql_conn, catalog)
             row_counts: dict[str, int | None] = {}
@@ -2966,7 +3092,7 @@ class ControlPlaneManager:
             allow_private_network=effective_allow,
             inner_transport=self._transport_override,
             resolver=self._resolver,
-            timeout=_PROBE_TIMEOUT,
+            timeout=_probe_mod.DISCOVERY_TIMEOUT,
             validate_base_url=False,
             follow_redirects=False,
         )
@@ -2980,7 +3106,7 @@ class ControlPlaneManager:
                     http_client=token_client,
                     preclaimed_session=session,
                 ),
-                timeout=_PROBE_OVERALL_SECONDS,
+                timeout=_probe_mod.DISCOVERY_OVERALL_SECONDS,
             )
             raw_instance = (cred.extra.get("instance_url") or session.instance_url or "").strip()
             if raw_instance:
@@ -3102,6 +3228,16 @@ class ControlPlaneManager:
     async def _probe_http_connection(
         self, conn_id: str, req: ProbeConnectionRequest, *, session_id: str = "default"
     ) -> ProbeConnectionResponse:
+        is_authenticated_probe = bool(req.auth_profile)
+        probe_timeout = (
+            _probe_mod.DISCOVERY_TIMEOUT if is_authenticated_probe else _probe_mod._PROBE_TIMEOUT
+        )
+        probe_budget = (
+            _probe_mod.DISCOVERY_OVERALL_SECONDS
+            if is_authenticated_probe
+            else _probe_mod._PROBE_OVERALL_SECONDS
+        )
+        transient_attempts = 2 if is_authenticated_probe else 1
         try:
             normalized = normalize_web_endpoint_url(req.endpoint_url)
             effective_allow = self._enforce_private_network_policy(
@@ -3113,7 +3249,7 @@ class ControlPlaneManager:
                     allow_private_network=effective_allow,
                     resolver=self._resolver,
                 ),
-                timeout=_PROBE_OVERALL_SECONDS,
+                timeout=probe_budget,
             )
             if req.auth_profile:
                 cred = self.broker.vault.get(req.auth_profile)
@@ -3124,7 +3260,7 @@ class ControlPlaneManager:
                             allow_private_network=effective_allow,
                             resolver=self._resolver,
                         ),
-                        timeout=_PROBE_OVERALL_SECONDS,
+                        timeout=probe_budget,
                     )
         except TimeoutError as exc:
             self._fail_probe(
@@ -3238,7 +3374,7 @@ class ControlPlaneManager:
                 allow_private_network=req.allow_private_network,
                 inner_transport=self._transport_override,
                 resolver=self._resolver,
-                timeout=_PROBE_TIMEOUT,
+                timeout=probe_timeout,
                 validate_base_url=False,
             )
             probe_token_client = create_guarded_async_client(
@@ -3246,7 +3382,7 @@ class ControlPlaneManager:
                 allow_private_network=req.allow_private_network,
                 inner_transport=self._transport_override,
                 resolver=self._resolver,
-                timeout=_PROBE_TIMEOUT,
+                timeout=probe_timeout,
                 validate_base_url=False,
                 follow_redirects=False,
             )
@@ -3338,7 +3474,31 @@ class ControlPlaneManager:
                 try:
                     auth_headers = await asyncio.wait_for(
                         self.broker.get_auth_headers(req.auth_profile, probe_token_client),
-                        timeout=_PROBE_OVERALL_SECONDS,
+                        timeout=probe_budget,
+                    )
+                except UpstreamNetworkError as exc:
+                    self._fail_probe(
+                        exc.status_code,
+                        title=exc.error_title,
+                        reason=exc.plain_english_reason,
+                        fix="Verify network connectivity to the remote service and try again.",
+                        technical=exc.technical_detail,
+                        code=exc.code,
+                        steps=[
+                            step1,
+                            ProbeStep(
+                                step=2,
+                                name="Protocol Detection",
+                                status="passed",
+                                detail=step2_detail,
+                            ),
+                            ProbeStep(
+                                step=3,
+                                name="Auth & Discovery",
+                                status="failed",
+                                detail=exc.code,
+                            ),
+                        ],
                     )
                 except CredentialExpiredError as exc:
                     _raise_auth_failure(
@@ -3401,7 +3561,7 @@ class ControlPlaneManager:
                         probe_client,
                         normalized=normalized,
                         auth_headers=auth_headers,
-                        overall_timeout=_PROBE_OVERALL_SECONDS,
+                        overall_timeout=probe_budget,
                     )
                 except (TimeoutError, httpx.TimeoutException) as exc:
                     self._fail_probe(
@@ -3804,7 +3964,8 @@ class ControlPlaneManager:
                                 normalized=normalized,
                                 probe_paths=probe_paths,
                                 auth_headers=auth_headers,
-                                overall_timeout=_PROBE_OVERALL_SECONDS,
+                                overall_timeout=probe_budget,
+                                transient_attempts=transient_attempts,
                             )
                         )
                         if (
@@ -3819,7 +3980,7 @@ class ControlPlaneManager:
                                         probe_token_client,
                                         failed_headers=auth_headers,
                                     ),
-                                    timeout=_PROBE_OVERALL_SECONDS,
+                                    timeout=probe_budget,
                                 )
                                 live_resp, resolved_endpoint_url = (
                                     await probe_declared_profile_reachability(
@@ -3827,7 +3988,8 @@ class ControlPlaneManager:
                                         normalized=normalized,
                                         probe_paths=probe_paths,
                                         auth_headers=auth_headers,
-                                        overall_timeout=_PROBE_OVERALL_SECONDS,
+                                        overall_timeout=probe_budget,
+                                        transient_attempts=transient_attempts,
                                     )
                                 )
                             except CredentialExpiredError:
@@ -4017,7 +4179,7 @@ class ControlPlaneManager:
                     allow_private_network=req.allow_private_network,
                     inner_transport=self._transport_override,
                     resolver=self._resolver,
-                    timeout=DISCOVERY_TIMEOUT,
+                    timeout=_probe_mod.DISCOVERY_TIMEOUT,
                 )
                 if exact_gql_client is not None:
                     exact_gql_client.event_hooks["response"] = [_capture_response]
@@ -4029,7 +4191,7 @@ class ControlPlaneManager:
                         allow_private_network=req.allow_private_network,
                         inner_transport=self._transport_override,
                         resolver=self._resolver,
-                        timeout=DISCOVERY_TIMEOUT,
+                        timeout=_probe_mod.DISCOVERY_TIMEOUT,
                         validate_base_url=False,
                     )
                     discovery_client.event_hooks["response"] = [_capture_response]
@@ -4040,7 +4202,7 @@ class ControlPlaneManager:
                     allow_private_network=req.allow_private_network,
                     inner_transport=self._transport_override,
                     resolver=self._resolver,
-                    timeout=DISCOVERY_TIMEOUT,
+                    timeout=_probe_mod.DISCOVERY_TIMEOUT,
                     validate_base_url=False,
                 )
                 extra_discovery_client.event_hooks["response"] = [_capture_response]
@@ -4051,16 +4213,28 @@ class ControlPlaneManager:
             self._catalog_cache.pop(conn_id, None)
             try:
                 with skip_base_url_validation():
-                    connector = self.build_connector(conn_id)
+                    connector = self.build_connector(conn_id, use_pool=False)
                 inner_conn = getattr(connector, "_inner", connector)
                 if hasattr(inner_conn, "_client"):
                     old_inner_client = inner_conn._client
                     inner_conn._client = discovery_client
                     with contextlib.suppress(Exception):
                         await old_inner_client.aclose()
-                catalog = await asyncio.wait_for(
-                    connector.discover_schema(), timeout=DISCOVERY_OVERALL_SECONDS
-                )
+                for _attempt in range(transient_attempts):
+                    try:
+                        catalog = await asyncio.wait_for(
+                            connector.discover_schema(),
+                            timeout=_probe_mod.DISCOVERY_OVERALL_SECONDS,
+                        )
+                        break
+                    except (
+                        httpx.ConnectTimeout,
+                        httpx.ConnectError,
+                        httpx.RemoteProtocolError,
+                    ):
+                        if _attempt + 1 >= transient_attempts:
+                            raise
+                        await asyncio.sleep(0.5)
                 if any(
                     r.status_code == 200 and self._is_html_login_response(r)
                     for r in last_responses
@@ -4072,6 +4246,25 @@ class ControlPlaneManager:
                         title="Sign-in page detected",
                     )
                 probe_succeeded = True
+            except UpstreamNetworkError as exc:
+                self._fail_probe(
+                    exc.status_code,
+                    title=exc.error_title,
+                    reason=exc.plain_english_reason,
+                    fix="Verify network connectivity to the remote service and try again.",
+                    technical=exc.technical_detail,
+                    code=exc.code,
+                    steps=[
+                        step1,
+                        step2,
+                        ProbeStep(
+                            step=3,
+                            name="Auth & Discovery",
+                            status="failed",
+                            detail=exc.code,
+                        ),
+                    ],
+                )
             except CredentialExpiredError as exc:
                 _raise_auth_failure(
                     exc.status_code,
@@ -4266,6 +4459,10 @@ class ControlPlaneManager:
             await probe_token_client.aclose()
 
     def close(self) -> None:
+        for pooled in list(self._pooled_connectors.values()):
+            self._close_connector_sync(pooled)
+        self._pooled_connectors.clear()
+        self._preview_sample_cache.clear()
         for fc in self._file_connectors.values():
             fc.close()
         for ec in self._export_connectors.values():

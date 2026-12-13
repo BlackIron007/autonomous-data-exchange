@@ -165,9 +165,15 @@ def test_probe_dns_resolution_error_returns_502(tmp_path: Path) -> None:
     assert body["detail"] == body["plain_english_reason"]
 
 
-def test_probe_timeout_returns_504_within_budget(tmp_path: Path) -> None:
+def test_probe_timeout_returns_504_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gtadx.connectors import probe as probe_mod
+
+    monkeypatch.setattr(probe_mod, "_PROBE_OVERALL_SECONDS", 1.0)
+
     async def slow_handler(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(10.0)
+        await asyncio.sleep(5.0)
         return httpx.Response(200, json={})
 
     mgr = ControlPlaneManager(
@@ -189,7 +195,7 @@ def test_probe_timeout_returns_504_within_budget(tmp_path: Path) -> None:
     mgr.close()
 
     assert resp.status_code == 504
-    assert elapsed <= 6.2
+    assert elapsed <= 2.5
     assert resp.json()["code"] == "TIMEOUT"
 
 
@@ -758,9 +764,14 @@ async def test_blocked_on_parent_replay_safety_preview_and_parity_refresh(
 
 def test_probe_hanging_dns_times_out_at_504_and_failed_probe_not_registered(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from gtadx.connectors import probe as probe_mod
+
+    monkeypatch.setattr(probe_mod, "_PROBE_OVERALL_SECONDS", 1.0)
+
     def hanging_dns(host: str, port: int, type: int = 0) -> list[tuple[Any, ...]]:
-        time.sleep(8.0)
+        time.sleep(3.5)
         return _public_dns(host, port, type)
 
     mgr = ControlPlaneManager(state_db_path=tmp_path / "dns_hang.sqlite", resolver=hanging_dns)
@@ -777,7 +788,7 @@ def test_probe_hanging_dns_times_out_at_504_and_failed_probe_not_registered(
             )
             assert resp.status_code == 504
             assert resp.json()["code"] == "PROBE_TIMEOUT"
-            assert time.monotonic() - t0 <= 6.2
+            assert time.monotonic() - t0 <= 2.5
             assert client.get("/connections").json() == []
     finally:
         mgr.close()

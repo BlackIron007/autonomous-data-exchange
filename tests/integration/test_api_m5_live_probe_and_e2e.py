@@ -101,7 +101,9 @@ def _seed_target_constrained_sqlite(db_path: Path) -> str:
     return f"sqlite:///{db_path}"
 
 
-def test_m5_live_probe_3_step_handshake_and_error_semantics(tmp_path: Path) -> None:
+def test_m5_live_probe_3_step_handshake_and_error_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 1. SSRF private/metadata IP -> 400
     mgr_ssrf = ControlPlaneManager(state_db_path=tmp_path / "probe_ssrf.sqlite")
     with TestClient(create_control_plane_app(mgr_ssrf)) as client:
@@ -185,9 +187,13 @@ def test_m5_live_probe_3_step_handshake_and_error_semantics(tmp_path: Path) -> N
         assert dead_body["steps"][0]["status"] == "failed"
     mgr_dead.close()
 
-    # 5. Hanging/slow endpoint -> 504 finishing within <= 5.5s (guarded against 10s stall)
+    # 5. Hanging/slow endpoint -> 504 within configured budget (guarded against stalls)
+    from gtadx.connectors import probe as probe_mod
+
+    monkeypatch.setattr(probe_mod, "_PROBE_OVERALL_SECONDS", 1.0)
+
     async def slow_handler(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(10.0)
+        await asyncio.sleep(5.0)
         return httpx.Response(200, json={"ok": True})
 
     mgr_slow = ControlPlaneManager(
@@ -207,7 +213,7 @@ def test_m5_live_probe_3_step_handshake_and_error_semantics(tmp_path: Path) -> N
         )
         elapsed = time.monotonic() - t0
         assert resp_slow.status_code == 504
-        assert elapsed <= 5.8, f"Probe timeout exceeded expected ~5.5s bound: {elapsed:.2f}s"
+        assert elapsed <= 2.5, f"Probe timeout exceeded expected bound: {elapsed:.2f}s"
         _assert_structured_probe_error(resp_slow.json())
     mgr_slow.close()
 

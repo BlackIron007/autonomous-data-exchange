@@ -217,7 +217,8 @@ def test_api_self_service_discovery_compile_hitl_self_heal_ws_and_certificate(
 
         cert_html = client.get("/runs/api-run-1/certificate?format=html", headers=auth_headers)
         assert cert_html.status_code == 200
-        assert "GT-ADX Migration Audit" in cert_html.text
+        assert "Data Transfer Assurance Report" in cert_html.text
+        assert "Grant Thornton Bharat LLP" in cert_html.text
 
         # 8. WebSocket replay (?since_seq=0)
         with client.websocket_connect(

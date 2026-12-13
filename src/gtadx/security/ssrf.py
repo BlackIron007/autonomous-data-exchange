@@ -302,6 +302,9 @@ async def validate_sql_uri_async(
     )
 
 
+_POOL_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+
+
 class SSRFGuardedTransport(httpx.AsyncBaseTransport):
     """httpx AsyncBaseTransport validating every request and redirect hop against SSRF."""
 
@@ -313,7 +316,7 @@ class SSRFGuardedTransport(httpx.AsyncBaseTransport):
         resolver: ResolverFn | None = None,
     ) -> None:
         self.allow_private_network = allow_private_network
-        self._inner = inner or httpx.AsyncHTTPTransport()
+        self._inner = inner or httpx.AsyncHTTPTransport(limits=_POOL_LIMITS)
         self._resolver = resolver
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -338,6 +341,7 @@ def create_guarded_async_client(
     inner_transport: httpx.AsyncBaseTransport | None = None,
     resolver: ResolverFn | None = None,
     timeout: float | httpx.Timeout = 30.0,
+    limits: httpx.Limits = _POOL_LIMITS,
     validate_base_url: bool = True,
     follow_redirects: bool = True,
 ) -> httpx.AsyncClient:
@@ -348,9 +352,14 @@ def create_guarded_async_client(
             allow_private_network=allow_private_network,
             resolver=resolver,
         )
+    inner = (
+        inner_transport
+        if inner_transport is not None
+        else httpx.AsyncHTTPTransport(limits=limits)
+    )
     transport = SSRFGuardedTransport(
         allow_private_network=allow_private_network,
-        inner=inner_transport,
+        inner=inner,
         resolver=resolver,
     )
     return httpx.AsyncClient(
@@ -358,4 +367,5 @@ def create_guarded_async_client(
         transport=transport,
         follow_redirects=follow_redirects,
         timeout=timeout,
+        limits=limits,
     )

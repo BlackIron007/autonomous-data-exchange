@@ -716,12 +716,35 @@ export class LiveEngineTransport implements StudioTransport {
     });
   }
 
+  async downloadCertificatePdf(
+    runId: string
+  ): Promise<{ blob: Blob; filename: string }> {
+    const headers = this.authHeaders();
+    const resp = await fetch(
+      `${this.baseUrl}/runs/${encodeURIComponent(runId)}/certificate?format=pdf`,
+      { headers }
+    );
+    if (!resp.ok) {
+      throw new ApiHttpError(
+        `Could not download assurance report PDF (${resp.statusText}).`,
+        resp.status
+      );
+    }
+    const disp = resp.headers.get("Content-Disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(disp);
+    const filename = match?.[1] ?? `GT-ADX-Transfer-Report-${runId}.pdf`;
+    const blob = await resp.blob();
+    return { blob, filename };
+  }
+
   previewMapping(input: {
     source_conn_id: string;
     target_conn_id: string;
     entity_mapping: CompiledMappingProposal["mapping_spec"]["entities"][number];
     sample_rows?: Array<Record<string, unknown>>;
     redact_pii?: boolean;
+    sample_size?: number;
+    refresh?: boolean;
   }) {
     return this.request<MappingPreviewResponse>("/mappings/preview", {
       method: "POST",

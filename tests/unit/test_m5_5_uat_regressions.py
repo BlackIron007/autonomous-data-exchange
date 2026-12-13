@@ -552,15 +552,15 @@ def test_certificate_paused_undone_badges_and_split_sql_and_sanitize() -> None:
         certificate_sha256="deadbeef" * 8,
     )
     html_paused = AuditCertificateGenerator().render_html(paused_cert)
-    assert "REVIEW PAUSED RECORDS" in html_paused
-    assert "100% VERIFIED MATCH" not in html_paused
+    assert "Paused" in html_paused
+    assert "Verified — 100% Match" not in html_paused
     assert "SHA-256" not in html_paused
     assert "Verification Seal:" in html_paused
 
     undone_cert = paused_cert.model_copy(update={"run_state": RunState.ROLLED_BACK})
     html_undone = AuditCertificateGenerator().render_html(undone_cert)
-    assert "TRANSFER UNDONE" in html_undone
-    assert "100% VERIFIED MATCH" not in html_undone
+    assert "Transfer Undone" in html_undone
+    assert "Verified — 100% Match" not in html_undone
 
 
 def test_picklist_precedes_country_hygiene() -> None:

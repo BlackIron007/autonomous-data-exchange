@@ -892,6 +892,18 @@ export class MockStudioTransport implements StudioTransport {
     };
   }
 
+  async downloadCertificatePdf(
+    runId: string
+  ): Promise<{ blob: Blob; filename: string }> {
+    this.record("downloadCertificatePdf", runId);
+    return {
+      blob: new Blob(["%PDF-1.4\n%GT-ADX Assurance Report\n"], {
+        type: "application/pdf",
+      }),
+      filename: `GT-ADX-Transfer-Report-${runId}.pdf`,
+    };
+  }
+
   async analyzeForensics(connId: string): Promise<ForensicsResponse> {
     this.record("analyzeForensics", connId);
     return {
@@ -1090,6 +1102,10 @@ export class MockStudioTransport implements StudioTransport {
     source_conn_id: string;
     target_conn_id: string;
     entity_mapping: CompiledMappingProposal["mapping_spec"]["entities"][number];
+    sample_rows?: Array<Record<string, unknown>>;
+    redact_pii?: boolean;
+    sample_size?: number;
+    refresh?: boolean;
   }): Promise<MappingPreviewResponse> {
     this.record("previewMapping", input);
     const rows = Array.from({ length: 10 }, (_, idx) => {

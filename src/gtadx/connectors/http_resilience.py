@@ -1,0 +1,125 @@
+"""Shared HTTP connection pooling and transient transport retry helpers."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+from gtadx.auth.oauth import execute_with_auth_refresh
+from gtadx.security.redactor import redact_text
+
+if TYPE_CHECKING:
+    from gtadx.auth.broker import ConnectionBroker
+
+SleepFn = Callable[[float], Awaitable[Any]]
+
+DEFAULT_TRANSIENT_BACKOFF: tuple[float, ...] = (0.5, 1.5)
+POOL_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+
+_ALWAYS_RETRYABLE_ERRORS = (
+    httpx.ConnectTimeout,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+)
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class UpstreamNetworkError(RuntimeError):
+    """Typed error raised after exhausting transient transport retries against an upstream API."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        error_title: str = "Unable to reach upstream server",
+        technical_detail: str = "",
+        code: str = "CONNECTION_FAILED",
+    ) -> None:
+        self.status_code = status_code
+        self.error_title = error_title
+        self.plain_english_reason = message
+        self.technical_detail = technical_detail or message
+        self.code = code
+        super().__init__(message)
+
+
+async def request_with_transient_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    broker: ConnectionBroker | None = None,
+    auth_profile: str | None = None,
+    token_client: httpx.AsyncClient | None = None,
+    headers: dict[str, str] | None = None,
+    max_attempts: int = 3,
+    backoff_delays: tuple[float, ...] = DEFAULT_TRANSIENT_BACKOFF,
+    idempotent: bool = False,
+    sleep_fn: SleepFn = asyncio.sleep,
+    **request_kwargs: Any,
+) -> httpx.Response:
+    """Execute HTTP request with OAuth 401 auto-refresh and bounded transient transport retries."""
+    attempts = max(1, int(max_attempts))
+    can_retry_read_timeout = idempotent or method.upper() in _IDEMPOTENT_METHODS
+    last_exc: Exception | None = None
+
+    for attempt in range(attempts):
+        try:
+            return await execute_with_auth_refresh(
+                client,
+                method,
+                url,
+                broker=broker,
+                auth_profile=auth_profile,
+                token_client=token_client,
+                headers=headers,
+                **request_kwargs,
+            )
+        except _ALWAYS_RETRYABLE_ERRORS as exc:
+            last_exc = exc
+        except httpx.ReadTimeout as exc:
+            if not can_retry_read_timeout:
+                raise UpstreamNetworkError(
+                    "The remote service took too long to reply to a write request.",
+                    status_code=504,
+                    error_title="Upstream service timed out",
+                    technical_detail=redact_text(str(exc)),
+                    code="TIMEOUT",
+                ) from exc
+            last_exc = exc
+        except httpx.TimeoutException as exc:
+            last_exc = exc
+            if not can_retry_read_timeout:
+                raise UpstreamNetworkError(
+                    "The remote service timed out while processing the request.",
+                    status_code=504,
+                    error_title="Upstream service timed out",
+                    technical_detail=redact_text(str(exc)),
+                    code="TIMEOUT",
+                ) from exc
+
+        if attempt + 1 >= attempts:
+            break
+        delay = backoff_delays[min(attempt, len(backoff_delays) - 1)] if backoff_delays else 0.0
+        if delay > 0:
+            await sleep_fn(delay)
+
+    is_timeout = isinstance(last_exc, httpx.TimeoutException)
+    detail = redact_text(str(last_exc)) if last_exc is not None else "Upstream transport error"
+    raise UpstreamNetworkError(
+        (
+            "The remote service did not respond in time after multiple attempts. "
+            "Please check network connectivity and try again."
+            if is_timeout
+            else "We could not maintain a network connection to the remote service. "
+            "Please try again shortly."
+        ),
+        status_code=504 if is_timeout else 502,
+        error_title="Upstream connection timed out" if is_timeout else "Upstream connection error",
+        technical_detail=detail,
+        code="TIMEOUT" if is_timeout else "CONNECTION_FAILED",
+    ) from last_exc

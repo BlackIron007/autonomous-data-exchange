@@ -36,6 +36,7 @@ interface Step4TransferReportProps {
   wsStatus: string;
   initialRunSummary: RunSummary | null;
   aiEnabled?: boolean;
+  onStartNewTransfer?: () => void;
   onBack: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onRunSummaryChange: (summary: RunSummary) => void;
@@ -57,7 +58,7 @@ function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
   return out;
 }
 
-function formatPlainEvent(ev: RunEvent): string {
+function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }): string {
   const p = ev.payload ?? {};
   switch (ev.event_type) {
     case "PHASE_STARTED":
@@ -65,7 +66,9 @@ function formatPlainEvent(ev: RunEvent): string {
     case "SCHEMA_DISCOVERED":
       return "Checked table columns and transfer order";
     case "GATE_PAUSED":
-      return "Waiting for confirmation before continuing";
+      return options?.isRunActivePause
+        ? "Waiting for confirmation before continuing"
+        : "Review checkpoint approved";
     case "BATCH_PROGRESS":
       return `Transferred ${String(p.succeeded ?? 0)} of ${String(p.total ?? 0)} records into ${String(p.entity ?? "destination")}`;
     case "CYCLE_PATCH_APPLIED":
@@ -95,6 +98,7 @@ export function Step4TransferReport({
   wsStatus,
   initialRunSummary,
   aiEnabled = true,
+  onStartNewTransfer,
   onBack,
   onToast,
   onRunSummaryChange,
@@ -125,6 +129,7 @@ export function Step4TransferReport({
   const [undoing, setUndoing] = useState(false);
   const [showUndoTech, setShowUndoTech] = useState(false);
   const [downloadingFile, setDownloadingFile] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const fixingRef = useRef(false);
   const undoingRef = useRef(false);
   const openingUndoRef = useRef(false);
@@ -236,17 +241,33 @@ export function Step4TransferReport({
     }
   };
 
-  const handleDownloadReport = (format: "html" | "json") => {
-    if (!certData) return;
-    if (format === "html") {
-      const blob = new Blob([certData.html], { type: "text/html" });
-      triggerBlobDownload(blob, `${runId}-final-report.html`);
-    } else {
-      const blob = new Blob([JSON.stringify(certData.json, null, 2)], {
-        type: "application/json",
-      });
-      triggerBlobDownload(blob, `${runId}-final-report.json`);
+  const handleDownloadReportPdf = async () => {
+    if (downloadingPdf) return;
+    setDownloadingPdf(true);
+    setActionError(null);
+    try {
+      if (typeof transport.downloadCertificatePdf === "function") {
+        const { blob, filename } = await transport.downloadCertificatePdf(runId);
+        triggerBlobDownload(blob, filename);
+      } else if (certData) {
+        const blob = new Blob([certData.html], { type: "text/html" });
+        triggerBlobDownload(blob, `${runId}-final-report.html`);
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Could not download assurance report PDF."
+      );
+    } finally {
+      setDownloadingPdf(false);
     }
+  };
+
+  const handleDownloadReportJson = () => {
+    if (!certData) return;
+    const blob = new Blob([JSON.stringify(certData.json, null, 2)], {
+      type: "application/json",
+    });
+    triggerBlobDownload(blob, `${runId}-final-report.json`);
   };
 
   const handleOpenUndoModal = async () => {
@@ -288,7 +309,8 @@ export function Step4TransferReport({
     }
   };
 
-  const transferredCount = runSummary?.record_counts?.SUCCEEDED ?? 0;
+  const transferredCount =
+    runSummary?.state === "ROLLED_BACK" ? 0 : (runSummary?.record_counts?.SUCCEEDED ?? 0);
   const pausedCount =
     (runSummary?.record_counts?.QUARANTINED ?? 0) +
     (runSummary?.record_counts?.BLOCKED_ON_PARENT ?? 0);
@@ -296,11 +318,15 @@ export function Step4TransferReport({
   const accuracyLabel =
     runSummary?.state === "ROLLED_BACK"
       ? "Undone"
-      : runSummary?.reconciliation?.passed && pausedCount === 0
-        ? "100% Match"
-        : pausedCount > 0
+      : runSummary?.state === "FAILED"
+        ? "Review Required"
+        : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
           ? "Paused"
-          : "Pending";
+          : runSummary?.state === "COMPLETED"
+            ? runSummary?.reconciliation?.passed === false
+              ? "Review Required"
+              : "100% Match"
+            : "Pending";
 
   const hasPausedRecords =
     (quarantine?.quarantined.length ?? 0) > 0 ||
@@ -361,7 +387,9 @@ export function Step4TransferReport({
                   ? "text-gt-teal"
                   : accuracyLabel === "Paused"
                     ? "text-gt-amber"
-                    : "text-gt-ink"
+                    : accuracyLabel === "Review Required"
+                      ? "text-gt-coral"
+                      : "text-gt-ink"
               }`}
             >
               {accuracyLabel}
@@ -375,7 +403,11 @@ export function Step4TransferReport({
           const isZeroRowDone =
             runSummary?.state === "COMPLETED" && transferredCount === 0 && pausedCount === 0;
           const denom = Math.max(1, transferredCount + pausedCount);
-          const pct = isZeroRowDone ? 100 : Math.round((transferredCount / denom) * 100);
+          const pct = isRolledBack
+            ? 0
+            : isZeroRowDone
+              ? 100
+              : Math.round((transferredCount / denom) * 100);
           return (
             <div className="bg-white border border-gt-border rounded-md px-4 py-2.5 flex items-center gap-3 text-xs">
               <div className="flex-1 h-1.5 rounded-full bg-gt-canvas overflow-hidden">
@@ -387,12 +419,12 @@ export function Step4TransferReport({
                         ? "bg-gt-amber"
                         : "bg-gt-teal"
                   }`}
-                  style={{ width: `${isRolledBack ? 100 : pct}%` }}
+                  style={{ width: `${pct}%` }}
                 />
               </div>
               <span className="text-gt-slate font-medium whitespace-nowrap">
                 {isRolledBack
-                  ? "Transfer undone"
+                  ? "0% — Transfer undone"
                   : isZeroRowDone
                     ? "0 rows needed transfer (excluded by filters)"
                     : `${pct}% transferred cleanly`}
@@ -568,6 +600,9 @@ export function Step4TransferReport({
         </div>
 
         {(() => {
+          const isRunActivePause =
+            runSummary?.state === "QUARANTINE_REVIEW" ||
+            Boolean(runSummary?.state?.startsWith("AWAITING_"));
           const displayEvents = coalesceTimelineEvents(events);
           if (displayEvents.length === 0) {
             return (
@@ -577,13 +612,11 @@ export function Step4TransferReport({
             );
           }
           return (
-            <div className="relative pl-6 border border-gt-border rounded-md p-4 bg-gt-canvas/30 space-y-3">
-              <div
-                aria-hidden="true"
-                className="absolute left-[22px] top-5 bottom-5 w-px bg-gt-border"
-              />
+            <div className="border border-gt-border rounded-md p-4 bg-gt-canvas/30 space-y-2.5">
               {displayEvents.map((ev) => {
-                const isWarn = ev.event_type === "ROW_QUARANTINED" || ev.event_type === "GATE_PAUSED";
+                const isWarn =
+                  ev.event_type === "ROW_QUARANTINED" ||
+                  (ev.event_type === "GATE_PAUSED" && isRunActivePause);
                 const isUndo = ev.event_type === "ROLLBACK_COMPLETED";
                 const Icon = isUndo
                   ? RotateCcw
@@ -599,11 +632,13 @@ export function Step4TransferReport({
                   <div
                     key={ev.seq_no}
                     data-testid={`timeline-event-${ev.seq_no}`}
-                    className="relative flex items-center justify-between gap-3 text-xs bg-white border border-gt-border rounded-md px-3.5 py-2.5"
+                    className="flex items-center justify-between gap-3 text-xs bg-white border border-gt-border rounded-md px-3.5 py-2.5"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} strokeWidth={1.75} />
-                      <span className="text-gt-ink truncate">{formatPlainEvent(ev)}</span>
+                      <span className="text-gt-ink truncate">
+                        {formatPlainEvent(ev, { isRunActivePause })}
+                      </span>
                     </div>
                     <span className="text-[11px] text-gt-slate shrink-0">
                       {new Date(ev.timestamp_utc).toLocaleTimeString([], {
@@ -674,16 +709,17 @@ export function Step4TransferReport({
               </button>
               <button
                 type="button"
-                onClick={() => handleDownloadReport("html")}
-                data-testid="download-report-html-btn"
-                className="px-3.5 py-2 text-xs font-semibold text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5 border-r border-gt-border"
+                disabled={downloadingPdf}
+                onClick={() => void handleDownloadReportPdf()}
+                data-testid="download-report-pdf-btn"
+                className="px-3.5 py-2 text-xs font-semibold text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5 border-r border-gt-border disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
-                <span>Download Final Report (HTML)</span>
+                <span>{downloadingPdf ? "Preparing PDF..." : "Download Report (PDF)"}</span>
               </button>
               <button
                 type="button"
-                onClick={() => handleDownloadReport("json")}
+                onClick={() => handleDownloadReportJson()}
                 data-testid="download-report-json-btn"
                 className="px-3 py-2 text-xs font-medium text-gt-slate hover:bg-gt-canvas"
               >
@@ -692,23 +728,36 @@ export function Step4TransferReport({
             </div>
           )}
 
-          {/* Visually separated Coral Undo Transfer button */}
-          <div className="pl-2 border-l border-gt-border">
-            <button
-              type="button"
-              disabled={
-                undoing ||
-                runSummary?.state === "ROLLED_BACK" ||
-                (rollbackPre?.applied_wal_count ?? 0) === 0
-              }
-              onClick={() => void handleOpenUndoModal()}
-              data-testid="undo-transfer-btn"
-              className="px-4 py-2 rounded-md border border-gt-coral text-gt-coral hover:bg-red-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
-              <span>Undo Transfer</span>
-            </button>
-          </div>
+          {targetProtocol === "file_export" ? (
+            <div className="pl-2 border-l border-gt-border">
+              <button
+                type="button"
+                onClick={() => (onStartNewTransfer ? onStartNewTransfer() : onBack())}
+                data-testid="start-new-transfer-btn"
+                className="px-4 py-2 rounded-md border border-gt-purple text-gt-purple hover:bg-gt-canvas text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
+                <span>Start New Transfer</span>
+              </button>
+            </div>
+          ) : (
+            <div className="pl-2 border-l border-gt-border">
+              <button
+                type="button"
+                disabled={
+                  undoing ||
+                  runSummary?.state === "ROLLED_BACK" ||
+                  (rollbackPre?.applied_wal_count ?? 0) === 0
+                }
+                onClick={() => void handleOpenUndoModal()}
+                data-testid="undo-transfer-btn"
+                className="px-4 py-2 rounded-md border border-gt-coral text-gt-coral hover:bg-red-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
+                <span>Undo Transfer</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -727,11 +776,13 @@ export function Step4TransferReport({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => handleDownloadReport("html")}
-                  className="px-3 py-1.5 rounded-md border border-gt-border text-xs font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
+                  disabled={downloadingPdf}
+                  onClick={() => void handleDownloadReportPdf()}
+                  data-testid="modal-download-pdf-btn"
+                  className="px-3 py-1.5 rounded-md border border-gt-border text-xs font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <Download className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
-                  <span>Download HTML</span>
+                  <span>{downloadingPdf ? "Preparing PDF..." : "Download PDF"}</span>
                 </button>
                 <button
                   type="button"

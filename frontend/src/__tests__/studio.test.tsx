@@ -4,6 +4,8 @@ import type { ReactNode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ErrorBoundary } from "@/components/studio/ErrorBoundary";
+import { Step2MatchFields } from "@/components/studio/Step2MatchFields";
+import { Step4TransferReport } from "@/components/studio/Step4TransferReport";
 import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
@@ -357,19 +359,26 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
           transport.calls.some((c) => c.method === "downloadExportFile")
         ).toBe(true);
       });
-      fireEvent.click(await screen.findByTestId("download-report-html-btn"));
-
-      // Undo Transfer with sequence-gap confirmation modal
-      fireEvent.click(screen.getByTestId("undo-transfer-btn"));
-      expect(await screen.findByTestId("undo-transfer-modal")).toBeInTheDocument();
-      assertNoBannedJargonInPrimaryUI(container, "Step 4 Undo modal");
-
-      fireEvent.click(screen.getByTestId("ack-seq-gap-checkbox"));
-      fireEvent.click(screen.getByTestId("confirm-undo-btn"));
+      // Download Cleaned File + Download Report (PDF); file_export hides Undo Transfer and offers Start New Transfer
+      fireEvent.click(await screen.findByTestId("download-cleaned-file-btn"));
       await waitFor(() => {
-        expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Undone");
+        expect(
+          transport.calls.some((c) => c.method === "downloadExportFile")
+        ).toBe(true);
       });
-      assertNoBannedJargonInPrimaryUI(container, "Step 4 after undo");
+      fireEvent.click(await screen.findByTestId("download-report-pdf-btn"));
+      await waitFor(() => {
+        expect(
+          transport.calls.some((c) => c.method === "downloadCertificatePdf")
+        ).toBe(true);
+      });
+      expect(screen.queryByTestId("undo-transfer-btn")).not.toBeInTheDocument();
+      const startNewBtn = screen.getByTestId("start-new-transfer-btn");
+      expect(startNewBtn).toHaveTextContent("Start New Transfer");
+      assertNoBannedJargonInPrimaryUI(container, "Step 4 file export");
+
+      fireEvent.click(startNewBtn);
+      expect(await screen.findByTestId("source-tile-file")).toBeInTheDocument();
     } finally {
       URL.createObjectURL = originalCreateObjectUrl;
       URL.revokeObjectURL = originalRevokeObjectUrl;
@@ -1844,6 +1853,292 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       unmount();
     } finally {
       window.open = origOpen;
+    }
+  });
+
+  it("M6.4: Step 1 shows full entitiesTotal count (250), debounces search (250ms), offers All/Selected + bulk controls", async () => {
+    const transport = new MockStudioTransport();
+    const listEntitiesSpy = vi.spyOn(transport, "listEntities");
+    const full250 = [
+      {
+        name: "Account",
+        primary_key: "Id",
+        field_count: 0,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: null,
+        is_described: false,
+      },
+      ...Array.from({ length: 249 }, (_, idx) => ({
+        name: `Custom_Object_${String(idx + 1).padStart(3, "0")}__c`,
+        primary_key: "Id",
+        field_count: 0,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: null,
+        is_described: false,
+      })),
+    ];
+
+    listEntitiesSpy.mockImplementation(async (_connId, params) => {
+      const q = (params?.search ?? "").trim().toLowerCase();
+      const matched = q ? full250.filter((e) => e.name.toLowerCase().includes(q)) : full250;
+      const offset = params?.offset ?? 0;
+      const pageCap = 25;
+      const limit = Math.min(params?.limit ?? pageCap, pageCap);
+      return {
+        conn_id: _connId,
+        entities: matched.slice(offset, offset + limit),
+        total: matched.length,
+        limit,
+        offset,
+      };
+    });
+
+    const { container } = render(<StudioWorkspace transport={transport} />);
+    fireEvent.click(screen.getByTestId("source-tile-salesforce"));
+    fireEvent.change(screen.getByTestId("source-endpoint-input"), {
+      target: { value: "https://acme250.my.salesforce.com" },
+    });
+    fireEvent.change(screen.getByTestId("source-credential-input"), {
+      target: { value: "tok_250" },
+    });
+    fireEvent.click(screen.getByTestId("source-connect-btn"));
+
+    // Total count badge must display 250 (entitiesTotal), NOT page size 25
+    expect(await screen.findByTestId("source-connected-banner")).toHaveTextContent(
+      "Connected — 250 tables"
+    );
+
+    const searchInput = await screen.findByTestId("entity-search-input");
+    const callsBeforeSearch = listEntitiesSpy.mock.calls.filter(
+      (c) => c[1] && typeof c[1].search === "string"
+    ).length;
+    expect(callsBeforeSearch).toBe(0);
+
+    // Rapid typing sends 1 debounced listEntities request after 250ms, not 3
+    fireEvent.change(searchInput, { target: { value: "C" } });
+    fireEvent.change(searchInput, { target: { value: "Cu" } });
+    fireEvent.change(searchInput, { target: { value: "Custom_Object_00" } });
+    await waitFor(
+      () => {
+        const searchCalls = listEntitiesSpy.mock.calls.filter(
+          (c) => c[1] && typeof c[1].search === "string" && c[1].search.length > 0
+        );
+        expect(searchCalls.length).toBe(1);
+        expect(searchCalls[0]?.[1]?.search).toBe("Custom_Object_00");
+      },
+      { timeout: 1500 }
+    );
+
+    // Filter pills & bulk selection (>20 selected warning)
+    expect(screen.getByTestId("entity-filter-all")).toHaveTextContent("All (250)");
+    fireEvent.change(searchInput, { target: { value: "" } });
+    const bulkBtn = screen.getByTestId("entity-select-bulk-btn");
+    expect(bulkBtn).toHaveTextContent("Select visible");
+    fireEvent.click(bulkBtn);
+
+    expect(await screen.findByTestId("many-tables-warning")).toHaveTextContent(
+      "Selecting many tables may take a moment to load column details."
+    );
+    expect(screen.getByTestId("entity-filter-selected")).toHaveTextContent("Selected (25)");
+
+    fireEvent.click(screen.getByTestId("entity-clear-selection-btn"));
+    expect(screen.getByTestId("entity-selection-counter")).toHaveTextContent(
+      "0 of 250 tables selected"
+    );
+    assertNoBannedJargonInPrimaryUI(container, "M6.4 Step 1 large catalog toolbar");
+  });
+
+  it("M6.4: Step 2 uses searchable dropdown switcher for >4 tables and caches preview toggles (refresh:false vs true)", async () => {
+    const transport = new MockStudioTransport();
+    const previewSpy = vi.spyOn(transport, "previewMapping");
+    const sixEntities = Array.from({ length: 6 }, (_, i) => ({
+      source_entity: `Table_${i + 1}`,
+      target_entity: `Table_${i + 1}`,
+      field_mappings: [
+        {
+          source_field: "ID",
+          source_fields: ["ID"],
+          target_field: "ID",
+          mapping_kind: "direct" as const,
+          constant_value: null,
+          expression_sql: null,
+          picklist_map: {},
+          confidence: 1,
+          rationale: "Direct match",
+          needs_review: false,
+        },
+      ],
+      match_keys: ["ID"],
+      fuzzy_match_fields: [],
+      numeric_reconcile_fields: [],
+    }));
+
+    const { container } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m64_step2"
+        sourceConnId="conn_s"
+        targetConnId="conn_t"
+        initialMappingSpec={{ entities: sixEntities }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("entity-switcher-counter")).toHaveTextContent("Table 1 of 6");
+    const selectEl = screen.getByTestId("entity-switcher-select") as HTMLSelectElement;
+    expect(selectEl).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("entity-next-btn"));
+    expect(screen.getByTestId("entity-switcher-counter")).toHaveTextContent("Table 2 of 6");
+    fireEvent.click(screen.getByTestId("entity-prev-btn"));
+    expect(screen.getByTestId("entity-switcher-counter")).toHaveTextContent("Table 1 of 6");
+
+    // Switch to Preview Data: first load uses refresh=false, toggling mask uses refresh=false, Refresh button uses refresh=true
+    fireEvent.click(screen.getByTestId("tab-preview-data"));
+    await waitFor(() => expect(previewSpy).toHaveBeenCalledTimes(1));
+    expect(previewSpy.mock.calls[0]?.[0]).toMatchObject({
+      sample_size: 10,
+      refresh: false,
+      redact_pii: true,
+    });
+
+    const maskCheckbox = screen.getByLabelText(/Mask sensitive details/i);
+    fireEvent.click(maskCheckbox);
+    await waitFor(() => expect(previewSpy).toHaveBeenCalledTimes(2));
+    expect(previewSpy.mock.calls[1]?.[0]).toMatchObject({
+      sample_size: 10,
+      refresh: false,
+      redact_pii: false,
+    });
+
+    fireEvent.click(screen.getByTestId("refresh-preview-btn"));
+    await waitFor(() => expect(previewSpy).toHaveBeenCalledTimes(3));
+    expect(previewSpy.mock.calls[2]?.[0]).toMatchObject({
+      sample_size: 10,
+      refresh: true,
+    });
+
+    assertNoBannedJargonInPrimaryUI(container, "M6.4 Step 2 large table switcher");
+  });
+
+  it("M6.4: Step 4 live destination shows Download Report (PDF), Teal approved checkpoints, and full Undo state reset", async () => {
+    const transport = new MockStudioTransport();
+    let rolledBack = false;
+    vi.spyOn(transport, "rollbackRun").mockImplementation(async () => {
+      rolledBack = true;
+      return { state: "ROLLED_BACK" as const, compensated_count: 10 };
+    });
+    vi.spyOn(transport, "getRunSummary").mockImplementation(async (id) => ({
+      run_id: id,
+      state: rolledBack ? "ROLLED_BACK" : "COMPLETED",
+      record_counts: rolledBack
+        ? { SUCCEEDED: 0, QUARANTINED: 0, BLOCKED_ON_PARENT: 0 }
+        : { SUCCEEDED: 10, QUARANTINED: 0, BLOCKED_ON_PARENT: 0 },
+      decisions: [],
+      reconciliation: {
+        passed: !rolledBack,
+        entities: [],
+      },
+    }));
+    vi.spyOn(transport, "getRollbackPreflight").mockResolvedValue({
+      run_id: "run_sql_m64",
+      applied_wal_count: 10,
+      sequence_gap_warnings: ["Accounts: SQLite autoincrement gaps persist"],
+      requires_sequence_confirmation: true,
+    });
+
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn().mockReturnValue("blob:mock-pdf-url");
+    URL.revokeObjectURL = vi.fn();
+    const downloadPdfSpy = vi.spyOn(transport, "downloadCertificatePdf");
+
+    try {
+      const { container } = render(
+        <Step4TransferReport
+          transport={transport}
+          runId="run_sql_m64"
+          targetConnId="conn_sql_target"
+          targetProtocol="sql"
+          targetExportFormat="xlsx"
+          aiEnabled={false}
+          events={[
+            {
+              run_id: "run_sql_m64",
+              seq_no: 1,
+              event_type: "GATE_PAUSED",
+              payload: { gate: "execution_approval" },
+              timestamp_utc: "2026-12-13T07:09:00Z",
+            },
+            {
+              run_id: "run_sql_m64",
+              seq_no: 2,
+              event_type: "PARITY_VERIFIED",
+              payload: { passed: true },
+              timestamp_utc: "2026-12-13T07:10:00Z",
+            },
+          ]}
+          wsStatus="closed"
+          initialRunSummary={{
+            run_id: "run_sql_m64",
+            state: "COMPLETED",
+            record_counts: { SUCCEEDED: 10, QUARANTINED: 0, BLOCKED_ON_PARENT: 0 },
+            decisions: [],
+            reconciliation: {
+              passed: true,
+              entities: [
+                {
+                  source_entity: "Accounts",
+                  target_entity: "Accounts",
+                  source_total_rows: 10,
+                  merged_duplicates_count: 0,
+                  quarantined_or_blocked_count: 0,
+                  expected_target_rows: 10,
+                  actual_target_rows: 10,
+                  orphaned_fk_count: 0,
+                  passed: true,
+                },
+              ],
+            },
+          }}
+          onBack={vi.fn()}
+          onRunSummaryChange={vi.fn()}
+        />
+      );
+
+      // Historical GATE_PAUSED on COMPLETED run displays Teal approval, never Amber waiting warning
+      expect(await screen.findByTestId("timeline-event-1")).toHaveTextContent(
+        "Review checkpoint approved"
+      );
+      expect(screen.queryByText(/Waiting for confirmation/i)).not.toBeInTheDocument();
+
+      // PDF report button works
+      const pdfBtn = await screen.findByTestId("download-report-pdf-btn");
+      expect(pdfBtn).toHaveTextContent("Download Report (PDF)");
+      fireEvent.click(pdfBtn);
+      await waitFor(() => expect(downloadPdfSpy).toHaveBeenCalledWith("run_sql_m64"));
+
+      // Live target exposes Undo Transfer -> modal -> KPIs reset to 0 / Undone / 0% — Transfer undone
+      fireEvent.click(screen.getByTestId("undo-transfer-btn"));
+      expect(await screen.findByTestId("undo-transfer-modal")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("ack-seq-gap-checkbox"));
+      fireEvent.click(screen.getByTestId("confirm-undo-btn"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("metric-transferred")).toHaveTextContent("0");
+        expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Undone");
+        expect(screen.getByText("0% — Transfer undone")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("undo-transfer-btn")).toBeDisabled();
+      assertNoBannedJargonInPrimaryUI(container, "M6.4 Step 4 SQL rollback");
+    } finally {
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
     }
   });
 });

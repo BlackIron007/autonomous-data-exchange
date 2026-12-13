@@ -33,10 +33,10 @@ _UI_CONSOLE_SEGMENTS = frozenset(
     }
 )
 _UI_FILE_SUFFIXES = (".do", ".html", ".htm", ".aspx", ".jsp")
-_PROBE_OVERALL_SECONDS = 5.5
-_PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
-DISCOVERY_OVERALL_SECONDS = 25.0
-DISCOVERY_TIMEOUT = httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0)
+_PROBE_OVERALL_SECONDS = 12.0
+_PROBE_TIMEOUT = httpx.Timeout(connect=6.0, read=8.0, write=8.0, pool=6.0)
+DISCOVERY_OVERALL_SECONDS = 30.0
+DISCOVERY_TIMEOUT = httpx.Timeout(connect=10.0, read=25.0, write=15.0, pool=10.0)
 
 
 class NormalizedEndpoint(BaseModel):
@@ -194,6 +194,7 @@ async def probe_declared_profile_reachability(
     probe_paths: list[str],
     auth_headers: dict[str, str],
     overall_timeout: float = _PROBE_OVERALL_SECONDS,
+    transient_attempts: int = 1,
 ) -> tuple[httpx.Response, str]:
     """Probe declarative profile probe_paths first (avoiding root HTML login traps), then base."""
     base_root = normalized.normalized_url.rstrip("/")
@@ -203,13 +204,23 @@ async def probe_declared_profile_reachability(
         targets.append((suffix, _join_root(base_root, suffix)))
     targets.append(("", base_root or "/"))
 
+    attempts = max(1, int(transient_attempts))
     live_resp: httpx.Response | None = None
     resolved_base = base_root
     for suffix, target in targets:
-        candidate_resp = await asyncio.wait_for(
-            probe_client.get(target, headers=auth_headers),
-            timeout=overall_timeout,
-        )
+        candidate_resp: httpx.Response | None = None
+        for attempt in range(attempts):
+            try:
+                candidate_resp = await asyncio.wait_for(
+                    probe_client.get(target, headers=auth_headers),
+                    timeout=overall_timeout,
+                )
+                break
+            except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
+                if attempt + 1 >= attempts:
+                    raise
+                await asyncio.sleep(0.5)
+        assert candidate_resp is not None
         live_resp = candidate_resp
         resolved_base = _derive_canonical_base(candidate_resp, suffix, base_root)
         if candidate_resp.status_code != 404:

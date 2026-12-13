@@ -88,6 +88,7 @@ from gtadx.api.models import (
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import CredentialExpiredError
 from gtadx.connectors.file_upload import FileUploadOptions
+from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hitl.gates import GateName
 from gtadx.hygiene.rule_compiler import BusinessRuleSpec
@@ -273,6 +274,22 @@ def create_control_plane_app(
                 "code": exc.code,
                 "error_title": "AI Service Unavailable",
                 "plain_english_reason": exc.plain_english_reason,
+                "technical_detail": exc.technical_detail,
+                "detail": exc.plain_english_reason,
+            },
+        )
+
+    @app.exception_handler(UpstreamNetworkError)
+    async def _handle_upstream_network_error(
+        _request: Any, exc: UpstreamNetworkError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "code": exc.code,
+                "error_title": exc.error_title,
+                "plain_english_reason": exc.plain_english_reason,
+                "suggested_fix": "Check network connectivity to the target system and try again.",
                 "technical_detail": exc.technical_detail,
                 "detail": exc.plain_english_reason,
             },
@@ -1218,7 +1235,7 @@ def create_control_plane_app(
     @app.get("/runs/{run_id}/certificate", dependencies=auth_dep)
     async def get_certificate(
         run_id: str,
-        format: Literal["json", "html"] = Query(default="json"),
+        format: Literal["json", "html", "pdf"] = Query(default="json"),
         session_id: str = Depends(_get_session_id),
     ):
         try:
@@ -1227,6 +1244,18 @@ def create_control_plane_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if format == "html":
             return HTMLResponse(content=html_doc)
+        if format == "pdf":
+            pdf_bytes = mgr.cert_gen.render_pdf(cert)
+            safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_id).strip("_") or "report"
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": (
+                        f'attachment; filename="GT-ADX-Transfer-Report-{safe_id}.pdf"'
+                    )
+                },
+            )
         return cert.model_dump(mode="json")
 
     @app.websocket("/ws/runs/{run_id}")

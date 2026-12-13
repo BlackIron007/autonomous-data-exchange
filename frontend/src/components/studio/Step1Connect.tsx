@@ -343,6 +343,7 @@ export function Step1Connect({
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
   const [entitySearch, setEntitySearch] = useState("");
+  const [entityFilterMode, setEntityFilterMode] = useState<"all" | "selected">("all");
   const [oauthProviders, setOAuthProviders] = useState<OAuthProviderInfo[]>([]);
   const [oauthByoaEnabled, setOAuthByoaEnabled] = useState(true);
   const oauthCleanupsRef = useRef<Record<"source" | "target", (() => void) | null>>({
@@ -357,6 +358,7 @@ export function Step1Connect({
   const continuingRef = useRef(false);
   const lastSourceConnIdRef = useRef<string | null>(initialState.sourceConn?.conn_id ?? null);
   const entitySearchGenRef = useRef(0);
+  const entitySearchDebounceRef = useRef<number | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -374,6 +376,9 @@ export function Step1Connect({
     }
     return () => {
       active = false;
+      if (entitySearchDebounceRef.current !== null) {
+        window.clearTimeout(entitySearchDebounceRef.current);
+      }
       oauthCleanupsRef.current.source?.();
       oauthCleanupsRef.current.target?.();
     };
@@ -386,6 +391,7 @@ export function Step1Connect({
     if (connChanged) {
       lastSourceConnIdRef.current = curConnId;
       setEntitySearch("");
+      setEntityFilterMode("all");
       setLinkProposals([]);
       setLinksMessage(null);
       setLinksOpen(false);
@@ -1547,25 +1553,31 @@ export function Step1Connect({
     const totalCount = Math.max(source.entitiesTotal, source.entities.length);
     if (totalCount <= source.entities.length && totalCount <= 10) return;
     const gen = ++entitySearchGenRef.current;
-    void transport
-      .listEntities(connId, { search: value.trim(), limit: 100, offset: 0 })
-      .then((res) => {
-        if (entitySearchGenRef.current !== gen) return;
-        if (!res.entities.length) return;
-        setSource((prev) => {
-          if (prev.conn?.conn_id !== connId) return prev;
-          const seen = new Set(prev.entities.map((e) => e.name));
-          const extras = res.entities.filter((e) => !seen.has(e.name));
-          if (extras.length === 0) return prev;
-          return {
-            ...prev,
-            entities: [...prev.entities, ...extras],
-          };
+    if (entitySearchDebounceRef.current !== null) {
+      window.clearTimeout(entitySearchDebounceRef.current);
+    }
+    entitySearchDebounceRef.current = window.setTimeout(() => {
+      entitySearchDebounceRef.current = null;
+      void transport
+        .listEntities(connId, { search: value.trim(), limit: 100, offset: 0 })
+        .then((res) => {
+          if (entitySearchGenRef.current !== gen) return;
+          if (!res.entities.length) return;
+          setSource((prev) => {
+            if (prev.conn?.conn_id !== connId) return prev;
+            const seen = new Set(prev.entities.map((e) => e.name));
+            const extras = res.entities.filter((e) => !seen.has(e.name));
+            if (extras.length === 0) return prev;
+            return {
+              ...prev,
+              entities: [...prev.entities, ...extras],
+            };
+          });
+        })
+        .catch(() => {
+          // Keep client-side filtering responsive even if search fetch fails transiently
         });
-      })
-      .catch(() => {
-        // Keep client-side filtering responsive even if search fetch fails transiently
-      });
+    }, 250);
   };
 
   const selectedPairs: SelectedEntityPair[] = source.entities
@@ -1578,9 +1590,13 @@ export function Step1Connect({
   const totalCatalogCount = Math.max(source.entitiesTotal, source.entities.length);
   const isLargeCatalog = totalCatalogCount > 10;
   const searchNeedle = entitySearch.trim().toLowerCase();
-  const displayedEntities = searchNeedle
+  const searchedEntities = searchNeedle
     ? source.entities.filter((ent) => ent.name.toLowerCase().includes(searchNeedle))
     : source.entities;
+  const displayedEntities =
+    entityFilterMode === "selected"
+      ? searchedEntities.filter((ent) => Boolean(checkedSources[ent.name]))
+      : searchedEntities;
 
   const bothConnected = Boolean(source.conn && target.conn);
   const canContinue = bothConnected && selectedPairs.length > 0 && !continuing;
@@ -1686,10 +1702,13 @@ export function Step1Connect({
               <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
               <span className="truncate">
                 Connected
-                {side.entities.length > 0
-                  ? ` — ${side.entities.length} table${side.entities.length === 1 ? "" : "s"}${
-                      side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
-                    }`
+                {Math.max(side.entitiesTotal, side.entities.length) > 0
+                  ? (() => {
+                      const count = Math.max(side.entitiesTotal, side.entities.length);
+                      return ` — ${count.toLocaleString()} table${count === 1 ? "" : "s"}${
+                        side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
+                      }`;
+                    })()
                   : side.tile === "file" && !isSource
                     ? ` — ${side.exportFormat.toUpperCase()} export ready`
                     : ""}
@@ -2704,10 +2723,13 @@ export function Step1Connect({
               <CheckCircle2 className="w-4 h-4 text-gt-teal shrink-0" strokeWidth={1.75} />
               <span>
                 Connected
-                {side.entities.length > 0
-                  ? ` — ${side.entities.length} table${side.entities.length === 1 ? "" : "s"}${
-                      side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
-                    }`
+                {Math.max(side.entitiesTotal, side.entities.length) > 0
+                  ? (() => {
+                      const count = Math.max(side.entitiesTotal, side.entities.length);
+                      return ` — ${count.toLocaleString()} table${count === 1 ? "" : "s"}${
+                        side.totalRows !== null ? `, ${side.totalRows.toLocaleString()} rows` : ""
+                      }`;
+                    })()
                   : side.tile === "file" && !isSource
                     ? ` — ${side.exportFormat.toUpperCase()} export ready`
                     : ""}
@@ -2855,19 +2877,86 @@ export function Step1Connect({
           </div>
 
           {isLargeCatalog && (
-            <div className="space-y-2">
-              <input
-                type="text"
-                value={entitySearch}
-                onChange={(e) => handleEntitySearchChange(e.target.value)}
-                data-testid="entity-search-input"
-                placeholder="Search tables (e.g. Account, Contact)..."
-                className="w-full border border-gt-border rounded-md px-3 py-2 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
-              />
-              <div data-testid="entity-selection-counter" className="text-xs text-gt-slate">
-                {selectedPairs.length === 0
-                  ? `0 of ${totalCatalogCount} tables selected — select at least 1 table to continue`
-                  : `${selectedPairs.length} of ${totalCatalogCount} tables selected`}
+            <div className="space-y-2.5 bg-gt-canvas/60 border border-gt-border rounded-lg p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={entitySearch}
+                  onChange={(e) => handleEntitySearchChange(e.target.value)}
+                  data-testid="entity-search-input"
+                  placeholder="Search tables..."
+                  className="flex-1 min-w-[200px] border border-gt-border rounded-md px-3 py-1.5 text-sm text-gt-ink bg-white focus:outline-none focus:border-gt-purple"
+                />
+                <div className="inline-flex items-center rounded-md border border-gt-border bg-white overflow-hidden text-xs">
+                  <button
+                    type="button"
+                    data-testid="entity-filter-all"
+                    onClick={() => setEntityFilterMode("all")}
+                    className={`px-2.5 py-1.5 font-medium ${
+                      entityFilterMode === "all"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-ink hover:bg-gt-canvas"
+                    }`}
+                  >
+                    All ({totalCatalogCount})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="entity-filter-selected"
+                    onClick={() => setEntityFilterMode("selected")}
+                    className={`px-2.5 py-1.5 font-medium border-l border-gt-border ${
+                      entityFilterMode === "selected"
+                        ? "bg-gt-purple text-white"
+                        : "text-gt-ink hover:bg-gt-canvas"
+                    }`}
+                  >
+                    Selected ({selectedPairs.length})
+                  </button>
+                </div>
+                <div className="inline-flex items-center gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    data-testid="entity-select-bulk-btn"
+                    onClick={() => {
+                      const items =
+                        totalCatalogCount <= 50 ? source.entities : displayedEntities;
+                      setCheckedSources((prev) => {
+                        const next = { ...prev };
+                        for (const ent of items) {
+                          next[ent.name] = true;
+                        }
+                        return next;
+                      });
+                    }}
+                    className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white font-medium text-gt-ink hover:border-gt-purple"
+                  >
+                    {totalCatalogCount <= 50
+                      ? `Select all (${totalCatalogCount})`
+                      : "Select visible"}
+                  </button>
+                  {selectedPairs.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="entity-clear-selection-btn"
+                      onClick={() => setCheckedSources({})}
+                      className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white font-medium text-gt-slate hover:text-gt-ink"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gt-slate">
+                <div data-testid="entity-selection-counter">
+                  {selectedPairs.length === 0
+                    ? `0 of ${totalCatalogCount} tables selected — select at least 1 table to continue`
+                    : `${selectedPairs.length} of ${totalCatalogCount} tables selected`}
+                </div>
+                {selectedPairs.length > 20 && (
+                  <span data-testid="many-tables-warning" className="text-gt-amber font-medium">
+                    Selecting many tables may take a moment to load column details.
+                  </span>
+                )}
               </div>
             </div>
           )}
@@ -2881,10 +2970,12 @@ export function Step1Connect({
             </div>
           )}
 
-          <div className="divide-y divide-gt-border border border-gt-border rounded-md">
-            {displayedEntities.length === 0 && searchNeedle && (
+          <div className="max-h-[420px] overflow-y-auto divide-y divide-gt-border border border-gt-border rounded-lg">
+            {displayedEntities.length === 0 && (searchNeedle || entityFilterMode === "selected") && (
               <div className="px-4 py-4 text-xs text-gt-slate bg-white">
-                No tables matching &ldquo;{entitySearch.trim()}&rdquo;.
+                {entityFilterMode === "selected" && !searchNeedle
+                  ? "No tables selected yet."
+                  : `No tables matching \u201c${entitySearch.trim()}\u201d.`}
               </div>
             )}
             {displayedEntities.map((ent) => {
@@ -2945,7 +3036,7 @@ export function Step1Connect({
                       aria-label={`Destination table for ${ent.name}`}
                       className="border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink disabled:opacity-50"
                     >
-                      {(target.entities.length > 0
+                      {(checked && target.entities.length > 0
                         ? target.entities
                         : [{ name: matchedTarget }]
                       ).map((te) => (

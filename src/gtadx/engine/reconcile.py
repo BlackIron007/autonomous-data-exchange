@@ -142,11 +142,14 @@ class ParityReconciler:
                                 f"Numeric sum mismatch on {fld}: source={s_val}, target={t_val}"
                             )
 
-                # Check zero orphaned foreign keys in the target system.
+                # Check zero orphaned foreign keys for in-scope destination tables only.
+                migrated_target_entities = {em.target_entity for em in mapping.entities}
                 orphan_count = 0
                 tgt_schema = target_catalog.entities.get(tgt_name)
                 if tgt_schema is not None and tgt_tbl is not None and tgt_tbl.num_rows > 0:
                     for fk in tgt_schema.foreign_keys:
+                        if fk.target_entity not in migrated_target_entities:
+                            continue
                         parent_tbl = target_tables.get(fk.target_entity)
                         if fk.source_field not in tgt_tbl.column_names:
                             continue

@@ -14,12 +14,12 @@ import pyarrow as pa
 from lxml import etree
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import (
     BatchAtomicFailureError,
     BatchRetryableError,
     WriteOperationResult,
 )
+from gtadx.connectors.http_resilience import request_with_transient_retry
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -575,7 +575,7 @@ class ODataConnector:
         headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        return await execute_with_auth_refresh(
+        return await request_with_transient_retry(
             self._client,
             method,
             url,
@@ -624,7 +624,11 @@ class ODataConnector:
         return []
 
     async def read_batches(
-        self, entity: str, *, batch_size: int = 1000
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
     ) -> AsyncIterator[pa.Table]:
         """Stream OData EntitySet records following @odata.nextLink / V2 d.__next."""
         catalog = self._catalog or await self.discover_schema()
@@ -632,7 +636,9 @@ class ODataConnector:
         arrow_schema = entity_to_arrow_schema(ent_schema)
         field_types = {f.name: f.field_type for f in ent_schema.fields}
 
-        next_url: str | None = f"/{entity}"
+        cap = max(1, int(max_rows)) if max_rows is not None else None
+        yielded = 0
+        next_url: str | None = f"/{entity}?$top={cap}" if cap is not None else f"/{entity}"
         while next_url:
             resp = await self._request("GET", next_url)
             resp.raise_for_status()
@@ -646,6 +652,8 @@ class ODataConnector:
                 next_url = data.get("@odata.nextLink")
 
             if rows:
+                if cap is not None:
+                    rows = rows[: max(0, cap - yielded)]
                 normalized_rows = [
                     {
                         col: normalize_odata_value(r.get(col), field_types[col])
@@ -658,6 +666,9 @@ class ODataConnector:
                         normalized_rows[i : i + batch_size],
                         schema=arrow_schema,
                     )
+                yielded += len(normalized_rows)
+            if cap is not None and (yielded >= cap or not rows):
+                break
 
     async def write_batch(
         self,

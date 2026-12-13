@@ -17,8 +17,8 @@ import yaml
 from pydantic import BaseModel, Field
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import BatchRetryableError, CredentialExpiredError, WriteOperationResult
+from gtadx.connectors.http_resilience import request_with_transient_retry
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -266,7 +266,7 @@ class YAMLSpecConnector:
         headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        return await execute_with_auth_refresh(
+        return await request_with_transient_retry(
             self._client,
             method,
             url,
@@ -274,6 +274,7 @@ class YAMLSpecConnector:
             auth_profile=self.spec.auth_profile,
             token_client=self._token_client,
             headers=headers,
+            sleep_fn=self._sleep,
             **kwargs,
         )
 
@@ -755,7 +756,11 @@ class YAMLSpecConnector:
             return []
 
     async def read_batches(
-        self, entity: str, *, batch_size: int = 1000
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
     ) -> AsyncIterator[pa.Table]:
         catalog = self._catalog or await self.discover_schema()
         if entity in catalog.entities and not catalog.entities[entity].is_described:
@@ -779,6 +784,8 @@ class YAMLSpecConnector:
         field_types = {f.name: f.field_type for f in ent_schema.fields}
         cursor: str | None = None
         next_url: str | None = None
+        cap = max(1, int(max_rows)) if max_rows is not None else None
+        yielded = 0
 
         while True:
             if next_url:
@@ -787,10 +794,13 @@ class YAMLSpecConnector:
                 path = read_op.path.format(entity=entity)
                 params: dict[str, str] = {}
                 if read_op.query_param and read_op.query_template:
-                    params[read_op.query_param] = read_op.query_template.format(
+                    query_str = read_op.query_template.format(
                         entity=entity,
                         fields=", ".join(readable_fields),
                     )
+                    if cap is not None and " limit " not in query_str.lower():
+                        query_str = f"{query_str} LIMIT {cap}"
+                    params[read_op.query_param] = query_str
                 if cursor:
                     params[read_op.cursor_param] = cursor
                 resp = await self._request(
@@ -802,6 +812,8 @@ class YAMLSpecConnector:
             payload = resp.json()
             records = jmespath.search(read_op.items_jmespath, payload) or []
             if records:
+                if cap is not None:
+                    records = records[: max(0, cap - yielded)]
                 cols = list(arrow_schema.names)
                 norm = [
                     {
@@ -813,6 +825,9 @@ class YAMLSpecConnector:
                 ]
                 for i in range(0, len(norm), batch_size):
                     yield pa.Table.from_pylist(norm[i : i + batch_size], schema=arrow_schema)
+                yielded += len(norm)
+            if cap is not None and yielded >= cap:
+                break
             next_url = (
                 jmespath.search(read_op.next_url_jmespath, payload)
                 if read_op.next_url_jmespath

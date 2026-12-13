@@ -734,6 +734,7 @@ export interface StudioTransport {
   ): Promise<{ state: RunState; compensated_count: number }>;
   getRunEvents(runId: string, sinceSeq?: number): Promise<RunEvent[]>;
   getCertificate(runId: string): Promise<{ json: AuditCertificatePayload; html: string }>;
+  downloadCertificatePdf?(runId: string): Promise<{ blob: Blob; filename: string }>;
   analyzeForensics(connId: string): Promise<ForensicsResponse>;
   promoteForeignKey(connId: string, input: PromoteFKInput): Promise<PromoteFKResponse>;
   compilePreviewRule(input: {
@@ -778,6 +779,8 @@ export interface StudioTransport {
     entity_mapping: CompiledMappingProposal["mapping_spec"]["entities"][number];
     sample_rows?: Array<Record<string, unknown>>;
     redact_pii?: boolean;
+    sample_size?: number;
+    refresh?: boolean;
   }): Promise<MappingPreviewResponse>;
   verifyPasscode?(passcode: string): Promise<{ ok: boolean; passcode_required: boolean }>;
   setPasscode?(passcode: string): void;

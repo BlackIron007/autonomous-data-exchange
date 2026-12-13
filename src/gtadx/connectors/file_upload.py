@@ -684,6 +684,7 @@ class FileUploadConnector:
         batch_size: int = 1000,
         watermark_column: str | None = None,
         since_value: Any = None,
+        max_rows: int | None = None,
     ) -> AsyncIterator[pa.Table]:
         duck_table = self._table_map.get(entity)
         if duck_table is None:
@@ -696,7 +697,12 @@ class FileUploadConnector:
             if wm_col not in valid_fields:
                 raise ValueError(f"Unknown watermark column {wm_col!r} for entity {entity!r}")
         offset = 0
+        cap = max(1, int(max_rows)) if max_rows is not None else None
+        yielded = 0
         while True:
+            step = min(batch_size, cap - yielded) if cap is not None else batch_size
+            if step <= 0:
+                break
             con = open_duckdb(self._db_path, read_only=True)
             try:
                 if wm_col and since_value is not None:
@@ -704,12 +710,12 @@ class FileUploadConnector:
                     tbl = con.sql(
                         f'SELECT * FROM "{duck_table}" WHERE "{safe_col}" > ? '
                         "LIMIT ? OFFSET ?",
-                        params=[since_value, batch_size, offset],
+                        params=[since_value, step, offset],
                     ).to_arrow_table()
                 else:
                     tbl = con.sql(
                         f'SELECT * FROM "{duck_table}" LIMIT ? OFFSET ?',
-                        params=[batch_size, offset],
+                        params=[step, offset],
                     ).to_arrow_table()
             finally:
                 con.close()
@@ -717,7 +723,10 @@ class FileUploadConnector:
             if tbl.num_rows == 0:
                 break
             yield tbl
-            if tbl.num_rows < batch_size:
+            yielded += tbl.num_rows
+            if cap is not None and yielded >= cap:
+                break
+            if tbl.num_rows < step:
                 break
             offset += tbl.num_rows
 

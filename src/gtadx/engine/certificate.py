@@ -1,19 +1,33 @@
-"""Self-contained XSS-safe HTML and SHA-256-sealed JSON Audit & Parity Certificate."""
+"""Executive Grant Thornton Bharat LLP Data Transfer Assurance Report (JSON, HTML & A4 PDF)."""
 
 from __future__ import annotations
 
 import hashlib
 import html
+import io
 import json
 from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.pdfgen import canvas as pdf_canvas
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from gtadx.engine.reconcile import ReconciliationReport
 from gtadx.engine.state import StateStore
-from gtadx.hitl.gates import HITLDecision, RunState
+from gtadx.hitl.gates import GateName, HITLDecision, RunState
 from gtadx.hitl.ledger import HITLLedger
+
+_GATE_LABELS: dict[GateName, str] = {
+    GateName.SCHEMA_APPROVAL: "Field Mapping Review",
+    GateName.HYGIENE_APPROVAL: "Cleanup & Duplicate Review",
+    GateName.EXECUTION_APPROVAL: "Transfer Start Approval",
+    GateName.QUARANTINE_RESOLUTION: "Exception Fix Approval",
+}
 
 
 class AuditCertificate(BaseModel):
@@ -33,8 +47,119 @@ class AuditCertificate(BaseModel):
     certificate_sha256: str = ""
 
 
+def _format_utc_timestamp(raw_ts: str) -> str:
+    """Format an ISO-8601 timestamp into concise executive form (e.g. '13 Dec 2026 · 07:11 UTC')."""
+    text = (raw_ts or "").strip()
+    if not text:
+        return "—"
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        return parsed.strftime("%d %b %Y · %H:%M UTC")
+    except ValueError:
+        return text[:19]
+
+
+def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
+    parity_passed = bool(cert.reconciliation and cert.reconciliation.passed)
+    paused_cnt = int(cert.record_status_counts.get("QUARANTINED", 0)) + int(
+        cert.record_status_counts.get("BLOCKED_ON_PARENT", 0)
+    )
+    if cert.run_state == RunState.ROLLED_BACK:
+        status_label = "Transfer Undone"
+        fg, bg, border = "#475569", "#f1f5f9", "#cbd5e1"
+    elif paused_cnt > 0 or cert.run_state == RunState.QUARANTINE_REVIEW:
+        status_label = "Paused"
+        fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
+    elif parity_passed:
+        status_label = "Verified — 100% Match"
+        fg, bg, border = "#007782", "#e6f7f9", "#80d1d9"
+    elif cert.reconciliation is None and cert.run_state != RunState.FAILED:
+        status_label = "Pending"
+        fg, bg, border = "#5c5770", "#f3f2ef", "#e0dcd7"
+    else:
+        status_label = "Review Required"
+        fg, bg, border = "#c81e1e", "#fff1f0", "#fca5a5"
+
+    entities = cert.reconciliation.entities if cert.reconciliation else []
+    if cert.run_state == RunState.ROLLED_BACK:
+        transferred = 0
+        match_rate = "0%"
+    else:
+        transferred = int(cert.record_status_counts.get("SUCCEEDED", 0))
+        if parity_passed and paused_cnt == 0:
+            match_rate = "100%"
+        elif entities:
+            exp_sum = sum(e.expected_target_rows for e in entities)
+            act_sum = sum(e.actual_target_rows for e in entities)
+            pct = 100 if exp_sum == 0 and paused_cnt == 0 else (
+                round((act_sum / max(1, exp_sum)) * 100) if exp_sum > 0 else 0
+            )
+            match_rate = f"{min(100, max(0, pct))}%"
+        else:
+            match_rate = "—"
+
+    dups_merged = sum(e.merged_duplicates_count for e in entities)
+    return {
+        "status_label": status_label,
+        "status_fg": fg,
+        "status_bg": bg,
+        "status_border": border,
+        "transferred": transferred,
+        "tables_count": len(entities),
+        "duplicates_merged": dups_merged,
+        "exceptions": paused_cnt,
+        "match_rate": match_rate,
+        "formatted_generated": _format_utc_timestamp(cert.generated_at_utc),
+    }
+
+
+class _AssurancePdfCanvas(pdf_canvas.Canvas):
+    """Canvas adding the top Deep Plum accent rule and footer with Page X of Y on every page."""
+
+    def __init__(self, *args: Any, cert_id: str, seal: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._saved_page_states: list[dict[str, Any]] = []
+        self._cert_id = cert_id
+        self._seal = seal
+
+    def showPage(self) -> None:  # noqa: N802
+        self._saved_page_states.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self) -> None:
+        total_pages = len(self._saved_page_states)
+        for idx, state in enumerate(self._saved_page_states, start=1):
+            self.__dict__.update(state)
+            self._draw_chrome(idx, total_pages)
+            super().showPage()
+        super().save()
+
+    def _draw_chrome(self, page_num: int, total_pages: int) -> None:
+        width, height = A4
+        self.saveState()
+        # 4pt Deep Plum top accent bar
+        self.setFillColor(colors.HexColor("#2b144d"))
+        self.rect(0, height - 4, width, 4, stroke=0, fill=1)
+
+        # Clean horizontal footer hairline
+        margin = 18 * mm
+        self.setStrokeColor(colors.HexColor("#e5e1dc"))
+        self.setLineWidth(0.6)
+        self.line(margin, 15 * mm, width - margin, 15 * mm)
+
+        self.setFillColor(colors.HexColor("#5c5770"))
+        self.setFont("Helvetica", 7.5)
+        self.drawString(margin, 10.5 * mm, f"Certificate ID: {self._cert_id}")
+        self.setFont("Courier", 7.2)
+        self.drawCentredString(width / 2.0, 10.5 * mm, f"Verification Seal: {self._seal[:28]}...")
+        self.setFont("Helvetica", 7.5)
+        self.drawRightString(width - margin, 10.5 * mm, f"Page {page_num} of {total_pages}")
+        self.restoreState()
+
+
 class AuditCertificateGenerator:
-    """Builds SHA-256-sealed JSON and XSS-escaped HTML Migration Audit Certificates."""
+    """Builds SHA-256-sealed JSON, editorial HTML, and ReportLab A4 PDF Assurance Reports."""
 
     def generate(
         self,
@@ -94,78 +219,52 @@ class AuditCertificateGenerator:
         return cert
 
     def render_html(self, cert: AuditCertificate) -> str:
-        """Render a boardroom-grade Grant Thornton Bharat LLP HTML Audit Certificate."""
+        """Render a crisp white A4 editorial HTML Data Transfer Assurance Report."""
+
         def esc(val: Any) -> str:
             return html.escape(str(val), quote=True)
 
-        parity_passed = bool(cert.reconciliation and cert.reconciliation.passed)
-        paused_cnt = int(cert.record_status_counts.get("QUARANTINED", 0)) + int(
-            cert.record_status_counts.get("BLOCKED_ON_PARENT", 0)
-        )
-        if cert.run_state == RunState.ROLLED_BACK:
-            parity_badge = "TRANSFER UNDONE"
-            parity_cls = "badge-coral"
-        elif paused_cnt > 0 or cert.run_state == RunState.QUARANTINE_REVIEW:
-            parity_badge = "REVIEW PAUSED RECORDS"
-            parity_cls = "badge-amber"
-        elif parity_passed:
-            parity_badge = "100% VERIFIED MATCH"
-            parity_cls = "badge-teal"
-        elif cert.reconciliation is None:
-            parity_badge = "NOT RUN"
-            parity_cls = "badge-muted"
-        else:
-            parity_badge = "REVIEW REQUIRED"
-            parity_cls = "badge-coral"
+        summary = _derive_report_summary(cert)
+        entities = cert.reconciliation.entities if cert.reconciliation else []
 
-        status_labels = {
-            RunState.COMPLETED: "Completed",
-            RunState.QUARANTINE_REVIEW: "Paused for Review",
-            RunState.ROLLED_BACK: "Transfer Undone",
-            RunState.FAILED: "Failed",
-            RunState.AWAITING_SCHEMA_APPROVAL: "Awaiting Field Approval",
-            RunState.AWAITING_HYGIENE_APPROVAL: "Awaiting Cleanup Approval",
-            RunState.AWAITING_EXECUTION_APPROVAL: "Awaiting Start Approval",
-        }
-        friendly_state = status_labels.get(
-            cert.run_state, cert.run_state.value.replace("_", " ").title()
-        )
-
-        entity_rows_html = ""
-        if cert.reconciliation and cert.reconciliation.entities:
-            for ent in cert.reconciliation.entities:
-                ent_badge = (
-                    "<span class='badge badge-teal'>PASS</span>"
+        if entities:
+            entity_rows_html = "".join(
+                "<tr>"
+                f"<td class='col-main'><strong>{esc(ent.source_entity)}</strong>"
+                + (
+                    f" <span class='muted'>&rarr; {esc(ent.target_entity)}</span>"
+                    if ent.target_entity != ent.source_entity
+                    else ""
+                )
+                + "</td>"
+                f"<td class='num'>{esc(f'{ent.source_total_rows:,}')}</td>"
+                f"<td class='num'>{esc(f'{ent.merged_duplicates_count:,}')}</td>"
+                f"<td class='num'>{esc(f'{ent.quarantined_or_blocked_count:,}')}</td>"
+                f"<td class='num'>{esc(f'{ent.actual_target_rows:,}')}</td>"
+                "<td>"
+                + (
+                    "<span class='row-status ok'>Matched</span>"
                     if ent.passed
-                    else "<span class='badge badge-coral'>FAIL</span>"
+                    else "<span class='row-status warn'>Review</span>"
                 )
-                entity_rows_html += (
-                    "<tr>"
-                    f"<td><strong>{esc(ent.source_entity)}</strong>"
-                    f" &rarr; {esc(ent.target_entity)}</td>"
-                    f"<td class='num'>{esc(ent.source_total_rows)}</td>"
-                    f"<td class='num'>{esc(ent.merged_duplicates_count)}</td>"
-                    f"<td class='num'>{esc(ent.quarantined_or_blocked_count)}</td>"
-                    f"<td class='num'>{esc(ent.expected_target_rows)}"
-                    f" / {esc(ent.actual_target_rows)}</td>"
-                    f"<td class='num'>{esc(ent.orphaned_fk_count)}</td>"
-                    f"<td>{ent_badge}</td>"
-                    "</tr>"
-                )
+                + "</td>"
+                "</tr>"
+                for ent in entities
+            )
         else:
             entity_rows_html = (
-                "<tr><td colspan='7' class='empty'>"
-                "No entity reconciliation records captured.</td></tr>"
+                "<tr><td colspan='6' class='empty'>"
+                "No table reconciliation metrics captured for this run.</td></tr>"
             )
 
         if cert.hitl_decisions:
             hitl_rows_html = "".join(
                 "<tr>"
-                f"<td>{esc(d.gate.value.replace('_', ' ').title())}</td>"
-                f"<td><span class='badge badge-purple'>{esc(d.decision.value.upper())}</span></td>"
+                f"<td class='col-main'>{esc(_GATE_LABELS.get(d.gate, d.gate.value))}</td>"
+                f"<td><span class='decision'>{esc(d.decision.value.title())}</span></td>"
                 f"<td>{esc(d.approver)}</td>"
-                f"<td><code>{esc(d.artifact_hash[:16])}</code></td>"
-                f"<td>{esc(d.decided_at_utc)}</td>"
+                f"<td class='mono'>{esc(d.artifact_hash[:12])}</td>"
+                f"<td class='muted nowrap'>{esc(_format_utc_timestamp(d.decided_at_utc))}</td>"
                 "</tr>"
                 for d in cert.hitl_decisions
             )
@@ -174,166 +273,226 @@ class AuditCertificateGenerator:
                 "<tr><td colspan='5' class='empty'>No manual approvals recorded.</td></tr>"
             )
 
-        status_badges = " ".join(
-            f"<span class='pill'>{esc(k)}: <strong>{esc(v)}</strong></span>"
-            for k, v in sorted(cert.record_status_counts.items())
-        ) or "<span class='pill'>No records processed</span>"
-
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>GT-ADX Migration Audit &amp; Parity Certificate — {esc(cert.run_id)}</title>
+<title>Data Transfer Assurance Report — {esc(cert.run_id)}</title>
 <style>
   :root {{
     --gt-plum: #2b144d;
     --gt-purple: #4f2d7f;
-    --gt-canvas: #f7f6f4;
-    --gt-border: #e0dcd7;
     --gt-ink: #161326;
     --gt-slate: #5c5770;
+    --gt-rule: #e6e2dc;
     --gt-teal: #00a4b3;
-    --gt-amber: #b45309;
-    --gt-coral: #ff5149;
   }}
   * {{ box-sizing: border-box; }}
   body {{
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family:
+      -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Roboto, "Helvetica Neue", sans-serif;
     margin: 0;
     padding: 0;
     color: var(--gt-ink);
-    background: var(--gt-canvas);
+    background: #ffffff;
     line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }}
-  .top-banner {{
+  .top-rule {{
+    height: 4px;
     background: var(--gt-plum);
-    color: #ffffff;
-    padding: 1.5rem 2rem;
-    border-bottom: 4px solid var(--gt-purple);
+    width: 100%;
   }}
-  .top-inner {{
-    max-width: 1020px;
+  .sheet {{
+    max-width: 820px;
     margin: 0 auto;
+    padding: 2.25rem 2.5rem 2rem;
+    background: #ffffff;
+  }}
+  .letterhead {{
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1.5rem;
+    padding-bottom: 1.25rem;
+    border-bottom: 1px solid var(--gt-rule);
+  }}
+  .brand-row {{
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }}
+  .firm-name {{
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--gt-purple);
+  }}
+  .report-title {{
+    font-size: 1.45rem;
+    font-weight: 700;
+    color: var(--gt-plum);
+    letter-spacing: -0.02em;
+    margin: 0.1rem 0 0;
+  }}
+  .letterhead-meta {{
+    text-align: right;
+    flex-shrink: 0;
+  }}
+  .status-pill {{
+    display: inline-block;
+    border-radius: 999px;
+    padding: 0.28rem 0.85rem;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: {summary["status_fg"]};
+    background: {summary["status_bg"]};
+    border: 1px solid {summary["status_border"]};
+    white-space: nowrap;
+  }}
+  .report-date {{
+    margin-top: 0.45rem;
+    font-size: 0.75rem;
+    color: var(--gt-slate);
+    white-space: nowrap;
+  }}
+  .route-line {{
+    margin: 1rem 0 1.4rem;
+    font-size: 0.85rem;
+    color: var(--gt-slate);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }}
+  .route-line strong {{
+    color: var(--gt-ink);
+    font-weight: 600;
+  }}
+  .kpi-strip {{
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    border-top: 1px solid var(--gt-rule);
+    border-bottom: 1px solid var(--gt-rule);
+    padding: 1rem 0;
+    margin-bottom: 2rem;
+    gap: 0.75rem;
+  }}
+  .kpi {{
+    padding-right: 0.75rem;
+    border-right: 1px solid var(--gt-rule);
+  }}
+  .kpi:last-child {{
+    border-right: none;
+    padding-right: 0;
+  }}
+  .kpi-label {{
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--gt-slate);
+    font-weight: 600;
+  }}
+  .kpi-val {{
+    font-size: 1.35rem;
+    font-weight: 700;
+    color: var(--gt-plum);
+    font-variant-numeric: tabular-nums;
+    margin-top: 0.2rem;
+  }}
+  .section-heading {{
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--gt-plum);
+    letter-spacing: 0.01em;
+    margin: 0 0 0.65rem;
+  }}
+  section {{
+    margin-bottom: 1.9rem;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.83rem;
+  }}
+  th {{
+    border-top: 1px solid var(--gt-rule);
+    border-bottom: 1px solid var(--gt-plum);
+    padding: 0.55rem 0.6rem;
+    text-align: left;
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: var(--gt-slate);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }}
+  td {{
+    border-bottom: 1px solid var(--gt-rule);
+    padding: 0.6rem 0.6rem;
+    color: var(--gt-ink);
+  }}
+  th.num, td.num {{
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }}
+  .col-main {{ font-weight: 500; }}
+  .muted {{ color: var(--gt-slate); font-weight: 400; }}
+  .mono {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.78rem;
+    color: var(--gt-slate);
+  }}
+  .row-status {{
+    font-size: 0.74rem;
+    font-weight: 600;
+  }}
+  .row-status.ok {{ color: #007782; }}
+  .row-status.warn {{ color: #c81e1e; }}
+  .decision {{
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--gt-purple);
+  }}
+  .empty {{
+    text-align: center;
+    color: var(--gt-slate);
+    padding: 1rem;
+  }}
+  .nowrap {{ white-space: nowrap; }}
+  .doc-footer {{
+    margin-top: 2rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--gt-rule);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 1rem;
-  }}
-  .brand {{
-    display: flex;
-    align-items: center;
-    gap: 0.85rem;
-  }}
-  .brand-title {{ font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }}
-  .brand-sub {{ font-size: 0.78rem; color: rgba(255,255,255,0.78); }}
-  .container {{
-    max-width: 1020px;
-    margin: 1.75rem auto 2.5rem;
-    padding: 0 1.25rem;
-  }}
-  .card {{
-    background: #ffffff;
-    border: 1px solid var(--gt-border);
-    border-radius: 10px;
-    padding: 1.5rem;
-    margin-bottom: 1.25rem;
-  }}
-  h1, h2 {{ margin: 0 0 0.75rem; color: var(--gt-ink); font-weight: 650; }}
-  h2 {{ font-size: 1rem; border-bottom: 1px solid var(--gt-border); padding-bottom: 0.5rem; }}
-  .summary-grid {{
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 0.9rem;
-    margin: 0.75rem 0 1rem;
-  }}
-  .metric-box {{
-    background: var(--gt-canvas);
-    border: 1px solid var(--gt-border);
-    border-radius: 8px;
-    padding: 0.85rem 1rem;
-  }}
-  .metric-label {{ font-size: 0.75rem; color: var(--gt-slate); font-weight: 500; }}
-  .metric-value {{
-    font-size: 1.05rem;
-    font-weight: 650;
-    color: var(--gt-ink);
-    margin-top: 0.2rem;
-    word-break: break-word;
-  }}
-  .badge {{
-    display: inline-block;
-    border-radius: 999px;
-    padding: 0.22rem 0.7rem;
-    font-size: 0.75rem;
-    font-weight: 650;
-    letter-spacing: 0.02em;
-  }}
-  .badge-teal {{ background: #e6f7f9; color: #007782; border: 1px solid rgba(0,164,179,0.45); }}
-  .badge-amber {{ background: #fffbeb; color: #92400e; border: 1px solid rgba(255,194,61,0.75); }}
-  .badge-coral {{ background: #fff1f0; color: #c81e1e; border: 1px solid rgba(255,81,73,0.45); }}
-  .badge-purple {{
-    background: #f3eff9;
-    color: var(--gt-purple);
-    border: 1px solid rgba(79,45,127,0.3);
-  }}
-  .badge-muted {{
-    background: #f3f2ef;
+    gap: 0.75rem;
+    font-size: 0.72rem;
     color: var(--gt-slate);
-    border: 1px solid var(--gt-border);
   }}
-  .pill {{
-    display: inline-block;
-    background: var(--gt-canvas);
-    border: 1px solid var(--gt-border);
-    border-radius: 999px;
-    padding: 0.22rem 0.72rem;
-    font-size: 0.78rem;
-    margin: 0.2rem 0.35rem 0 0;
+  @media (max-width: 640px) {{
+    .sheet {{ padding: 1.25rem; }}
+    .kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    .kpi {{ border-right: none; }}
   }}
-  table {{ width: 100%; border-collapse: collapse; margin-top: 0.5rem; font-size: 0.84rem; }}
-  th, td {{ border-bottom: 1px solid var(--gt-border); padding: 0.6rem 0.75rem; text-align: left; }}
-  th {{
-    background: var(--gt-canvas);
-    color: var(--gt-slate);
-    font-weight: 600;
-    font-size: 0.78rem;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-  }}
-  .num {{ font-variant-numeric: tabular-nums; }}
-  .empty {{ color: var(--gt-slate); text-align: center; padding: 1.25rem; }}
-  .seal {{
-    margin-top: 1rem;
-    padding: 0.75rem 1rem;
-    background: var(--gt-canvas);
-    border-radius: 6px;
-    border: 1px solid var(--gt-border);
-    font-size: 0.78rem;
-    color: var(--gt-slate);
-    overflow-wrap: anywhere;
-  }}
-  .nowrap {{ white-space: nowrap; display: inline-block; }}
-  code {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.8rem;
-    color: var(--gt-ink);
-  }}
-  footer {{ text-align: center; font-size: 0.76rem; color: var(--gt-slate); margin-top: 1.5rem; }}
   @media print {{
     body {{ background: #ffffff; }}
-    .top-banner {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
-    .card {{ break-inside: avoid; }}
+    .top-rule {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+    section {{ break-inside: avoid; }}
   }}
 </style>
 </head>
 <body>
-  <header class="top-banner">
-    <div class="top-inner">
-      <div class="brand">
+  <div class="top-rule"></div>
+  <main class="sheet">
+    <header class="letterhead">
+      <div class="brand-row">
         <svg width="32" height="32" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-          <rect width="28" height="28" rx="6" fill="#4f2d7f" />
+          <rect width="28" height="28" rx="6" fill="#2b144d" />
           <path
             d="M7 14C7 10.134 10.134 7 14 7C16.2 7 18.16 8.015 19.44 9.6"
             stroke="#00a4b3" stroke-width="2.2" stroke-linecap="round"
@@ -345,81 +504,395 @@ class AuditCertificateGenerator:
           <circle cx="14" cy="14" r="2.5" fill="#00a4b3" />
         </svg>
         <div>
-          <div class="brand-title">GT-ADX Migration Audit &amp; Parity Certificate</div>
-          <div class="brand-sub">
-            Grant Thornton Bharat LLP &bull; Enterprise Transformation Assurance
-          </div>
+          <div class="firm-name">Grant Thornton Bharat LLP &bull; GT-ADX Assurance</div>
+          <h1 class="report-title">Data Transfer Assurance Report</h1>
         </div>
       </div>
-      <span class="badge {parity_cls}">{esc(parity_badge)}</span>
+      <div class="letterhead-meta">
+        <span class="status-pill">{esc(summary["status_label"])}</span>
+        <div class="report-date">{esc(summary["formatted_generated"])}</div>
+      </div>
+    </header>
+
+    <div class="route-line">
+      <div>
+        <strong>{esc(cert.source_system)}</strong> &rarr; <strong>{esc(cert.target_system)}</strong>
+      </div>
+      <div>Run Reference: <span class="mono">{esc(cert.run_id)}</span></div>
     </div>
-  </header>
 
-  <main class="container">
-    <section class="card">
-      <h2>Executive Transfer Summary</h2>
-      <div class="summary-grid">
-        <div class="metric-box">
-          <div class="metric-label">Source &rarr; Destination</div>
-          <div class="metric-value">{esc(cert.source_system)} &rarr; {esc(cert.target_system)}</div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">Run Identifier</div>
-          <div class="metric-value"><code>{esc(cert.run_id)}</code></div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">Final Status</div>
-          <div class="metric-value">{esc(friendly_state)}</div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">Reversible Ledger Entries</div>
-          <div class="metric-value">
-            {esc(cert.wal_entries_total)} (Undone: {esc(cert.wal_compensated_total)})
-          </div>
-        </div>
+    <div class="kpi-strip">
+      <div class="kpi">
+        <div class="kpi-label">Records Transferred</div>
+        <div class="kpi-val">{esc(f'{summary["transferred"]:,}')}</div>
       </div>
-      <div>{status_badges}</div>
-      <div class="seal">
-        <strong>Verification Seal:</strong>
-        <code>{esc(cert.certificate_sha256)}</code> &bull;
-        <span class="nowrap">
-          <strong>Generated (UTC):</strong> {esc(cert.generated_at_utc)}
-        </span>
+      <div class="kpi">
+        <div class="kpi-label">Tables</div>
+        <div class="kpi-val">{esc(f'{summary["tables_count"]:,}')}</div>
       </div>
-    </section>
+      <div class="kpi">
+        <div class="kpi-label">Duplicates Merged</div>
+        <div class="kpi-val">{esc(f'{summary["duplicates_merged"]:,}')}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Exceptions</div>
+        <div class="kpi-val">{esc(f'{summary["exceptions"]:,}')}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Match Rate</div>
+        <div class="kpi-val">{esc(summary["match_rate"])}</div>
+      </div>
+    </div>
 
-    <section class="card">
-      <h2>Post-Transfer Accuracy &amp; Row Reconciliation</h2>
+    <section>
+      <h2 class="section-heading">1. Table Reconciliation</h2>
       <table>
         <thead>
           <tr>
-            <th>Table Mapping</th><th class="num">Source Rows</th><th class="num">Merged Dups</th>
-            <th class="num">Paused</th><th class="num">Expected / Actual</th>
-            <th class="num">Orphan Links</th><th>Status</th>
+            <th>Table</th>
+            <th class="num">Source</th>
+            <th class="num">Merged</th>
+            <th class="num">Exceptions</th>
+            <th class="num">Delivered</th>
+            <th>Status</th>
           </tr>
         </thead>
         <tbody>{entity_rows_html}</tbody>
       </table>
     </section>
 
-    <section class="card">
-      <h2>Governance &amp; Operator Approval Trail</h2>
+    <section>
+      <h2 class="section-heading">2. Governance Sign-Off Trail</h2>
       <table>
         <thead>
           <tr>
-            <th>Checkpoint</th><th>Decision</th><th>Approver</th>
-            <th>Approval Ref</th><th>Timestamp (UTC)</th>
+            <th>Checkpoint</th>
+            <th>Decision</th>
+            <th>Approver</th>
+            <th>Reference</th>
+            <th>Timestamp</th>
           </tr>
         </thead>
         <tbody>{hitl_rows_html}</tbody>
       </table>
     </section>
 
-    <footer>
-      Grant Thornton Bharat LLP &bull; GT-ADX Autonomous Data Exchange
-      &bull; Certificate ID {esc(cert.certificate_id)}
+    <footer class="doc-footer">
+      <div>Certificate ID: {esc(cert.certificate_id)}</div>
+      <div>Verification Seal: <span class="mono">{esc(cert.certificate_sha256)}</span></div>
+      <div>Page 1 of 1</div>
     </footer>
   </main>
 </body>
 </html>
 """
+
+    def render_pdf(self, cert: AuditCertificate) -> bytes:
+        """Render an executive Grant Thornton Bharat LLP A4 PDF Data Transfer Assurance Report."""
+        summary = _derive_report_summary(cert)
+        buf = io.BytesIO()
+        margin = 18 * mm
+        doc = SimpleDocTemplate(
+            buf,
+            pagesize=A4,
+            leftMargin=margin,
+            rightMargin=margin,
+            topMargin=18 * mm,
+            bottomMargin=22 * mm,
+            title=f"GT-ADX Data Transfer Assurance Report - {cert.run_id}",
+            author="Grant Thornton Bharat LLP",
+        )
+
+        plum = colors.HexColor("#2b144d")
+        purple = colors.HexColor("#4f2d7f")
+        ink = colors.HexColor("#161326")
+        slate = colors.HexColor("#5c5770")
+        rule = colors.HexColor("#e5e1dc")
+
+        firm_style = ParagraphStyle(
+            "GTFirm",
+            fontName="Helvetica-Bold",
+            fontSize=8,
+            leading=10,
+            textColor=purple,
+            spaceAfter=2,
+        )
+        title_style = ParagraphStyle(
+            "GTTitle",
+            fontName="Helvetica-Bold",
+            fontSize=17,
+            leading=21,
+            textColor=plum,
+        )
+        status_style = ParagraphStyle(
+            "GTStatus",
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            leading=12,
+            alignment=2,
+            textColor=colors.HexColor(summary["status_fg"]),
+        )
+        date_style = ParagraphStyle(
+            "GTDate",
+            fontName="Helvetica",
+            fontSize=8.5,
+            leading=11,
+            alignment=2,
+            textColor=slate,
+        )
+        meta_style = ParagraphStyle(
+            "GTMeta",
+            fontName="Helvetica",
+            fontSize=9.5,
+            leading=13,
+            textColor=slate,
+        )
+        h2_style = ParagraphStyle(
+            "GTH2",
+            fontName="Helvetica-Bold",
+            fontSize=10.5,
+            leading=14,
+            textColor=plum,
+            spaceBefore=6,
+            spaceAfter=6,
+        )
+        cell_style = ParagraphStyle(
+            "GTCell",
+            fontName="Helvetica",
+            fontSize=8.5,
+            leading=11,
+            textColor=ink,
+        )
+        kpi_label_style = ParagraphStyle(
+            "GTKpiLbl",
+            fontName="Helvetica-Bold",
+            fontSize=7,
+            leading=9,
+            textColor=slate,
+        )
+        kpi_val_style = ParagraphStyle(
+            "GTKpiVal",
+            fontName="Helvetica-Bold",
+            fontSize=14,
+            leading=17,
+            textColor=plum,
+        )
+
+        def p_esc(val: Any) -> str:
+            return html.escape(str(val), quote=False)
+
+        content_width = A4[0] - (2 * margin)
+        story: list[Any] = []
+
+        # Letterhead table
+        header_tbl = Table(
+            [
+                [
+                    [
+                        Paragraph("GRANT THORNTON BHARAT LLP &bull; GT-ADX ASSURANCE", firm_style),
+                        Paragraph("Data Transfer Assurance Report", title_style),
+                    ],
+                    [
+                        Paragraph(p_esc(summary["status_label"]), status_style),
+                        Paragraph(p_esc(summary["formatted_generated"]), date_style),
+                    ],
+                ]
+            ],
+            colWidths=[content_width * 0.65, content_width * 0.35],
+        )
+        header_tbl.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                    ("LINEBELOW", (0, 0), (-1, 0), 0.75, rule),
+                ]
+            )
+        )
+        story.append(header_tbl)
+        story.append(Spacer(1, 8))
+
+        route_tbl = Table(
+            [
+                [
+                    Paragraph(
+                        f"<b>{p_esc(cert.source_system)}</b> &rarr; "
+                        f"<b>{p_esc(cert.target_system)}</b>",
+                        meta_style,
+                    ),
+                    Paragraph(
+                        f"<para align='right'>Run Reference: {p_esc(cert.run_id)}</para>",
+                        meta_style,
+                    ),
+                ]
+            ],
+            colWidths=[content_width * 0.65, content_width * 0.35],
+        )
+        route_tbl.setStyle(
+            TableStyle(
+                [
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        story.append(route_tbl)
+
+        # 5-Metric KPI strip
+        kpis = [
+            ("RECORDS TRANSFERRED", f"{summary['transferred']:,}"),
+            ("TABLES", f"{summary['tables_count']:,}"),
+            ("DUPLICATES MERGED", f"{summary['duplicates_merged']:,}"),
+            ("EXCEPTIONS", f"{summary['exceptions']:,}"),
+            ("MATCH RATE", str(summary["match_rate"])),
+        ]
+        kpi_cells = [
+            [
+                Paragraph(lbl, kpi_label_style),
+                Paragraph(p_esc(val), kpi_val_style),
+            ]
+            for lbl, val in kpis
+        ]
+        kpi_tbl = Table([kpi_cells], colWidths=[content_width / 5.0] * 5)
+        kpi_tbl.setStyle(
+            TableStyle(
+                [
+                    ("LINEABOVE", (0, 0), (-1, 0), 0.75, rule),
+                    ("LINEBELOW", (0, 0), (-1, 0), 0.75, rule),
+                    ("LINEAFTER", (0, 0), (-2, 0), 0.5, rule),
+                    ("TOPPADDING", (0, 0), (-1, -1), 8),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
+        )
+        story.append(kpi_tbl)
+        story.append(Spacer(1, 14))
+
+        # Section 1: Table Reconciliation
+        story.append(Paragraph("1. Table Reconciliation", h2_style))
+        rec_rows: list[list[Any]] = [
+            ["Table", "Source", "Merged", "Exceptions", "Delivered", "Status"]
+        ]
+        entities = cert.reconciliation.entities if cert.reconciliation else []
+        if entities:
+            for ent in entities:
+                tbl_label = (
+                    f"{ent.source_entity} -> {ent.target_entity}"
+                    if ent.target_entity != ent.source_entity
+                    else ent.source_entity
+                )
+                rec_rows.append(
+                    [
+                        Paragraph(f"<b>{p_esc(tbl_label)}</b>", cell_style),
+                        f"{ent.source_total_rows:,}",
+                        f"{ent.merged_duplicates_count:,}",
+                        f"{ent.quarantined_or_blocked_count:,}",
+                        f"{ent.actual_target_rows:,}",
+                        "Matched" if ent.passed else "Review",
+                    ]
+                )
+        else:
+            rec_rows.append(["No table reconciliation metrics recorded.", "", "", "", "", ""])
+
+        rec_tbl = Table(
+            rec_rows,
+            colWidths=[
+                content_width * 0.36,
+                content_width * 0.13,
+                content_width * 0.12,
+                content_width * 0.14,
+                content_width * 0.13,
+                content_width * 0.12,
+            ],
+            repeatRows=1,
+        )
+        rec_tbl.setStyle(
+            TableStyle(
+                [
+                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                    ("FONTSIZE", (0, 0), (-1, 0), 7.5),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), slate),
+                    ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+                    ("FONTSIZE", (0, 1), (-1, -1), 8.5),
+                    ("TEXTCOLOR", (0, 1), (-1, -1), ink),
+                    ("ALIGN", (1, 0), (4, -1), "RIGHT"),
+                    ("LINEABOVE", (0, 0), (-1, 0), 0.75, rule),
+                    ("LINEBELOW", (0, 0), (-1, 0), 1.0, plum),
+                    ("LINEBELOW", (0, 1), (-1, -1), 0.5, rule),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        story.append(rec_tbl)
+        story.append(Spacer(1, 14))
+
+        # Section 2: Governance Sign-Off Trail
+        story.append(Paragraph("2. Governance Sign-Off Trail", h2_style))
+        gov_rows: list[list[Any]] = [
+            ["Checkpoint", "Decision", "Approver", "Reference", "Timestamp"]
+        ]
+        if cert.hitl_decisions:
+            for d in cert.hitl_decisions:
+                gov_rows.append(
+                    [
+                        Paragraph(p_esc(_GATE_LABELS.get(d.gate, d.gate.value)), cell_style),
+                        d.decision.value.title(),
+                        Paragraph(p_esc(d.approver), cell_style),
+                        d.artifact_hash[:12],
+                        _format_utc_timestamp(d.decided_at_utc),
+                    ]
+                )
+        else:
+            gov_rows.append(["No manual approvals recorded.", "", "", "", ""])
+
+        gov_tbl = Table(
+            gov_rows,
+            colWidths=[
+                content_width * 0.27,
+                content_width * 0.14,
+                content_width * 0.21,
+                content_width * 0.15,
+                content_width * 0.23,
+            ],
+            repeatRows=1,
+        )
+        gov_tbl.setStyle(
+            TableStyle(
+                [
+                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                    ("FONTSIZE", (0, 0), (-1, 0), 7.5),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), slate),
+                    ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+                    ("FONTSIZE", (0, 1), (-1, -1), 8.5),
+                    ("TEXTCOLOR", (0, 1), (-1, -1), ink),
+                    ("LINEABOVE", (0, 0), (-1, 0), 0.75, rule),
+                    ("LINEBELOW", (0, 0), (-1, 0), 1.0, plum),
+                    ("LINEBELOW", (0, 1), (-1, -1), 0.5, rule),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        story.append(gov_tbl)
+
+        doc.build(
+            story,
+            canvasmaker=lambda *args, **kwargs: _AssurancePdfCanvas(
+                *args,
+                cert_id=cert.certificate_id,
+                seal=cert.certificate_sha256,
+                **kwargs,
+            ),
+        )
+        return buf.getvalue()

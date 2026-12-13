@@ -76,7 +76,9 @@ class ProtocolConnector(Protocol):
     async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
         """Inspect target triggers, flows, validation rules, webhooks, and permissions."""
 
-    def read_batches(self, entity: str, *, batch_size: int = 1000) -> AsyncIterator[pa.Table]:
+    def read_batches(
+        self, entity: str, *, batch_size: int = 1000, max_rows: int | None = None
+    ) -> AsyncIterator[pa.Table]:
         """Stream records from an entity as Apache Arrow Tables."""
 
     async def write_batch(

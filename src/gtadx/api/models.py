@@ -335,7 +335,9 @@ class MappingPreviewRequest(BaseModel):
     source_conn_id: str
     target_conn_id: str
     entity_mapping: EntityMapping
-    sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    sample_size: int = Field(default=10, ge=1, le=50)
+    refresh: bool = False
     redact_pii: bool = True
 
 

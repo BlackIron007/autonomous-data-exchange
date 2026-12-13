@@ -122,6 +122,7 @@ export function Step2MatchFields({
 }: Step2MatchFieldsProps) {
   const [activeTab, setActiveTab] = useState<Step2Tab>("match");
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [entitySwitcherFilter, setEntitySwitcherFilter] = useState("");
 
   // Per-entity undo/redo history stacks
   const [historyByEntity, setHistoryByEntity] = useState<
@@ -318,40 +319,45 @@ export function Step2MatchFields({
     };
   }, [initialMappingSpec.entities, historyByEntity]);
 
-  const runPreview = useCallback(async () => {
-    if (!activeSourceName || !activeTargetName) return;
-    setPreviewLoading(true);
-    setPreviewError(null);
-    try {
-      const res = await transport.previewMapping({
-        source_conn_id: sourceConnId,
-        target_conn_id: targetConnId,
-        entity_mapping: {
-          ...activeEntitySpec,
-          field_mappings: activeMappings,
-        },
-        redact_pii: maskPii,
-      });
-      setPreviewData(res);
-    } catch (err) {
-      setPreviewError(err instanceof Error ? err.message : "Could not load sample rows.");
-    } finally {
-      setPreviewLoading(false);
-    }
-  }, [
-    transport,
-    sourceConnId,
-    targetConnId,
-    activeSourceName,
-    activeTargetName,
-    activeEntitySpec,
-    activeMappings,
-    maskPii,
-  ]);
+  const runPreview = useCallback(
+    async (forceRefresh = false) => {
+      if (!activeSourceName || !activeTargetName) return;
+      setPreviewLoading(true);
+      setPreviewError(null);
+      try {
+        const res = await transport.previewMapping({
+          source_conn_id: sourceConnId,
+          target_conn_id: targetConnId,
+          entity_mapping: {
+            ...activeEntitySpec,
+            field_mappings: activeMappings,
+          },
+          redact_pii: maskPii,
+          sample_size: 10,
+          refresh: forceRefresh,
+        });
+        setPreviewData(res);
+      } catch (err) {
+        setPreviewError(err instanceof Error ? err.message : "Could not load sample rows.");
+      } finally {
+        setPreviewLoading(false);
+      }
+    },
+    [
+      transport,
+      sourceConnId,
+      targetConnId,
+      activeSourceName,
+      activeTargetName,
+      activeEntitySpec,
+      activeMappings,
+      maskPii,
+    ]
+  );
 
   useEffect(() => {
     if (activeTab === "preview") {
-      void runPreview();
+      void runPreview(false);
     }
   }, [activeTab, runPreview]);
 
@@ -522,28 +528,95 @@ export function Step2MatchFields({
           data-testid="entity-switcher"
           className="bg-white border border-gt-border rounded-lg p-4 flex flex-wrap items-center justify-between gap-3"
         >
-          <span className="text-xs font-semibold text-gt-slate uppercase tracking-wider">
-            Selected Tables
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            {initialMappingSpec.entities.map((em, idx) => (
-              <button
-                key={em.source_entity}
-                type="button"
-                data-testid={`switch-entity-${em.source_entity}`}
-                onClick={() => setSelectedIdx(idx)}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium border transition-colors inline-flex items-center gap-1.5 ${
-                  idx === selectedIdx
-                    ? "bg-gt-purple text-white border-gt-purple"
-                    : "bg-gt-canvas/60 text-gt-ink border-gt-border hover:border-gt-purple/60"
-                }`}
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-gt-slate uppercase tracking-wider">
+              Selected Tables
+            </span>
+            {initialMappingSpec.entities.length > 4 && (
+              <span
+                data-testid="entity-switcher-counter"
+                className="text-xs text-gt-slate font-medium"
               >
-                <span>{em.source_entity}</span>
-                <ArrowRight className="w-3 h-3 opacity-70" strokeWidth={1.5} />
-                <span>{em.target_entity}</span>
-              </button>
-            ))}
+                Table {selectedIdx + 1} of {initialMappingSpec.entities.length}
+              </span>
+            )}
           </div>
+          {initialMappingSpec.entities.length <= 4 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {initialMappingSpec.entities.map((em, idx) => (
+                <button
+                  key={em.source_entity}
+                  type="button"
+                  data-testid={`switch-entity-${em.source_entity}`}
+                  onClick={() => setSelectedIdx(idx)}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium border transition-colors inline-flex items-center gap-1.5 ${
+                    idx === selectedIdx
+                      ? "bg-gt-purple text-white border-gt-purple"
+                      : "bg-gt-canvas/60 text-gt-ink border-gt-border hover:border-gt-purple/60"
+                  }`}
+                >
+                  <span>{em.source_entity}</span>
+                  <ArrowRight className="w-3 h-3 opacity-70" strokeWidth={1.5} />
+                  <span>{em.target_entity}</span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={entitySwitcherFilter}
+                onChange={(e) => setEntitySwitcherFilter(e.target.value)}
+                data-testid="entity-switcher-search"
+                placeholder="Filter tables..."
+                className="border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink w-40"
+              />
+              <select
+                value={selectedIdx}
+                onChange={(e) => setSelectedIdx(Number(e.target.value))}
+                data-testid="entity-switcher-select"
+                aria-label="Select table to match fields"
+                className="border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink max-w-[260px]"
+              >
+                {initialMappingSpec.entities.map((em, idx) => {
+                  const needle = entitySwitcherFilter.trim().toLowerCase();
+                  if (
+                    needle &&
+                    idx !== selectedIdx &&
+                    !em.source_entity.toLowerCase().includes(needle) &&
+                    !em.target_entity.toLowerCase().includes(needle)
+                  ) {
+                    return null;
+                  }
+                  return (
+                    <option key={em.source_entity} value={idx}>
+                      {em.source_entity} → {em.target_entity}
+                    </option>
+                  );
+                })}
+              </select>
+              <button
+                type="button"
+                disabled={selectedIdx <= 0}
+                onClick={() => setSelectedIdx((i) => Math.max(0, i - 1))}
+                data-testid="entity-prev-btn"
+                className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={selectedIdx >= initialMappingSpec.entities.length - 1}
+                onClick={() =>
+                  setSelectedIdx((i) => Math.min(initialMappingSpec.entities.length - 1, i + 1))
+                }
+                data-testid="entity-next-btn"
+                className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1236,7 +1309,7 @@ export function Step2MatchFields({
                 <button
                   type="button"
                   disabled={previewLoading}
-                  onClick={() => void runPreview()}
+                  onClick={() => void runPreview(true)}
                   data-testid="refresh-preview-btn"
                   className="px-3 py-1.5 rounded-md border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas inline-flex items-center gap-1.5"
                 >

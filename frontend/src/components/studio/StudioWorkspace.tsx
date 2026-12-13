@@ -361,6 +361,12 @@ export function StudioWorkspace({
     }
   }, [storageKey]);
 
+  const handleStartNewTransfer = useCallback(() => {
+    setStep1State(EMPTY_STEP1_STATE);
+    setCurrentStep(1);
+    handleResetDownstream();
+  }, [handleResetDownstream]);
+
   const advanceToStep = (next: StudioStep) => {
     setCurrentStep(next);
     setMaxReachedStep((prev) => (next > prev ? next : prev));
@@ -576,6 +582,7 @@ export function StudioWorkspace({
                 wsStatus={wsStatus}
                 initialRunSummary={runSummary}
                 aiEnabled={Boolean(healthMeta?.ai_enabled)}
+                onStartNewTransfer={handleStartNewTransfer}
                 onBack={() => setCurrentStep(3)}
                 onToast={showToast}
                 onRunSummaryChange={setRunSummary}

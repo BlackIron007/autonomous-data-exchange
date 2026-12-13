@@ -13,8 +13,8 @@ import pyarrow as pa
 from pydantic import BaseModel
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.auth.oauth import execute_with_auth_refresh
 from gtadx.connectors.base import BatchRetryableError, WriteOperationResult
+from gtadx.connectors.http_resilience import request_with_transient_retry
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -194,7 +194,7 @@ class GraphQLConnector:
         headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        return await execute_with_auth_refresh(
+        return await request_with_transient_retry(
             self._client,
             method,
             url,
@@ -202,6 +202,7 @@ class GraphQLConnector:
             auth_profile=self.auth_profile,
             token_client=self._token_client,
             headers=headers,
+            sleep_fn=self._sleep,
             **kwargs,
         )
 
@@ -273,7 +274,11 @@ class GraphQLConnector:
             await self._sleep(wait_sec)
 
     async def read_batches(
-        self, entity: str, *, batch_size: int = 1000
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
     ) -> AsyncIterator[pa.Table]:
         """Execute depth-budgeted cursor-paginated GraphQL queries into Arrow tables."""
         catalog = self._catalog or await self.discover_schema()
@@ -282,9 +287,13 @@ class GraphQLConnector:
         selection = self.build_selection_set(entity) or f"{{ {ent_schema.primary_key} }}"
         query_name = entity[0].lower() + entity[1:] + "s"
         cursor: str | None = None
-        page_limit = min(batch_size, self.budget.page_size)
+        cap = max(1, int(max_rows)) if max_rows is not None else None
+        yielded = 0
 
         while True:
+            page_limit = min(batch_size, self.budget.page_size)
+            if cap is not None:
+                page_limit = min(page_limit, max(1, cap - yielded))
             query = (
                 f"query($first: Int, $after: String) {{ "
                 f"{query_name}(first: $first, after: $after) {{ "
@@ -294,6 +303,7 @@ class GraphQLConnector:
                 "POST",
                 "",
                 json={"query": query, "variables": {"first": page_limit, "after": cursor}},
+                idempotent=True,
             )
             if resp.status_code == 429:
                 raise BatchRetryableError(
@@ -309,8 +319,13 @@ class GraphQLConnector:
                 break
             nodes = conn.get("nodes") or []
             if nodes:
+                if cap is not None:
+                    nodes = nodes[: max(0, cap - yielded)]
                 normalized = [{col: n.get(col) for col in arrow_schema.names} for n in nodes]
                 yield pa.Table.from_pylist(normalized, schema=arrow_schema)
+                yielded += len(normalized)
+            if cap is not None and yielded >= cap:
+                break
             page_info = conn.get("pageInfo") or {}
             if not page_info.get("hasNextPage"):
                 break

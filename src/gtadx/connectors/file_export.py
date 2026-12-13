@@ -273,7 +273,13 @@ class FileExportConnector:
     async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
         return []
 
-    async def read_batches(self, entity: str, *, batch_size: int = 1000) -> AsyncIterator[pa.Table]:
+    async def read_batches(
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
+    ) -> AsyncIterator[pa.Table]:
         if entity not in self._catalog.entities:
             raise KeyError(f"Entity {entity!r} not found in file_export {self.system_name!r}")
         duck_table = self._table_map.get(entity)
@@ -281,7 +287,12 @@ class FileExportConnector:
             return
 
         offset = 0
+        cap = max(1, int(max_rows)) if max_rows is not None else None
+        yielded = 0
         while True:
+            step = min(batch_size, cap - yielded) if cap is not None else batch_size
+            if step <= 0:
+                return
             con = open_duckdb(self._db_path, read_only=True)
             try:
                 info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
@@ -295,7 +306,7 @@ class FileExportConnector:
                 select_sql = ", ".join(_quote_ident(c) for c in user_cols)
                 tbl = con.sql(
                     f"SELECT {select_sql} FROM {_quote_ident(duck_table)} LIMIT ? OFFSET ?",
-                    params=[batch_size, offset],
+                    params=[step, offset],
                 ).to_arrow_table()
             finally:
                 con.close()
@@ -303,7 +314,10 @@ class FileExportConnector:
             if tbl.num_rows == 0:
                 break
             yield tbl
-            if tbl.num_rows < batch_size:
+            yielded += tbl.num_rows
+            if cap is not None and yielded >= cap:
+                break
+            if tbl.num_rows < step:
                 break
             offset += tbl.num_rows
 

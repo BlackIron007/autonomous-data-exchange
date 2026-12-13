@@ -147,23 +147,36 @@ class SQLConnector:
         return effects
 
     async def read_batches(
-        self, entity: str, *, batch_size: int = 1000
+        self,
+        entity: str,
+        *,
+        batch_size: int = 1000,
+        max_rows: int | None = None,
     ) -> AsyncIterator[pa.Table]:
         """Stream rows from a SQL table as pyarrow.Table batches."""
         catalog = self._catalog or await self.discover_schema()
         entity_schema = catalog.entities[entity]
         arrow_schema = entity_to_arrow_schema(entity_schema)
 
+        cap = max(1, int(max_rows)) if max_rows is not None else None
+        yielded = 0
         metadata = MetaData()
         table = Table(entity, metadata, autoload_with=self._engine)
+        stmt = sa.select(table).limit(cap) if cap is not None else sa.select(table)
         with self._engine.connect() as conn:
-            result = conn.execute(sa.select(table))
+            result = conn.execute(stmt)
             while True:
-                chunk = result.mappings().fetchmany(batch_size)
+                fetch_n = min(batch_size, cap - yielded) if cap is not None else batch_size
+                if fetch_n <= 0:
+                    break
+                chunk = result.mappings().fetchmany(fetch_n)
                 if not chunk:
                     break
                 rows = [dict(r) for r in chunk]
                 yield pa.Table.from_pylist(rows, schema=arrow_schema)
+                yielded += len(rows)
+                if cap is not None and yielded >= cap:
+                    break
 
     async def write_batch(
         self,
