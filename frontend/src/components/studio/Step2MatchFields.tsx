@@ -830,7 +830,7 @@ export function Step2MatchFields({
             <span className="text-xs font-semibold text-gt-slate uppercase tracking-wider">
               Selected Tables
             </span>
-            {initialMappingSpec.entities.length > 4 && (
+            {initialMappingSpec.entities.length >= 2 && (
               <span
                 data-testid="entity-switcher-counter"
                 className="text-xs text-gt-slate font-medium"
@@ -839,25 +839,16 @@ export function Step2MatchFields({
               </span>
             )}
           </div>
-          {initialMappingSpec.entities.length <= 4 ? (
+          {initialMappingSpec.entities.length === 1 ? (
             <div className="flex flex-wrap items-center gap-2">
-              {initialMappingSpec.entities.map((em, idx) => (
-                <button
-                  key={em.source_entity}
-                  type="button"
-                  data-testid={`switch-entity-${em.source_entity}`}
-                  onClick={() => setSelectedIdx(idx)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium border transition-colors inline-flex items-center gap-1.5 ${
-                    idx === selectedIdx
-                      ? "bg-gt-purple text-white border-gt-purple"
-                      : "bg-gt-canvas/60 text-gt-ink border-gt-border hover:border-gt-purple/60"
-                  }`}
-                >
-                  <span>{em.source_entity}</span>
-                  <ArrowRight className="w-3 h-3 opacity-70" strokeWidth={1.5} />
-                  <span>{em.target_entity}</span>
-                </button>
-              ))}
+              <div
+                data-testid={`switch-entity-${initialMappingSpec.entities[0].source_entity}`}
+                className="px-3 py-1.5 rounded-md text-xs font-medium border bg-gt-canvas/60 text-gt-ink border-gt-border inline-flex items-center gap-1.5"
+              >
+                <span>{initialMappingSpec.entities[0].source_entity}</span>
+                <ArrowRight className="w-3 h-3 opacity-70" strokeWidth={1.5} />
+                <span>{initialMappingSpec.entities[0].target_entity}</span>
+              </div>
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2">

@@ -23,6 +23,7 @@ from gtadx.connectors.base import (
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
+    call_inspect_side_effects,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
@@ -562,8 +563,8 @@ class MigrationRunner:
             if tgt_needed:
                 await target.describe_entities(tgt_needed)
                 target_catalog = await target.discover_schema()
-        side_effects = await target.inspect_side_effects()
         target_entities = [em.target_entity for em in mapping.entities]
+        side_effects = await call_inspect_side_effects(target, entities=target_entities)
         plan = self.planner.build_plan(
             target_catalog,
             target_entities,

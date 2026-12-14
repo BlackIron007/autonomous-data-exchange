@@ -1226,6 +1226,22 @@ def create_control_plane_app(
             return plan.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (AIProviderError, ValueError) as exc:
+            detail = (
+                str(exc)
+                if isinstance(exc, AIProviderError)
+                else "AI repair suggestion failed to return a valid fix. "
+                "Review the paused records manually or adjust values and retry."
+            )
+            tech = getattr(exc, "technical_detail", None) or str(exc)
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "detail": redact_text(detail),
+                    "code": "AI_SYNTHESIS_FAILED",
+                    "technical_detail": redact_text(str(tech)),
+                },
+            )
 
     @app.post("/runs/{run_id}/self-heal/apply", dependencies=auth_dep)
     async def apply_self_heal(

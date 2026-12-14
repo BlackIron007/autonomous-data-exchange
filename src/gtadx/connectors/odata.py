@@ -20,7 +20,10 @@ from gtadx.connectors.base import (
     WriteOperationResult,
     filter_writable_batch_columns,
 )
-from gtadx.connectors.http_resilience import request_with_transient_retry
+from gtadx.connectors.http_resilience import (
+    is_idempotency_unsupported_response,
+    request_with_transient_retry,
+)
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -473,6 +476,7 @@ class ODataConnector:
         self._csrf_token: str | None = None
         self.csrf_fetch_count: int = 0
         self.supports_atomic_graph: bool = True
+        self._supports_idempotency_key: bool = True
 
     async def write_atomic_graph_cluster(
         self,
@@ -745,6 +749,13 @@ class ODataConnector:
         if resp.status_code == 403 and self.enable_csrf_handshake:
             await self._ensure_csrf_token(force_refresh=True)
             resp = await self._send_batch_request(operations, idempotency_key=idempotency_key)
+        if (
+            idempotency_key
+            and self._supports_idempotency_key
+            and is_idempotency_unsupported_response(resp)
+        ):
+            self._supports_idempotency_key = False
+            resp = await self._send_batch_request(operations, idempotency_key=None)
 
         if resp.status_code in {429, 502, 503, 504}:
             raise BatchRetryableError(
@@ -824,7 +835,7 @@ class ODataConnector:
         csrf = await self._ensure_csrf_token()
         if csrf:
             extra_headers["x-csrf-token"] = csrf
-        if idempotency_key:
+        if idempotency_key and getattr(self, "_supports_idempotency_key", True):
             extra_headers["Idempotency-Key"] = idempotency_key
 
         if self.batch_format == "json":

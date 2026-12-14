@@ -10,7 +10,10 @@ import pyarrow as pa
 
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import WriteOperationResult, filter_writable_batch_columns
-from gtadx.connectors.http_resilience import request_with_transient_retry
+from gtadx.connectors.http_resilience import (
+    request_with_transient_retry,
+    send_with_idempotency_fallback,
+)
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -94,6 +97,7 @@ class OpenAPIConnector:
         self._catalog: SchemaCatalog | None = None
         self._entity_paths: dict[str, str] = {}
         self._raw_spec: dict[str, Any] = {}
+        self._supports_idempotency_key: bool = True
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
@@ -340,6 +344,7 @@ class OpenAPIConnector:
         mode: Literal["insert", "patch"],
         id_field: str = "id",
         source_id_field: str = "__source_id",
+        idempotency_key: str | None = None,
     ) -> list[WriteOperationResult]:
         """Execute POST (insert) or PATCH (deferred FK update) per record."""
         if self._catalog is None:
@@ -354,10 +359,17 @@ class OpenAPIConnector:
         )
         path = self._entity_paths.get(entity, f"/{entity}")
         results: list[WriteOperationResult] = []
-        for row in filtered.to_pylist():
+        for idx, row in enumerate(filtered.to_pylist()):
             src_id = str(row.pop(source_id_field, ""))
             if mode == "insert":
-                resp = await self._request("POST", path, json=row)
+                row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
+                resp = await send_with_idempotency_fallback(
+                    self,
+                    idempotency_key=row_idem,
+                    send_fn=lambda hdrs, body=row: self._request(
+                        "POST", path, json=body, headers=hdrs or None
+                    ),
+                )
                 if resp.status_code in {200, 201}:
                     data = resp.json()
                     results.append(

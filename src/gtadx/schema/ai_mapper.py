@@ -12,6 +12,7 @@ from typing import Any, Protocol
 import httpx
 from pydantic import BaseModel, Field
 
+from gtadx.connectors.base import READ_ONLY_SYSTEM_AUDIT_FIELDS
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec
 from gtadx.schema.ir import (
     EntityMapping,
@@ -37,6 +38,154 @@ logger = logging.getLogger(__name__)
 
 def _normalize_col_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+_NON_WRITABLE_AUDIT_LOWER: frozenset[str] = READ_ONLY_SYSTEM_AUDIT_FIELDS | frozenset(
+    {
+        "isdeleted",
+        "islocked",
+        "mayedit",
+        "created_by",
+        "updated_by",
+        "modified_by",
+        "created_by_id",
+        "last_modified_by_id",
+    }
+)
+
+_CORE_BUSINESS_FIELD_TOKENS: frozenset[str] = frozenset(
+    {
+        "name",
+        "firstname",
+        "lastname",
+        "email",
+        "phone",
+        "mobilephone",
+        "title",
+        "industry",
+        "annualrevenue",
+        "website",
+        "description",
+        "accountid",
+        "parentid",
+        "type",
+        "status",
+        "stagename",
+        "amount",
+        "closedate",
+        "billingstreet",
+        "billingcity",
+        "billingstate",
+        "billingpostalcode",
+        "billingcountry",
+        "shippingstreet",
+        "shippingcity",
+        "shippingstate",
+        "shippingpostalcode",
+        "shippingcountry",
+        "mailingstreet",
+        "mailingcity",
+        "mailingstate",
+        "mailingpostalcode",
+        "mailingcountry",
+        "department",
+        "country",
+        "city",
+        "state",
+        "postalcode",
+        "currency",
+        "code",
+    }
+)
+
+
+def is_writable_business_target_field(fld: FieldSchema) -> bool:
+    """Return True when target column is writable (excluding read-only & system audit fields)."""
+    if fld.name == "__row_id":
+        return False
+    if fld.is_external_id:
+        return True
+    if not fld.writable or fld.read_only or fld.is_auto_number:
+        return False
+    low = fld.name.lower()
+    norm = _normalize_col_key(fld.name)
+    return not (low in _NON_WRITABLE_AUDIT_LOWER or norm in _NON_WRITABLE_AUDIT_LOWER)
+
+
+def _tokenize_field_name(name: str) -> set[str]:
+    cleaned = re.sub(r"__(?:c|r|pc|pr)$", "", name, flags=re.IGNORECASE)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", cleaned)
+    parts = [p.lower() for p in re.split(r"[^a-zA-Z0-9]+", spaced) if p]
+    return {p for p in parts if len(p) >= 2} or set(parts)
+
+
+def select_prompt_target_fields(
+    src_ent: EntitySchema | None,
+    tgt_ent: EntitySchema,
+    *,
+    max_fields: int = 60,
+    all_source_entities: list[EntitySchema] | None = None,
+) -> list[FieldSchema]:
+    """Exclude non-writable/audit target fields and cap >60 targets to highest-value fields."""
+    writable = [f for f in tgt_ent.fields if is_writable_business_target_field(f)]
+    if not writable:
+        writable = [f for f in tgt_ent.fields if f.name != "__row_id"]
+    if len(writable) <= max_fields:
+        return writable
+
+    src_fields: list[FieldSchema] = []
+    if src_ent is not None:
+        src_fields.extend(f for f in src_ent.fields if f.name != "__row_id")
+    if all_source_entities:
+        seen_src = {f.name for f in src_fields}
+        for ent in all_source_entities:
+            for f in ent.fields:
+                if f.name != "__row_id" and f.name not in seen_src:
+                    src_fields.append(f)
+                    seen_src.add(f.name)
+
+    src_norms = [(_normalize_col_key(f.name), _tokenize_field_name(f.name)) for f in src_fields]
+    src_hints = {f.semantic_hint for f in src_fields if f.semantic_hint}
+
+    scored: list[tuple[float, int, FieldSchema]] = []
+    for idx, tf in enumerate(writable):
+        t_norm = _normalize_col_key(tf.name)
+        t_tokens = _tokenize_field_name(tf.name)
+        score = 0.0
+        if not tf.nullable:
+            score += 5.0
+        if tf.is_external_id or tf.is_natural_key:
+            score += 4.0
+        if t_norm in _CORE_BUSINESS_FIELD_TOKENS:
+            score += 3.5
+        if tf.semantic_hint and tf.semantic_hint in src_hints:
+            score += 2.5
+
+        best_lex = 0.0
+        for s_norm, s_tokens in src_norms:
+            if not s_norm or not t_norm:
+                continue
+            if s_norm == t_norm:
+                best_lex = max(best_lex, 8.0)
+                continue
+            inter = len(s_tokens & t_tokens)
+            union = max(1, len(s_tokens | t_tokens))
+            jaccard = inter / union
+            ratio = SequenceMatcher(None, s_norm, t_norm).ratio()
+            cand_score = jaccard * 4.5 + ratio * 2.5
+            if inter > 0 and (s_norm in t_norm or t_norm in s_norm):
+                cand_score += 1.5
+            if cand_score > best_lex:
+                best_lex = cand_score
+        score += best_lex
+
+        # Deprioritize managed-package double-underscore fields unless lexically strong
+        if tf.name.count("__") >= 2 and best_lex < 2.0:
+            score -= 1.5
+        scored.append((score, idx, tf))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [item[2] for item in scored[:max_fields]]
 
 
 def _compute_exact_normalized_matches(
@@ -848,18 +997,42 @@ class AIMetadataCompiler:
                     for f in tgt_ent.fields
                     if f.name != "__row_id" and f.name not in matched_targets
                 ]
+                filtered_tgt = tgt_ent.model_copy(
+                    update={"fields": unmatched_tgt_fields or tgt_ent.fields}
+                )
+                prioritized_tgt = select_prompt_target_fields(
+                    src_ent, filtered_tgt, max_fields=60
+                )
                 llm_src_entities[src_name] = src_ent.model_copy(
                     update={"fields": unmatched_src_fields or src_ent.fields}
                 )
-                llm_tgt_entities[tgt_ent.name] = tgt_ent.model_copy(
-                    update={"fields": unmatched_tgt_fields or tgt_ent.fields}
+                llm_tgt_entities[tgt_ent.name] = filtered_tgt.model_copy(
+                    update={"fields": prioritized_tgt}
                 )
             else:
                 llm_src_entities[src_name] = src_ent
 
         if llm_src_entities:
             if not llm_tgt_entities:
-                llm_tgt_entities = dict(target_catalog.entities)
+                combined_src = (
+                    next(iter(llm_src_entities.values()))
+                    if len(llm_src_entities) == 1
+                    else None
+                )
+                all_srcs = list(llm_src_entities.values())
+                llm_tgt_entities = {
+                    t_name: t_ent.model_copy(
+                        update={
+                            "fields": select_prompt_target_fields(
+                                combined_src,
+                                t_ent,
+                                max_fields=60,
+                                all_source_entities=all_srcs,
+                            )
+                        }
+                    )
+                    for t_name, t_ent in target_catalog.entities.items()
+                }
             llm_src_cat = SchemaCatalog(
                 system_name=source_catalog.system_name,
                 protocol=source_catalog.protocol,
@@ -935,6 +1108,17 @@ class AIMetadataCompiler:
                 if not tf_name or tf_name not in tgt_fields or tf_name in used_tgt:
                     logger.warning(
                         "Skipping unknown or duplicate LLM target field mapping: %s -> %s.%s",
+                        src_name,
+                        tgt_name,
+                        tf_name,
+                    )
+                    continue
+                tgt_field_obj = tgt_ent.get_field(tf_name)
+                if tgt_field_obj is not None and not is_writable_business_target_field(
+                    tgt_field_obj
+                ):
+                    logger.warning(
+                        "Skipping non-writable/audit target field mapping: %s -> %s.%s",
                         src_name,
                         tgt_name,
                         tf_name,

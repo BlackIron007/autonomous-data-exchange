@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 from pydantic import BaseModel, Field
@@ -28,6 +28,49 @@ _SA_NOISE_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _SA_EXC_PREFIX_RE = re.compile(r"^\([a-z0-9_.]+\)\s*", re.IGNORECASE)
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE
+)
+_SF_ID_RE = re.compile(r"\b(?:00|01|a0)[a-zA-Z0-9]{13,16}\b")
+
+ErrorCategory = Literal["data_validation", "system_protocol"]
+
+_SYSTEM_PROTOCOL_TOKENS: tuple[str, ...] = (
+    "idempotency_not_supported",
+    "insufficient_access",
+    "insufficient access",
+    "storage_limit_exceeded",
+    "request_limit_exceeded",
+    "api_disabled_for_org",
+    "invalid_session_id",
+    "invalid_grant",
+    "permission denied",
+    "forbidden",
+    "unauthorized",
+    "http 401",
+    "http 403",
+    "http 413",
+    "http 415",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+)
+
+
+def classify_quarantine_error(error_message: str | None) -> ErrorCategory:
+    """Distinguish record-level data validation errors from protocol/auth/permission errors."""
+    if not error_message:
+        return "data_validation"
+    low = str(error_message).lower()
+    if "idempotency" in low and any(
+        tok in low for tok in ("not_supported", "not supported", "unsupported", "header", "invalid")
+    ):
+        return "system_protocol"
+    if any(tok in low for tok in _SYSTEM_PROTOCOL_TOKENS):
+        return "system_protocol"
+    return "data_validation"
 
 
 def humanize_quarantine_error(error_message: str | None) -> str:
@@ -36,6 +79,31 @@ def humanize_quarantine_error(error_message: str | None) -> str:
         return "Destination validation rule paused this record."
     raw = str(error_message)
     low = raw.lower()
+
+    if "idempotency" in low and any(
+        tok in low for tok in ("not_supported", "not supported", "unsupported", "header")
+    ):
+        return (
+            "Destination rejected the request because it does not support "
+            "the Idempotency-Key header."
+        )
+    if any(
+        tok in low
+        for tok in (
+            "insufficient_access",
+            "insufficient access",
+            "permission denied",
+            "forbidden",
+            "http 403",
+        )
+    ):
+        return "Destination account lacks permission to create or update this record."
+    if "storage_limit_exceeded" in low:
+        return "Destination storage limit reached."
+    if "request_limit_exceeded" in low or "http 429" in low:
+        return "Destination API rate limit reached; retry shortly."
+    if "invalid_session_id" in low or "unauthorized" in low or "http 401" in low:
+        return "Destination sign-in session expired; reconnect and retry."
 
     neg_num_match = re.search(r"(-\d+(?:\.\d+)?)", raw)
     neg_val = neg_num_match.group(1) if neg_num_match else None
@@ -111,18 +179,38 @@ def normalize_error_signature(error_message: str | None) -> str:
     if not error_message:
         return "UNKNOWN_ERROR"
     msg = error_message
-    json_start = msg.find("{")
-    if json_start != -1:
+    list_start = msg.find("[{")
+    obj_start = msg.find("{")
+    if list_start != -1 and (obj_start == -1 or list_start < obj_start):
         try:
-            parsed = json.loads(msg[json_start:])
+            parsed_list = json.loads(msg[list_start:])
+            if isinstance(parsed_list, list) and parsed_list and isinstance(parsed_list[0], dict):
+                first = parsed_list[0]
+                code = first.get("errorCode") or ""
+                detail = first.get("message") or first.get("detail") or first.get("error") or ""
+                fields = first.get("fields")
+                if isinstance(fields, list) and fields:
+                    field_part = f" [{','.join(str(f) for f in fields)}]"
+                else:
+                    field_part = ""
+                if code or detail:
+                    msg = f"{msg[:list_start].strip()} {code}{field_part} {detail}".strip()
+        except json.JSONDecodeError:
+            pass
+    elif obj_start != -1:
+        try:
+            parsed = json.loads(msg[obj_start:])
             if isinstance(parsed, dict):
-                detail = parsed.get("detail") or parsed.get("message") or parsed.get("error")
-                if detail:
-                    msg = f"{msg[:json_start].strip()} {detail}".strip()
+                code = parsed.get("errorCode") or parsed.get("code") or ""
+                detail = parsed.get("detail") or parsed.get("message") or parsed.get("error") or ""
+                if code or detail:
+                    msg = f"{msg[:obj_start].strip()} {code} {detail}".strip()
         except json.JSONDecodeError:
             pass
     cleaned = redact_text(msg)
     cleaned = _EMAIL_RE.sub("<EMAIL>", cleaned)
+    cleaned = _UUID_RE.sub("<UUID>", cleaned)
+    cleaned = _SF_ID_RE.sub("<ID>", cleaned)
     cleaned = _SINGLE_QUOTED_RE.sub("'<VAL>'", cleaned)
     cleaned = _DIGITS_RE.sub("<NUM>", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
@@ -177,10 +265,14 @@ class QuarantineSelfHealer:
         ]
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for rec in quarantined:
-            sig = normalize_error_signature(rec.get("error_message"))
+            raw_err = rec.get("error_message")
+            if classify_quarantine_error(raw_err) == "system_protocol":
+                continue
+            sig = normalize_error_signature(raw_err)
             groups.setdefault((rec["entity"], sig), []).append(rec)
 
         proposals: list[SelfHealProposal] = []
+        repair_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
         for (src_entity, sig), recs in groups.items():
             emap = mapping.by_source(src_entity)
             if emap is None:
@@ -188,12 +280,17 @@ class QuarantineSelfHealer:
             tgt_schema = target_catalog.entities.get(emap.target_entity)
             if tgt_schema is None:
                 continue
-            samples = [redact_dict(r["payload"]) for r in recs[:3]]
-            raw_fix = await self.compiler.propose_repair_rule(
-                entity_schema=tgt_schema,
-                error_signature=sig,
-                redacted_samples=samples,
-            )
+            cache_key = (emap.target_entity, sig)
+            if cache_key in repair_cache:
+                raw_fix = repair_cache[cache_key]
+            else:
+                samples = [redact_dict(r["payload"]) for r in recs[:3]]
+                raw_fix = await self.compiler.propose_repair_rule(
+                    entity_schema=tgt_schema,
+                    error_signature=sig,
+                    redacted_samples=samples,
+                )
+                repair_cache[cache_key] = raw_fix
             if raw_fix is None:
                 continue
             target_field = str(raw_fix["target_field"])

@@ -328,9 +328,23 @@ class UniversalLLMClient:
                         {"role": "user", "content": user_json},
                     ],
                 }
-                if self.config.provider == "openai":
+                if self.config.provider in {"openrouter", "openai", "ollama", "vllm"}:
                     body["response_format"] = {"type": "json_object"}
                 resp = await client.post(url, headers=headers, json=body)
+                if resp.status_code == 400 and "response_format" in body:
+                    err_low = resp.text.lower()
+                    if any(
+                        tok in err_low
+                        for tok in (
+                            "response_format",
+                            "json_object",
+                            "structured",
+                            "not supported",
+                            "unsupported",
+                        )
+                    ):
+                        body.pop("response_format", None)
+                        resp = await client.post(url, headers=headers, json=body)
                 resp.raise_for_status()
                 content = resp.json()["choices"][0]["message"]["content"]
                 return extract_json_object(str(content))
@@ -397,21 +411,33 @@ class UniversalLLMClient:
             }
             for name, ent in source_catalog.entities.items()
         }
-        sanitized_tgt = {
-            name: {
+        from gtadx.schema.ai_mapper import select_prompt_target_fields
+
+        all_src_entities = list(source_catalog.entities.values())
+        sanitized_tgt: dict[str, Any] = {}
+        for name, ent in target_catalog.entities.items():
+            matched_src = source_catalog.entities.get(name)
+            if matched_src is None and len(all_src_entities) == 1:
+                matched_src = all_src_entities[0]
+            selected_fields = select_prompt_target_fields(
+                matched_src,
+                ent,
+                max_fields=60,
+                all_source_entities=all_src_entities,
+            )
+            sanitized_tgt[name] = {
                 **ent.model_dump(mode="json"),
-                "fields": [
-                    f.model_dump(mode="json")
-                    for f in ent.fields
-                    if f.name != "__row_id" and not (f.is_auto_number and f.read_only)
-                ],
+                "fields": [f.model_dump(mode="json") for f in selected_fields],
             }
-            for name, ent in target_catalog.entities.items()
-        }
         system_prompt = (
-            "You are GT-ADX schema mapper. Map source_catalog entities/fields to target_catalog "
-            "using metadata + up to 3 redacted samples. Only emit target_field names that exist in "
-            "target_catalog (never emit internal __row_id or read_only auto-number fields). "
+            "You are GT-ADX schema mapper. Map source_catalog entities/fields to writable "
+            "target_catalog columns using metadata + up to 3 redacted samples. Only emit "
+            "writable target_field names that exist in target_catalog (never emit __row_id, "
+            "read-only primary keys like Id, or audit fields like CreatedDate/SystemModstamp). "
+            "transform_sql MUST be null for direct 1-to-1 column copies. NEVER output "
+            "SELECT ... FROM ... SQL statements. Only provide a DuckDB scalar expression "
+            "(e.g. TRIM(col)) if transformation is truly required. Never map an ID, code, "
+            "or reference column to a human or company Name column when a name column exists. "
             "Output strict JSON: "
             "{'entities': [{'source_entity': str, 'target_entity': str, 'fields': "
             "[{'source_field': str, 'target_field': str, 'confidence': float, "
@@ -429,7 +455,9 @@ class UniversalLLMClient:
             "redacted_samples": bounded_samples,
         }
         try:
-            return await self._invoke_dialect(system_prompt=system_prompt, user_payload=payload)
+            return await self._invoke_dialect(
+                system_prompt=system_prompt, user_payload=payload, max_tokens=2048
+            )
         except SSRFBlockedError:
             raise
         except Exception as exc:
@@ -445,6 +473,14 @@ class UniversalLLMClient:
 
     @staticmethod
     def _compact_columns_spec(entity_schema: EntitySchema) -> list[dict[str, Any]]:
+        from gtadx.schema.ai_mapper import (
+            is_writable_business_target_field,
+            select_prompt_target_fields,
+        )
+
+        selected = select_prompt_target_fields(None, entity_schema, max_fields=80)
+        if not selected:
+            selected = [f for f in entity_schema.fields if is_writable_business_target_field(f)]
         return [
             {
                 "name": f.name,
@@ -454,7 +490,7 @@ class UniversalLLMClient:
                 "max_length": f.max_length,
                 "picklist_values": f.picklist_values[:50],
             }
-            for f in entity_schema.fields
+            for f in (selected or entity_schema.fields[:80])
         ]
 
     async def propose_repair_rule(
@@ -507,7 +543,7 @@ class UniversalLLMClient:
             )
         try:
             return await self._invoke_dialect(
-                system_prompt=system_prompt, user_payload=payload, max_tokens=512
+                system_prompt=system_prompt, user_payload=payload, max_tokens=1200
             )
         except (SSRFBlockedError, AINotConfiguredError, AIProviderError):
             raise
@@ -573,7 +609,7 @@ class UniversalLLMClient:
             )
         try:
             return await self._invoke_dialect(
-                system_prompt=system_prompt, user_payload=payload, max_tokens=512
+                system_prompt=system_prompt, user_payload=payload, max_tokens=1200
             )
         except (SSRFBlockedError, AINotConfiguredError, AIProviderError):
             raise

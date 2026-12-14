@@ -123,3 +123,39 @@ async def request_with_transient_retry(
         technical_detail=detail,
         code="TIMEOUT" if is_timeout else "CONNECTION_FAILED",
     ) from last_exc
+
+
+def is_idempotency_unsupported_response(resp: Any) -> bool:
+    """Return True when HTTP 400/422 indicates the endpoint rejects Idempotency-Key."""
+    status_code = getattr(resp, "status_code", None)
+    if status_code not in {400, 422}:
+        return False
+    try:
+        raw_text = str(getattr(resp, "text", "") or "")
+    except Exception:
+        raw_text = ""
+    low = raw_text.lower()
+    if "idempotency_not_supported" in low:
+        return True
+    return "idempotency" in low and (
+        "not supported" in low
+        or "unsupported" in low
+        or "not_supported" in low
+        or "invalid" in low
+    )
+
+
+async def send_with_idempotency_fallback(
+    connector: Any,
+    *,
+    idempotency_key: str | None,
+    send_fn: Callable[[dict[str, str]], Awaitable[Any]],
+) -> Any:
+    """Attach Idempotency-Key when supported; cache False and retry once if rejected."""
+    use_idem = bool(idempotency_key and getattr(connector, "_supports_idempotency_key", True))
+    headers = {"Idempotency-Key": str(idempotency_key)} if use_idem else {}
+    resp = await send_fn(headers)
+    if use_idem and is_idempotency_unsupported_response(resp):
+        connector._supports_idempotency_key = False
+        resp = await send_fn({})
+    return resp

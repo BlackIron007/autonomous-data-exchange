@@ -2,6 +2,7 @@ version: "1.0"
 system_name: salesforce_composite_graph
 base_url: ${base_url}
 auth_profile: ${auth_profile}
+supports_idempotency_key: false
 probe_paths:
   - /services/data/${api_version}/sobjects
   - /services/data/${api_version}
@@ -30,7 +31,7 @@ side_effects_probe:
   method: GET
   path: /services/data/${api_version}/tooling/query
   query_param: q
-  query_template: "SELECT Id, ValidationName FROM ValidationRule WHERE Active = true"
+  query_template: "SELECT Id, ValidationName, EntityDefinition.QualifiedApiName FROM ValidationRule WHERE Active = true"
   items_jmespath: records
   id_jmespath: Id
 default_entity:

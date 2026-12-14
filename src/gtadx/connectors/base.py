@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import AsyncIterator
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -186,3 +187,37 @@ def filter_writable_batch_columns(
     ):
         result = result.append_column(source_id_field, batch.column(id_field))
     return result
+
+
+async def call_inspect_side_effects(
+    connector: Any,
+    *,
+    entities: list[str] | None = None,
+) -> list[SideEffectDescriptor]:
+    """Invoke connector.inspect_side_effects, passing entities when supported and scoping output."""
+    fn = getattr(connector, "inspect_side_effects", None)
+    if fn is None:
+        return []
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_entities = "entities" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_entities = False
+    if entities is not None and accepts_entities:
+        res = await fn(entities=entities)
+    else:
+        res = await fn()
+    if entities is None:
+        return list(res)
+    wanted = {e.lower() for e in entities if e}
+    if not wanted:
+        return list(res)
+    return [
+        se
+        for se in res
+        if not se.entity or se.entity == "*" or se.entity.lower() in wanted
+    ]
+

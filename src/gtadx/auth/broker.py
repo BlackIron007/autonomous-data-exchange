@@ -510,7 +510,7 @@ class ConnectionBroker:
             session.model_copy(
                 update={
                     "status": AuthSessionStatus.COMPLETED,
-                    "result_status": "completed",
+                    "result_status": None,
                     "instance_url": extra.get("instance_url") or session.instance_url,
                 }
             )

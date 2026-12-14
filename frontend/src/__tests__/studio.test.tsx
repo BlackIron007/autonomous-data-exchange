@@ -2368,9 +2368,11 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
 
     // 2. Entity schema caching avoids redundant getEntityDetail fetches on switching back
     await waitFor(() => expect(detailSpy).toHaveBeenCalledTimes(2));
-    fireEvent.click(screen.getByTestId("switch-entity-Wide_B"));
+    fireEvent.focus(screen.getByTestId("entity-combobox-input"));
+    fireEvent.mouseDown(screen.getByTestId("entity-combobox-option-Wide_B"));
     await waitFor(() => expect(detailSpy).toHaveBeenCalledTimes(4));
-    fireEvent.click(screen.getByTestId("switch-entity-Wide_A"));
+    fireEvent.focus(screen.getByTestId("entity-combobox-input"));
+    fireEvent.mouseDown(screen.getByTestId("entity-combobox-option-Wide_A"));
     expect(await screen.findByTestId("columns-page-summary")).toHaveTextContent(
       "Showing 1–25 of 60 columns"
     );
@@ -2829,7 +2831,8 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(fkPanel).toHaveTextContent("Payments");
 
     // Switching entity keeps ALL backend links stable
-    fireEvent.click(screen.getByTestId("switch-entity-Orders"));
+    fireEvent.focus(screen.getByTestId("entity-combobox-input"));
+    fireEvent.mouseDown(screen.getByTestId("entity-combobox-option-Orders"));
     expect(fkPanel).toHaveTextContent("Orders");
     expect(fkPanel).toHaveTextContent("Invoices");
     expect(fkPanel).toHaveTextContent("Payments");
@@ -3322,5 +3325,299 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       resolveReg();
     });
     assertNoBannedJargonInPrimaryUI(c1, "M7.1 Step 1 destination spinner");
+  });
+
+  it("M7.2: auto-probes Destination OAuth, smart-matches tables cleanly, keeps Adjust inline, unifies Step2/3, and groups Step4 errors", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+    const catalog20 = [
+      "AI_Agent_Conversation_Entry__c",
+      "BillingRule__c",
+      ...Array.from({ length: 16 }, (_, idx) => `Custom_Obj_${idx + 1}__c`),
+      "Account",
+      "Contact",
+    ].map((name) => ({
+      name,
+      primary_key: "Id",
+      natural_keys: [],
+      fields: [],
+      foreign_keys: [],
+      side_effects: [],
+    }));
+    const srcEntitiesSchema = [
+      { name: "Client_Accounts", primary_key: "Client Ref", natural_keys: [], fields: [], foreign_keys: [], side_effects: [] },
+      { name: "Key_Contacts", primary_key: "Contact Ref", natural_keys: [], fields: [], foreign_keys: [], side_effects: [] },
+      { name: "Unmatched_Notes", primary_key: "Note Id", natural_keys: [], fields: [], foreign_keys: [], side_effects: [] },
+    ];
+    transport.entitiesByConn.set("conn_m72_src", srcEntitiesSchema);
+    transport.entitiesByConn.set("conn_m72_tgt", catalog20);
+
+    vi.spyOn(transport, "listOAuthProviders").mockResolvedValue({
+      byoa_enabled: true,
+      providers: [
+        {
+          id: "salesforce",
+          label: "Salesforce",
+          supports_custom_domain: true,
+          tile_hints: ["salesforce"],
+          scopes: ["api", "refresh_token"],
+          default_protocol: "yaml_profile",
+          default_profile_template: "salesforce_bulk_v2",
+        },
+      ],
+    });
+    const origProbe = transport.probeConnection.bind(transport);
+    const probeSpy = vi.spyOn(transport, "probeConnection").mockImplementation(async (req) => {
+      if (req.conn_id) {
+        transport.entitiesByConn.set(req.conn_id, catalog20);
+      }
+      return origProbe(req);
+    });
+    const startOAuthSpy = vi.spyOn(transport, "startOAuth");
+
+    const popupMock = {
+      location: { href: "" },
+      closed: false,
+      close: vi.fn(),
+      document: { open: vi.fn(), write: vi.fn(), close: vi.fn() },
+    };
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => popupMock as unknown as Window);
+
+    try {
+      const { unmount: unmountS1, container: c1 } = render(
+        <Step1Connect
+          transport={transport}
+          initialState={{
+            sourceConn: {
+              conn_id: "conn_m72_src",
+              protocol: "file_upload",
+              endpoint_url: "file://clients.xlsx",
+              allow_private_network: false,
+            },
+            targetConn: null,
+            sourceEntities: srcEntitiesSchema.map((e) => ({
+              name: e.name,
+              primary_key: e.primary_key,
+              field_count: 4,
+              fk_count: 0,
+              side_effect_count: 0,
+              row_count: 25,
+            })),
+            targetEntities: [],
+            targetExportFormat: "xlsx",
+            selectedPairs: [],
+          }}
+          onCompleteStep1={vi.fn()}
+        />
+      );
+
+      // 1. Destination OAuth ready_to_probe auto-triggers probeConnection with auth_profile without manual Connect click
+      fireEvent.click(screen.getByTestId("target-tile-salesforce"));
+      fireEvent.click(await screen.findByTestId("target-oauth-btn-salesforce"));
+      await waitFor(() => expect(startOAuthSpy).toHaveBeenCalledTimes(1));
+      const startRes = await startOAuthSpy.mock.results[0].value;
+
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            origin: window.location.origin,
+            data: {
+              type: "gtadx_oauth_complete",
+              state: startRes.state,
+              status: "ready_to_probe",
+              profile_name: startRes.profile_name,
+              auth_profile: startRes.profile_name,
+              instance_url: "https://na99.example.com",
+              protocol: "yaml_profile",
+              profile_template: "salesforce_bulk_v2",
+            },
+          })
+        );
+      });
+
+      await waitFor(() =>
+        expect(probeSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            endpoint_url: "https://na99.example.com",
+            auth_profile: startRes.profile_name,
+          })
+        )
+      );
+
+      // 2. Smart Table Auto-Matcher pairs Client_Accounts -> Account & Key_Contacts -> Contact, leaves Unmatched_Notes blank & blocks Continue
+      const accSelect = await screen.findByLabelText("Destination table for Client_Accounts");
+      const conSelect = screen.getByLabelText("Destination table for Key_Contacts");
+      const unmSelect = screen.getByLabelText("Destination table for Unmatched_Notes");
+      expect((accSelect as HTMLSelectElement).value).toBe("Account");
+      expect((conSelect as HTMLSelectElement).value).toBe("Contact");
+      expect((unmSelect as HTMLSelectElement).value).toBe("");
+      expect(screen.getByTestId("continue-to-match-btn")).toBeDisabled();
+
+      // Unchecking Unmatched_Notes enables Continue immediately
+      fireEvent.click(screen.getByTestId("entity-checkbox-Unmatched_Notes"));
+      expect(screen.getByTestId("continue-to-match-btn")).not.toBeDisabled();
+
+      // Promoting a source hidden link displays Linked to pill & wait copy
+      vi.spyOn(transport, "analyzeForensics").mockResolvedValue({
+        conn_id: "conn_m72_src",
+        proposals: [
+          {
+            source_entity: "Key_Contacts",
+            source_col: "Client Ref",
+            target_entity: "Client_Accounts",
+            target_col: "Client Ref",
+            overlap_ratio: 1,
+            confidence: 0.99,
+            source_distinct_count: 10,
+            target_distinct_count: 10,
+            rationale: "Key match",
+          },
+        ],
+      });
+      fireEvent.click(screen.getByTestId("find-hidden-links-btn"));
+      const confirmBtn = await screen.findByTestId("confirm-link-btn-Key_Contacts-Client Ref");
+      fireEvent.click(confirmBtn);
+      expect(await screen.findByTestId("linked-badge-Key_Contacts")).toHaveTextContent(
+        "Linked to Client_Accounts"
+      );
+      expect(screen.getByTestId("hidden-links-panel")).toHaveTextContent(
+        "Key_Contacts records will wait for matching Client_Accounts records (linked by Client Ref)."
+      );
+
+      // 3. Collapsed file card Adjust stays inline without reopening full connector tile grid
+      fireEvent.click(screen.getByTestId("adjust-header-row-banner-btn"));
+      expect(screen.getByTestId("collapsed-header-row-editor")).toBeInTheDocument();
+      expect(screen.getByTestId("header-row-input")).toBeInTheDocument();
+      expect(screen.getByTestId("reread-file-btn")).toBeInTheDocument();
+      expect(screen.queryByTestId("source-tile-file")).not.toBeInTheDocument();
+      assertNoBannedJargonInPrimaryUI(c1, "M7.2 Step 1 UX");
+      unmountS1();
+    } finally {
+      openSpy.mockRestore();
+    }
+
+    // 4. Step 2 renders unified searchable table combobox even for 2 tables
+    const { unmount: unmountS2, container: c2 } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m72_s2"
+        sourceConnId="conn_m72_src"
+        targetConnId="conn_m72_tgt"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "Client_Accounts",
+              target_entity: "Account",
+              field_mappings: [],
+              match_keys: [],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+            {
+              source_entity: "Key_Contacts",
+              target_entity: "Contact",
+              field_mappings: [],
+              match_keys: [],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+    expect(await screen.findByTestId("entity-switcher-counter")).toHaveTextContent("Table 1 of 2");
+    expect(screen.getByTestId("entity-combobox-input")).toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(c2, "M7.2 Step 2 unified switcher");
+    unmountS2();
+
+    // 5. Step 3 removes duplicate automations grid and shows one collapsible rules/notices panel
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m72_s3",
+      gate: "hygiene_approval",
+      artifact_hash: "g2_m72",
+      approved: false,
+      payload: { raw_counts: { Client_Accounts: 5 }, clean_counts: { Client_Accounts: 5 }, merge_proposals: [] },
+    });
+    vi.spyOn(transport, "getSafetyPreview").mockResolvedValue({
+      affected_entities: ["Account"],
+      estimated_inserts: { Account: 5 },
+      sequence_findings: [],
+      side_effects: [
+        { kind: "validation_rule", name: "VR_1", entity: "Account", blocking: false, severity: "medium", description: "Account rule 1" },
+        { kind: "validation_rule", name: "VR_2", entity: "Account", blocking: false, severity: "medium", description: "Account rule 2" },
+        { kind: "validation_rule", name: "VR_3", entity: "Account", blocking: false, severity: "medium", description: "Account rule 3" },
+        { kind: "validation_rule", name: "VR_4", entity: "Account", blocking: false, severity: "medium", description: "Account rule 4" },
+      ],
+      parent_lock_order_applied: true,
+      irreversible_risk_score: 0.1,
+      warnings: ["Account: Account rule 1"],
+    });
+    const { unmount: unmountS3, container: c3 } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m72_s3"
+        sourceConnId="conn_m72_src"
+        entityNames={["Client_Accounts"]}
+        onBack={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+    const noticesBox = await screen.findByTestId("safety-notices-box");
+    expect(c3).not.toHaveTextContent("Destination automations detected");
+    expect(noticesBox).toHaveTextContent("Destination rules & notices (4)");
+    expect(screen.getByTestId("toggle-safety-warnings-btn")).toHaveTextContent("Show all 4 notices");
+    fireEvent.click(screen.getByTestId("toggle-safety-warnings-btn"));
+    expect(noticesBox).toHaveTextContent("Account rule 4");
+    assertNoBannedJargonInPrimaryUI(c3, "M7.2 Step 3 unified notices");
+    unmountS3();
+
+    // 6. Step 4 groups 28 identical protocol errors cleanly and tucks raw JSON under technical details
+    vi.spyOn(transport, "getQuarantine").mockResolvedValue({
+      run_id: "run_m72_s4",
+      quarantined: Array.from({ length: 28 }, (_, idx) => ({
+        entity: "Client_Accounts",
+        source_id: `R${idx + 1}`,
+        status: "QUARANTINED",
+        error_category: "system_protocol" as const,
+        human_summary: "Destination rejected the request because it does not support the Idempotency-Key header.",
+        error_message: 'HTTP 400: [{"errorCode":"IDEMPOTENCY_NOT_SUPPORTED","message":"Idempotency unsupported"}]',
+      })),
+      blocked_on_parent: [],
+    });
+    const { container: c4 } = render(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_m72_s4"
+        targetConnId="conn_m72_tgt"
+        targetProtocol="yaml_spec"
+        targetExportFormat="xlsx"
+        aiEnabled={true}
+        events={[]}
+        wsStatus="connected"
+        initialRunSummary={{
+          run_id: "run_m72_s4",
+          state: "QUARANTINE_REVIEW",
+          record_counts: { SUCCEEDED: 0, QUARANTINED: 28, BLOCKED_ON_PARENT: 0 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    const groupCard = await screen.findByTestId("paused-error-group-0");
+    expect(groupCard).toHaveTextContent("28 records paused");
+    expect(screen.getByTestId("protocol-error-guidance-note")).toBeInTheDocument();
+    expect(screen.queryByTestId("apply-fix-retry-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("paused-tech-errors-pre")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("inspect-error-group-0"));
+    expect(groupCard).toHaveTextContent("Client_Accounts #R1");
+    fireEvent.click(screen.getByTestId("toggle-fix-tech-btn"));
+    expect(screen.getByTestId("paused-tech-errors-pre")).toHaveTextContent("IDEMPOTENCY_NOT_SUPPORTED");
+    assertNoBannedJargonInPrimaryUI(c4, "M7.2 Step 4 grouped quarantine");
   });
 });

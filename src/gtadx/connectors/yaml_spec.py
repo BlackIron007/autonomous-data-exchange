@@ -6,6 +6,7 @@ import asyncio
 import csv
 import io
 import json
+import re
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime
@@ -24,7 +25,10 @@ from gtadx.connectors.base import (
     WriteOperationResult,
     filter_writable_batch_columns,
 )
-from gtadx.connectors.http_resilience import request_with_transient_retry
+from gtadx.connectors.http_resilience import (
+    request_with_transient_retry,
+    send_with_idempotency_fallback,
+)
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -137,6 +141,7 @@ class YAMLConnectorSpec(BaseModel):
     base_url: str
     auth_profile: str | None = None
     allow_private_network: bool = False
+    supports_idempotency_key: bool = False
     probe_paths: list[str] = Field(default_factory=list)
     metadata_discovery: MetadataDiscoverySpec | None = None
     side_effects_probe: EndpointOpSpec | None = None
@@ -183,6 +188,9 @@ class YAMLConnectorSpec(BaseModel):
                 jmespath.compile(ent.async_bulk_job.status_jmespath)
 
 
+YAMLProfileSpec = YAMLConnectorSpec
+
+
 class YAMLSpecConnector:
     """Deterministic connector executing declarative YAMLConnectorSpecs."""
 
@@ -218,6 +226,7 @@ class YAMLSpecConnector:
         self._catalog: SchemaCatalog | None = None
         self._catalog_seeded: bool = False
         self._object_meta: dict[str, dict[str, Any]] = {}
+        self._supports_idempotency_key: bool = bool(spec.supports_idempotency_key)
 
     def seed_catalog(self, catalog: SchemaCatalog) -> None:
         """Pre-seed a hydrated SchemaCatalog (avoids re-running discovery/describe HTTP calls)."""
@@ -715,14 +724,35 @@ class YAMLSpecConnector:
 
         return hydrated_results
 
-    async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
+    async def inspect_side_effects(
+        self,
+        entities: list[str] | None = None,
+    ) -> list[SideEffectDescriptor]:
         probe = self.spec.side_effects_probe
         if probe is None:
             return []
+        wanted_list = [e.strip() for e in (entities or []) if e and e.strip()]
+        wanted_lower = {e.lower() for e in wanted_list}
         try:
             params: dict[str, str] = {}
             if probe.query_param and probe.query_template:
-                params[probe.query_param] = probe.query_template
+                query = probe.query_template
+                q_low = query.lower()
+                if (
+                    wanted_list
+                    and "entitydefinition.qualifiedapiname" in q_low
+                    and "where " in q_low
+                    and "qualifiedapiname in" not in q_low
+                ):
+                    safe_names = [
+                        re.sub(r"[^A-Za-z0-9_.]", "", ent)
+                        for ent in wanted_list
+                    ]
+                    safe_names = [s for s in safe_names if s]
+                    if safe_names:
+                        in_list = ", ".join(f"'{s}'" for s in safe_names)
+                        query = f"{query} AND EntityDefinition.QualifiedApiName IN ({in_list})"
+                params[probe.query_param] = query
             resp = await self._request(probe.method, probe.path, params=params or None)
             if resp.status_code == 401:
                 raise CredentialExpiredError(
@@ -748,14 +778,29 @@ class YAMLSpecConnector:
                 ).strip()
                 if not rule_name:
                     continue
+                ent_def = item.get("EntityDefinition")
+                raw_ent = (
+                    ent_def.get("QualifiedApiName") or ent_def.get("DeveloperName")
+                    if isinstance(ent_def, dict)
+                    else None
+                )
+                ent_name = str(
+                    raw_ent
+                    or item.get("EntityDefinitionId")
+                    or item.get("entity")
+                    or item.get("Entity")
+                    or "*"
+                ).strip()
+                if wanted_lower and ent_name != "*" and ent_name.lower() not in wanted_lower:
+                    continue
                 out.append(
                     SideEffectDescriptor(
                         kind="validation_rule",
                         name=rule_name,
-                        entity=str(item.get("EntityDefinitionId") or "*"),
+                        entity=ent_name,
                         blocking=False,
                         severity="medium",
-                        description=f"Active rule on destination org: {rule_name}",
+                        description=f"Active rule on destination org ({ent_name}): {rule_name}",
                     )
                 )
             return out
@@ -1044,12 +1089,8 @@ class YAMLSpecConnector:
         if op is None:
             raise ValueError(f"YAML spec for {entity!r} defines no {mode!r} operation")
 
-        extra_headers: dict[str, str] = {}
-        if idempotency_key:
-            extra_headers["Idempotency-Key"] = idempotency_key
-
         results: list[WriteOperationResult] = []
-        for row in filtered.to_pylist():
+        for idx, row in enumerate(filtered.to_pylist()):
             payload = dict(row)
             src_id = str(payload.pop(source_id_field, ""))
             if mode == "patch":
@@ -1057,7 +1098,14 @@ class YAMLSpecConnector:
                 path = op.path.format(entity=entity, id=target_id, **payload)
             else:
                 path = op.path.format(entity=entity, **payload)
-            resp = await self._request(op.method, path, json=payload, headers=extra_headers)
+            row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
+            resp = await send_with_idempotency_fallback(
+                self,
+                idempotency_key=row_idem,
+                send_fn=lambda hdrs, p=path, body=payload: self._request(
+                    op.method, p, json=body, headers=hdrs
+                ),
+            )
             if resp.status_code in {429, 502, 503, 504}:
                 raise BatchRetryableError(
                     f"YAML endpoint transient HTTP {resp.status_code}",
@@ -1131,12 +1179,8 @@ class YAMLSpecConnector:
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
             )
-        extra_headers: dict[str, str] = {}
-        if idempotency_key:
-            extra_headers["Idempotency-Key"] = idempotency_key
-
         results: list[WriteOperationResult] = []
-        for row in batch.to_pylist():
+        for idx, row in enumerate(batch.to_pylist()):
             payload = dict(row)
             src_id = str(payload.pop(source_id_field, ""))
             ext_val = payload.get(external_id_field, payload.get(id_field, ""))
@@ -1146,7 +1190,14 @@ class YAMLSpecConnector:
                 external_id=ext_val,
                 **payload,
             )
-            resp = await self._request(op.method, path, json=payload, headers=extra_headers)
+            row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
+            resp = await send_with_idempotency_fallback(
+                self,
+                idempotency_key=row_idem,
+                send_fn=lambda hdrs, p=path, body=payload: self._request(
+                    op.method, p, json=body, headers=hdrs
+                ),
+            )
             if resp.status_code in {429, 502, 503, 504}:
                 raise BatchRetryableError(
                     f"YAML endpoint transient HTTP {resp.status_code}",
@@ -1289,10 +1340,6 @@ class YAMLSpecConnector:
         ext_field = explicit_external_id_field or ent_spec.external_id_field
         can_upsert = (not force_insert) and bool(ext_field and ext_field in fieldnames)
 
-        base_extra: dict[str, str] = {}
-        if idempotency_key:
-            base_extra["Idempotency-Key"] = idempotency_key
-
         job_body = {
             k: (v.format(entity=entity) if isinstance(v, str) else v)
             for k, v in job_spec.create_job_body.items()
@@ -1303,13 +1350,20 @@ class YAMLSpecConnector:
         elif can_upsert and ext_field:
             job_body["externalIdFieldName"] = ext_field
 
-        # 1. Create async bulk job
-        create_resp = await self._request(
-            job_spec.create_job_method,
-            job_spec.create_job_path.format(entity=entity),
-            json=job_body,
-            headers=base_extra,
+        # 1. Create async bulk job (with idempotency header only when supported)
+        create_resp = await send_with_idempotency_fallback(
+            self,
+            idempotency_key=idempotency_key,
+            send_fn=lambda hdrs: self._request(
+                job_spec.create_job_method,
+                job_spec.create_job_path.format(entity=entity),
+                json=job_body,
+                headers=hdrs,
+            ),
         )
+        base_extra: dict[str, str] = {}
+        if idempotency_key and getattr(self, "_supports_idempotency_key", True):
+            base_extra["Idempotency-Key"] = idempotency_key
         if create_resp.status_code in {429, 502, 503, 504}:
             raise BatchRetryableError(
                 f"Bulk job create transient HTTP {create_resp.status_code}",

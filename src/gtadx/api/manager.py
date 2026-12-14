@@ -77,6 +77,7 @@ from gtadx.connectors.base import (
     LazyDescribingConnector,
     ProtocolConnector,
     WriteOperationResult,
+    call_inspect_side_effects,
 )
 from gtadx.connectors.file_export import FileExportConnector
 from gtadx.connectors.file_upload import FileUploadConnector, FileUploadOptions
@@ -103,7 +104,12 @@ from gtadx.engine.runner import (
     cleanup_run_stage_db,
     get_run_stage_db_path,
 )
-from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan, humanize_quarantine_error
+from gtadx.engine.self_heal import (
+    QuarantineSelfHealer,
+    SelfHealPlan,
+    classify_quarantine_error,
+    humanize_quarantine_error,
+)
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import build_field_projection_sql, pad_missing_source_fields
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
@@ -272,8 +278,8 @@ class _SQLiteAutoincrementProxy:
         catalog = await self._inner.discover_schema()
         return _enrich_sqlite_autonumber(self._inner, catalog)
 
-    async def inspect_side_effects(self):
-        return await self._inner.inspect_side_effects()
+    async def inspect_side_effects(self, entities: list[str] | None = None):
+        return await call_inspect_side_effects(self._inner, entities=entities)
 
     def read_batches(
         self,
@@ -405,8 +411,8 @@ class _OverlayConnectorProxy:
                 )
         return merged
 
-    async def inspect_side_effects(self):
-        return await self._inner.inspect_side_effects()
+    async def inspect_side_effects(self, entities: list[str] | None = None):
+        return await call_inspect_side_effects(self._inner, entities=entities)
 
     def read_batches(
         self,
@@ -1849,6 +1855,7 @@ class ControlPlaneManager:
         quarantined = [
             {
                 **r,
+                "error_category": classify_quarantine_error(r.get("error_message")),
                 "human_summary": humanize_quarantine_error(r.get("error_message")),
             }
             for r in records
@@ -2825,7 +2832,8 @@ class ControlPlaneManager:
 
         target_catalog = await self.get_catalog(target_conn_id, session_id=sid)
         target = self.build_connector(target_conn_id)
-        side_effects = await target.inspect_side_effects()
+        target_entities = [em.target_entity for em in mapping.entities]
+        side_effects = await call_inspect_side_effects(target, entities=target_entities)
 
         estimated_row_counts: dict[str, int] = {}
         hygiene_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)

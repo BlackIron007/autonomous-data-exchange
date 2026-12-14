@@ -630,6 +630,7 @@ export interface QuarantinedRecord {
   source_id: string;
   status: string;
   error_message: string | null;
+  error_category?: "data_validation" | "system_protocol";
   human_summary?: string | null;
   payload?: Record<string, unknown>;
   heal_attempt?: number;

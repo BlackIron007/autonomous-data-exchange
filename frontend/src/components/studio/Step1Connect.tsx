@@ -298,16 +298,70 @@ function formatStepDisplay(
   return { label, pill };
 }
 
-function defaultTargetMatch(sourceName: string, targetEntities: EntityListItem[]): string {
-  if (targetEntities.length === 0) return sourceName;
+function normalizeTableTokens(name: string): { norm: string; tokens: string[] } {
+  const stripped = name
+    .replace(/__(?:c|r|ka|kav|e|x|b|hd|mdt)$/i, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  const singularize = (w: string) => {
+    if (w.length > 3 && w.endsWith("ies")) return `${w.slice(0, -3)}y`;
+    if (w.length > 4 && w.endsWith("sses")) return w.slice(0, -2);
+    if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss") && !w.endsWith("us")) {
+      return w.slice(0, -1);
+    }
+    return w;
+  };
+  const tokens = stripped
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .map(singularize);
+  return { norm: tokens.join(""), tokens };
+}
+
+function defaultTargetMatch(
+  sourceName: string,
+  targetEntities: EntityListItem[],
+  isMirroredExport = false
+): string {
+  if (isMirroredExport) {
+    const lowerMir = sourceName.toLowerCase();
+    return targetEntities.find((t) => t.name.toLowerCase() === lowerMir)?.name ?? sourceName;
+  }
+  if (targetEntities.length === 0) return "";
   const lower = sourceName.toLowerCase();
   const exact = targetEntities.find((t) => t.name.toLowerCase() === lower);
   if (exact) return exact.name;
-  const stem = lower.replace(/s$/, "");
-  const fuzzy = targetEntities.find((t) =>
-    t.name.toLowerCase().replace(/__c$/, "").includes(stem)
-  );
-  return fuzzy?.name ?? targetEntities[0].name;
+
+  const src = normalizeTableTokens(sourceName);
+  if (!src.norm || src.tokens.length === 0) return "";
+
+  let bestName = "";
+  let bestScore = 0;
+  for (const cand of targetEntities) {
+    const tgt = normalizeTableTokens(cand.name);
+    if (!tgt.norm || tgt.tokens.length === 0) continue;
+    if (src.norm === tgt.norm) return cand.name;
+
+    const srcSet = new Set(src.tokens);
+    const tgtSet = new Set(tgt.tokens);
+    let shared = 0;
+    for (const tok of srcSet) {
+      if (tgtSet.has(tok)) shared += 1;
+    }
+    if (shared === 0) continue;
+
+    const unionSize = new Set([...srcSet, ...tgtSet]).size;
+    const jaccard = shared / Math.max(1, unionSize);
+    const minContainment = shared / Math.max(1, Math.min(srcSet.size, tgtSet.size));
+    const headMatch =
+      src.tokens[src.tokens.length - 1] === tgt.tokens[tgt.tokens.length - 1] ? 0.15 : 0;
+    const score = jaccard * 0.5 + minContainment * 0.4 + headMatch;
+    if (score > bestScore) {
+      bestScore = score;
+      bestName = cand.name;
+    }
+  }
+  return bestScore >= 0.55 ? bestName : "";
 }
 
 export function Step1Connect({
@@ -353,6 +407,9 @@ export function Step1Connect({
   const [linkProposals, setLinkProposals] = useState<ProposedForeignKeyEdge[]>([]);
   const [linksMessage, setLinksMessage] = useState<string | null>(null);
   const [promotingLinkKey, setPromotingLinkKey] = useState<string | null>(null);
+  const [linkedParents, setLinkedParents] = useState<
+    Record<string, { parentEntity: string; column: string }>
+  >({});
 
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState<{
@@ -441,7 +498,11 @@ export function Step1Connect({
       }
       for (const ent of source.entities) {
         if (!next[ent.name] || !target.entities.some((t) => t.name === next[ent.name])) {
-          next[ent.name] = defaultTargetMatch(ent.name, target.entities);
+          next[ent.name] = defaultTargetMatch(
+            ent.name,
+            target.entities,
+            target.tile === "file"
+          );
         }
       }
       return next;
@@ -1115,9 +1176,14 @@ export function Step1Connect({
       return;
     }
 
-    if (outcome.status === "ready_to_probe") {
+    const resolvedUrlCandidate = (outcome.instance_url ?? "").trim();
+    if (
+      outcome.status === "ready_to_probe" ||
+      ((outcome.status as string) === "completed" && !outcome.conn_id) ||
+      (outcome.status === "needs_url" && Boolean(resolvedUrlCandidate))
+    ) {
       const resolvedProfile = outcome.auth_profile ?? outcome.profile_name;
-      const resolvedInstanceUrl = outcome.instance_url ?? undefined;
+      const resolvedInstanceUrl = resolvedUrlCandidate || undefined;
       setSide((prev) => ({
         ...prev,
         probing: true,
@@ -1560,8 +1626,12 @@ export function Step1Connect({
             )
         )
       );
+      setLinkedParents((prev) => ({
+        ...prev,
+        [edge.source_entity]: { parentEntity: edge.target_entity, column: edge.target_col },
+      }));
       setLinksMessage(
-        `Linked ${edge.source_entity}.${edge.source_col} to ${edge.target_entity}.${edge.target_col}.`
+        `${edge.source_entity} records will wait for matching ${edge.target_entity} records (linked by ${edge.target_col}).`
       );
     } catch (err) {
       setLinksMessage(err instanceof Error ? err.message : "Could not confirm link.");
@@ -1608,7 +1678,9 @@ export function Step1Connect({
     .filter((ent) => checkedSources[ent.name])
     .map((ent) => ({
       sourceEntity: ent.name,
-      targetEntity: pairMap[ent.name] || defaultTargetMatch(ent.name, target.entities),
+      targetEntity:
+        pairMap[ent.name] ||
+        defaultTargetMatch(ent.name, target.entities, target.tile === "file"),
     }));
 
   const totalCatalogCount = Math.max(source.entitiesTotal, source.entities.length);
@@ -1623,7 +1695,9 @@ export function Step1Connect({
       : searchedEntities;
 
   const bothConnected = Boolean(source.conn && target.conn);
-  const canContinue = bothConnected && selectedPairs.length > 0 && !continuing;
+  const allSelectedHaveTarget =
+    selectedPairs.length > 0 && selectedPairs.every((p) => Boolean(p.targetEntity.trim()));
+  const canContinue = bothConnected && allSelectedHaveTarget && !continuing;
 
   const handleContinue = async () => {
     if (continuingRef.current) return;
@@ -1775,7 +1849,7 @@ export function Step1Connect({
                 {side.uploadNote}
               </div>
             )}
-            {isSource && side.tile === "file" && side.conn && (
+            {isSource && side.tile === "file" && side.conn && !side.adjustingHeaderRow && (
               <div
                 data-testid="source-header-row-summary"
                 className="pl-6 text-[11px] text-gt-slate flex items-center gap-1.5"
@@ -1791,7 +1865,6 @@ export function Step1Connect({
                   onClick={() =>
                     setSource((prev) => ({
                       ...prev,
-                      expanded: true,
                       adjustingHeaderRow: true,
                     }))
                   }
@@ -1799,6 +1872,53 @@ export function Step1Connect({
                   className="text-gt-purple font-medium hover:underline"
                 >
                   Adjust
+                </button>
+              </div>
+            )}
+            {isSource && side.tile === "file" && side.conn && side.adjustingHeaderRow && (
+              <div
+                data-testid="collapsed-header-row-editor"
+                className="pl-6 pt-1 flex flex-wrap items-center gap-3 text-xs"
+              >
+                <label className="flex items-center gap-2 text-gt-slate">
+                  <span>Header row:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={side.headerRow}
+                    data-testid="header-row-input"
+                    onChange={(e) => {
+                      const val = Math.max(1, Number(e.target.value) || 1);
+                      setSource((prev) => ({
+                        ...prev,
+                        headerRow: val,
+                        manualHeaderOverride: true,
+                      }));
+                    }}
+                    className="w-16 border border-gt-border rounded px-2 py-1 text-gt-ink bg-white"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={side.probing}
+                  data-testid="reread-file-btn"
+                  onClick={() => {
+                    if (side.selectedFile) {
+                      void handleSourceFileUpload(side.selectedFile, side.headerRow, false);
+                    }
+                  }}
+                  className="font-medium text-gt-purple hover:underline disabled:opacity-50"
+                >
+                  {side.probing ? "Reading..." : "Re-read file"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSource((prev) => ({ ...prev, adjustingHeaderRow: false }))
+                  }
+                  className="text-gt-slate hover:text-gt-ink"
+                >
+                  Cancel
                 </button>
               </div>
             )}
@@ -3038,7 +3158,13 @@ export function Step1Connect({
             {displayedEntities.map((ent) => {
               const checked = Boolean(checkedSources[ent.name]);
               const matchedTarget =
-                pairMap[ent.name] || defaultTargetMatch(ent.name, target.entities);
+                pairMap[ent.name] ||
+                defaultTargetMatch(ent.name, target.entities, target.tile === "file");
+              const linkedParent = linkedParents[ent.name];
+              const targetOptionExists =
+                Boolean(matchedTarget) &&
+                (target.entities.length === 0 ||
+                  target.entities.some((te) => te.name === matchedTarget));
               return (
                 <div
                   key={ent.name}
@@ -3059,8 +3185,16 @@ export function Step1Connect({
                       className="rounded border-gt-border text-gt-purple focus:ring-gt-purple"
                     />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-medium text-gt-ink truncate">{ent.name}</span>
+                        {linkedParent && (
+                          <span
+                            data-testid={`linked-badge-${ent.name}`}
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-teal-50 border border-gt-teal/60 text-gt-teal shrink-0"
+                          >
+                            Linked to {linkedParent.parentEntity}
+                          </span>
+                        )}
                         {ent.row_count === 0 && (
                           <span
                             data-testid={`empty-entity-badge-${ent.name}`}
@@ -3091,11 +3225,20 @@ export function Step1Connect({
                         setPairMap((prev) => ({ ...prev, [ent.name]: e.target.value }))
                       }
                       aria-label={`Destination table for ${ent.name}`}
-                      className="border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink disabled:opacity-50"
+                      className={`border rounded-md px-2.5 py-1.5 text-xs bg-white disabled:opacity-50 ${
+                        checked && !matchedTarget
+                          ? "border-gt-amber text-gt-slate"
+                          : "border-gt-border text-gt-ink"
+                      }`}
                     >
+                      {(!targetOptionExists || target.entities.length > 0) && (
+                        <option value="">Select destination table...</option>
+                      )}
                       {(checked && target.entities.length > 0
                         ? target.entities
-                        : [{ name: matchedTarget }]
+                        : matchedTarget
+                          ? [{ name: matchedTarget }]
+                          : []
                       ).map((te) => (
                         <option key={te.name} value={te.name}>
                           {te.name}
@@ -3208,7 +3351,12 @@ export function Step1Connect({
             technicalDetail={continueError.technical}
           />
         )}
-        <div className="flex items-center justify-end">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="text-xs text-gt-amber font-medium">
+            {bothConnected && selectedPairs.length > 0 && !allSelectedHaveTarget
+              ? "Select a destination table for every checked source table to continue."
+              : null}
+          </div>
           <button
             type="button"
             disabled={!canContinue}

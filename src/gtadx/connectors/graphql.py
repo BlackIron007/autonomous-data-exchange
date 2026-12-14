@@ -14,7 +14,10 @@ from pydantic import BaseModel
 
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import BatchRetryableError, WriteOperationResult
-from gtadx.connectors.http_resilience import request_with_transient_retry
+from gtadx.connectors.http_resilience import (
+    request_with_transient_retry,
+    send_with_idempotency_fallback,
+)
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -180,6 +183,7 @@ class GraphQLConnector:
         self._catalog: SchemaCatalog | None = None
         self._raw_schema: dict[str, Any] = {}
         self.throttle_pauses: list[float] = []
+        self._supports_idempotency_key: bool = True
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
@@ -367,11 +371,11 @@ class GraphQLConnector:
             )
 
         query = "mutation { " + " ".join(mutation_parts) + " }"
-        extra_headers: dict[str, str] = {}
-        if idempotency_key:
-            extra_headers["Idempotency-Key"] = idempotency_key
-
-        resp = await self._request("POST", "", json={"query": query}, headers=extra_headers)
+        resp = await send_with_idempotency_fallback(
+            self,
+            idempotency_key=idempotency_key,
+            send_fn=lambda hdrs: self._request("POST", "", json={"query": query}, headers=hdrs),
+        )
         if resp.status_code in {429, 502, 503, 504}:
             raise BatchRetryableError(
                 f"GraphQL transient HTTP {resp.status_code}",

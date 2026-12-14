@@ -171,6 +171,7 @@ export function Step4TransferReport({
 
   const [showRawLog, setShowRawLog] = useState(false);
   const [showFixTech, setShowFixTech] = useState(false);
+  const [expandedErrorGroups, setExpandedErrorGroups] = useState<Record<string, boolean>>({});
   const [fixing, setFixing] = useState(false);
   const [fixMessage, setFixMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<{
@@ -229,7 +230,14 @@ export function Step4TransferReport({
         const gateMerged = Object.values(gateMergedMap).reduce((sum, n) => sum + (n ?? 0), 0);
         setDuplicatesCleaned(reconMerged || gateMerged);
 
-        if (aiEnabled && q && (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)) {
+        const hasDataValidationRows =
+          q?.quarantined.some((item) => item.error_category !== "system_protocol") ?? false;
+        if (
+          aiEnabled &&
+          q &&
+          hasDataValidationRows &&
+          (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)
+        ) {
           const plan = await transport.proposeSelfHeal(runId).catch(() => null);
           setHealPlan(plan);
         } else {
@@ -602,7 +610,47 @@ export function Step4TransferReport({
       )}
 
       {/* Fix Paused Records Card */}
-      {hasPausedRecords && (
+      {hasPausedRecords && (() => {
+        const groupsMap = new Map<
+          string,
+          {
+            key: string;
+            category: "data_validation" | "system_protocol";
+            humanSummary: string;
+            rawErrors: string[];
+            records: NonNullable<typeof quarantine>["quarantined"];
+          }
+        >();
+        for (const q of quarantine?.quarantined ?? []) {
+          const cat = q.error_category ?? "data_validation";
+          const summary =
+            q.human_summary ?? "Destination validation rule paused this record.";
+          const sigKey = `${cat}::${summary}`;
+          let existing = groupsMap.get(sigKey);
+          if (!existing) {
+            existing = {
+              key: sigKey,
+              category: cat,
+              humanSummary: summary,
+              rawErrors: [],
+              records: [],
+            };
+            groupsMap.set(sigKey, existing);
+          }
+          existing.records.push(q);
+          if (q.error_message && !existing.rawErrors.includes(q.error_message)) {
+            existing.rawErrors.push(q.error_message);
+          }
+        }
+        const errorGroups = Array.from(groupsMap.values());
+        const hasOnlyProtocolErrors =
+          errorGroups.length > 0 &&
+          errorGroups.every((g) => g.category === "system_protocol");
+        const uniqueRawErrors = Array.from(
+          new Set(errorGroups.flatMap((g) => g.rawErrors))
+        );
+
+        return (
         <section
           data-testid="fix-paused-records-card"
           className="bg-white border border-gt-amber rounded-lg p-6 space-y-4"
@@ -614,12 +662,14 @@ export function Step4TransferReport({
                 <span>Fix Paused Records</span>
               </h2>
               <p className="text-sm text-gt-slate">
-                {aiEnabled
-                  ? "Some records were paused by destination validation rules. Review the suggested fix and retry in one click."
-                  : "Some records were paused by destination validation rules. Review the details below to fix them in your source data."}
+                {hasOnlyProtocolErrors
+                  ? "Some records were paused by a destination connection or request policy rather than invalid field data."
+                  : aiEnabled
+                    ? "Some records were paused by destination validation rules. Review the suggested fix and retry in one click."
+                    : "Some records were paused by destination validation rules. Review the details below to fix them in your source data."}
               </p>
             </div>
-            {aiEnabled && (
+            {aiEnabled && !hasOnlyProtocolErrors && (
               <button
                 type="button"
                 disabled={fixing}
@@ -637,7 +687,7 @@ export function Step4TransferReport({
             )}
           </div>
 
-          {!aiEnabled && (
+          {!aiEnabled && !hasOnlyProtocolErrors && (
             <div
               data-testid="ai-repair-disabled-note"
               className="border border-gt-border bg-gt-canvas/60 rounded-md px-3.5 py-2.5 text-xs text-gt-slate"
@@ -646,25 +696,79 @@ export function Step4TransferReport({
             </div>
           )}
 
+          {hasOnlyProtocolErrors && (
+            <div
+              data-testid="protocol-error-guidance-note"
+              className="border border-gt-amber/60 bg-amber-50/50 rounded-md px-3.5 py-2.5 text-xs text-gt-ink"
+            >
+              System/request errors cannot be repaired by editing row data. Check destination permissions, API settings, or technical details below, then retry.
+            </div>
+          )}
+
           <div className="space-y-2.5 text-xs">
-            {quarantine?.quarantined.map((q) => (
-              <div
-                key={`${q.entity}-${q.source_id}`}
-                className="border border-gt-coral/50 bg-red-50/40 rounded-md p-3 space-y-1"
-              >
-                <div className="font-semibold text-gt-ink">
-                  {q.entity} #{q.source_id}
+            {errorGroups.map((group, gIdx) => {
+              const isExpanded = Boolean(expandedErrorGroups[group.key]);
+              const isSingle = group.records.length === 1;
+              const isProtocol = group.category === "system_protocol";
+              return (
+                <div
+                  key={group.key}
+                  data-testid={`paused-error-group-${gIdx}`}
+                  className={`border rounded-md p-3 space-y-1.5 ${
+                    isProtocol
+                      ? "border-gt-amber/60 bg-amber-50/40"
+                      : "border-gt-coral/50 bg-red-50/40"
+                  }`}
+                >
+                  {isSingle ? (
+                    <>
+                      <div className="font-semibold text-gt-ink">
+                        {group.records[0].entity} #{group.records[0].source_id}
+                      </div>
+                      <div className="text-gt-ink">{group.humanSummary}</div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-gt-ink">
+                          {group.records.length} records paused — {group.humanSummary}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedErrorGroups((prev) => ({
+                              ...prev,
+                              [group.key]: !prev[group.key],
+                            }))
+                          }
+                          data-testid={`inspect-error-group-${gIdx}`}
+                          className="text-[11px] font-medium text-gt-purple hover:underline shrink-0"
+                        >
+                          {isExpanded ? "Hide records" : "Click to inspect records"}
+                        </button>
+                      </div>
+                      {isExpanded && (
+                        <div className="max-h-36 overflow-y-auto pt-1 flex flex-wrap gap-1.5">
+                          {group.records.slice(0, 100).map((rec) => (
+                            <span
+                              key={`${rec.entity}-${rec.source_id}`}
+                              className="px-2 py-0.5 rounded bg-white border border-gt-border text-[11px] text-gt-ink"
+                            >
+                              {rec.entity} #{rec.source_id}
+                            </span>
+                          ))}
+                          {group.records.length > 100 && (
+                            <span className="text-[11px] text-gt-slate px-1 py-0.5">
+                              +{group.records.length - 100} more
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
-                <div className="text-gt-ink">
-                  {q.human_summary ?? "Destination validation rule paused this record."}
-                </div>
-                {showFixTech && q.error_message && (
-                  <div className="font-mono text-[11px] text-gt-slate pt-1">
-                    {q.error_message}
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
 
             {(quarantine?.blocked_on_parent.length ?? 0) > 0 && (
               <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/40 space-y-1.5">
@@ -680,7 +784,7 @@ export function Step4TransferReport({
             )}
           </div>
 
-          {aiEnabled && healPlan && healPlan.proposals.length > 0 && (
+          {aiEnabled && !hasOnlyProtocolErrors && healPlan && healPlan.proposals.length > 0 && (
             <div className="border border-gt-border rounded-md p-4 bg-gt-canvas/50 space-y-2 text-xs">
               <div className="font-semibold text-gt-ink">Suggested automatic fix</div>
               {healPlan.proposals.map((p) => (
@@ -691,7 +795,7 @@ export function Step4TransferReport({
             </div>
           )}
 
-          {((quarantine?.quarantined.some((q) => Boolean(q.error_message))) ||
+          {(uniqueRawErrors.length > 0 ||
             (aiEnabled && healPlan && healPlan.proposals.length > 0)) && (
             <div>
               <button
@@ -707,17 +811,30 @@ export function Step4TransferReport({
                 )}
                 <span>Show technical details</span>
               </button>
-              {showFixTech && aiEnabled && healPlan && healPlan.proposals.length > 0 && (
-                <pre className="mt-2 p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
-                  {healPlan.proposals
-                    .map((p) => `${p.rationale}\nSET ${p.target_field} = ${p.repair_sql}`)
-                    .join("\n\n")}
-                </pre>
+              {showFixTech && (
+                <div className="mt-2 space-y-2">
+                  {uniqueRawErrors.length > 0 && (
+                    <pre
+                      data-testid="paused-tech-errors-pre"
+                      className="p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto max-h-40 overflow-y-auto whitespace-pre-wrap"
+                    >
+                      {uniqueRawErrors.join("\n")}
+                    </pre>
+                  )}
+                  {aiEnabled && healPlan && healPlan.proposals.length > 0 && (
+                    <pre className="p-2.5 rounded bg-white border border-gt-border font-mono text-[11px] text-gt-slate overflow-x-auto">
+                      {healPlan.proposals
+                        .map((p) => `${p.rationale}\nSET ${p.target_field} = ${p.repair_sql}`)
+                        .join("\n\n")}
+                    </pre>
+                  )}
+                </div>
               )}
             </div>
           )}
         </section>
-      )}
+        );
+      })()}
 
       {/* Transfer Timeline */}
       <section

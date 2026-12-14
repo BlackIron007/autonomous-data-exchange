@@ -20,7 +20,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
 _CURRENCY_DOT_DEC_RE = re.compile(
     r"^\s*([+-]?)\s*(?:[$₹€£¥]|INR|USD|EUR|GBP|CAD|AUD|SGD|JPY)?\s*([+-]?)\s*"
-    r"((?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:\.\d+)?)\s*"
+    r"((?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:[,\s]\d{3})+|\d+)(?:\.\d+)?)\s*"
     r"(?:[$₹€£¥]|INR|USD|EUR|GBP|CAD|AUD|SGD|JPY)?\s*$",
     re.IGNORECASE,
 )

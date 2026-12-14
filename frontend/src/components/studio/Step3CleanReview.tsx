@@ -1044,19 +1044,23 @@ export function Step3CleanReview({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40">
                 <div className="text-gt-slate">Records to transfer</div>
-                <div className="text-xl font-semibold text-gt-ink mt-1">
+                <div className="text-2xl font-bold tabular-nums text-gt-ink mt-1">
                   {totalEstimatedWrites.toLocaleString()}
                 </div>
               </div>
               <div className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40">
                 <div className="text-gt-slate">Destination tables</div>
-                <div className="text-xl font-semibold text-gt-ink mt-1">
+                <div className="text-2xl font-bold tabular-nums text-gt-ink mt-1">
                   {safety.affected_entities.length}
                 </div>
               </div>
               <div className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40">
-                <div className="text-gt-slate">Active rules &amp; triggers</div>
-                <div className="text-xl font-semibold text-gt-ink mt-1">
+                <div className="text-gt-slate">Target rules &amp; triggers</div>
+                <div
+                  className={`text-2xl font-bold tabular-nums mt-1 ${
+                    safety.side_effects.length === 0 ? "text-gt-teal" : "text-gt-amber"
+                  }`}
+                >
                   {safety.side_effects.length}
                 </div>
               </div>
@@ -1082,60 +1086,67 @@ export function Step3CleanReview({
               </div>
             )}
 
-            {safety.side_effects.length > 0 && (
-              <div className="space-y-2">
-                <div className="font-semibold text-gt-ink">Destination automations detected</div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {safety.side_effects.map((eff) => (
-                    <div
-                      key={`${eff.entity}-${eff.name}`}
-                      className="border border-gt-border rounded-md p-3 bg-gt-canvas/30 space-y-1"
-                    >
-                      <div className="font-semibold text-gt-ink">{eff.name}</div>
-                      <div className="text-gt-slate">{eff.description}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
             {(() => {
               const filteredWarnings =
                 safety.sequence_findings.length > 0
-                  ? safety.warnings.filter(
-                      (w) =>
-                        !/auto.?number|sequence/i.test(w)
-                    )
+                  ? safety.warnings.filter((w) => !/auto.?number|sequence/i.test(w))
                   : safety.warnings;
-              if (filteredWarnings.length === 0) return null;
-              const isCollapsible = filteredWarnings.length > 3;
-              const visibleWarnings =
+              const combinedNotices: Array<{ id: string; text: string }> = filteredWarnings.map(
+                (w, idx) => ({ id: `warn-${idx}-${w}`, text: w })
+              );
+              for (const eff of safety.side_effects) {
+                const prefix =
+                  eff.entity && eff.entity !== "*" ? `${eff.entity}: ` : "";
+                const line = `${prefix}${eff.description || eff.name}`;
+                const alreadyMentioned = combinedNotices.some(
+                  (n) => n.text.includes(eff.name) || n.text === line
+                );
+                if (!alreadyMentioned) {
+                  combinedNotices.push({
+                    id: `eff-${eff.entity}-${eff.name}`,
+                    text: line,
+                  });
+                }
+              }
+              if (combinedNotices.length === 0) return null;
+              const isCollapsible = combinedNotices.length > 3;
+              const visibleNotices =
                 isCollapsible && !showAllWarnings
-                  ? filteredWarnings.slice(0, 2)
-                  : filteredWarnings;
+                  ? combinedNotices.slice(0, 2)
+                  : combinedNotices;
               return (
                 <div
                   data-testid="safety-notices-box"
-                  className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3.5 space-y-1.5"
+                  className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3.5 space-y-2"
                 >
-                  {visibleWarnings.map((w) => (
-                    <div key={w} className="flex items-start gap-2 text-gt-ink">
-                      <AlertTriangle className="w-4 h-4 text-gt-amber shrink-0 mt-0.5" strokeWidth={1.75} />
-                      <span>{w}</span>
-                    </div>
-                  ))}
-                  {isCollapsible && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllWarnings((prev) => !prev)}
-                      data-testid="toggle-safety-warnings-btn"
-                      className="pt-1 text-xs font-medium text-gt-purple hover:underline"
-                    >
-                      {showAllWarnings
-                        ? "Show fewer notices"
-                        : `Show all ${filteredWarnings.length} notices`}
-                    </button>
-                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-gt-ink">
+                      Destination rules &amp; notices ({combinedNotices.length})
+                    </span>
+                    {isCollapsible && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllWarnings((prev) => !prev)}
+                        data-testid="toggle-safety-warnings-btn"
+                        className="text-xs font-medium text-gt-purple hover:underline shrink-0"
+                      >
+                        {showAllWarnings
+                          ? "Show fewer notices"
+                          : `Show all ${combinedNotices.length} notices`}
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-[260px] overflow-y-auto space-y-1.5 pr-1">
+                    {visibleNotices.map((item) => (
+                      <div key={item.id} className="flex items-start gap-2 text-gt-ink">
+                        <AlertTriangle
+                          className="w-4 h-4 text-gt-amber shrink-0 mt-0.5"
+                          strokeWidth={1.75}
+                        />
+                        <span>{item.text}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               );
             })()}
