@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import html
@@ -718,7 +719,7 @@ def create_control_plane_app(
         session_id: str = Depends(_get_session_id),
     ) -> Response:
         try:
-            data, mime, fname = mgr.export_connection_data(
+            data, mime, fname = await mgr.export_connection_data_async(
                 conn_id, fmt=format, entity=entity, session_id=session_id
             )
             safe_fname = re.sub(r"[^A-Za-z0-9_.-]+", "_", fname).strip("._") or f"export.{format}"
@@ -769,7 +770,7 @@ def create_control_plane_app(
             max_upload_bytes=settings.max_upload_bytes,
         )
         try:
-            return mgr.register_file_upload(
+            return await mgr.register_file_upload_async(
                 conn_id=conn_id,
                 filename=fname,
                 payload=payload,
@@ -1291,13 +1292,15 @@ def create_control_plane_app(
         session_id: str = Depends(_get_session_id),
     ):
         try:
-            cert, html_doc = mgr.generate_certificate(run_id, session_id=session_id)
+            cert, html_doc = await asyncio.to_thread(
+                mgr.generate_certificate, run_id, session_id=session_id
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if format == "html":
             return HTMLResponse(content=html_doc)
         if format == "pdf":
-            pdf_bytes = mgr.cert_gen.render_pdf(cert)
+            pdf_bytes = await asyncio.to_thread(mgr.cert_gen.render_pdf, cert)
             safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_id).strip("_") or "report"
             return Response(
                 content=pdf_bytes,

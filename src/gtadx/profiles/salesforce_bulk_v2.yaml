@@ -62,6 +62,7 @@ default_entity:
       operation: upsert
       externalIdFieldName: ""
       contentType: CSV
+      lineEnding: LF
     job_id_jmespath: id
     upload_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/batches
     upload_method: PUT

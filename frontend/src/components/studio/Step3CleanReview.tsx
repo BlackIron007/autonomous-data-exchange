@@ -78,6 +78,7 @@ interface Step3CleanReviewProps {
   entityNames: string[];
   aiEnabled?: boolean;
   onBack: () => void;
+  onFixInStep2?: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep3: (runSummary: RunSummary) => void;
 }
@@ -122,6 +123,7 @@ export function Step3CleanReview({
   entityNames,
   aiEnabled = true,
   onBack,
+  onFixInStep2,
   onToast,
   onCompleteStep3,
 }: Step3CleanReviewProps) {
@@ -1084,6 +1086,45 @@ export function Step3CleanReview({
                     </p>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {(safety.data_readiness_issues?.length ?? 0) > 0 && (
+              <div
+                data-testid="data-readiness-warnings-card"
+                className="border border-gt-amber/70 bg-amber-50/70 rounded-md p-3.5 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-gt-ink">
+                    <AlertTriangle
+                      className="w-4 h-4 text-gt-amber shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span>Data Readiness Warnings</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => (onFixInStep2 ?? onBack)()}
+                    data-testid="fix-in-step2-btn"
+                    className="px-3 py-1 rounded-md border border-gt-amber/60 bg-white text-xs font-semibold text-gt-ink hover:bg-amber-50 shrink-0"
+                  >
+                    Fix in Step 2
+                  </button>
+                </div>
+                <ul className="space-y-1 text-gt-ink">
+                  {(safety.data_readiness_issues ?? []).map((issue, idx) => (
+                    <li
+                      key={`${issue.entity}-${issue.field}-${issue.issue_type}-${idx}`}
+                      className="flex items-start gap-2"
+                    >
+                      <span className="text-gt-amber font-bold">·</span>
+                      <span>{issue.summary}</span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="text-[11px] text-gt-slate">
+                  You can fix these in Step 2 now, or proceed and fix paused rows after transfer.
+                </p>
               </div>
             )}
 

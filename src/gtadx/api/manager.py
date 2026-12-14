@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 import re
 import secrets
@@ -32,6 +33,7 @@ from gtadx.api.models import (
     CompileMappingRequest,
     ConnectionSummary,
     CreateVirtualEntityRequest,
+    DataReadinessIssue,
     EntityListItem,
     MappingPreviewRequest,
     MappingPreviewResponse,
@@ -104,6 +106,7 @@ from gtadx.engine.runner import (
     build_schema_gate_artifact,
     cleanup_run_stage_db,
     get_run_stage_db_path,
+    profile_clean_table_readiness,
 )
 from gtadx.engine.self_heal import (
     QuarantineSelfHealer,
@@ -114,6 +117,7 @@ from gtadx.engine.self_heal import (
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import build_field_projection_sql, pad_missing_source_fields
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
+from gtadx.hygiene.dedup import MergeProposal
 from gtadx.hygiene.normalize import (
     cleanse_table,
     standardize_table_for_mapping,
@@ -1049,6 +1053,25 @@ class ControlPlaneManager:
             sync_mode=opts.sync_mode,
             watermark_column=opts.watermark_column,
             upload_diagnostics=connector.diagnostics(),
+        )
+
+    async def register_file_upload_async(
+        self,
+        *,
+        conn_id: str,
+        filename: str,
+        payload: bytes,
+        options: FileUploadOptions | None = None,
+        session_id: str = "default",
+    ) -> ConnectionSummary:
+        """Offload CPU/disk DuckDB file upload ingestion off the event loop."""
+        return await asyncio.to_thread(
+            self.register_file_upload,
+            conn_id=conn_id,
+            filename=filename,
+            payload=payload,
+            options=options,
+            session_id=session_id,
         )
 
     async def register_sqlite_upload(
@@ -2254,8 +2277,10 @@ class ControlPlaneManager:
         ):
             rows = cached_entry[0].to_pylist()[:limit]
         elif req.source_conn_id in self._file_connectors:
-            rows = self._file_connectors[req.source_conn_id].sample_rows(
-                req.entity_mapping.source_entity, limit=limit
+            rows = await asyncio.to_thread(
+                self._file_connectors[req.source_conn_id].sample_rows,
+                req.entity_mapping.source_entity,
+                limit=limit,
             )
             tbl = pa.Table.from_pylist(rows) if rows else pa.table({})
             self._preview_sample_cache[cache_key] = (
@@ -2297,7 +2322,8 @@ class ControlPlaneManager:
                 r.setdefault(fld.name, fld.default)
 
         src_table = pa.Table.from_pylist(copied_rows)
-        xray = self.runner.transformer.preview_transform(
+        xray = await asyncio.to_thread(
+            self.runner.transformer.preview_transform,
             source_table=src_table,
             mapping=req.entity_mapping,
             target_schema=tgt_ent,
@@ -2320,7 +2346,9 @@ class ControlPlaneManager:
         columns: list[str] | None = None,
     ) -> pa.Table | None:
         if conn_id in self._file_connectors:
-            rows = self._file_connectors[conn_id].sample_rows(entity_name, limit=limit)
+            rows = await asyncio.to_thread(
+                self._file_connectors[conn_id].sample_rows, entity_name, limit=limit
+            )
             if columns and rows:
                 col_set = set(columns)
                 rows = [{k: v for k, v in r.items() if k in col_set} for r in rows]
@@ -2590,97 +2618,118 @@ class ControlPlaneManager:
         run_sid = self._run_session.get(run_id, "default")
         source_catalog = await self.get_catalog(source_conn_id, session_id=run_sid)
         target_catalog = await self.get_catalog(target_conn_id, session_id=run_sid)
-        raw_counts: dict[str, int] = {}
-        excluded_counts: dict[str, int] = {}
-        merged_counts: dict[str, int] = {}
-        total_clean_counts = {
-            "country_standardized": 0,
-            "numeric_cleaned": 0,
-            "dates_standardized": 0,
-        }
-        proposals = []
-
+        raw_samples_by_source: dict[str, pa.Table | None] = {}
         stage_db_path = get_run_stage_db_path(run_id, self.settings)
-        stage_con = (
-            open_duckdb(stage_db_path, read_only=True, settings=self.settings)
-            if stage_db_path.exists()
-            else None
-        )
-        try:
-            stage_tables: set[str] = set()
-            if stage_con is not None:
-                stage_tables = {
-                    str(r[0])
-                    for r in stage_con.execute(
-                        "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = 'main'"
-                    ).fetchall()
-                }
-            for idx, em in enumerate(mapping.entities, start=1):
-                src_name = em.source_entity
-                src_schema = source_catalog.entities[src_name]
-                tgt_schema = target_catalog.entities.get(em.target_entity)
-                raw_stage_tbl = f"raw_{idx}"
-                if stage_con is not None and raw_stage_tbl in stage_tables:
-                    raw_tbl = stage_con.sql(
-                        f'SELECT * FROM "{raw_stage_tbl}" LIMIT 50000'
-                    ).to_arrow_table()
-                else:
-                    raw_tbl = await self._sample_entity_table(source_conn_id, src_name, limit=50000)
-                if raw_tbl is None:
-                    raw_counts[src_name] = 0
-                    excluded_counts[src_name] = 0
-                    merged_counts[src_name] = 0
-                    continue
+        if not stage_db_path.exists():
+            for em in mapping.entities:
+                raw_samples_by_source[em.source_entity] = await self._sample_entity_table(
+                    source_conn_id, em.source_entity, limit=50000
+                )
 
-                raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
-                raw_counts[src_name] = raw_tbl.num_rows
-                if tgt_schema is not None:
-                    raw_tbl, ent_clean = standardize_table_for_mapping(
-                        raw_tbl,
-                        mapping=em,
-                        target_schema=tgt_schema,
-                        source_schema=src_schema,
+        def _compute_rehash_sync() -> tuple[
+            dict[str, int],
+            dict[str, int],
+            dict[str, int],
+            dict[str, int],
+            list[MergeProposal],
+        ]:
+            loc_raw: dict[str, int] = {}
+            loc_excl: dict[str, int] = {}
+            loc_merged: dict[str, int] = {}
+            loc_clean = {
+                "country_standardized": 0,
+                "numeric_cleaned": 0,
+                "dates_standardized": 0,
+            }
+            loc_props: list[MergeProposal] = []
+            stage_con = (
+                open_duckdb(stage_db_path, read_only=True, settings=self.settings)
+                if stage_db_path.exists()
+                else None
+            )
+            try:
+                stage_tables: set[str] = set()
+                if stage_con is not None:
+                    stage_tables = {
+                        str(r[0])
+                        for r in stage_con.execute(
+                            "SELECT table_name FROM information_schema.tables "
+                            "WHERE table_schema = 'main'"
+                        ).fetchall()
+                    }
+                for idx, em in enumerate(mapping.entities, start=1):
+                    src_name = em.source_entity
+                    src_schema = source_catalog.entities[src_name]
+                    tgt_schema = target_catalog.entities.get(em.target_entity)
+                    raw_stage_tbl = f"raw_{idx}"
+                    if stage_con is not None and raw_stage_tbl in stage_tables:
+                        raw_tbl: pa.Table | None = stage_con.sql(
+                            f'SELECT * FROM "{raw_stage_tbl}" LIMIT 50000'
+                        ).to_arrow_table()
+                    else:
+                        raw_tbl = raw_samples_by_source.get(src_name)
+                    if raw_tbl is None:
+                        loc_raw[src_name] = 0
+                        loc_excl[src_name] = 0
+                        loc_merged[src_name] = 0
+                        continue
+
+                    raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
+                    loc_raw[src_name] = raw_tbl.num_rows
+                    if tgt_schema is not None:
+                        raw_tbl, ent_clean = standardize_table_for_mapping(
+                            raw_tbl,
+                            mapping=em,
+                            target_schema=tgt_schema,
+                            source_schema=src_schema,
+                        )
+                        for k, v in ent_clean.items():
+                            loc_clean[k] = loc_clean.get(k, 0) + v
+                    excl_cnt = 0
+                    if em.business_rules:
+                        rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
+                        raw_tbl, excl_cnt = self.rule_engine.apply_rules(
+                            table=raw_tbl, rules=rules
+                        )
+                    loc_excl[src_name] = excl_cnt
+
+                    fuzzy_fields, blocking, scope_fields = resolve_dedup_config(
+                        em, src_schema, list(raw_tbl.column_names)
                     )
-                    for k, v in ent_clean.items():
-                        total_clean_counts[k] = total_clean_counts.get(k, 0) + v
-                excl_cnt = 0
-                if em.business_rules:
-                    rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
-                    raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
-                excluded_counts[src_name] = excl_cnt
+                    hints = {
+                        f.name: f.semantic_hint
+                        for f in src_schema.fields
+                        if f.semantic_hint is not None
+                    }
+                    cleansed = cleanse_table(
+                        raw_tbl,
+                        semantic_hints=hints,
+                        match_columns=fuzzy_fields or None,
+                    )
+                    dedup = self.runner.deduplicator.deduplicate(
+                        entity=src_name,
+                        table=cleansed,
+                        primary_key=src_schema.primary_key,
+                        fuzzy_fields=fuzzy_fields,
+                        blocking_field=blocking,
+                        threshold=em.fuzzy_threshold,
+                        excluded_cluster_ids=set(em.excluded_cluster_ids) or None,
+                        included_cluster_ids=set(em.included_cluster_ids) or None,
+                        exact_scope_fields=scope_fields or None,
+                        entity_schema=src_schema,
+                    )
+                    loc_merged[src_name] = dedup.input_row_count - dedup.output_row_count
+                    loc_props.extend(dedup.proposals)
+            finally:
+                if stage_con is not None:
+                    stage_con.close()
+            return loc_raw, loc_excl, loc_merged, loc_clean, loc_props
 
-                fuzzy_fields, blocking, scope_fields = resolve_dedup_config(
-                    em, src_schema, list(raw_tbl.column_names)
-                )
-                hints = {
-                    f.name: f.semantic_hint
-                    for f in src_schema.fields
-                    if f.semantic_hint is not None
-                }
-                cleansed = cleanse_table(
-                    raw_tbl,
-                    semantic_hints=hints,
-                    match_columns=fuzzy_fields or None,
-                )
-                dedup = self.runner.deduplicator.deduplicate(
-                    entity=src_name,
-                    table=cleansed,
-                    primary_key=src_schema.primary_key,
-                    fuzzy_fields=fuzzy_fields,
-                    blocking_field=blocking,
-                    threshold=em.fuzzy_threshold,
-                    excluded_cluster_ids=set(em.excluded_cluster_ids) or None,
-                    included_cluster_ids=set(em.included_cluster_ids) or None,
-                    exact_scope_fields=scope_fields or None,
-                    entity_schema=src_schema,
-                )
-                merged_counts[src_name] = dedup.input_row_count - dedup.output_row_count
-                proposals.extend(dedup.proposals)
-        finally:
-            if stage_con is not None:
-                stage_con.close()
+        raw_counts, excluded_counts, merged_counts, total_clean_counts, proposals = (
+            await asyncio.to_thread(_compute_rehash_sync)
+        )
 
+        entity_warnings = list((artifact.get("payload") or {}).get("entity_warnings") or [])
         hygiene_artifact = build_hygiene_gate_artifact(
             raw_counts=raw_counts,
             excluded_by_rule=excluded_counts,
@@ -2688,7 +2737,136 @@ class ControlPlaneManager:
             mapping=mapping,
             auto_clean_counts=total_clean_counts,
             proposals=proposals,
-            entity_warnings=list((artifact.get("payload") or {}).get("entity_warnings") or []),
+            entity_warnings=entity_warnings,
+        )
+        self.runner._hygiene_cache[run_id] = {
+            "raw_counts": dict(raw_counts),
+            "excluded_by_rule": dict(excluded_counts),
+            "merged_duplicates": dict(merged_counts),
+            "auto_clean_counts": dict(total_clean_counts),
+            "entity_warnings": list(entity_warnings),
+            "proposals": [p.model_copy(deep=True) for p in proposals],
+        }
+        self.runner._readiness_cache.pop(run_id, None)
+        new_hash = compute_artifact_hash(hygiene_artifact)
+        self.runner.ledger.save_gate_artifact(
+            run_id=run_id,
+            gate=GateName.HYGIENE_APPROVAL,
+            artifact_hash=new_hash,
+            artifact_payload=hygiene_artifact,
+        )
+        return new_hash
+
+    async def _recompute_hygiene_from_cache(
+        self, run_id: str, *, cleaned_set: set[str]
+    ) -> str | None:
+        """Update merge veto states in O(len(proposals)) without re-reading source data."""
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            return None
+        mapping: MappingSpec = cfg["mapping"]
+        cached = self.runner._hygiene_cache.get(run_id)
+        if cached is None:
+            stage_db_path = get_run_stage_db_path(run_id, self.settings)
+            if stage_db_path.exists():
+
+                def _load_stage_cache() -> dict[str, Any] | None:
+                    scon = open_duckdb(stage_db_path, read_only=True, settings=self.settings)
+                    try:
+                        tbls = {
+                            str(r[0])
+                            for r in scon.execute(
+                                "SELECT table_name FROM information_schema.tables "
+                                "WHERE table_schema = 'main'"
+                            ).fetchall()
+                        }
+                        if "_stage_meta" not in tbls:
+                            return None
+                        rows = scon.execute("SELECT * FROM _stage_meta").fetchall()
+                        cols = [d[0] for d in scon.description]
+                        l_raw: dict[str, int] = {}
+                        l_excl: dict[str, int] = {}
+                        l_merged: dict[str, int] = {}
+                        l_clean = {
+                            "country_standardized": 0,
+                            "numeric_cleaned": 0,
+                            "dates_standardized": 0,
+                        }
+                        l_warn: list[dict[str, str]] = []
+                        l_props: list[MergeProposal] = []
+                        for r in rows:
+                            rec = dict(zip(cols, r, strict=True))
+                            sname = str(rec["source_entity"])
+                            warn = rec.get("entity_warning")
+                            if warn:
+                                l_warn.append({"entity": sname, "reason": str(warn)})
+                            l_raw[sname] = int(rec.get("raw_rows") or 0)
+                            l_excl[sname] = int(rec.get("excluded_rows") or 0)
+                            l_merged[sname] = int(rec.get("merged_rows") or 0)
+                            l_clean["country_standardized"] += int(rec.get("country_cnt") or 0)
+                            l_clean["numeric_cleaned"] += int(rec.get("numeric_cnt") or 0)
+                            l_clean["dates_standardized"] += int(rec.get("dates_cnt") or 0)
+                            for rp in json.loads(str(rec.get("proposals_json") or "[]")):
+                                l_props.append(MergeProposal.model_validate(rp))
+                        return {
+                            "raw_counts": l_raw,
+                            "excluded_by_rule": l_excl,
+                            "merged_duplicates": l_merged,
+                            "auto_clean_counts": l_clean,
+                            "entity_warnings": l_warn,
+                            "proposals": l_props,
+                        }
+                    finally:
+                        scon.close()
+
+                cached = await asyncio.to_thread(_load_stage_cache)
+                if cached is not None:
+                    self.runner._hygiene_cache[run_id] = cached
+
+        if cached is None:
+            prev_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+            if prev_art is None:
+                return None
+            prev_payload = prev_art.get("payload") or {}
+            cached = {
+                "raw_counts": dict(prev_payload.get("raw_counts") or {}),
+                "excluded_by_rule": dict(prev_payload.get("excluded_by_rule") or {}),
+                "merged_duplicates": dict(prev_payload.get("merged_duplicates") or {}),
+                "auto_clean_counts": dict(
+                    prev_payload.get("auto_clean_counts")
+                    or {"country_standardized": 0, "numeric_cleaned": 0, "dates_standardized": 0}
+                ),
+                "entity_warnings": list(prev_payload.get("entity_warnings") or []),
+                "proposals": [
+                    MergeProposal.model_validate(p)
+                    for p in (prev_payload.get("proposals") or [])
+                ],
+            }
+            self.runner._hygiene_cache[run_id] = cached
+
+        updated_proposals: list[MergeProposal] = []
+        merged_counts: dict[str, int] = {em.source_entity: 0 for em in mapping.entities}
+        for prop in cached["proposals"]:
+            is_excl = prop.cluster_id in cleaned_set
+            p_copy = prop.model_copy(update={"excluded": is_excl})
+            updated_proposals.append(p_copy)
+            if not is_excl:
+                c_size = p_copy.total_records_in_cluster or len(p_copy.merged_source_ids)
+                merged_counts[p_copy.entity] = merged_counts.get(p_copy.entity, 0) + max(
+                    0, c_size - 1
+                )
+
+        cached["proposals"] = updated_proposals
+        cached["merged_duplicates"] = dict(merged_counts)
+
+        hygiene_artifact = build_hygiene_gate_artifact(
+            raw_counts=cached["raw_counts"],
+            excluded_by_rule=cached["excluded_by_rule"],
+            merged_duplicates=merged_counts,
+            mapping=mapping,
+            auto_clean_counts=cached["auto_clean_counts"],
+            proposals=updated_proposals,
+            entity_warnings=cached["entity_warnings"],
         )
         new_hash = compute_artifact_hash(hygiene_artifact)
         self.runner.ledger.save_gate_artifact(
@@ -2697,6 +2875,7 @@ class ControlPlaneManager:
             artifact_hash=new_hash,
             artifact_payload=hygiene_artifact,
         )
+        self.runner._dirty_veto_runs.add(run_id)
         return new_hash
 
     async def update_merge_vetoes(
@@ -2708,14 +2887,20 @@ class ControlPlaneManager:
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         mapping: MappingSpec = cfg["mapping"]
-        prev_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
-        prev_props = list((prev_art or {}).get("payload", {}).get("proposals", []))
+        cached = self.runner._hygiene_cache.get(run_id)
         known_by_entity: dict[str, set[str]] = {}
-        for p in prev_props:
-            cid_val = str(p.get("cluster_id") or "")
-            ent_val = str(p.get("entity") or "")
-            if cid_val and ent_val:
-                known_by_entity.setdefault(ent_val, set()).add(cid_val)
+        if cached is not None:
+            for p_obj in cached["proposals"]:
+                if p_obj.cluster_id and p_obj.entity:
+                    known_by_entity.setdefault(p_obj.entity, set()).add(p_obj.cluster_id)
+        else:
+            prev_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+            prev_props = list((prev_art or {}).get("payload", {}).get("proposals", []))
+            for p in prev_props:
+                cid_val = str(p.get("cluster_id") or "")
+                ent_val = str(p.get("entity") or "")
+                if cid_val and ent_val:
+                    known_by_entity.setdefault(ent_val, set()).add(cid_val)
 
         cleaned_ids = sorted({str(cid) for cid in excluded_cluster_ids if str(cid).strip()})
         cleaned_set = set(cleaned_ids)
@@ -2729,7 +2914,7 @@ class ControlPlaneManager:
             entity_known = known_by_entity.get(em.source_entity, set())
             em.included_cluster_ids = sorted(cid for cid in entity_known if cid not in cleaned_set)
 
-        gate2_hash = await self._rehash_gate2_for_run(run_id)
+        gate2_hash = await self._recompute_hygiene_from_cache(run_id, cleaned_set=cleaned_set)
         art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
         payload = art["payload"] if art else {}
         return MergeVetoResponse(
@@ -2878,6 +3063,21 @@ class ControlPlaneManager:
             raise ValueError(f"Connection {conn_id!r} is not a file_export connection")
         return exp_conn.export_bytes(fmt=fmt, entity=entity)
 
+    async def export_connection_data_async(
+        self,
+        conn_id: str,
+        *,
+        fmt: Literal["xlsx", "csv"] = "xlsx",
+        entity: str | None = None,
+        session_id: str = "default",
+    ) -> tuple[bytes, str, str]:
+        """Serialize staged target data off the event loop."""
+        self._assert_conn_access(conn_id, session_id)
+        exp_conn = self._export_connectors.get(conn_id)
+        if exp_conn is None:
+            raise ValueError(f"Connection {conn_id!r} is not a file_export connection")
+        return await exp_conn.export_bytes_async(fmt=fmt, entity=entity)
+
     async def get_safety_preview(
         self, run_id: str, *, session_id: str = "default"
     ) -> SafetyPreviewResponse:
@@ -2894,6 +3094,49 @@ class ControlPlaneManager:
         target = self.build_connector(target_conn_id)
         target_entities = [em.target_entity for em in mapping.entities]
         side_effects = await call_inspect_side_effects(target, entities=target_entities)
+
+        readiness_raw = self.runner._readiness_cache.get(run_id)
+        if readiness_raw is None:
+            stage_db_path = get_run_stage_db_path(run_id, self.settings)
+            if stage_db_path.exists():
+
+                def _load_or_compute_readiness() -> list[dict[str, Any]]:
+                    scon = open_duckdb(stage_db_path, read_only=True, settings=self.settings)
+                    try:
+                        tbls = {
+                            str(r[0])
+                            for r in scon.execute(
+                                "SELECT table_name FROM information_schema.tables "
+                                "WHERE table_schema = 'main'"
+                            ).fetchall()
+                        }
+                        if "_stage_readiness" in tbls:
+                            r_row = scon.execute(
+                                "SELECT issues_json FROM _stage_readiness WHERE run_id = ?",
+                                [run_id],
+                            ).fetchone()
+                            if r_row and r_row[0]:
+                                return list(json.loads(str(r_row[0])))
+                        found: list[dict[str, Any]] = []
+                        for idx, r_em in enumerate(mapping.entities, start=1):
+                            c_tbl = f"clean_{idx}"
+                            tgt_sch = target_catalog.entities.get(r_em.target_entity)
+                            if tgt_sch is None or c_tbl not in tbls:
+                                continue
+                            found.extend(
+                                profile_clean_table_readiness(
+                                    scon,
+                                    clean_table=c_tbl,
+                                    entity_mapping=r_em,
+                                    target_schema=tgt_sch,
+                                )
+                            )
+                        return found
+                    finally:
+                        scon.close()
+
+                readiness_raw = await asyncio.to_thread(_load_or_compute_readiness)
+                self.runner._readiness_cache[run_id] = list(readiness_raw)
 
         estimated_row_counts: dict[str, int] = {}
         hygiene_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
@@ -2979,6 +3222,9 @@ class ControlPlaneManager:
         return SafetyPreviewResponse(
             run_id=run_id,
             plain_english_summary=summary_items,
+            data_readiness_issues=[
+                DataReadinessIssue(**item) for item in (readiness_raw or [])
+            ],
             **report.model_dump(),
         )
 

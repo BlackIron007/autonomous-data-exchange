@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import csv
 import io
 import re
 import shutil
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import AsyncIterator
@@ -300,6 +302,7 @@ class FileUploadConnector:
         self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_upload_", dir=cfg.temp_dir))
         self._db_path = self._staging_dir / "staging.duckdb"
         self._table_map: dict[str, str] = {}
+        self._lock = threading.RLock()
         self._diagnostics: dict[str, Any] = {
             "filename": filename,
             "formula_errors_coerced": 0,
@@ -1110,41 +1113,55 @@ class FileUploadConnector:
             step = min(batch_size, cap - yielded) if cap is not None else batch_size
             if step <= 0:
                 break
-            con = open_duckdb(self._db_path, read_only=True)
-            try:
-                if wm_col and since_value is not None:
-                    safe_col = wm_col.replace('"', '""')
-                    if not has_user_rowid:
-                        tbl_rid = con.sql(
-                            f'SELECT rowid AS "__duck_rid", {select_expr} FROM "{duck_table}" '
-                            f'WHERE "{safe_col}" > ? AND rowid > ? ORDER BY rowid LIMIT ?',
-                            params=[since_value, last_rowid, step],
-                        ).to_arrow_table()
-                        if tbl_rid.num_rows > 0:
-                            last_rowid = int(tbl_rid.column("__duck_rid")[-1].as_py())
-                        tbl = tbl_rid.drop(["__duck_rid"])
-                    else:
-                        tbl = con.sql(
-                            f'SELECT {select_expr} FROM "{duck_table}" WHERE "{safe_col}" > ? '
-                            "LIMIT ? OFFSET ?",
-                            params=[since_value, step, offset],
-                        ).to_arrow_table()
-                elif not has_user_rowid:
-                    tbl_rid = con.sql(
-                        f'SELECT rowid AS "__duck_rid", {select_expr} FROM "{duck_table}" '
-                        "WHERE rowid > ? ORDER BY rowid LIMIT ?",
-                        params=[last_rowid, step],
-                    ).to_arrow_table()
-                    if tbl_rid.num_rows > 0:
-                        last_rowid = int(tbl_rid.column("__duck_rid")[-1].as_py())
-                    tbl = tbl_rid.drop(["__duck_rid"])
-                else:
-                    tbl = con.sql(
-                        f'SELECT {select_expr} FROM "{duck_table}" LIMIT ? OFFSET ?',
-                        params=[step, offset],
-                    ).to_arrow_table()
-            finally:
-                con.close()
+
+            def _fetch_chunk(
+                cur_step: int = step,
+                cur_last_rowid: int = last_rowid,
+                cur_offset: int = offset,
+            ) -> tuple[pa.Table, int]:
+                next_last_rowid = cur_last_rowid
+                with self._lock:
+                    con = open_duckdb(self._db_path, read_only=True)
+                    try:
+                        if wm_col and since_value is not None:
+                            safe_col = wm_col.replace('"', '""')
+                            if not has_user_rowid:
+                                tbl_rid = con.sql(
+                                    f'SELECT rowid AS "__duck_rid", {select_expr} '
+                                    f'FROM "{duck_table}" '
+                                    f'WHERE "{safe_col}" > ? AND rowid > ? '
+                                    "ORDER BY rowid LIMIT ?",
+                                    params=[since_value, cur_last_rowid, cur_step],
+                                ).to_arrow_table()
+                                if tbl_rid.num_rows > 0:
+                                    next_last_rowid = int(tbl_rid.column("__duck_rid")[-1].as_py())
+                                chunk_tbl = tbl_rid.drop(["__duck_rid"])
+                            else:
+                                chunk_tbl = con.sql(
+                                    f'SELECT {select_expr} FROM "{duck_table}" '
+                                    f'WHERE "{safe_col}" > ? '
+                                    "LIMIT ? OFFSET ?",
+                                    params=[since_value, cur_step, cur_offset],
+                                ).to_arrow_table()
+                        elif not has_user_rowid:
+                            tbl_rid = con.sql(
+                                f'SELECT rowid AS "__duck_rid", {select_expr} FROM "{duck_table}" '
+                                "WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                                params=[cur_last_rowid, cur_step],
+                            ).to_arrow_table()
+                            if tbl_rid.num_rows > 0:
+                                next_last_rowid = int(tbl_rid.column("__duck_rid")[-1].as_py())
+                            chunk_tbl = tbl_rid.drop(["__duck_rid"])
+                        else:
+                            chunk_tbl = con.sql(
+                                f'SELECT {select_expr} FROM "{duck_table}" LIMIT ? OFFSET ?',
+                                params=[cur_step, cur_offset],
+                            ).to_arrow_table()
+                    finally:
+                        con.close()
+                return chunk_tbl, next_last_rowid
+
+            tbl, last_rowid = await asyncio.to_thread(_fetch_chunk)
 
             if tbl.num_rows == 0:
                 break
@@ -1161,15 +1178,16 @@ class FileUploadConnector:
         duck_table = self._table_map.get(entity)
         if duck_table is None:
             raise KeyError(f"Entity {entity!r} not found in upload {self.filename!r}")
-        con = open_duckdb(self._db_path, read_only=True)
-        try:
-            tbl = con.sql(
-                f'SELECT * FROM "{duck_table}" LIMIT ?',
-                params=[max(1, limit)],
-            ).to_arrow_table()
-            return tbl.to_pylist()
-        finally:
-            con.close()
+        with self._lock:
+            con = open_duckdb(self._db_path, read_only=True)
+            try:
+                tbl = con.sql(
+                    f'SELECT * FROM "{duck_table}" LIMIT ?',
+                    params=[max(1, limit)],
+                ).to_arrow_table()
+                return tbl.to_pylist()
+            finally:
+                con.close()
 
     async def write_batch(
         self,

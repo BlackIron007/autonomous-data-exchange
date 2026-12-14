@@ -37,6 +37,7 @@ from gtadx.engine.state import RecordStatus, StateStore, WALAction
 from gtadx.engine.transform import (
     DuckDBTransformer,
     _mask_pii_fields,
+    build_field_expr_sql,
     pad_missing_source_fields,
 )
 from gtadx.hitl.gates import (
@@ -62,7 +63,7 @@ from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
-from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog
+from gtadx.schema.ir import EntitySchema, FieldType, MappingSpec, SchemaCatalog
 from gtadx.security.redactor import redact_text
 
 
@@ -392,6 +393,171 @@ def build_hygiene_gate_artifact(
     }
 
 
+_EMAIL_FIELD_NAMES = frozenset(
+    {"email", "work_email", "personal_email", "secondary_email", "e_mail"}
+)
+
+
+def profile_clean_table_readiness(
+    con: Any,
+    *,
+    clean_table: str,
+    entity_mapping: Any,
+    target_schema: EntitySchema,
+) -> list[dict[str, Any]]:
+    """Run full-dataset DuckDB SQL data-readiness checks against target constraints."""
+    q_table = f'"{clean_table.replace(chr(34), chr(34) * 2)}"'
+    clean_cols = {str(r[1]) for r in con.execute(f"PRAGMA table_info({q_table})").fetchall()}
+    total_row = con.execute(f"SELECT COUNT(*) FROM {q_table}").fetchone()
+    if not total_row or int(total_row[0] or 0) == 0:
+        return []
+
+    tgt_fields_by_name = {f.name: f for f in target_schema.fields}
+    checks: list[tuple[str, str, str, str]] = []
+    seen_checks: set[tuple[str, str]] = set()
+    target_ent = str(entity_mapping.target_entity)
+
+    for fm in entity_mapping.field_mappings:
+        tgt_f = tgt_fields_by_name.get(fm.target_field)
+        if tgt_f is None:
+            continue
+        if fm.mapping_kind != "constant":
+            src_fields = fm.effective_source_fields()
+            if not src_fields or any(sf not in clean_cols for sf in src_fields):
+                continue
+        try:
+            expr_sql = build_field_expr_sql(fm)
+        except Exception:
+            continue
+
+        str_expr = f"TRIM(CAST(({expr_sql}) AS VARCHAR))"
+        is_blank = f"(({expr_sql}) IS NULL OR {str_expr} = '')"
+        non_blank = f"(({expr_sql}) IS NOT NULL AND {str_expr} != '')"
+
+        if (
+            not tgt_f.nullable
+            and tgt_f.writable
+            and not tgt_f.read_only
+            and tgt_f.default is None
+            and (tgt_f.name, "missing_required") not in seen_checks
+        ):
+            seen_checks.add((tgt_f.name, "missing_required"))
+            checks.append(
+                (
+                    tgt_f.name,
+                    "missing_required",
+                    f"CAST(COALESCE(SUM(CASE WHEN {is_blank} THEN 1 ELSE 0 END), 0) AS BIGINT)",
+                    "missing_required",
+                )
+            )
+
+        if (
+            tgt_f.max_length is not None
+            and tgt_f.max_length > 0
+            and tgt_f.field_type == FieldType.STRING
+            and (tgt_f.name, "max_length_exceeded") not in seen_checks
+        ):
+            seen_checks.add((tgt_f.name, "max_length_exceeded"))
+            max_len = int(tgt_f.max_length)
+            checks.append(
+                (
+                    tgt_f.name,
+                    "max_length_exceeded",
+                    "CAST(COALESCE(SUM(CASE WHEN "
+                    f"{non_blank} AND LENGTH(CAST(({expr_sql}) AS VARCHAR)) > {max_len} "
+                    "THEN 1 ELSE 0 END), 0) AS BIGINT)",
+                    f"len:{max_len}",
+                )
+            )
+
+        lower_name = tgt_f.name.lower()
+        is_email_field = tgt_f.semantic_hint == "email" or (
+            tgt_f.field_type == FieldType.STRING
+            and (
+                lower_name in _EMAIL_FIELD_NAMES
+                or lower_name.endswith("email")
+                or lower_name.endswith("email__c")
+            )
+        )
+        if (
+            tgt_f.field_type in (FieldType.INT64, FieldType.FLOAT64)
+            and (tgt_f.name, "invalid_format") not in seen_checks
+        ):
+            seen_checks.add((tgt_f.name, "invalid_format"))
+            checks.append(
+                (
+                    tgt_f.name,
+                    "invalid_format",
+                    "CAST(COALESCE(SUM(CASE WHEN "
+                    f"{non_blank} AND TRY_CAST(CAST(({expr_sql}) AS VARCHAR) AS DOUBLE) IS NULL "
+                    "THEN 1 ELSE 0 END), 0) AS BIGINT)",
+                    "numeric",
+                )
+            )
+        elif is_email_field and (tgt_f.name, "invalid_format") not in seen_checks:
+            seen_checks.add((tgt_f.name, "invalid_format"))
+            checks.append(
+                (
+                    tgt_f.name,
+                    "invalid_format",
+                    "CAST(COALESCE(SUM(CASE WHEN "
+                    f"{non_blank} AND ((NOT REGEXP_MATCHES({str_expr}, "
+                    f"'^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')) OR CONTAINS({str_expr}, '..')) "
+                    "THEN 1 ELSE 0 END), 0) AS BIGINT)",
+                    "email",
+                )
+            )
+
+    if not checks:
+        return []
+
+    counts: list[int] | None = None
+    try:
+        agg_sql = ", ".join(c[2] for c in checks)
+        row = con.execute(f"SELECT {agg_sql} FROM {q_table}").fetchone()
+        if row is not None:
+            counts = [int(v or 0) for v in row]
+    except Exception:
+        counts = None
+
+    if counts is None:
+        counts = []
+        for _, _, agg_expr, _ in checks:
+            try:
+                single_row = con.execute(f"SELECT {agg_expr} FROM {q_table}").fetchone()
+                counts.append(int((single_row[0] if single_row else 0) or 0))
+            except Exception:
+                counts.append(0)
+
+    issues: list[dict[str, Any]] = []
+    for (fld_name, issue_type, _, tag), cnt in zip(checks, counts, strict=True):
+        if cnt <= 0:
+            continue
+        if issue_type == "missing_required":
+            noun = "row is" if cnt == 1 else "rows are"
+            summary = f"{target_ent}.{fld_name}: {cnt} {noun} blank (required by destination)"
+        elif issue_type == "max_length_exceeded":
+            max_len_str = tag.split(":", 1)[1]
+            verb = "row exceeds" if cnt == 1 else "rows exceed"
+            summary = f"{target_ent}.{fld_name}: {cnt} {verb} {max_len_str} characters"
+        elif tag == "email":
+            verb = "row has" if cnt == 1 else "rows have"
+            summary = f"{target_ent}.{fld_name}: {cnt} {verb} invalid email addresses"
+        else:
+            verb = "row has" if cnt == 1 else "rows have"
+            summary = f"{target_ent}.{fld_name}: {cnt} {verb} unparseable numeric values"
+        issues.append(
+            {
+                "entity": target_ent,
+                "field": fld_name,
+                "issue_type": issue_type,
+                "affected_rows": cnt,
+                "summary": summary,
+            }
+        )
+    return issues
+
+
 class MigrationRunner:
     """Orchestrates end-to-end relational migrations with resumable HITL gates and WAL."""
 
@@ -417,11 +583,17 @@ class MigrationRunner:
         self._on_progress = on_progress
         self._live_progress: dict[str, dict[str, Any]] = {}
         self._stage_paths: dict[str, Path] = {}
+        self._hygiene_cache: dict[str, dict[str, Any]] = {}
+        self._readiness_cache: dict[str, list[dict[str, Any]]] = {}
+        self._dirty_veto_runs: set[str] = set()
 
     def cleanup_stage(self, run_id: str) -> None:
         """Delete the per-run DuckDB staging database for a finished or evicted run."""
         self._stage_paths.pop(run_id, None)
         self._live_progress.pop(run_id, None)
+        self._hygiene_cache.pop(run_id, None)
+        self._readiness_cache.pop(run_id, None)
+        self._dirty_veto_runs.discard(run_id)
         cleanup_run_stage_db(run_id)
 
     def close(self) -> None:
@@ -759,6 +931,14 @@ class MigrationRunner:
                 )
                 """
             )
+            stage_con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS _stage_readiness (
+                    run_id VARCHAR PRIMARY KEY,
+                    issues_json VARCHAR
+                )
+                """
+            )
             existing_tables = {
                 str(r[0])
                 for r in stage_con.execute(
@@ -936,6 +1116,26 @@ class MigrationRunner:
                 async with extract_sem:
                     raw_rows_total = 0
                     created = False
+
+                    def _stage_write_chunk(
+                        tbl_to_write: pa.Table, *, create_new: bool
+                    ) -> None:
+                        reg_name = "_m7_ext_chunk"
+                        stage_con.register(reg_name, tbl_to_write)
+                        try:
+                            if create_new:
+                                stage_con.execute(
+                                    f'CREATE OR REPLACE TABLE "{raw_tbl_name}" '
+                                    f"AS SELECT * FROM {reg_name}"
+                                )
+                            else:
+                                stage_con.execute(
+                                    f'INSERT INTO "{raw_tbl_name}" BY NAME '
+                                    f"SELECT * FROM {reg_name}"
+                                )
+                        finally:
+                            stage_con.unregister(reg_name)
+
                     try:
                         async for raw_chunk in source.read_batches(src_name, batch_size=chunk_size):
                             if raw_chunk.num_rows == 0 or raw_chunk.num_columns == 0:
@@ -945,21 +1145,10 @@ class MigrationRunner:
                                 src_schema,
                             )
                             async with duck_write_lock:
-                                stage_con.register("_m7_ext_chunk", padded)
-                                try:
-                                    if not created:
-                                        stage_con.execute(
-                                            f'CREATE OR REPLACE TABLE "{raw_tbl_name}" '
-                                            "AS SELECT * FROM _m7_ext_chunk"
-                                        )
-                                        created = True
-                                    else:
-                                        stage_con.execute(
-                                            f'INSERT INTO "{raw_tbl_name}" BY NAME '
-                                            "SELECT * FROM _m7_ext_chunk"
-                                        )
-                                finally:
-                                    stage_con.unregister("_m7_ext_chunk")
+                                await asyncio.to_thread(
+                                    _stage_write_chunk, padded, create_new=not created
+                                )
+                                created = True
                             raw_rows_total += padded.num_rows
 
                         if not created:
@@ -968,14 +1157,9 @@ class MigrationRunner:
                                 src_schema,
                             )
                             async with duck_write_lock:
-                                stage_con.register("_m7_ext_empty", empty_tbl)
-                                try:
-                                    stage_con.execute(
-                                        f'CREATE OR REPLACE TABLE "{raw_tbl_name}" '
-                                        "AS SELECT * FROM _m7_ext_empty"
-                                    )
-                                finally:
-                                    stage_con.unregister("_m7_ext_empty")
+                                await asyncio.to_thread(
+                                    _stage_write_chunk, empty_tbl, create_new=True
+                                )
                         return idx, src_name, raw_tbl_name, raw_rows_total, None
                     except CredentialExpiredError:
                         raise
@@ -983,13 +1167,17 @@ class MigrationRunner:
                         msg = f"Could not read source table {src_name!r}: {exc}"
                         logging.getLogger(__name__).warning(msg)
                         async with duck_write_lock:
-                            stage_con.execute(f'DROP TABLE IF EXISTS "{raw_tbl_name}"')
+                            await asyncio.to_thread(
+                                stage_con.execute, f'DROP TABLE IF EXISTS "{raw_tbl_name}"'
+                            )
                         return idx, src_name, "", 0, msg
                     except Exception as exc:
                         msg = f"Skipped restricted or unreadable table {src_name!r}: {exc}"
                         logging.getLogger(__name__).warning(msg)
                         async with duck_write_lock:
-                            stage_con.execute(f'DROP TABLE IF EXISTS "{raw_tbl_name}"')
+                            await asyncio.to_thread(
+                                stage_con.execute, f'DROP TABLE IF EXISTS "{raw_tbl_name}"'
+                            )
                         return idx, src_name, "", 0, msg
 
             if not skip_stage2_profiling:
@@ -1188,9 +1376,10 @@ class MigrationRunner:
                         _restore_entity_from_meta(entity_map, meta_by_source[src_name])
                     else:
                         raw_source_counts[src_name] = raw_cnt
-                        dedup_out, excluded_cnt, ent_clean_cnts = _materialize_clean_from_raw(
-                            idx=idx, entity_map=entity_map
-                        )
+                        async with duck_write_lock:
+                            dedup_out, excluded_cnt, ent_clean_cnts = await asyncio.to_thread(
+                                _materialize_clean_from_raw, idx=idx, entity_map=entity_map
+                            )
                         for k, v in ent_clean_cnts.items():
                             total_clean_counts[k] = total_clean_counts.get(k, 0) + v
                         merged_cnt = dedup_out.input_row_count - dedup_out.output_row_count
@@ -1207,28 +1396,30 @@ class MigrationRunner:
                         props_serialized = json.dumps(
                             [p.model_dump(mode="json") for p in dedup_out.proposals], default=str
                         )
-                        stage_con.execute(
-                            """
-                            INSERT OR REPLACE INTO _stage_meta VALUES
-                            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 1)
-                            """,
-                            [
-                                idx,
-                                src_name,
-                                r_tbl_name,
-                                clean_tbl_name,
-                                raw_cnt,
-                                excluded_cnt,
-                                merged_cnt,
-                                dedup_out.output_row_count,
-                                ent_clean_cnts.get("country_standardized", 0),
-                                ent_clean_cnts.get("numeric_cleaned", 0),
-                                ent_clean_cnts.get("dates_standardized", 0),
-                                r_hash,
-                                v_hash,
-                                props_serialized,
-                            ],
-                        )
+                        async with duck_write_lock:
+                            await asyncio.to_thread(
+                                stage_con.execute,
+                                """
+                                INSERT OR REPLACE INTO _stage_meta VALUES
+                                (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 1)
+                                """,
+                                [
+                                    idx,
+                                    src_name,
+                                    r_tbl_name,
+                                    clean_tbl_name,
+                                    raw_cnt,
+                                    excluded_cnt,
+                                    merged_cnt,
+                                    dedup_out.output_row_count,
+                                    ent_clean_cnts.get("country_standardized", 0),
+                                    ent_clean_cnts.get("numeric_cleaned", 0),
+                                    ent_clean_cnts.get("dates_standardized", 0),
+                                    r_hash,
+                                    v_hash,
+                                    props_serialized,
+                                ],
+                            )
                         existing_tables.add(clean_tbl_name)
 
                     self._emit(
@@ -1252,6 +1443,88 @@ class MigrationRunner:
                     proposals=all_proposals,
                     entity_warnings=entity_warnings,
                 )
+
+                def _compute_and_store_readiness() -> list[dict[str, Any]]:
+                    found: list[dict[str, Any]] = []
+                    for r_em in mapping.entities:
+                        r_idx = idx_by_source[r_em.source_entity]
+                        r_clean_tbl = f"clean_{r_idx}"
+                        tgt_sch = target_catalog.entities.get(r_em.target_entity)
+                        if (
+                            tgt_sch is None
+                            or r_clean_tbl not in existing_tables
+                            or clean_row_counts.get(r_em.source_entity, 0) <= 0
+                        ):
+                            continue
+                        found.extend(
+                            profile_clean_table_readiness(
+                                stage_con,
+                                clean_table=r_clean_tbl,
+                                entity_mapping=r_em,
+                                target_schema=tgt_sch,
+                            )
+                        )
+                    stage_con.execute(
+                        "INSERT OR REPLACE INTO _stage_readiness "
+                        "(run_id, issues_json) VALUES (?, ?)",
+                        [active_run_id, json.dumps(found)],
+                    )
+                    return found
+
+                async with duck_write_lock:
+                    readiness_issues = await asyncio.to_thread(_compute_and_store_readiness)
+                self._readiness_cache[active_run_id] = list(readiness_issues)
+            else:
+                if active_run_id not in self._readiness_cache:
+
+                    def _load_or_compute_readiness() -> list[dict[str, Any]]:
+                        row = stage_con.execute(
+                            "SELECT issues_json FROM _stage_readiness WHERE run_id = ?",
+                            [active_run_id],
+                        ).fetchone()
+                        if row and row[0]:
+                            return list(json.loads(str(row[0])))
+                        found: list[dict[str, Any]] = []
+                        for r_em in mapping.entities:
+                            r_idx = idx_by_source[r_em.source_entity]
+                            r_clean_tbl = f"clean_{r_idx}"
+                            tgt_sch = target_catalog.entities.get(r_em.target_entity)
+                            if (
+                                tgt_sch is None
+                                or r_clean_tbl not in existing_tables
+                                or clean_row_counts.get(r_em.source_entity, 0) <= 0
+                            ):
+                                continue
+                            found.extend(
+                                profile_clean_table_readiness(
+                                    stage_con,
+                                    clean_table=r_clean_tbl,
+                                    entity_mapping=r_em,
+                                    target_schema=tgt_sch,
+                                )
+                            )
+                        stage_con.execute(
+                            "INSERT OR REPLACE INTO _stage_readiness "
+                            "(run_id, issues_json) VALUES (?, ?)",
+                            [active_run_id, json.dumps(found)],
+                        )
+                        return found
+
+                    async with duck_write_lock:
+                        self._readiness_cache[active_run_id] = await asyncio.to_thread(
+                            _load_or_compute_readiness
+                        )
+
+            self._dirty_veto_runs.discard(active_run_id)
+            self._hygiene_cache[active_run_id] = {
+                "raw_counts": dict(raw_source_counts),
+                "excluded_by_rule": dict(excluded_by_rule_counts),
+                "merged_duplicates": dict(merged_duplicate_counts),
+                "auto_clean_counts": dict(total_clean_counts),
+                "entity_warnings": list(entity_warnings),
+                "clean_row_counts": dict(clean_row_counts),
+                "proposals": [p.model_copy(deep=True) for p in all_proposals],
+            }
             paused = self._check_or_auto_approve(
                 run_id=active_run_id,
                 gate=GateName.HYGIENE_APPROVAL,
@@ -1354,7 +1627,7 @@ class MigrationRunner:
                 idx = idx_by_source.get(src_name)
                 clean_tbl_name = f"clean_{idx}" if idx is not None else ""
                 if idx is not None and clean_tbl_name in existing_tables:
-                    async with duck_write_lock:
+                    def _open_and_read_first() -> tuple[Any, Any, pa.Table | None]:
                         clean_cols = [
                             str(r[1])
                             for r in stage_con.execute(
@@ -1378,8 +1651,7 @@ class MigrationRunner:
                             if hasattr(rel, "to_arrow_reader")
                             else rel.fetch_record_batch(chunk_size)
                         )
-                        chunk_tables: list[pa.Table] = []
-                        # Yield one 10k chunk at a time without holding reader lock open
+                        first_tbl: pa.Table | None = None
                         try:
                             while True:
                                 try:
@@ -1387,30 +1659,39 @@ class MigrationRunner:
                                 except StopIteration:
                                     break
                                 if batch.num_rows > 0:
-                                    chunk_tables.append(pa.Table.from_batches([batch]))
+                                    first_tbl = pa.Table.from_batches([batch])
                                     break
-                        finally:
-                            if not chunk_tables:
-                                cur.close()
-                    if chunk_tables:
+                        except Exception:
+                            cur.close()
+                            raise
+                        if first_tbl is None:
+                            cur.close()
+                        return cur, reader, first_tbl
+
+                    async with duck_write_lock:
+                        cur, reader, first_tbl = await asyncio.to_thread(_open_and_read_first)
+
+                    def _read_next() -> pa.Table | None:
                         try:
-                            yield chunk_tables[0]
+                            batch = reader.read_next_batch()
+                            while batch.num_rows == 0:
+                                batch = reader.read_next_batch()
+                            return pa.Table.from_batches([batch])
+                        except StopIteration:
+                            return None
+
+                    if first_tbl is not None:
+                        try:
+                            yield first_tbl
                             while True:
-                                next_tbl: pa.Table | None = None
                                 async with duck_write_lock:
-                                    try:
-                                        batch = reader.read_next_batch()
-                                        while batch.num_rows == 0:
-                                            batch = reader.read_next_batch()
-                                        next_tbl = pa.Table.from_batches([batch])
-                                    except StopIteration:
-                                        next_tbl = None
+                                    next_tbl = await asyncio.to_thread(_read_next)
                                 if next_tbl is None:
                                     break
                                 yield next_tbl
                         finally:
                             async with duck_write_lock:
-                                cur.close()
+                                await asyncio.to_thread(cur.close)
                     return
 
                 # Fallback if stage table is missing (e.g., unit test bypassing Stage 2)

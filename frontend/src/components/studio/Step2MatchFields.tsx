@@ -197,6 +197,7 @@ export function Step2MatchFields({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewViewMode, setPreviewViewMode] = useState<PreviewViewMode>("formatted");
   const [maskPii, setMaskPii] = useState(true);
+  const previewCacheRef = useRef<Map<string, MappingPreviewResponse>>(new Map());
 
   // Relationships / hidden links
   const [linkProposals, setLinkProposals] = useState<ProposedForeignKeyEdge[]>([]);
@@ -373,9 +374,34 @@ export function Step2MatchFields({
     };
   }, [initialMappingSpec.entities, historyByEntity]);
 
+  const mappingSignature = useMemo(
+    () =>
+      JSON.stringify(
+        activeMappings.map((m) => [
+          m.target_field,
+          m.source_fields,
+          m.mapping_kind,
+          m.constant_value,
+          m.transform_sql,
+          m.default_if_empty,
+          m.picklist_default,
+        ])
+      ),
+    [activeMappings]
+  );
+
   const runPreview = useCallback(
     async (forceRefresh = false) => {
       if (!activeSourceName || !activeTargetName) return;
+      const cacheKey = `${sourceConnId}::${targetConnId}::${activeSourceName}::${activeTargetName}::${maskPii}::${mappingSignature}`;
+      if (!forceRefresh) {
+        const cached = previewCacheRef.current.get(cacheKey);
+        if (cached) {
+          setPreviewData(cached);
+          setPreviewError(null);
+          return;
+        }
+      }
       setPreviewLoading(true);
       setPreviewError(null);
       try {
@@ -390,6 +416,7 @@ export function Step2MatchFields({
           sample_size: 10,
           refresh: forceRefresh,
         });
+        previewCacheRef.current.set(cacheKey, res);
         setPreviewData(res);
       } catch (err) {
         setPreviewError(err instanceof Error ? err.message : "Could not load sample rows.");
@@ -406,14 +433,21 @@ export function Step2MatchFields({
       activeEntitySpec,
       activeMappings,
       maskPii,
+      mappingSignature,
     ]
   );
 
   useEffect(() => {
     if (activeTab === "preview") {
       void runPreview(false);
+    } else if (
+      sourceSchema !== null &&
+      targetSchema !== null &&
+      activeMappings.length > 0
+    ) {
+      void runPreview(false);
     }
-  }, [activeTab, runPreview]);
+  }, [activeTab, sourceSchema, targetSchema, activeMappings.length, runPreview]);
 
   const handleScanRelationships = async () => {
     setScanningLinks(true);
@@ -1009,6 +1043,25 @@ export function Step2MatchFields({
             >
               <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />
               <span>Preview Data</span>
+              {(() => {
+                const count = Math.max(
+                  previewWarningCount,
+                  (previewData?.warning_count ?? 0) + (previewData?.error_count ?? 0)
+                );
+                if (count <= 0) return null;
+                return (
+                  <span
+                    data-testid="preview-tab-warning-badge"
+                    className={`ml-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${
+                      activeTab === "preview"
+                        ? "bg-gt-amber text-white"
+                        : "bg-amber-100 text-amber-800 border border-amber-300"
+                    }`}
+                  >
+                    · {count} {count === 1 ? "issue" : "issues"}
+                  </span>
+                );
+              })()}
             </button>
             <button
               type="button"

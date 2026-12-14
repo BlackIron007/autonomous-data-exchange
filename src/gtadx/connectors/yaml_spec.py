@@ -1295,7 +1295,9 @@ class YAMLSpecConnector:
         chunks: list[tuple[list[str], list[dict[str, Any]]]] = []
         if job_spec.upload_format == "csv":
             header_buf = io.StringIO()
-            header_writer = csv.DictWriter(header_buf, fieldnames=fieldnames)
+            header_writer = csv.DictWriter(
+                header_buf, fieldnames=fieldnames, lineterminator="\n"
+            )
             header_writer.writeheader()
             header_len = len(header_buf.getvalue().encode("utf-8"))
 
@@ -1304,7 +1306,7 @@ class YAMLSpecConnector:
             cur_bytes = header_len
             for sid, crow in zip(source_ids, clean_rows, strict=True):
                 row_buf = io.StringIO()
-                csv.DictWriter(row_buf, fieldnames=fieldnames).writerow(
+                csv.DictWriter(row_buf, fieldnames=fieldnames, lineterminator="\n").writerow(
                     {
                         k: _format_csv_cell(crow.get(k), field_type=field_types.get(k))
                         for k in fieldnames
@@ -1388,6 +1390,8 @@ class YAMLSpecConnector:
             k: (v.format(entity=entity) if isinstance(v, str) else v)
             for k, v in job_spec.create_job_body.items()
         }
+        if job_spec.upload_format == "csv":
+            job_body.setdefault("lineEnding", "LF")
         if not can_upsert and job_body.get("operation") == "upsert":
             job_body["operation"] = "insert"
             job_body.pop("externalIdFieldName", None)
@@ -1433,21 +1437,16 @@ class YAMLSpecConnector:
         )
         upload_headers = dict(base_extra)
         if job_spec.upload_format == "csv":
-            buf = io.StringIO()
-            writer = csv.DictWriter(buf, fieldnames=fieldnames)
-            writer.writeheader()
-            for r in clean_rows:
-                writer.writerow(
-                    {
-                        k: _format_csv_cell(r.get(k), field_type=field_types.get(k))
-                        for k in fieldnames
-                    }
-                )
+            csv_bytes = self._serialize_bulk_csv(
+                fieldnames=fieldnames,
+                rows=clean_rows,
+                field_types=field_types,
+            )
             upload_headers["Content-Type"] = "text/csv"
             up_resp = await self._request(
                 job_spec.upload_method,
                 job_spec.upload_path_template.format(job_id=job_id, entity=entity),
-                content=buf.getvalue().encode("utf-8"),
+                content=csv_bytes,
                 headers=upload_headers,
             )
         elif job_spec.upload_format == "ndjson":
@@ -1606,6 +1605,25 @@ class YAMLSpecConnector:
                     raise
         return succ_rows, fail_rows
 
+    @staticmethod
+    def _serialize_bulk_csv(
+        *,
+        fieldnames: list[str],
+        rows: list[dict[str, Any]],
+        field_types: dict[str, FieldType] | None = None,
+    ) -> bytes:
+        """Serialize Bulk API CSV strictly with LF line endings and normalized cell newlines."""
+        ftypes = field_types or {}
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(
+                {k: _format_csv_cell(r.get(k), field_type=ftypes.get(k)) for k in fieldnames}
+            )
+        normalized = buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
+        return normalized.encode("utf-8")
+
     async def compensate(
         self,
         entity: str,
@@ -1690,14 +1708,14 @@ def _format_csv_cell(val: Any, field_type: FieldType | None = None) -> str:
             return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         if isinstance(val, date):
             return f"{val.isoformat()}T00:00:00Z"
-        return str(val).strip()
+        return str(val).strip().replace("\r\n", "\n").replace("\r", "\n")
     if isinstance(val, datetime):
         return val.isoformat()
     if isinstance(val, date):
         return val.isoformat()
     if isinstance(val, (dict, list)):
-        return json.dumps(val, default=str)
-    return str(val)
+        return json.dumps(val, default=str).replace("\r\n", "\n").replace("\r", "\n")
+    return str(val).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _norm_corr_cell(val: Any, field_type: FieldType | None = None) -> str:

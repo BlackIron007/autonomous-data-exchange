@@ -458,6 +458,16 @@ class RemoveRuleResponse(BaseModel):
     remaining_rules: list[BusinessRuleSpec] = Field(default_factory=list)
 
 
+class DataReadinessIssue(BaseModel):
+    """Full-dataset pre-transfer readiness warning computed in staged DuckDB."""
+
+    entity: str
+    field: str
+    issue_type: Literal["missing_required", "max_length_exceeded", "invalid_format"]
+    affected_rows: int = Field(ge=0)
+    summary: str
+
+
 class SafetyPreviewResponse(BaseModel):
     """Live pre-transfer safety check response wrapping BlastRadiusReport."""
 
@@ -470,5 +480,6 @@ class SafetyPreviewResponse(BaseModel):
     parent_lock_order_applied: bool = True
     irreversible_risk_score: int = Field(ge=0, le=100)
     warnings: list[str] = Field(default_factory=list)
+    data_readiness_issues: list[DataReadinessIssue] = Field(default_factory=list)
     requires_confirmation: bool = True
     plain_english_summary: list[str] = Field(default_factory=list)

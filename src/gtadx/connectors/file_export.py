@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import re
 import shutil
 import tempfile
+import threading
 import zipfile
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -174,6 +176,7 @@ class FileExportConnector:
         self._created_tables: set[str] = set()
         self._written_entities: set[str] = set()
         self._row_seq = 0
+        self._lock = threading.RLock()
         self._catalog = SchemaCatalog(system_name=system_name, protocol="file_export", entities={})
         if catalog is not None:
             try:
@@ -439,7 +442,7 @@ class FileExportConnector:
                     return None, f"Invalid numeric value for {fld.name!r}: {val!r}"
         return cleaned, None
 
-    async def write_batch(
+    def _write_batch_sync(
         self,
         entity: str,
         batch: pa.Table,
@@ -451,15 +454,15 @@ class FileExportConnector:
         if entity not in self._catalog.entities:
             raise KeyError(f"Entity {entity!r} not found in file_export {self.system_name!r}")
         entity_schema = self._catalog.entities[entity]
-        duck_table = self._table_map[entity]
-        self._written_entities.add(entity)
-        present_cols = set(batch.column_names)
         results: list[WriteOperationResult] = []
         n_rows = batch.num_rows
-        if n_rows == 0:
-            return results
-
-        con = open_duckdb(self._db_path)
+        with self._lock:
+            self._written_entities.add(entity)
+            if n_rows == 0:
+                return results
+            duck_table = self._table_map[entity]
+            present_cols = set(batch.column_names)
+            con = open_duckdb(self._db_path)
         try:
             duck_table = self._ensure_duckdb_table_exists(con, entity, entity_schema)
             table_cols = self._ensure_duckdb_columns(con, duck_table, batch)
@@ -639,7 +642,25 @@ class FileExportConnector:
 
         return results
 
-    async def compensate(
+    async def write_batch(
+        self,
+        entity: str,
+        batch: pa.Table,
+        *,
+        mode: Literal["insert", "patch"],
+        id_field: str = "id",
+        source_id_field: str = "__source_id",
+    ) -> list[WriteOperationResult]:
+        return await asyncio.to_thread(
+            self._write_batch_sync,
+            entity,
+            batch,
+            mode=mode,
+            id_field=id_field,
+            source_id_field=source_id_field,
+        )
+
+    def _compensate_sync(
         self,
         entity: str,
         *,
@@ -649,44 +670,65 @@ class FileExportConnector:
     ) -> None:
         if entity not in self._catalog.entities:
             return
-        duck_table = self._table_map.get(entity)
-        if (
-            duck_table is None
-            or duck_table not in self._created_tables
-            or not self._db_path.exists()
-        ):
-            return
-        pk_col = self._catalog.entities[entity].primary_key
+        with self._lock:
+            duck_table = self._table_map.get(entity)
+            if (
+                duck_table is None
+                or duck_table not in self._created_tables
+                or not self._db_path.exists()
+            ):
+                return
+            pk_col = self._catalog.entities[entity].primary_key
 
-        con = open_duckdb(self._db_path)
-        try:
-            info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
-            table_cols = {str(r[1]) for r in info_rows}
-            if pk_col in table_cols and pk_col not in {"__source_id", "__target_id", "__row_id"}:
-                where_sql = (
-                    f'"__target_id" = ? OR "__source_id" = ? '
-                    f"OR CAST({_quote_ident(pk_col)} AS VARCHAR) = ?"
-                )
-                where_params: list[Any] = [str(target_id), str(target_id), str(target_id)]
-            else:
-                where_sql = '"__target_id" = ? OR "__source_id" = ?'
-                where_params = [str(target_id), str(target_id)]
+            con = open_duckdb(self._db_path)
+            try:
+                info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
+                table_cols = {str(r[1]) for r in info_rows}
+                if pk_col in table_cols and pk_col not in {
+                    "__source_id",
+                    "__target_id",
+                    "__row_id",
+                }:
+                    where_sql = (
+                        f'"__target_id" = ? OR "__source_id" = ? '
+                        f"OR CAST({_quote_ident(pk_col)} AS VARCHAR) = ?"
+                    )
+                    where_params: list[Any] = [str(target_id), str(target_id), str(target_id)]
+                else:
+                    where_sql = '"__target_id" = ? OR "__source_id" = ?'
+                    where_params = [str(target_id), str(target_id)]
 
-            if action == "delete":
-                con.execute(
-                    f"DELETE FROM {_quote_ident(duck_table)} WHERE {where_sql}",
-                    where_params,
-                )
-            elif action == "patch_null" and patch_fields:
-                valid_cols = [c for c in patch_fields if c in table_cols]
-                if valid_cols:
-                    set_sql = ", ".join(f"{_quote_ident(c)} = NULL" for c in valid_cols)
+                if action == "delete":
                     con.execute(
-                        f"UPDATE {_quote_ident(duck_table)} SET {set_sql} WHERE {where_sql}",
+                        f"DELETE FROM {_quote_ident(duck_table)} WHERE {where_sql}",
                         where_params,
                     )
-        finally:
-            con.close()
+                elif action == "patch_null" and patch_fields:
+                    valid_cols = [c for c in patch_fields if c in table_cols]
+                    if valid_cols:
+                        set_sql = ", ".join(f"{_quote_ident(c)} = NULL" for c in valid_cols)
+                        con.execute(
+                            f"UPDATE {_quote_ident(duck_table)} SET {set_sql} WHERE {where_sql}",
+                            where_params,
+                        )
+            finally:
+                con.close()
+
+    async def compensate(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_id: str,
+        patch_fields: dict[str, Any] | None = None,
+    ) -> None:
+        await asyncio.to_thread(
+            self._compensate_sync,
+            entity,
+            action=action,
+            target_id=target_id,
+            patch_fields=patch_fields,
+        )
 
     def _read_entity_rows_for_export(self, entity: str) -> tuple[list[str], list[dict[str, Any]]]:
         duck_table = self._table_map.get(entity)
@@ -753,6 +795,15 @@ class FileExportConnector:
         )
         yield from reader
 
+    async def export_bytes_async(
+        self,
+        fmt: Literal["xlsx", "csv"] | None = None,
+        *,
+        entity: str | None = None,
+    ) -> tuple[bytes, str, str]:
+        """Run CPU/disk export generation in a worker thread without blocking the event loop."""
+        return await asyncio.to_thread(self.export_bytes, fmt, entity=entity)
+
     def export_bytes(
         self,
         fmt: Literal["xlsx", "csv"] | None = None,
@@ -760,6 +811,15 @@ class FileExportConnector:
         entity: str | None = None,
     ) -> tuple[bytes, str, str]:
         """Serialize staged target tables via streaming .xlsx (write_only=True) or chunked .csv."""
+        with self._lock:
+            return self._export_bytes_unlocked(fmt, entity=entity)
+
+    def _export_bytes_unlocked(
+        self,
+        fmt: Literal["xlsx", "csv"] | None = None,
+        *,
+        entity: str | None = None,
+    ) -> tuple[bytes, str, str]:
         chosen_fmt: Literal["xlsx", "csv"] = fmt or self.export_format
         if entity is not None:
             if entity not in self._catalog.entities:

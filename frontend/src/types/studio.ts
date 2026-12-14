@@ -630,6 +630,14 @@ export interface SequenceFinding {
   recommended_action: string;
 }
 
+export interface DataReadinessIssue {
+  entity: string;
+  field: string;
+  issue_type: "missing_required" | "max_length_exceeded" | "invalid_format";
+  affected_rows: number;
+  summary: string;
+}
+
 export interface BlastRadiusReport {
   affected_entities: string[];
   estimated_inserts: Record<string, number>;
@@ -638,6 +646,7 @@ export interface BlastRadiusReport {
   parent_lock_order_applied: boolean;
   irreversible_risk_score: number;
   warnings: string[];
+  data_readiness_issues?: DataReadinessIssue[];
 }
 
 export interface QuarantinedRecord {

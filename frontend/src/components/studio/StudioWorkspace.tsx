@@ -567,6 +567,7 @@ export function StudioWorkspace({
                 entityNames={mappingSpec.entities.map((e) => e.source_entity)}
                 aiEnabled={Boolean(healthMeta?.ai_enabled)}
                 onBack={() => setCurrentStep(2)}
+                onFixInStep2={() => setCurrentStep(2)}
                 onToast={showToast}
                 onCompleteStep3={(summary) => {
                   setRunSummary(summary);

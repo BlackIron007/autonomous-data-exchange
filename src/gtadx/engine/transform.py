@@ -138,14 +138,13 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def build_field_projection_sql(fm: FieldMapping) -> str:
-    """Compile a FieldMapping (direct, merge, split, constant, picklist, sql_expr) to SQL."""
-    target_ident = _quote_ident(fm.target_field)
+def build_field_expr_sql(fm: FieldMapping) -> str:
+    """Compile a FieldMapping (direct, merge, split, constant, picklist, sql_expr) to scalar SQL."""
     kind = fm.mapping_kind
     sources = fm.effective_source_fields()
 
     if kind == "constant":
-        return f"({_sql_literal(fm.constant_value)}) AS {target_ident}"
+        return f"({_sql_literal(fm.constant_value)})"
 
     expr_sql: str
     if kind == "picklist":
@@ -193,11 +192,14 @@ def build_field_projection_sql(fm: FieldMapping) -> str:
 
     if fm.default_if_empty is not None and fm.default_if_empty != "":
         fallback_lit = _sql_literal(fm.default_if_empty)
-        return (
-            f"COALESCE(NULLIF(TRIM(CAST(({expr_sql}) AS VARCHAR)), ''), {fallback_lit}) "
-            f"AS {target_ident}"
-        )
-    return f"{expr_sql} AS {target_ident}"
+        return f"COALESCE(NULLIF(TRIM(CAST(({expr_sql}) AS VARCHAR)), ''), {fallback_lit})"
+    return expr_sql
+
+
+def build_field_projection_sql(fm: FieldMapping) -> str:
+    """Compile a FieldMapping to a `SELECT` column projection SQL string."""
+    target_ident = _quote_ident(fm.target_field)
+    return f"{build_field_expr_sql(fm)} AS {target_ident}"
 
 
 def _mask_email_literal(text: str) -> str:

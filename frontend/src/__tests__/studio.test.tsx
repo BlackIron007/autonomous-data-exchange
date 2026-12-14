@@ -4009,4 +4009,168 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(banner).toHaveTextContent("ValidationError");
     expect(banner).toHaveTextContent("errors.pydantic.dev");
   });
+
+  it("M7.5: Step 2 Preview Data tab shows Amber warning badge while on Match Fields tab", async () => {
+    const transport = new MockStudioTransport();
+    vi.spyOn(transport, "getEntityDetail").mockResolvedValue({
+      name: "Contact",
+      primary_key: "Id",
+      natural_keys: [],
+      fields: [
+        {
+          name: "LastName",
+          field_type: "string",
+          nullable: false,
+          is_primary_key: false,
+          is_natural_key: false,
+          is_auto_number: false,
+          read_only: false,
+        },
+        {
+          name: "Email",
+          field_type: "string",
+          nullable: true,
+          is_primary_key: false,
+          is_natural_key: false,
+          is_auto_number: false,
+          read_only: false,
+          semantic_hint: "email",
+        },
+      ],
+      foreign_keys: [],
+      side_effects: [],
+    });
+    const previewSpy = vi.spyOn(transport, "previewMapping").mockResolvedValue({
+      rows: [
+        {
+          row_index: 1,
+          source_row: { LastName: "", Email: "bad@@mail..com" },
+          target_row: { LastName: "", Email: "bad@@mail..com" },
+          cell_warnings: {
+            LastName: [
+              {
+                target_field: "LastName",
+                severity: "warning",
+                code: "NULL_NON_NULLABLE",
+                message: "LastName is required on destination",
+              },
+            ],
+            Email: [
+              {
+                target_field: "Email",
+                severity: "warning",
+                code: "INVALID_EMAIL",
+                message: "Invalid email format",
+              },
+            ],
+          },
+        },
+      ],
+      warning_count: 2,
+      error_count: 0,
+      llm_tokens_at_runtime: 0,
+    });
+
+    const { container } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m75_s2"
+        sourceConnId="src_m75"
+        targetConnId="tgt_m75"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "Contacts",
+              target_entity: "Contact",
+              field_mappings: [
+                { source_field: "LastName", target_field: "LastName", mapping_kind: "direct" },
+                { source_field: "Email", target_field: "Email", mapping_kind: "direct" },
+              ],
+              match_keys: [],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    const badge = await screen.findByTestId("preview-tab-warning-badge");
+    expect(badge).toHaveTextContent("· 2 issues");
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+
+    // Switching to Preview Data reuses cached result without duplicate fetch
+    fireEvent.click(screen.getByTestId("tab-preview-data"));
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+    assertNoBannedJargonInPrimaryUI(container, "M7.5 Step 2 warning badge");
+  });
+
+  it("M7.5: Step 3 renders Data Readiness Warnings panel with Fix in Step 2 button", async () => {
+    const transport = new MockStudioTransport();
+    const onFixInStep2 = vi.fn();
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m75_s3",
+      gate: "hygiene_approval",
+      artifact_hash: "h2_m75",
+      approved: false,
+      payload: {
+        proposals: [],
+        excluded_cluster_ids: [],
+        auto_clean_summary: "No duplicates found.",
+      },
+    });
+    vi.spyOn(transport, "getSafetyPreview").mockResolvedValue({
+      affected_entities: ["Account", "Contact"],
+      estimated_inserts: { Account: 25, Contact: 60 },
+      sequence_findings: [],
+      side_effects: [],
+      parent_lock_order_applied: false,
+      irreversible_risk_score: 0.1,
+      warnings: [],
+      data_readiness_issues: [
+        {
+          entity: "Contact",
+          field: "LastName",
+          issue_type: "missing_required",
+          affected_rows: 1,
+          summary: "Contact.LastName: 1 row is blank (required by destination)",
+        },
+        {
+          entity: "Account",
+          field: "Name",
+          issue_type: "max_length_exceeded",
+          affected_rows: 1,
+          summary: "Account.Name: 1 row exceeds 255 characters",
+        },
+      ],
+    });
+
+    const { container } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m75_s3"
+        sourceConnId="src_m75"
+        entityNames={["Contacts", "Accounts"]}
+        onBack={vi.fn()}
+        onFixInStep2={onFixInStep2}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+
+    const card = await screen.findByTestId("data-readiness-warnings-card");
+    expect(card).toHaveTextContent("Data Readiness Warnings");
+    expect(card).toHaveTextContent("Contact.LastName: 1 row is blank (required by destination)");
+    expect(card).toHaveTextContent("Account.Name: 1 row exceeds 255 characters");
+    expect(card).toHaveTextContent(
+      "You can fix these in Step 2 now, or proceed and fix paused rows after transfer."
+    );
+
+    fireEvent.click(screen.getByTestId("fix-in-step2-btn"));
+    expect(onFixInStep2).toHaveBeenCalledTimes(1);
+    assertNoBannedJargonInPrimaryUI(container, "M7.5 Step 3 Data Readiness Warnings");
+  });
 });
