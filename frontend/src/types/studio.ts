@@ -26,6 +26,7 @@ export type RunEventType =
   | "GATE_PAUSED"
   | "BATCH_PROGRESS"
   | "CYCLE_PATCH_APPLIED"
+  | "PASS2_PATCHED"
   | "ROW_QUARANTINED"
   | "SELF_HEAL_PROPOSED"
   | "PARITY_VERIFIED"
@@ -579,6 +580,7 @@ export interface MergeProposal {
   match_score: number;
   blocking_key: string;
   reason: string;
+  auto_selected?: boolean;
   excluded?: boolean;
   before_records?: Array<Record<string, string | number | null>>;
   golden_record?: Record<string, string | number | null>;
@@ -757,7 +759,7 @@ export interface StudioTransport {
   getRunEvents(runId: string, sinceSeq?: number): Promise<RunEvent[]>;
   getCertificate(runId: string): Promise<{ json: AuditCertificatePayload; html: string }>;
   downloadCertificatePdf?(runId: string): Promise<{ blob: Blob; filename: string }>;
-  analyzeForensics(connId: string): Promise<ForensicsResponse>;
+  analyzeForensics(connId: string, entityNames?: string[]): Promise<ForensicsResponse>;
   promoteForeignKey(connId: string, input: PromoteFKInput): Promise<PromoteFKResponse>;
   compilePreviewRule(input: {
     source_conn_id: string;

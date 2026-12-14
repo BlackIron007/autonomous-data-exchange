@@ -406,22 +406,29 @@ def test_m5_file_to_file_xlsx_export_formula_escaping_and_rollback(tmp_path: Pat
         wb = openpyxl.load_workbook(io.BytesIO(exp.content))
         ws = wb.active
         assert ws is not None
-        rows = list(ws.iter_rows(values_only=True))
-        headers = list(rows[0])
+        raw_rows = list(ws.iter_rows(values_only=False))
+        headers = [str(c.value) for c in raw_rows[0]]
         assert "EMP_ID" in headers
         assert "__source_id" not in headers
         assert "__row_id" not in headers
-        assert len(rows) == 5  # 1 header + 4 data rows
+        assert len(raw_rows) == 5  # 1 header + 4 data rows
 
         emp_idx = headers.index("EMP_ID")
         note_idx = headers.index("FORMULA_NOTE")
         amt_idx = headers.index("AMOUNT")
-        by_emp = {r[emp_idx]: r for r in rows[1:]}
-        assert by_emp["E001"][note_idx] == "'=CMD|' /C calc'!A0"
-        assert by_emp["E002"][note_idx] == "'+1+1"
-        assert by_emp["E003"][note_idx] == "'-2+2"
-        assert by_emp["E004"][note_idx] == "'@SUM(A1)"
-        assert by_emp["E001"][amt_idx] == pytest.approx(100.5)
+        by_emp = {str(r[emp_idx].value): r for r in raw_rows[1:]}
+        for emp_id, expected_note in [
+            ("E001", "=CMD|' /C calc'!A0"),
+            ("E002", "+1+1"),
+            ("E003", "-2+2"),
+            ("E004", "@SUM(A1)"),
+        ]:
+            cell = by_emp[emp_id][note_idx]
+            assert cell.value == expected_note
+            assert cell.data_type == "s"
+            assert cell.number_format == "@"
+            assert cell.quotePrefix is True
+        assert by_emp["E001"][amt_idx].value == pytest.approx(100.5)
 
         # 6. Rollback cleanly compensates FileExportConnector
         rb = client.post(

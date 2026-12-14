@@ -381,10 +381,21 @@ async def test_sql_identifier_escaping_zip_sanitization_and_spaced_rules() -> No
 
         dedup = GoldenRecordDeduplicator()
         pk_name = ent.primary_key
-        out = dedup.deduplicate(
+        out_review = dedup.deduplicate(
             entity=ent.name,
             table=batches[0],
             primary_key=pk_name,
+            fuzzy_fields=["Co Name"],
+        )
+        # Non-audit column `id"; --` differs when __row_id is PK -> defaults to human review opt-in
+        assert len(out_review.proposals) == 1
+        assert out_review.proposals[0].auto_selected is False
+        assert out_review.proposals[0].excluded is True
+        # When `id"; --` itself is the PK, merges automatically with SQL escaping
+        out = dedup.deduplicate(
+            entity=ent.name,
+            table=batches[0],
+            primary_key='id"; --',
             fuzzy_fields=["Co Name"],
         )
         assert out.output_row_count == 1

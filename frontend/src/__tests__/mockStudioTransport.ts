@@ -944,8 +944,8 @@ export class MockStudioTransport implements StudioTransport {
     };
   }
 
-  async analyzeForensics(connId: string): Promise<ForensicsResponse> {
-    this.record("analyzeForensics", connId);
+  async analyzeForensics(connId: string, entityNames?: string[]): Promise<ForensicsResponse> {
+    this.record("analyzeForensics", connId, entityNames);
     return {
       conn_id: connId,
       proposals: [

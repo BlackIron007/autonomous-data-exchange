@@ -15,7 +15,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas as pdf_canvas
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from gtadx.engine.reconcile import ReconciliationReport
 from gtadx.engine.state import StateStore
@@ -665,6 +665,14 @@ class AuditCertificateGenerator:
             textColor=ink,
             wordWrap="CJK",
         )
+        footnote_style = ParagraphStyle(
+            "GTFootnote",
+            fontName="Helvetica",
+            fontSize=8,
+            leading=11,
+            textColor=slate,
+            spaceBefore=6,
+        )
         kpi_label_style = ParagraphStyle(
             "GTKpiLbl",
             fontName="Helvetica-Bold",
@@ -691,7 +699,7 @@ class AuditCertificateGenerator:
             [
                 [
                     [
-                        Paragraph("GRANT THORNTON BHARAT LLP &bull; GT-ADX ASSURANCE", firm_style),
+                        Paragraph("GRANT THORNTON BHARAT LLP | GT-ADX ASSURANCE", firm_style),
                         Paragraph("Data Transfer Assurance Report", title_style),
                     ],
                     [
@@ -720,7 +728,7 @@ class AuditCertificateGenerator:
             [
                 [
                     Paragraph(
-                        f"<b>{p_esc(cert.source_system)}</b> &rarr; "
+                        f"<b>{p_esc(cert.source_system)}</b> to "
                         f"<b>{p_esc(cert.target_system)}</b>",
                         meta_style,
                     ),
@@ -782,8 +790,20 @@ class AuditCertificateGenerator:
             ["Table", "Source", "Merged", "Exceptions", "Delivered", "Status"]
         ]
         entities = cert.reconciliation.entities if cert.reconciliation else []
-        if entities:
-            for ent in entities:
+        active_entities = [
+            ent
+            for ent in entities
+            if (
+                ent.source_total_rows > 0
+                or ent.merged_duplicates_count > 0
+                or ent.quarantined_or_blocked_count > 0
+                or ent.actual_target_rows > 0
+                or not ent.passed
+            )
+        ]
+        empty_verified_count = len(entities) - len(active_entities)
+        if active_entities:
+            for ent in active_entities:
                 tbl_label = (
                     f"{ent.source_entity} -> {ent.target_entity}"
                     if ent.target_entity != ent.source_entity
@@ -799,6 +819,18 @@ class AuditCertificateGenerator:
                         "Matched" if ent.passed else "Review",
                     ]
                 )
+        elif entities:
+            rec_rows.append(
+                [
+                    f"All {len(entities)} selected tables contained 0 source records "
+                    "(verified empty).",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "Matched",
+                ]
+            )
         else:
             rec_rows.append(["No table reconciliation metrics recorded.", "", "", "", "", ""])
 
@@ -835,10 +867,18 @@ class AuditCertificateGenerator:
             )
         )
         story.append(rec_tbl)
+        if active_entities and empty_verified_count > 0:
+            plural = "" if empty_verified_count == 1 else "s"
+            story.append(
+                Paragraph(
+                    f"{empty_verified_count} additional selected table{plural} "
+                    "contained 0 source records (verified empty).",
+                    footnote_style,
+                )
+            )
         story.append(Spacer(1, 14))
 
-        # Section 2: Governance Sign-Off Trail
-        story.append(Paragraph("2. Governance Sign-Off Trail", h2_style))
+        # Section 2: Governance Sign-Off Trail (keep heading attached to its table)
         gov_rows: list[list[Any]] = [
             ["Checkpoint", "Decision", "Approver", "Reference", "Timestamp"]
         ]
@@ -886,7 +926,7 @@ class AuditCertificateGenerator:
                 ]
             )
         )
-        story.append(gov_tbl)
+        story.append(KeepTogether([Paragraph("2. Governance Sign-Off Trail", h2_style), gov_tbl]))
 
         doc.build(
             story,

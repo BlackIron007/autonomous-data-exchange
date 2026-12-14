@@ -1990,8 +1990,9 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     );
 
     expect(screen.getByTestId("entity-switcher-counter")).toHaveTextContent("Table 1 of 6");
-    const selectEl = screen.getByTestId("entity-switcher-select") as HTMLSelectElement;
-    expect(selectEl).toBeInTheDocument();
+    const comboEl = screen.getByTestId("entity-combobox-input") as HTMLInputElement;
+    expect(comboEl).toBeInTheDocument();
+    expect(comboEl.value).toContain("Table_1");
 
     fireEvent.click(screen.getByTestId("entity-next-btn"));
     expect(screen.getByTestId("entity-switcher-counter")).toHaveTextContent("Table 2 of 6");
@@ -2165,7 +2166,9 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
         `HTTP 502: Upstream schema compile failed.\nTraceback: simulated backend trace ${"x".repeat(160)}`
       )
     );
-    fireEvent.click(await screen.findByTestId("continue-to-match-btn"));
+    const continueBtn = await screen.findByTestId("continue-to-match-btn");
+    await waitFor(() => expect(continueBtn).not.toBeDisabled());
+    fireEvent.click(continueBtn);
     const footerErr = await screen.findByTestId("step1-footer-error");
     expect(screen.getByTestId("step1-footer-bar")).toContainElement(footerErr);
     expect(footerErr).toHaveTextContent("Upstream schema compile failed");
@@ -2391,7 +2394,7 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     fireEvent.click(screen.getByTestId("tab-relationships"));
     const orderPanel = await screen.findByTestId("relationships-transfer-order");
     expect(orderPanel).toHaveTextContent("Pass 1 — Create base records");
-    expect(orderPanel).toHaveTextContent("Pass 2 — Link cross-references");
+    expect(orderPanel).toHaveTextContent("Pass 2 — Link circular references");
     expect(screen.getByTestId("relationships-fk-links")).toHaveTextContent("Wide_A.OwnerRef → Wide_B.Id");
     expect(forensicsSpy).toHaveBeenCalledTimes(0);
 
@@ -2469,5 +2472,256 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(screen.getByTestId("step4-footer-bar")).toContainElement(s4Err);
     expect(s4Toast).toHaveBeenCalledWith("Download link timed out", "error");
     assertNoBannedJargonInPrimaryUI(c4, "M6.5 Step 4 footer error");
+  });
+
+  it("M6.6: Step 2 searchable combobox, collapsible Relationships chips, and timeout-safe forensics", async () => {
+    const transport = new MockStudioTransport();
+    const entities20 = Array.from({ length: 20 }, (_, i) => ({
+      source_entity: `Obj_${String(i + 1).padStart(2, "0")}`,
+      target_entity: `Obj_${String(i + 1).padStart(2, "0")}`,
+      field_mappings: [{ source_field: "Name", target_field: "Name" }],
+      match_keys: ["Id"],
+      fuzzy_match_fields: ["Name"],
+      numeric_reconcile_fields: [],
+    }));
+    const plan20 = {
+      sccs: [],
+      phases: entities20.map((e, i) => ({
+        phase_index: i,
+        mode: "insert" as const,
+        entity: e.source_entity,
+        cluster_entities: [e.source_entity],
+        deferred_fk_fields: [],
+        depends_on_entities: [],
+      })),
+      rollback_order: [],
+      blocking_warnings: [],
+    };
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m66_s2",
+      gate: "schema_approval",
+      artifact_hash: "h_m66_s2",
+      approved: false,
+      payload: { plan: plan20 },
+    });
+    const forensicsSpy = vi
+      .spyOn(transport, "analyzeForensics")
+      .mockRejectedValueOnce(new Error("Upstream forensics timeout"))
+      .mockResolvedValueOnce({
+        conn_id: "conn_s",
+        proposals: [],
+        note: "Scanned top 20 of 20 tables in 1.2s",
+      });
+
+    const { container } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m66_s2"
+        sourceConnId="conn_s"
+        targetConnId="conn_t"
+        initialMappingSpec={{ entities: entities20 }}
+        proposalsByEntity={{}}
+        initialPlan={plan20}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    const combo = screen.getByTestId("entity-combobox-input") as HTMLInputElement;
+    fireEvent.focus(combo);
+    fireEvent.change(combo, { target: { value: "Obj_18" } });
+    const opt18 = await screen.findByTestId("entity-combobox-option-Obj_18");
+    fireEvent.mouseDown(opt18);
+    expect(screen.getByTestId("entity-switcher-counter")).toHaveTextContent("Table 18 of 20");
+
+    // Relationships tab collapses Pass 1 list cleanly (12 initially) + expand toggle
+    fireEvent.click(screen.getByTestId("tab-relationships"));
+    const orderPanel = await screen.findByTestId("relationships-transfer-order");
+    expect(orderPanel).toHaveTextContent("Pass 1 — Create base records (20 tables)");
+    expect(screen.queryByText("Obj_19")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("toggle-pass1-entities-btn"));
+    expect(screen.getByText("Obj_19")).toBeInTheDocument();
+
+    // Forensics button recovers cleanly on error and forwards selected entity names
+    fireEvent.click(screen.getByTestId("scan-hidden-links-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("scan-hidden-links-btn")).toHaveTextContent("Scan for hidden links")
+    );
+    expect(forensicsSpy).toHaveBeenCalledWith(
+      "conn_s",
+      entities20.map((e) => e.source_entity)
+    );
+    fireEvent.click(screen.getByTestId("scan-hidden-links-btn"));
+    await waitFor(() =>
+      expect(screen.getByText("Scanned top 20 of 20 tables in 1.2s")).toBeInTheDocument()
+    );
+    assertNoBannedJargonInPrimaryUI(container, "M6.6 Step 2 combobox & relationships");
+  });
+
+  it("M6.6: Step 3 surfaces 404 gate errors honestly, filters/paginates duplicates, and collapses unchanged fields", async () => {
+    const transport = new MockStudioTransport();
+    const err404 = Object.assign(new Error("HTTP 404: hygiene_approval not ready"), { status: 404 });
+    const gateSpy = vi.spyOn(transport, "getGateArtifact").mockRejectedValueOnce(err404);
+
+    const { rerender, container } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m66_404"
+        sourceConnId="conn_src_csv"
+        entityNames={["Opportunity"]}
+        onBack={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+
+    const gateErr = await screen.findByTestId("step3-gate-error");
+    expect(gateErr).toHaveTextContent(
+      "Field mapping approval is not complete yet — return to Step 2 and click Continue."
+    );
+    expect(screen.queryByTestId("no-duplicates-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("approve-start-transfer-btn")).toBeDisabled();
+
+    // Now simulate 6 duplicate groups across 2 entities + 12 fields (diff-only collapse + pagination)
+    gateSpy.mockRestore();
+    const sixGroups = Array.from({ length: 6 }, (_, idx) => {
+      const entity = idx === 0 ? "Allocated_Scheme__c" : "Opportunity";
+      const recA: Record<string, string | number | null> = {
+        Name: `Deal ${idx}`,
+        Email: `d${idx}@example.com`,
+        City: "Mumbai",
+        Extra_Same_1: "SameA",
+        Extra_Same_2: "SameB",
+        Extra_Same_3: "SameC",
+        Extra_Same_4: "SameD",
+        Extra_Same_5: "SameE",
+        Extra_Same_6: "SameF",
+        Extra_Same_7: "SameG",
+        Description: "Row A description",
+      };
+      const recB: Record<string, string | number | null> = {
+        ...recA,
+        Description: "Row B different note",
+      };
+      return {
+        cluster_id: `${entity}:G${idx + 1}`,
+        entity,
+        golden_source_id: `G${idx + 1}`,
+        merged_source_ids: [`G${idx + 1}`, `D${idx + 1}`],
+        match_score: idx === 1 ? 0.91 : 0.99,
+        blocking_key: `b${idx}`,
+        reason: "Exact match",
+        auto_selected: idx !== 1,
+        excluded: idx === 1,
+        before_records: [recA, recB],
+        golden_record: recA,
+      };
+    });
+
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m66_dups",
+      gate: "hygiene_approval",
+      artifact_hash: "h2",
+      approved: false,
+      payload: {
+        proposals: sixGroups,
+        excluded_cluster_ids: ["Opportunity:G2"],
+        auto_clean_summary: "Found 6 groups",
+      },
+    });
+    const vetoSpy = vi.spyOn(transport, "updateMergeVetoes").mockResolvedValue({
+      run_id: "run_m66_dups",
+      excluded_cluster_ids: [],
+      gate2_artifact_hash: "h2_v2",
+      merged_duplicates: { Allocated_Scheme__c: 1, Opportunity: 5 },
+      auto_clean_summary: "Included all 6",
+      proposals: sixGroups.map((g) => ({ ...g, excluded: false })),
+    });
+
+    rerender(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m66_dups"
+        sourceConnId="conn_src_csv"
+        entityNames={["Allocated_Scheme__c", "Opportunity"]}
+        onBack={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+
+    await screen.findByTestId("dup-review-toolbar");
+    // Unchanged extra fields hidden initially, differing Description visible, Needs review pill on G2
+    expect(screen.getByTestId("duplicate-merge-G2")).toHaveTextContent(
+      "Needs review — kept separate"
+    );
+    expect(screen.getByTestId("duplicate-merge-G1")).not.toHaveTextContent("Extra_Same_7");
+    fireEvent.click(screen.getByTestId("toggle-dup-all-fields-G1"));
+    expect(screen.getByTestId("duplicate-merge-G1")).toHaveTextContent("Extra_Same_7");
+
+    // Pagination shows 5 on page 1, G6 on page 2
+    expect(screen.getByTestId("dup-pagination-bar")).toHaveTextContent("Showing 1–5 of 6");
+    expect(screen.queryByTestId("duplicate-merge-G6")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("dup-page-next-btn"));
+    expect(screen.getByTestId("duplicate-merge-G6")).toBeInTheDocument();
+
+    // Entity filter + bulk include all
+    fireEvent.click(screen.getByTestId("dup-filter-entity-Allocated_Scheme__c"));
+    expect(screen.getByTestId("duplicate-merge-G1")).toBeInTheDocument();
+    expect(screen.queryByTestId("duplicate-merge-G6")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("bulk-include-all-dups"));
+    await waitFor(() => expect(vetoSpy).toHaveBeenCalledWith("run_m66_dups", []));
+    assertNoBannedJargonInPrimaryUI(container, "M6.6 Step 3 diff-only & filter");
+  });
+
+  it("M6.6: Step 4 coalesces timeline events, renders PASS2_PATCHED summary inside bounded scroll container", () => {
+    const transport = new MockStudioTransport();
+    const events: RunEvent[] = [
+      {
+        run_id: "run_m66_s4",
+        seq_no: 1,
+        event_type: "PASS2_PATCHED",
+        payload: { entity: "Contact", records_patched: 15 },
+        timestamp_utc: "2026-12-13T10:00:00Z",
+      },
+      {
+        run_id: "run_m66_s4",
+        seq_no: 2,
+        event_type: "PARITY_VERIFIED",
+        payload: { passed: true, state: "COMPLETED" },
+        timestamp_utc: "2026-12-13T10:00:01Z",
+      },
+      {
+        run_id: "run_m66_s4",
+        seq_no: 3,
+        event_type: "PARITY_VERIFIED",
+        payload: { passed: true, state: "COMPLETED" },
+        timestamp_utc: "2026-12-13T10:00:02Z",
+      },
+    ];
+    const { container } = render(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_m66_s4"
+        targetConnId="conn_t"
+        targetProtocol="yaml_profile"
+        targetExportFormat="xlsx"
+        events={events}
+        wsStatus="closed"
+        initialRunSummary={{
+          run_id: "run_m66_s4",
+          state: "COMPLETED",
+          record_counts: { SUCCEEDED: 15, QUARANTINED: 0, BLOCKED_ON_PARENT: 0 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    const scrollBox = screen.getByTestId("transfer-timeline-scroll");
+    expect(scrollBox.className).toContain("max-h-[400px]");
+    expect(scrollBox.className).toContain("overflow-y-auto");
+    expect(scrollBox).toHaveTextContent("Linked 15 circular references on Contact");
+    expect(screen.getAllByText(/Accuracy check verified — 100% match/i)).toHaveLength(1);
+    assertNoBannedJargonInPrimaryUI(container, "M6.6 Step 4 timeline");
   });
 });

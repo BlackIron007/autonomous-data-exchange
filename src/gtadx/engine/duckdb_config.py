@@ -26,6 +26,7 @@ def open_duckdb(
         con.execute(f"SET memory_limit = '{cfg.duckdb_memory_limit}';")
         con.execute(f"SET threads = {int(cfg.duckdb_threads)};")
         con.execute(f"SET temp_directory = '{spill_sql_path}';")
+        con.execute("SET TimeZone = 'UTC';")
     except Exception:
         con.close()
         raise

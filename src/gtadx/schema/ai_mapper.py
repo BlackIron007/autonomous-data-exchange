@@ -598,8 +598,29 @@ def validate_safe_scalar_sql(expr: str) -> None:
 _ID_COLUMN_TOKENS = frozenset({"id", "pk", "key", "uuid", "guid", "row_id", "__row_id"})
 
 
+_AUDIT_COLUMN_TOKENS = frozenset({
+    "createdbyid",
+    "lastmodifiedbyid",
+    "ownerid",
+    "recordtypeid",
+    "createddate",
+    "lastmodifieddate",
+    "systemmodstamp",
+    "isdeleted",
+    "created_by_id",
+    "last_modified_by_id",
+    "owner_id",
+    "record_type_id",
+    "created_at",
+    "updated_at",
+    "created_by",
+    "updated_by",
+    "modified_by",
+})
+
+
 def infer_identity_fields(entity: EntitySchema) -> dict[str, Any]:
-    """Infer business-identity columns (name/company/email/phone) excluding surrogate IDs."""
+    """Infer business-identity & parent FK scope fields, excluding surrogate/audit IDs."""
     name_cols: list[str] = []
     email_cols: list[str] = []
     phone_cols: list[str] = []
@@ -663,8 +684,67 @@ def infer_identity_fields(entity: EntitySchema) -> dict[str, Any]:
     for col in [*name_cols, *email_cols, *phone_cols]:
         if col not in ordered:
             ordered.append(col)
+
+    scope_fields: list[str] = []
+    field_by_name = {f.name: f for f in entity.fields}
+    for fk in entity.foreign_keys:
+        col = fk.source_field
+        fld_meta = field_by_name.get(col)
+        if fld_meta is None or fld_meta.is_primary_key or col == "__row_id" or col in ordered:
+            continue
+        compact = re.sub(r"[^a-z0-9]+", "", col.lower())
+        norm = re.sub(r"[^a-z0-9]+", "_", col.lower()).strip("_")
+        if compact in _AUDIT_COLUMN_TOKENS or norm in _AUDIT_COLUMN_TOKENS:
+            continue
+        if col not in scope_fields:
+            scope_fields.append(col)
+
     blocking_key = email_cols[0] if email_cols else (phone_cols[0] if phone_cols else None)
-    return {"fuzzy_match_fields": ordered, "blocking_key": blocking_key}
+    return {
+        "fuzzy_match_fields": ordered,
+        "blocking_key": blocking_key,
+        "exact_scope_fields": scope_fields,
+    }
+
+
+def resolve_dedup_config(
+    entity_map: EntityMapping,
+    src_schema: EntitySchema,
+    column_names: list[str],
+) -> tuple[list[str], str | None, list[str]]:
+    """Resolve source fuzzy, blocking, and FK scoping columns consistently across runner & API."""
+    col_set = set(column_names)
+    target_to_source = {fm.target_field: fm.source_field for fm in entity_map.field_mappings}
+    inferred = infer_identity_fields(src_schema)
+
+    if entity_map.fuzzy_match_fields:
+        fuzzy_fields = [
+            target_to_source.get(f, f)
+            for f in entity_map.fuzzy_match_fields
+            if target_to_source.get(f, f) in col_set
+        ]
+        blocking = (
+            target_to_source.get(entity_map.fuzzy_blocking_key, entity_map.fuzzy_blocking_key)
+            if entity_map.fuzzy_blocking_key
+            and target_to_source.get(entity_map.fuzzy_blocking_key, entity_map.fuzzy_blocking_key)
+            in col_set
+            else None
+        )
+    else:
+        fuzzy_fields = [f for f in inferred["fuzzy_match_fields"] if f in col_set]
+        blk = inferred["blocking_key"]
+        blocking = blk if blk and blk in col_set else None
+
+    existing_scope = entity_map.exact_scope_fields or []
+    scope_candidates = list(existing_scope) + [
+        sf for sf in inferred["exact_scope_fields"] if sf not in existing_scope
+    ]
+    resolved_scope: list[str] = []
+    for raw_sf in scope_candidates:
+        mapped_sf = target_to_source.get(raw_sf, raw_sf)
+        if mapped_sf in col_set and mapped_sf not in resolved_scope:
+            resolved_scope.append(mapped_sf)
+    return fuzzy_fields, blocking, resolved_scope
 
 
 def validate_entity_scalar_sql(expressions: list[str], schema: EntitySchema) -> None:
@@ -937,6 +1017,7 @@ class AIMetadataCompiler:
                     field_mappings=fms,
                     match_keys=list(tgt_ent.natural_keys),
                     fuzzy_match_fields=inferred_identity["fuzzy_match_fields"],
+                    exact_scope_fields=inferred_identity["exact_scope_fields"],
                     fuzzy_blocking_key=inferred_identity["blocking_key"],
                 )
             )

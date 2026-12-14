@@ -412,9 +412,10 @@ export class LiveEngineTransport implements StudioTransport {
     connId: string,
     params: { search?: string; limit?: number; offset?: number }
   ): Promise<PaginatedEntitiesResponse> {
+    const clampedLimit = Math.min(500, Math.max(1, params.limit ?? 50));
     const qs = new URLSearchParams({
       search: params.search ?? "",
-      limit: String(params.limit ?? 50),
+      limit: String(clampedLimit),
       offset: String(params.offset ?? 0),
     });
     return this.request<PaginatedEntitiesResponse>(
@@ -547,9 +548,12 @@ export class LiveEngineTransport implements StudioTransport {
     return { json, html };
   }
 
-  analyzeForensics(connId: string) {
+  analyzeForensics(connId: string, entityNames?: string[]) {
     return this.request<ForensicsResponse>(`/connections/${encodeURIComponent(connId)}/forensics`, {
       method: "POST",
+      ...(entityNames && entityNames.length > 0
+        ? { body: JSON.stringify({ entity_names: entityNames }) }
+        : {}),
     });
   }
 

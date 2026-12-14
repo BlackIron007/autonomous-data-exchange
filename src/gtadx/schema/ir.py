@@ -251,12 +251,14 @@ class EntityMapping(BaseModel):
     field_mappings: list[FieldMapping]
     match_keys: list[str] = Field(default_factory=list)
     fuzzy_match_fields: list[str] = Field(default_factory=list)
+    exact_scope_fields: list[str] = Field(default_factory=list)
     fuzzy_blocking_key: str | None = None
     fuzzy_threshold: float = 0.88
     numeric_reconcile_fields: list[str] = Field(default_factory=list)
     sequence_strategy: SequenceStrategy = SequenceStrategy.READ_ONLY_SKIP
     business_rules: list[dict[str, Any]] = Field(default_factory=list)
     excluded_cluster_ids: list[str] = Field(default_factory=list)
+    included_cluster_ids: list[str] = Field(default_factory=list)
 
 
 class MappingSpec(BaseModel):

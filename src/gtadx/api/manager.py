@@ -120,7 +120,7 @@ from gtadx.schema.ai_mapper import (
     AIMetadataCompiler,
     CompiledMappingProposal,
     FieldMappingProposal,
-    infer_identity_fields,
+    resolve_dedup_config,
 )
 from gtadx.schema.ddl_export import generate_target_field_snippets
 from gtadx.schema.fk_forensics import ProposedForeignKeyEdge, RelationshipForensicsAnalyzer
@@ -2164,50 +2164,104 @@ class ControlPlaneManager:
         return pa.Table.from_pylist(rows) if rows else None
 
     async def analyze_forensics(
-        self, conn_id: str, *, max_scan_rows: int = 5000, session_id: str = "default"
+        self,
+        conn_id: str,
+        *,
+        entity_names: list[str] | None = None,
+        max_scan_rows: int = 5000,
+        session_id: str = "default",
     ) -> list[ProposedForeignKeyEdge]:
         proposals, _note, _sampled, _skipped = await self.run_relationship_forensics(
-            conn_id, max_scan_rows=max_scan_rows, session_id=session_id
+            conn_id,
+            entity_names=entity_names,
+            max_scan_rows=max_scan_rows,
+            session_id=session_id,
         )
         return proposals
 
     async def run_relationship_forensics(
-        self, conn_id: str, *, max_scan_rows: int = 5000, session_id: str = "default"
+        self,
+        conn_id: str,
+        *,
+        entity_names: list[str] | None = None,
+        max_scan_rows: int = 5000,
+        timeout_seconds: float = 15.0,
+        max_entities: int = 20,
+        session_id: str = "default",
     ) -> tuple[list[ProposedForeignKeyEdge], str | None, int, list[str]]:
         sid = self._assert_conn_access(conn_id, session_id)
         catalog = await self.get_catalog(conn_id, session_id=sid)
-        to_describe = [
-            name for name, ent in catalog.entities.items() if not ent.is_described
-        ][:15]
-        if to_describe:
-            with contextlib.suppress(Exception):
-                await self.ensure_entities_described(conn_id, to_describe, session_id=sid)
-            catalog = await self.get_catalog(conn_id, session_id=sid)
+
+        all_names = list(catalog.entities.keys())
+        if entity_names:
+            requested_valid = [n for n in entity_names if n in catalog.entities]
+            candidate_pool = requested_valid or all_names
+        else:
+            candidate_pool = all_names
+
+        total_candidates = len(candidate_pool)
+        scan_targets = candidate_pool[:max_entities]
+        capped = total_candidates > len(scan_targets)
+
         tables: dict[str, pa.Table] = {}
         skipped_entities: list[str] = []
+        timed_out = False
 
-        for ent_name in catalog.entities:
-            try:
-                tbl = await asyncio.wait_for(
-                    self._sample_entity_table(conn_id, ent_name, limit=max_scan_rows),
-                    timeout=5.0,
-                )
-            except Exception:
-                skipped_entities.append(ent_name)
-                continue
-            if tbl is not None and tbl.num_rows > 0:
-                tables[ent_name] = tbl
+        async def _collect_samples() -> SchemaCatalog:
+            to_describe = [
+                name
+                for name in scan_targets
+                if name in catalog.entities and not catalog.entities[name].is_described
+            ]
+            if to_describe:
+                with contextlib.suppress(Exception):
+                    await self.ensure_entities_described(conn_id, to_describe, session_id=sid)
+            fresh_catalog = await self.get_catalog(conn_id, session_id=sid)
+            for ent_name in scan_targets:
+                try:
+                    tbl = await asyncio.wait_for(
+                        self._sample_entity_table(conn_id, ent_name, limit=max_scan_rows),
+                        timeout=4.0,
+                    )
+                except Exception:
+                    skipped_entities.append(ent_name)
+                    continue
+                if tbl is not None and tbl.num_rows > 0:
+                    tables[ent_name] = tbl
+            return fresh_catalog
 
+        fresh_catalog = catalog
+        try:
+            fresh_catalog = await asyncio.wait_for(_collect_samples(), timeout=timeout_seconds)
+        except TimeoutError:
+            timed_out = True
+            with contextlib.suppress(Exception):
+                fresh_catalog = await self.get_catalog(conn_id, session_id=sid)
+
+        sub_catalog = SchemaCatalog(
+            system_name=fresh_catalog.system_name,
+            protocol=fresh_catalog.protocol,
+            entities={
+                n: fresh_catalog.entities[n]
+                for n in scan_targets
+                if n in fresh_catalog.entities
+            },
+        )
         proposals = (
-            self.forensics.analyze(catalog=catalog, tables_by_entity=tables)
+            self.forensics.analyze(catalog=sub_catalog, tables_by_entity=tables)
             if len(tables) > 0
             else []
         )
         note: str | None = None
-        if len(tables) == 0 and len(catalog.entities) > 0:
+        if len(tables) == 0 and total_candidates > 0:
             note = (
                 "Could not sample rows from this endpoint to infer hidden links; "
                 "existing declared relationships are preserved."
+            )
+        elif timed_out or capped:
+            note = (
+                f"Scanned top {len(scan_targets)} of {total_candidates} tables "
+                f"in {int(timeout_seconds)}s"
             )
         elif skipped_entities and not proposals:
             note = (
@@ -2317,28 +2371,9 @@ class ControlPlaneManager:
                 raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
             excluded_counts[src_name] = excl_cnt
 
-            target_to_source = {fm.target_field: fm.source_field for fm in em.field_mappings}
-            if em.fuzzy_match_fields:
-                fuzzy_fields = [
-                    target_to_source.get(f, f)
-                    for f in em.fuzzy_match_fields
-                    if target_to_source.get(f, f) in raw_tbl.column_names
-                ]
-                blocking = (
-                    target_to_source.get(em.fuzzy_blocking_key, em.fuzzy_blocking_key)
-                    if em.fuzzy_blocking_key
-                    else None
-                )
-            else:
-                inferred = infer_identity_fields(src_schema)
-                fuzzy_fields = [
-                    f for f in inferred["fuzzy_match_fields"] if f in raw_tbl.column_names
-                ]
-                blocking = (
-                    inferred["blocking_key"]
-                    if inferred["blocking_key"] in raw_tbl.column_names
-                    else None
-                )
+            fuzzy_fields, blocking, scope_fields = resolve_dedup_config(
+                em, src_schema, list(raw_tbl.column_names)
+            )
             hints = {
                 f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
             }
@@ -2355,6 +2390,9 @@ class ControlPlaneManager:
                 blocking_field=blocking,
                 threshold=em.fuzzy_threshold,
                 excluded_cluster_ids=set(em.excluded_cluster_ids) or None,
+                included_cluster_ids=set(em.included_cluster_ids) or None,
+                exact_scope_fields=scope_fields or None,
+                entity_schema=src_schema,
             )
             merged_counts[src_name] = dedup.input_row_count - dedup.output_row_count
             proposals.extend(dedup.proposals)
@@ -2380,13 +2418,23 @@ class ControlPlaneManager:
     async def update_merge_vetoes(
         self, run_id: str, excluded_cluster_ids: list[str], *, session_id: str = "default"
     ) -> MergeVetoResponse:
-        """Persist human merge vetoes on EntityMapping and refresh Gate 2 safety/hash."""
+        """Persist human merge vetoes/opt-ins on EntityMapping and refresh Gate 2 safety/hash."""
         self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         mapping: MappingSpec = cfg["mapping"]
+        prev_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+        prev_props = list((prev_art or {}).get("payload", {}).get("proposals", []))
+        known_by_entity: dict[str, set[str]] = {}
+        for p in prev_props:
+            cid_val = str(p.get("cluster_id") or "")
+            ent_val = str(p.get("entity") or "")
+            if cid_val and ent_val:
+                known_by_entity.setdefault(ent_val, set()).add(cid_val)
+
         cleaned_ids = sorted({str(cid) for cid in excluded_cluster_ids if str(cid).strip()})
+        cleaned_set = set(cleaned_ids)
         for em in mapping.entities:
             entity_excl = [
                 cid
@@ -2394,13 +2442,15 @@ class ControlPlaneManager:
                 if cid.startswith(f"{em.source_entity}:") or ":" not in cid
             ]
             em.excluded_cluster_ids = entity_excl
+            entity_known = known_by_entity.get(em.source_entity, set())
+            em.included_cluster_ids = sorted(cid for cid in entity_known if cid not in cleaned_set)
 
         gate2_hash = await self._rehash_gate2_for_run(run_id)
         art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
         payload = art["payload"] if art else {}
         return MergeVetoResponse(
             run_id=run_id,
-            excluded_cluster_ids=cleaned_ids,
+            excluded_cluster_ids=list(payload.get("excluded_cluster_ids", cleaned_ids)),
             gate2_artifact_hash=gate2_hash,
             merged_duplicates=dict(payload.get("merged_duplicates", {})),
             auto_clean_summary=str(payload.get("auto_clean_summary", "")),

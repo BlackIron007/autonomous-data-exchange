@@ -442,13 +442,24 @@ async def test_file_export_connector_sanitizes_formulas_writes_patches_and_compe
         assert "spreadsheetml" in mime
         wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
         ws = wb["employees"]
-        rows = list(ws.iter_rows(values_only=True))
-        assert rows[0] == ("EMP_ID", "full_name", "salary", "manager_id", "custom_tag")
-        e1_row = next(r for r in rows[1:] if r[0] == "E1")
-        assert e1_row[1] == '\'=HYPERLINK("http://evil","Click")'
-        assert e1_row[2] == 95000.0
-        assert e1_row[3] == "E2"
-        assert e1_row[4] == "'+vip"
+        raw_rows = list(ws.iter_rows(values_only=False))
+        assert tuple(c.value for c in raw_rows[0]) == (
+            "EMP_ID",
+            "full_name",
+            "salary",
+            "manager_id",
+            "custom_tag",
+        )
+        e1_cells = next(r for r in raw_rows[1:] if r[0].value == "E1")
+        assert e1_cells[1].value == '=HYPERLINK("http://evil","Click")'
+        assert e1_cells[1].data_type == "s"
+        assert e1_cells[1].number_format == "@"
+        assert e1_cells[1].quotePrefix is True
+        assert e1_cells[2].value == 95000.0
+        assert e1_cells[3].value == "E2"
+        assert e1_cells[4].value == "+vip"
+        assert e1_cells[4].data_type == "s"
+        assert e1_cells[4].quotePrefix is True
 
         # Export CSV & verify formula escaping
         csv_bytes, csv_mime, _ = exp.export_bytes(fmt="csv")

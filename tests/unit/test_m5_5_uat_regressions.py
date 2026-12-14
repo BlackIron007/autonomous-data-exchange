@@ -251,6 +251,9 @@ def test_enterprise_messy_xlsx_fk_hygiene_pii_and_export_integrity(
         props = g2["payload"]["proposals"]
         assert len(props) == 1
         assert props[0]["entity"] == "Clients"
+        # Conflicting Country / Contract Value / Date -> defaults to human-review opt-in
+        assert props[0]["auto_selected"] is False
+        assert props[0]["excluded"] is True
         # PII must be masked in Gate 2 comparison cards
         assert props[0]["golden_record"]["Email"] == "c***@northwind.in"
         assert props[0]["golden_record"]["Aadhar"] == "***9012"
@@ -259,6 +262,14 @@ def test_enterprise_messy_xlsx_fk_hygiene_pii_and_export_integrity(
         # Country Deutschland -> DE, Bharat -> IN
         countries_seen = {r["Country"] for r in props[0]["before_records"]}
         assert countries_seen == {"IN", "DE"}
+
+        # Operator explicitly opts into merging C-101 + C-102 in Step 3
+        client.put(
+            f"/runs/{rid}/merge-vetoes",
+            headers=hdrs,
+            json={"excluded_cluster_ids": []},
+        ).raise_for_status()
+        g2 = client.get(f"/runs/{rid}/gates/hygiene_approval", headers=hdrs).json()
 
         client.post(
             f"/runs/{rid}/approve",
@@ -301,7 +312,10 @@ def test_enterprise_messy_xlsx_fk_hygiene_pii_and_export_integrity(
         assert dept_rows[1][2].data_type == "n"
         assert dept_rows[2][2].value == -2500.0
         assert dept_rows[2][2].data_type == "n"
-        assert dept_rows[3][1].value == '\'=HYPERLINK("http://evil.com","Click")'
+        assert dept_rows[3][1].value == '=HYPERLINK("http://evil.com","Click")'
+        assert dept_rows[3][1].data_type == "s"
+        assert dept_rows[3][1].number_format == "@"
+        assert dept_rows[3][1].quotePrefix is True
 
         client_rows = list(wb["Clients"].iter_rows(values_only=True))
         assert len(client_rows) == 4  # header + 3 rows (1 merged golden + 2 distinct Global firms)

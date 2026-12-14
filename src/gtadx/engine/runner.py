@@ -45,7 +45,7 @@ from gtadx.hygiene.normalize import (
 from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
-from gtadx.schema.ai_mapper import infer_identity_fields
+from gtadx.schema.ai_mapper import resolve_dedup_config
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
 
 
@@ -102,6 +102,7 @@ def build_schema_gate_artifact(
         if isinstance(entity_mapping, dict):
             entity_mapping.pop("business_rules", None)
             entity_mapping.pop("excluded_cluster_ids", None)
+            entity_mapping.pop("included_cluster_ids", None)
     return {
         "source_catalog": source_catalog.model_dump(mode="json"),
         "target_catalog": target_catalog.model_dump(mode="json"),
@@ -127,7 +128,9 @@ def build_hygiene_gate_artifact(
         "excluded_by_rule": excluded_by_rule,
         "merged_duplicates": merged_duplicates,
         "excluded_cluster_ids": sorted(
-            {cid for em in mapping.entities for cid in em.excluded_cluster_ids}
+            {p.cluster_id for p in proposals if p.excluded}
+            | {cid for em in mapping.entities for cid in em.excluded_cluster_ids}
+            - {cid for em in mapping.entities for cid in em.included_cluster_ids}
         ),
         "auto_clean_counts": auto_clean_counts,
         "auto_clean_summary": format_auto_clean_summary(
@@ -484,32 +487,9 @@ class MigrationRunner:
                 rules = [BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules]
                 raw_tbl, excluded_cnt = rule_engine.apply_rules(table=raw_tbl, rules=rules)
             excluded_by_rule_counts[src_name] = excluded_cnt
-            target_to_source = {
-                fm.target_field: fm.source_field for fm in entity_map.field_mappings
-            }
-            if entity_map.fuzzy_match_fields:
-                resolved_fuzzy_fields = [
-                    target_to_source.get(f, f)
-                    for f in entity_map.fuzzy_match_fields
-                    if target_to_source.get(f, f) in raw_tbl.column_names
-                ]
-                resolved_blocking = (
-                    target_to_source.get(
-                        entity_map.fuzzy_blocking_key, entity_map.fuzzy_blocking_key
-                    )
-                    if entity_map.fuzzy_blocking_key
-                    else None
-                )
-            else:
-                inferred = infer_identity_fields(src_schema)
-                resolved_fuzzy_fields = [
-                    f for f in inferred["fuzzy_match_fields"] if f in raw_tbl.column_names
-                ]
-                resolved_blocking = (
-                    inferred["blocking_key"]
-                    if inferred["blocking_key"] in raw_tbl.column_names
-                    else None
-                )
+            resolved_fuzzy_fields, resolved_blocking, resolved_scope = resolve_dedup_config(
+                entity_map, src_schema, list(raw_tbl.column_names)
+            )
             hints = {
                 f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
             }
@@ -522,10 +502,13 @@ class MigrationRunner:
             fuzzy_cfg_by_source[src_name] = (
                 resolved_fuzzy_fields,
                 resolved_blocking,
+                resolved_scope,
                 entity_map.fuzzy_threshold,
                 src_schema.primary_key,
+                src_schema,
             )
             excluded_set = set(entity_map.excluded_cluster_ids)
+            included_set = set(entity_map.included_cluster_ids)
             dedup_out = self.deduplicator.deduplicate(
                 entity=src_name,
                 table=cleansed,
@@ -534,6 +517,9 @@ class MigrationRunner:
                 blocking_field=resolved_blocking,
                 threshold=entity_map.fuzzy_threshold,
                 excluded_cluster_ids=excluded_set or None,
+                included_cluster_ids=included_set or None,
+                exact_scope_fields=resolved_scope or None,
+                entity_schema=src_schema,
             )
             hygiene_by_source[src_name] = dedup_out
             merged_duplicate_counts[src_name] = (
@@ -585,7 +571,10 @@ class MigrationRunner:
                 if src_name not in cleansed_by_source:
                     continue
                 combined_excl = set(em.excluded_cluster_ids) | override_excluded
-                f_fields, blk, thresh, src_pk = fuzzy_cfg_by_source[src_name]
+                combined_incl = set(em.included_cluster_ids) - override_excluded
+                f_fields, blk, scope_flds, thresh, src_pk, src_ent_schema = fuzzy_cfg_by_source[
+                    src_name
+                ]
                 re_dedup = self.deduplicator.deduplicate(
                     entity=src_name,
                     table=cleansed_by_source[src_name],
@@ -594,6 +583,9 @@ class MigrationRunner:
                     blocking_field=blk,
                     threshold=thresh,
                     excluded_cluster_ids=combined_excl,
+                    included_cluster_ids=combined_incl or None,
+                    exact_scope_fields=scope_flds or None,
+                    entity_schema=src_ent_schema,
                 )
                 hygiene_by_source[src_name] = re_dedup
                 merged_duplicate_counts[src_name] = (
@@ -971,6 +963,7 @@ class MigrationRunner:
                         id_field=tgt_schema.primary_key,
                     )
                     patch_lookup = {str(r["__source_id"]): r for r in patch_rows}
+                    patched_count = 0
                     for res in patch_results:
                         if res.status == "SUCCEEDED" and res.target_id is not None:
                             patched_cols = {
@@ -986,15 +979,16 @@ class MigrationRunner:
                                 source_id=res.source_id,
                                 patch_fields=patched_cols,
                             )
-                            self._emit(
-                                active_run_id,
-                                RunEventType.CYCLE_PATCH_APPLIED,
-                                {
-                                    "entity": phase.entity,
-                                    "target_id": res.target_id,
-                                    "fields": list(patched_cols.keys()),
-                                },
-                            )
+                            patched_count += 1
+                    if patched_count > 0:
+                        self._emit(
+                            active_run_id,
+                            RunEventType.PASS2_PATCHED,
+                            {
+                                "entity": phase.entity,
+                                "records_patched": patched_count,
+                            },
+                        )
 
         # --- Stage 5: Post-Migration Parity Reconciliation & Final State ---
         reconcile_report = await self.reconciler.reconcile(

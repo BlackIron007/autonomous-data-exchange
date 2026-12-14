@@ -49,10 +49,16 @@ function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
   const seenPrep = new Set<string>();
   const out: RunEvent[] = [];
   for (const ev of events) {
+    const label = formatPlainEvent(ev);
     if (PREP_EVENT_TYPES.has(ev.event_type)) {
-      const label = formatPlainEvent(ev);
       if (seenPrep.has(label)) continue;
       seenPrep.add(label);
+    } else if (
+      out.length > 0 &&
+      out[out.length - 1].event_type === ev.event_type &&
+      formatPlainEvent(out[out.length - 1]) === label
+    ) {
+      continue;
     }
     out.push(ev);
   }
@@ -74,6 +80,12 @@ function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }
       return `Transferred ${String(p.succeeded ?? 0)} of ${String(p.total ?? 0)} records into ${String(p.entity ?? "destination")}`;
     case "CYCLE_PATCH_APPLIED":
       return `Linked circular references on ${String(p.entity ?? "table")}`;
+    case "PASS2_PATCHED": {
+      const count = Number(p.records_patched ?? 0);
+      return `Linked ${count} circular reference${count === 1 ? "" : "s"} on ${String(
+        p.entity ?? "table"
+      )}`;
+    }
     case "ROW_QUARANTINED":
       return `Paused ${String(p.entity ?? "record")} #${String(p.source_id ?? "")} for review`;
     case "SELF_HEAL_PROPOSED":
@@ -606,7 +618,10 @@ export function Step4TransferReport({
             );
           }
           return (
-            <div className="border border-gt-border rounded-md p-4 bg-gt-canvas/30 space-y-2.5">
+            <div
+              data-testid="transfer-timeline-scroll"
+              className="border border-gt-border rounded-md p-4 bg-gt-canvas/30 space-y-2.5 max-h-[400px] overflow-y-auto"
+            >
               {displayEvents.map((ev) => {
                 const isWarn =
                   ev.event_type === "ROW_QUARANTINED" ||

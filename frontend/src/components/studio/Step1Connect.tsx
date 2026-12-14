@@ -371,6 +371,7 @@ export function Step1Connect({
     target: false,
   });
   const continuingRef = useRef(false);
+  const activeRunTokenRef = useRef(0);
   const lastSourceConnIdRef = useRef<string | null>(initialState.sourceConn?.conn_id ?? null);
   const entitySearchGenRef = useRef(0);
   const entitySearchDebounceRef = useRef<number | null>(null);
@@ -1620,6 +1621,7 @@ export function Step1Connect({
     if (continuingRef.current) return;
     if (!source.conn || !target.conn || selectedPairs.length === 0) return;
     continuingRef.current = true;
+    const runReqToken = ++activeRunTokenRef.current;
     setContinuing(true);
     setContinueError(null);
     try {
@@ -1636,6 +1638,7 @@ export function Step1Connect({
             target_entity: pair.targetEntity,
           })),
         });
+        if (activeRunTokenRef.current !== runReqToken) return;
         entitiesSpec = batchRes.mapping_spec.entities;
         for (const em of entitiesSpec) {
           const perEntity = batchRes.field_proposals[em.source_entity];
@@ -1655,6 +1658,7 @@ export function Step1Connect({
             })
           )
         );
+        if (activeRunTokenRef.current !== runReqToken) return;
         entitiesSpec = compiledList.flatMap((c) => c.mapping_spec.entities);
         selectedPairs.forEach((pair, idx) => {
           proposalsByEntity[pair.sourceEntity] = compiledList[idx].field_proposals;
@@ -1686,6 +1690,7 @@ export function Step1Connect({
         mapping: mappingSpec,
         auto_approve: false,
       });
+      if (activeRunTokenRef.current !== runReqToken) return;
 
       onCompleteStep1({
         state: {

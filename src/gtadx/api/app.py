@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     File,
@@ -55,6 +56,7 @@ from gtadx.api.models import (
     CreateRunRequest,
     CreateVirtualEntityRequest,
     EntityDetailResponse,
+    ForensicsRequest,
     ForensicsResponse,
     MappingPreviewRequest,
     MappingPreviewResponse,
@@ -812,7 +814,7 @@ def create_control_plane_app(
     async def list_connection_entities(
         conn_id: str,
         search: str = Query(default=""),
-        limit: int = Query(default=50, ge=1, le=200),
+        limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
         session_id: str = Depends(_get_session_id),
     ) -> PaginatedEntitiesResponse:
@@ -881,11 +883,14 @@ def create_control_plane_app(
     )
     async def analyze_connection_forensics(
         conn_id: str,
+        req: ForensicsRequest | None = Body(default=None),
         session_id: str = Depends(_get_session_id),
     ) -> ForensicsResponse:
         try:
             proposals, note, sampled, skipped = await mgr.run_relationship_forensics(
-                conn_id, session_id=session_id
+                conn_id,
+                entity_names=req.entity_names if req else None,
+                session_id=session_id,
             )
             return ForensicsResponse(
                 conn_id=conn_id,

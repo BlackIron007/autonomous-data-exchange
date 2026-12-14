@@ -49,6 +49,27 @@ def _safe_filename_stem(name: str, default: str = "export") -> str:
     return cleaned or default
 
 
+def _write_xlsx_row_safe(ws: Any, values: list[Any]) -> None:
+    """Write an .xlsx row preserving raw strings via OOXML text metadata (zero literal ' prefix)."""
+    ws.append(values)
+    row_idx = ws.max_row
+    for col_idx, val in enumerate(values, start=1):
+        if not isinstance(val, str):
+            continue
+        stripped = val.lstrip("\t\r\n ")
+        needs_text = stripped.startswith(("=", "+", "-", "@")) or val.startswith(("\t", "\r", "\n"))
+        if not needs_text:
+            continue
+        if stripped.startswith("-") and _SIGNED_FINITE_NUMBER_RE.match(val):
+            continue
+        cell = ws.cell(row=row_idx, column=col_idx)
+        cell.value = val
+        cell.data_type = "s"
+        cell.number_format = "@"
+        if stripped.startswith(("=", "+", "-", "@")):
+            cell.quotePrefix = True
+
+
 def _field_type_to_duckdb(ft: FieldType) -> str:
     return {
         FieldType.STRING: "VARCHAR",
@@ -559,15 +580,15 @@ class FileExportConnector:
                     cols, rows = self._read_entity_rows_for_export(ent_name)
                     ws = wb.create_sheet(title=_unique_excel_sheet_name(ent_name, used_titles))
                     if cols:
-                        ws.append([sanitize_formula_cell(c) for c in cols])
+                        _write_xlsx_row_safe(ws, list(cols))
                         for row in rows:
                             out_row: list[Any] = []
                             for c in cols:
-                                val = sanitize_formula_cell(row.get(c))
+                                val = row.get(c)
                                 if isinstance(val, datetime) and val.tzinfo is not None:
                                     val = val.astimezone(UTC).replace(tzinfo=None)
                                 out_row.append(val)
-                            ws.append(out_row)
+                            _write_xlsx_row_safe(ws, out_row)
             buf = io.BytesIO()
             wb.save(buf)
             return (

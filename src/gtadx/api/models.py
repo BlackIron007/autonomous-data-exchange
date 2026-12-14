@@ -391,6 +391,10 @@ class PromoteFKResponse(BaseModel):
     invalidated_run_ids: list[str] = Field(default_factory=list)
 
 
+class ForensicsRequest(BaseModel):
+    entity_names: list[str] = Field(default_factory=list)
+
+
 class ForensicsResponse(BaseModel):
     conn_id: str
     proposals: list[ProposedForeignKeyEdge] = Field(default_factory=list)

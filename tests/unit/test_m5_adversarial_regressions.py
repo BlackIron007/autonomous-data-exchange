@@ -396,9 +396,12 @@ async def test_file_export_formula_whitespace_and_newline_and_synthetic_pk_rollb
         )
         xlsx_bytes, _, _ = exp.export_bytes(fmt="xlsx")
         wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
-        rows = list(wb["items"].iter_rows(values_only=True))
-        assert rows[1][1] == -42.5
-        assert rows[2][0] == "'-1+1"
+        raw_rows = list(wb["items"].iter_rows(values_only=False))
+        assert raw_rows[1][1].value == -42.5
+        assert raw_rows[2][0].value == "-1+1"
+        assert raw_rows[2][0].data_type == "s"
+        assert raw_rows[2][0].number_format == "@"
+        assert raw_rows[2][0].quotePrefix is True
 
         csv_bytes, _, _ = exp.export_bytes(fmt="csv")
         csv_rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8"))))

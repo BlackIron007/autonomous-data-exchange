@@ -128,7 +128,11 @@ export function Step2MatchFields({
 }: Step2MatchFieldsProps) {
   const [activeTab, setActiveTab] = useState<Step2Tab>("match");
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const [entitySwitcherFilter, setEntitySwitcherFilter] = useState("");
+  const [entityComboQuery, setEntityComboQuery] = useState("");
+  const [entityComboOpen, setEntityComboOpen] = useState(false);
+  const [showAllPass1Entities, setShowAllPass1Entities] = useState(false);
+  const [showAllFkLinks, setShowAllFkLinks] = useState(false);
+  const continueTokenRef = useRef(0);
   const [columnSearch, setColumnSearch] = useState("");
   const [columnFilter, setColumnFilter] = useState<ColumnFilterMode>("all");
   const [columnPage, setColumnPage] = useState(0);
@@ -397,15 +401,31 @@ export function Step2MatchFields({
   const handleScanRelationships = async () => {
     setScanningLinks(true);
     setRelMessage(null);
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
-      const res = await transport.analyzeForensics(sourceConnId);
+      const selectedEntities = initialMappingSpec.entities.map((e) => e.source_entity);
+      const res = await Promise.race([
+        transport.analyzeForensics(sourceConnId, selectedEntities),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(
+            () =>
+              reject(
+                new Error("Scanning for hidden links took longer than 20s and was stopped safely.")
+              ),
+            20000
+          );
+        }),
+      ]);
       setLinkProposals(res.proposals);
       if (res.proposals.length === 0) {
-        setRelMessage("No additional hidden links were found.");
+        setRelMessage(res.note || "No additional hidden links were found.");
+      } else if (res.note) {
+        setRelMessage(res.note);
       }
     } catch (err) {
       setRelMessage(err instanceof Error ? err.message : "Could not scan links.");
     } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
       setScanningLinks(false);
     }
   };
@@ -442,6 +462,7 @@ export function Step2MatchFields({
   };
 
   const handleContinue = async () => {
+    const token = ++continueTokenRef.current;
     setAdvancing(true);
     setAdvanceError(null);
     try {
@@ -450,9 +471,11 @@ export function Step2MatchFields({
         mapping: updatedSpec,
         run_id: runId || null,
       });
+      if (continueTokenRef.current !== token) return;
 
       // Always fetch the latest server artifact hash immediately prior to /approve
       const latestGate1 = await transport.getGateArtifact(runId, "schema_approval");
+      if (continueTokenRef.current !== token) return;
       try {
         await transport.approveGate(runId, {
           gate: "schema_approval",
@@ -471,13 +494,16 @@ export function Step2MatchFields({
           throw err;
         }
       }
+      if (continueTokenRef.current !== token) return;
 
       const summary = await transport.resumeRun(runId);
+      if (continueTokenRef.current !== token) return;
       onCompleteStep2({
         mappingSpec: updatedSpec,
         runSummary: summary,
       });
     } catch (err) {
+      if (continueTokenRef.current !== token) return;
       const split = splitErrorMessage(
         err,
         "Could not save field matches and continue."
@@ -485,7 +511,9 @@ export function Step2MatchFields({
       setAdvanceError(split);
       onToast?.(split.summary, "error");
     } finally {
-      setAdvancing(false);
+      if (continueTokenRef.current === token) {
+        setAdvancing(false);
+      }
     }
   };
 
@@ -664,6 +692,38 @@ export function Step2MatchFields({
     return links;
   }, [sourceSchema, targetSchema, activeSourceName, activeTargetName]);
 
+  const allFkLinks = useMemo(() => {
+    const out: string[] = [...discoveredFkLinks];
+    const prefix = `${sourceConnId}:`;
+    for (const [key, sch] of schemaCacheRef.current.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      const entName = key.slice(prefix.length);
+      for (const fk of sch.foreign_keys ?? []) {
+        out.push(`${entName}.${fk.source_field} → ${fk.target_entity}.${fk.target_field}`);
+      }
+    }
+    return Array.from(new Set(out));
+  }, [sourceSchema, targetSchema, plan, sourceConnId, discoveredFkLinks]);
+
+  const comboboxFilteredEntities = useMemo(() => {
+    const needle = entityComboQuery.trim().toLowerCase();
+    return initialMappingSpec.entities
+      .map((em, idx) => ({ em, idx }))
+      .filter(({ em }) => {
+        if (!needle) return true;
+        return (
+          em.source_entity.toLowerCase().includes(needle) ||
+          em.target_entity.toLowerCase().includes(needle)
+        );
+      });
+  }, [initialMappingSpec.entities, entityComboQuery]);
+
+  const selectEntityFromCombo = (idx: number) => {
+    setSelectedIdx(idx);
+    setEntityComboQuery("");
+    setEntityComboOpen(false);
+  };
+
   return (
     <div className="flex-1 flex flex-col gap-8">
       <div className="flex-1 space-y-8 pb-4">
@@ -717,42 +777,93 @@ export function Step2MatchFields({
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={entitySwitcherFilter}
-                onChange={(e) => setEntitySwitcherFilter(e.target.value)}
-                data-testid="entity-switcher-search"
-                placeholder="Filter tables..."
-                className="border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink w-40"
-              />
-              <select
-                value={selectedIdx}
-                onChange={(e) => setSelectedIdx(Number(e.target.value))}
-                data-testid="entity-switcher-select"
-                aria-label="Select table to match fields"
-                className="border border-gt-border rounded-md px-2.5 py-1.5 text-xs bg-white text-gt-ink max-w-[260px]"
-              >
-                {initialMappingSpec.entities.map((em, idx) => {
-                  const needle = entitySwitcherFilter.trim().toLowerCase();
-                  if (
-                    needle &&
-                    idx !== selectedIdx &&
-                    !em.source_entity.toLowerCase().includes(needle) &&
-                    !em.target_entity.toLowerCase().includes(needle)
-                  ) {
-                    return null;
+              <div className="relative">
+                <Search
+                  className="w-3.5 h-3.5 text-gt-slate absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  strokeWidth={1.5}
+                />
+                <input
+                  type="text"
+                  role="combobox"
+                  aria-expanded={entityComboOpen}
+                  aria-label="Search or switch table"
+                  value={
+                    entityComboOpen
+                      ? entityComboQuery
+                      : `${activeSourceName} (${selectedIdx + 1} of ${initialMappingSpec.entities.length})`
                   }
-                  return (
-                    <option key={em.source_entity} value={idx}>
-                      {em.source_entity} → {em.target_entity}
-                    </option>
-                  );
-                })}
-              </select>
+                  onFocus={() => {
+                    setEntityComboOpen(true);
+                    setEntityComboQuery("");
+                  }}
+                  onChange={(e) => {
+                    setEntityComboQuery(e.target.value);
+                    setEntityComboOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && comboboxFilteredEntities.length > 0) {
+                      e.preventDefault();
+                      selectEntityFromCombo(comboboxFilteredEntities[0].idx);
+                    } else if (e.key === "Escape") {
+                      setEntityComboOpen(false);
+                      setEntityComboQuery("");
+                    }
+                  }}
+                  onBlur={() => {
+                    setTimeout(() => setEntityComboOpen(false), 150);
+                  }}
+                  data-testid="entity-combobox-input"
+                  placeholder="Search or select table..."
+                  className="border border-gt-border rounded-md pl-8 pr-3 py-1.5 text-xs bg-white text-gt-ink w-72 focus:outline-none focus:ring-2 focus:ring-gt-purple/30"
+                />
+                {entityComboOpen && (
+                  <div
+                    data-testid="entity-combobox-menu"
+                    className="absolute left-0 mt-1 w-80 max-h-64 overflow-y-auto bg-white border border-gt-border rounded-md shadow-lg z-30 divide-y divide-gt-border/50"
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-medium text-gt-slate bg-gt-canvas flex items-center justify-between">
+                      <span>
+                        {comboboxFilteredEntities.length} of{" "}
+                        {initialMappingSpec.entities.length} tables
+                      </span>
+                      <span>Click or press Enter</span>
+                    </div>
+                    {comboboxFilteredEntities.length === 0 ? (
+                      <div className="px-3 py-2.5 text-xs text-gt-slate">
+                        No matching table found.
+                      </div>
+                    ) : (
+                      comboboxFilteredEntities.map(({ em, idx }) => (
+                        <button
+                          key={em.source_entity}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            selectEntityFromCombo(idx);
+                          }}
+                          data-testid={`entity-combobox-option-${em.source_entity}`}
+                          className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 hover:bg-gt-canvas ${
+                            idx === selectedIdx
+                              ? "bg-gt-purpleTint/50 font-semibold text-gt-purple"
+                              : "text-gt-ink"
+                          }`}
+                        >
+                          <span className="truncate">{em.source_entity}</span>
+                          {em.target_entity !== em.source_entity && (
+                            <span className="text-[10px] text-gt-slate truncate">
+                              to {em.target_entity}
+                            </span>
+                          )}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
               <button
                 type="button"
                 disabled={selectedIdx <= 0}
-                onClick={() => setSelectedIdx((i) => Math.max(0, i - 1))}
+                onClick={() => selectEntityFromCombo(Math.max(0, selectedIdx - 1))}
                 data-testid="entity-prev-btn"
                 className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
               >
@@ -762,7 +873,9 @@ export function Step2MatchFields({
                 type="button"
                 disabled={selectedIdx >= initialMappingSpec.entities.length - 1}
                 onClick={() =>
-                  setSelectedIdx((i) => Math.min(initialMappingSpec.entities.length - 1, i + 1))
+                  selectEntityFromCombo(
+                    Math.min(initialMappingSpec.entities.length - 1, selectedIdx + 1)
+                  )
                 }
                 data-testid="entity-next-btn"
                 className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
@@ -1870,59 +1983,108 @@ export function Step2MatchFields({
                 {(() => {
                   const basePhases = plan.phases.filter((p) => p.mode !== "patch");
                   const patchPhases = plan.phases.filter((p) => p.mode === "patch");
-                  const passes = [
-                    ...(basePhases.length > 0
-                      ? [
-                          {
-                            title: "Pass 1 — Create base records",
-                            entities: Array.from(new Set(basePhases.map((p) => p.entity))),
-                            badgeCls: "bg-teal-50 border-gt-teal/50 text-gt-teal",
-                          },
-                        ]
-                      : []),
-                    ...(patchPhases.length > 0
-                      ? [
-                          {
-                            title: "Pass 2 — Link cross-references",
-                            entities: Array.from(new Set(patchPhases.map((p) => p.entity))),
-                            badgeCls: "bg-amber-50 border-gt-amber text-amber-800",
-                          },
-                        ]
-                      : []),
-                  ];
+                  const pass1Entities = Array.from(new Set(basePhases.map((p) => p.entity)));
+                  const pass2Entities = Array.from(new Set(patchPhases.map((p) => p.entity)));
+                  const visiblePass1 = showAllPass1Entities
+                    ? pass1Entities
+                    : pass1Entities.slice(0, 12);
                   return (
                     <ol className="space-y-2.5">
-                      {passes.map((pass, idx) => (
-                        <li
-                          key={pass.title}
-                          className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40 flex items-start gap-3 text-xs"
-                        >
+                      {pass1Entities.length > 0 && (
+                        <li className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40 flex items-start gap-3 text-xs">
                           <span className="w-6 h-6 rounded-full bg-gt-purple text-white text-[11px] font-semibold flex items-center justify-center shrink-0">
-                            {idx + 1}
+                            1
                           </span>
-                          <div className="space-y-1">
-                            <div className="font-semibold text-gt-ink">{pass.title}</div>
-                            <div className="text-gt-slate">
-                              Tables: {pass.entities.join(", ")}
+                          <div className="space-y-2 flex-1 min-w-0">
+                            <div className="font-semibold text-gt-ink">
+                              Pass 1 — Create base records ({pass1Entities.length} tables)
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {visiblePass1.map((name) => (
+                                <span
+                                  key={name}
+                                  className="px-2 py-0.5 rounded bg-white border border-gt-border text-[11px] text-gt-ink"
+                                >
+                                  {name}
+                                </span>
+                              ))}
+                              {pass1Entities.length > 12 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAllPass1Entities((v) => !v)}
+                                  data-testid="toggle-pass1-entities-btn"
+                                  className="px-2 py-0.5 rounded bg-gt-purpleTint text-[11px] font-semibold text-gt-purple hover:underline"
+                                >
+                                  {showAllPass1Entities
+                                    ? "Show fewer"
+                                    : `Show all ${pass1Entities.length} tables`}
+                                </button>
+                              )}
                             </div>
                           </div>
                         </li>
-                      ))}
+                      )}
+                      {pass2Entities.length > 0 && (
+                        <li className="border border-gt-border rounded-md p-3.5 bg-gt-canvas/40 flex items-start gap-3 text-xs">
+                          <span className="w-6 h-6 rounded-full bg-gt-purple text-white text-[11px] font-semibold flex items-center justify-center shrink-0">
+                            {pass1Entities.length > 0 ? 2 : 1}
+                          </span>
+                          <div className="space-y-2 flex-1 min-w-0">
+                            <div className="font-semibold text-gt-ink">
+                              Pass 2 — Link circular references ({pass2Entities.length} tables)
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {pass2Entities.map((name) => (
+                                <span
+                                  key={name}
+                                  className="px-2 py-0.5 rounded bg-amber-50 border border-gt-amber/60 text-[11px] font-medium text-amber-900"
+                                >
+                                  {name}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </li>
+                      )}
                     </ol>
                   );
                 })()}
 
-                {discoveredFkLinks.length > 0 && (
+                {(discoveredFkLinks.length > 0 || allFkLinks.length > 0) && (
                   <div
                     data-testid="relationships-fk-links"
                     className="border border-gt-border rounded-md p-3.5 bg-white space-y-2 text-xs"
                   >
-                    <div className="font-semibold text-gt-ink">Discovered table links</div>
-                    <ul className="space-y-1 text-gt-slate">
-                      {discoveredFkLinks.map((link) => (
-                        <li key={link}>{link}</li>
-                      ))}
-                    </ul>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-semibold text-gt-ink">
+                        {showAllFkLinks
+                          ? `All links across selected tables (${allFkLinks.length})`
+                          : `Links for ${activeSourceName} (${discoveredFkLinks.length})`}
+                      </div>
+                      {allFkLinks.length > discoveredFkLinks.length && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllFkLinks((v) => !v)}
+                          data-testid="toggle-all-fk-links-btn"
+                          className="text-[11px] font-semibold text-gt-purple hover:underline"
+                        >
+                          {showAllFkLinks
+                            ? `Show only ${activeSourceName}`
+                            : `Show all links across selected tables (${allFkLinks.length})`}
+                        </button>
+                      )}
+                    </div>
+                    {(showAllFkLinks ? allFkLinks : discoveredFkLinks).length === 0 ? (
+                      <div className="text-gt-slate">
+                        No outgoing links configured for {activeSourceName}.
+                      </div>
+                    ) : (
+                      <ul className="space-y-1 text-gt-slate max-h-48 overflow-y-auto">
+                        {(showAllFkLinks ? allFkLinks : discoveredFkLinks).map((link) => (
+                          <li key={link}>{link}</li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 )}
               </div>
@@ -2024,7 +2186,13 @@ export function Step2MatchFields({
             className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
           >
             {advancing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
-            <span>Continue to Clean &amp; Review →</span>
+            <span>
+              {advancing
+                ? initialMappingSpec.entities.length > 10
+                  ? `Analyzing ${initialMappingSpec.entities.length} tables for duplicates...`
+                  : "Checking for duplicates..."
+                : "Continue to Clean & Review →"}
+            </span>
           </button>
         </div>
       </div>

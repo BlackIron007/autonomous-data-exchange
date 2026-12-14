@@ -21,7 +21,53 @@ import {
   StaleArtifactHashError,
   StudioTransport,
 } from "@/types/studio";
+import { getErrorStatus } from "@/lib/transport/liveClient";
 import { FooterErrorBanner, splitErrorMessage } from "./FooterErrorBanner";
+
+const DUP_PAGE_SIZE = 5;
+const IDENTITY_FIELD_HINT_RE =
+  /(?:name|email|phone|mobile|code|title|company|account|country|city|number|external)/i;
+
+function pickDuplicateDisplayKeys(
+  beforeRecords: Array<Record<string, unknown>> | undefined,
+  goldenRecord: Record<string, unknown> | undefined,
+  showAll: boolean
+): { keys: string[]; totalKeys: number; hiddenCount: number } {
+  const allKeys = Array.from(
+    new Set([
+      ...Object.keys(goldenRecord ?? {}),
+      ...(beforeRecords ?? []).flatMap((r) => Object.keys(r)),
+    ])
+  );
+  if (showAll || allKeys.length <= 6) {
+    return { keys: allKeys, totalKeys: allKeys.length, hiddenCount: 0 };
+  }
+  const kept = allKeys.filter((k) => {
+    const vals = (beforeRecords ?? []).map((r) => (r[k] == null ? "" : String(r[k])));
+    const distinct = new Set(vals);
+    if (distinct.size > 1) return true;
+    const gv = goldenRecord && goldenRecord[k] != null ? String(goldenRecord[k]) : "";
+    if (gv && vals.some((v) => v !== gv)) return true;
+    return IDENTITY_FIELD_HINT_RE.test(k);
+  });
+  const finalKeys = kept.length > 0 ? kept.slice(0, 8) : allKeys.slice(0, 6);
+  return {
+    keys: finalKeys,
+    totalKeys: allKeys.length,
+    hiddenCount: Math.max(0, allKeys.length - finalKeys.length),
+  };
+}
+
+function projectRecordKeys(
+  rec: Record<string, unknown>,
+  keys: string[]
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    if (k in rec) out[k] = rec[k];
+  }
+  return out;
+}
 
 interface Step3CleanReviewProps {
   transport: StudioTransport;
@@ -81,6 +127,13 @@ export function Step3CleanReview({
   const [merges, setMerges] = useState<MergeProposal[]>([]);
   const [excludedClusterIds, setExcludedClusterIds] = useState<string[]>([]);
   const [autoCleanSummary, setAutoCleanSummary] = useState<string>("");
+  const [gateLoadError, setGateLoadError] = useState<{
+    summary: string;
+    technical: string | null;
+  } | null>(null);
+  const [dupTableFilter, setDupTableFilter] = useState<string>("all");
+  const [dupPage, setDupPage] = useState<number>(0);
+  const [expandedDupFields, setExpandedDupFields] = useState<Record<string, boolean>>({});
   const [mergeBusy, setMergeBusy] = useState(false);
   const [safety, setSafety] = useState<BlastRadiusReport | null>(null);
   const [activeRules, setActiveRules] = useState<BusinessRuleSpec[]>([]);
@@ -110,12 +163,14 @@ export function Step3CleanReview({
   const loadStep3Data = useCallback(async () => {
     if (!runId) return;
     setLoading(true);
+    setGateLoadError(null);
     try {
-      const [hygieneGate, safetyPreview, rules] = await Promise.all([
-        transport.getGateArtifact(runId, "hygiene_approval").catch(() => null),
+      const safetyAndRulesPromise = Promise.all([
         transport.getSafetyPreview(runId).catch(() => null),
         transport.listRunRules(runId).catch(() => []),
       ]);
+      const hygieneGate = await transport.getGateArtifact(runId, "hygiene_approval");
+      const [safetyPreview, rules] = await safetyAndRulesPromise;
       const proposals =
         (hygieneGate?.payload?.proposals as MergeProposal[] | undefined) ?? [];
       const excl =
@@ -125,8 +180,23 @@ export function Step3CleanReview({
       setMerges(proposals);
       setExcludedClusterIds(excl);
       setAutoCleanSummary(summaryText);
+      setDupPage(0);
       setSafety(safetyPreview);
       setActiveRules(rules);
+    } catch (err) {
+      const status = getErrorStatus(err);
+      if (status === 404) {
+        setGateLoadError({
+          summary:
+            "Field mapping approval is not complete yet — return to Step 2 and click Continue.",
+          technical: err instanceof Error ? err.message : "Gate artifact not found (HTTP 404).",
+        });
+      } else {
+        setGateLoadError(
+          splitErrorMessage(err, "Could not load duplicate review details from the server.")
+        );
+      }
+      setMerges([]);
     } finally {
       setLoading(false);
     }
@@ -243,6 +313,36 @@ export function Step3CleanReview({
     }
   };
 
+  const handleBulkMergeSelection = async (includeAll: boolean) => {
+    if (!runId || mergeBusy || merges.length === 0) return;
+    const allClusterIds = merges.map((m) => m.cluster_id || `${m.entity}:${m.golden_source_id}`);
+    const nextExcluded = includeAll ? [] : allClusterIds;
+    const prevExcluded = excludedClusterIds;
+    setExcludedClusterIds(nextExcluded);
+    setMergeBusy(true);
+    try {
+      const res = await transport.updateMergeVetoes(runId, nextExcluded);
+      setExcludedClusterIds(res.excluded_cluster_ids);
+      setMerges(res.proposals);
+      if (typeof res.auto_clean_summary === "string") {
+        setAutoCleanSummary(res.auto_clean_summary);
+      }
+      const updatedSafety = await transport.getSafetyPreview(runId).catch(() => null);
+      if (updatedSafety) setSafety(updatedSafety);
+      onToast?.(
+        includeAll
+          ? "All matching duplicate groups scheduled to merge"
+          : "All duplicate groups kept separate",
+        "info"
+      );
+    } catch (err) {
+      setExcludedClusterIds(prevExcluded);
+      setRuleError(err instanceof Error ? err.message : "Could not update duplicate selection.");
+    } finally {
+      setMergeBusy(false);
+    }
+  };
+
   const approveWithFreshHash = async (gate: "hygiene_approval" | "execution_approval") => {
     const latest = await transport.getGateArtifact(runId, gate);
     try {
@@ -320,6 +420,18 @@ export function Step3CleanReview({
         ? { label: "Moderate impact", cls: "bg-purple-50 border-gt-purple/30 text-gt-purpleDark" }
         : { label: "Safe to proceed", cls: "bg-teal-50 border-gt-teal/50 text-gt-teal" };
 
+  const dupEntities = Array.from(new Set(merges.map((m) => m.entity)));
+  const activeDupFilter =
+    dupTableFilter === "all" || dupEntities.includes(dupTableFilter) ? dupTableFilter : "all";
+  const filteredMerges =
+    activeDupFilter === "all" ? merges : merges.filter((m) => m.entity === activeDupFilter);
+  const dupTotalPages = Math.max(1, Math.ceil(filteredMerges.length / DUP_PAGE_SIZE));
+  const safeDupPage = Math.min(dupPage, dupTotalPages - 1);
+  const pagedMerges = filteredMerges.slice(
+    safeDupPage * DUP_PAGE_SIZE,
+    (safeDupPage + 1) * DUP_PAGE_SIZE
+  );
+
   return (
     <div className="flex-1 flex flex-col gap-8">
       <div className="flex-1 space-y-8 pb-4">
@@ -361,7 +473,27 @@ export function Step3CleanReview({
               </div>
             )}
 
-            {merges.length === 0 ? (
+            {gateLoadError ? (
+              <div
+                data-testid="step3-gate-error"
+                className="border border-gt-coral bg-gt-coralTint/50 rounded-md p-3.5 text-sm text-gt-ink space-y-2"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-gt-coral shrink-0 mt-0.5" strokeWidth={1.75} />
+                  <span>{gateLoadError.summary}</span>
+                </div>
+                {gateLoadError.technical && (
+                  <details className="text-xs text-gt-slate pl-6">
+                    <summary className="cursor-pointer font-medium hover:text-gt-ink">
+                      Show technical details
+                    </summary>
+                    <pre className="mt-1 p-2 rounded bg-white/80 border border-gt-border whitespace-pre-wrap break-all font-mono text-[11px]">
+                      {gateLoadError.technical}
+                    </pre>
+                  </details>
+                )}
+              </div>
+            ) : merges.length === 0 ? (
               <div
                 data-testid="no-duplicates-banner"
                 className="border border-gt-teal/50 bg-teal-50/50 rounded-md p-3.5 flex items-center gap-2 text-sm text-gt-ink"
@@ -371,9 +503,105 @@ export function Step3CleanReview({
               </div>
             ) : (
               <div className="space-y-4">
-                {merges.map((m) => {
+                <div
+                  data-testid="dup-review-toolbar"
+                  className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-gt-border"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {dupEntities.length <= 6 ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDupTableFilter("all");
+                            setDupPage(0);
+                          }}
+                          data-testid="dup-filter-all-btn"
+                          className={`px-2.5 py-1 rounded-full text-xs font-medium border ${
+                            activeDupFilter === "all"
+                              ? "bg-gt-purple text-white border-gt-purple"
+                              : "bg-white text-gt-ink border-gt-border hover:bg-gt-canvas"
+                          }`}
+                        >
+                          All tables ({merges.length})
+                        </button>
+                        {dupEntities.map((entName) => {
+                          const cnt = merges.filter((m) => m.entity === entName).length;
+                          return (
+                            <button
+                              key={entName}
+                              type="button"
+                              onClick={() => {
+                                setDupTableFilter(entName);
+                                setDupPage(0);
+                              }}
+                              data-testid={`dup-filter-entity-${entName}`}
+                              className={`px-2.5 py-1 rounded-full text-xs font-medium border ${
+                                activeDupFilter === entName
+                                  ? "bg-gt-purple text-white border-gt-purple"
+                                  : "bg-white text-gt-ink border-gt-border hover:bg-gt-canvas"
+                              }`}
+                            >
+                              {entName} ({cnt})
+                            </button>
+                          );
+                        })}
+                      </>
+                    ) : (
+                      <select
+                        value={activeDupFilter}
+                        onChange={(e) => {
+                          setDupTableFilter(e.target.value);
+                          setDupPage(0);
+                        }}
+                        data-testid="dup-table-filter-select"
+                        aria-label="Filter duplicates by table"
+                        className="border border-gt-border rounded-md px-2.5 py-1 text-xs bg-white text-gt-ink"
+                      >
+                        <option value="all">All tables ({merges.length})</option>
+                        {dupEntities.map((entName) => {
+                          const cnt = merges.filter((m) => m.entity === entName).length;
+                          return (
+                            <option key={entName} value={entName}>
+                              {entName} ({cnt})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={mergeBusy}
+                      onClick={() => void handleBulkMergeSelection(true)}
+                      data-testid="bulk-include-all-dups"
+                      className="px-2.5 py-1 rounded border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
+                    >
+                      Include all
+                    </button>
+                    <button
+                      type="button"
+                      disabled={mergeBusy}
+                      onClick={() => void handleBulkMergeSelection(false)}
+                      data-testid="bulk-exclude-all-dups"
+                      className="px-2.5 py-1 rounded border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
+                    >
+                      Keep all separate
+                    </button>
+                  </div>
+                </div>
+
+                {pagedMerges.map((m) => {
                   const cid = m.cluster_id || `${m.entity}:${m.golden_source_id}`;
                   const willMerge = !m.excluded && !excludedClusterIds.includes(cid);
+                  const showAllFields = Boolean(expandedDupFields[cid]);
+                  const { keys: displayKeys, totalKeys, hiddenCount } = pickDuplicateDisplayKeys(
+                    m.before_records,
+                    m.golden_record,
+                    showAllFields
+                  );
                   return (
                     <div
                       key={`${m.entity}-${m.golden_source_id}`}
@@ -394,12 +622,16 @@ export function Step3CleanReview({
                             className={`px-2 py-0.5 rounded-full border font-medium ${
                               willMerge
                                 ? "bg-teal-50 border-gt-teal/40 text-gt-teal"
-                                : "bg-white border-gt-border text-gt-slate"
+                                : m.auto_selected === false
+                                  ? "bg-amber-50 border-gt-amber text-amber-900"
+                                  : "bg-white border-gt-border text-gt-slate"
                             }`}
                           >
                             {willMerge
                               ? `${Math.round(m.match_score * 100)}% match`
-                              : "Kept separate"}
+                              : m.auto_selected === false
+                                ? "Needs review — kept separate"
+                                : "Kept separate"}
                           </span>
                         </div>
                         <label className="inline-flex items-center gap-2 text-xs font-medium text-gt-ink cursor-pointer">
@@ -415,46 +647,112 @@ export function Step3CleanReview({
                         </label>
                       </div>
 
-                      {willMerge && m.before_records && m.golden_record && (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                          <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-2">
-                            <div className="font-semibold text-gt-slate">Before (Duplicate rows)</div>
-                            {m.before_records.map((rec, idx) => (
-                              <div
-                                key={idx}
-                                className="bg-white border border-gt-border rounded p-2 space-y-1"
-                              >
-                                {Object.entries(rec).map(([k, v]) => (
-                                  <div key={k} className="flex justify-between gap-2">
-                                    <span className="text-gt-slate">{k}</span>
-                                    <span className="text-gt-ink font-medium">
-                                      {v === null ? "Empty" : String(v)}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-                            ))}
-                          </div>
-
-                          <div className="border border-gt-teal/60 rounded-md p-3 bg-teal-50/30 space-y-2">
-                            <div className="font-semibold text-gt-teal">After (Combined record)</div>
-                            <div className="bg-white border border-gt-border rounded p-2 space-y-1">
-                              {Object.entries(m.golden_record).map(([k, v]) => (
-                                <div key={k} className="flex justify-between gap-2">
-                                  <span className="text-gt-slate">{k}</span>
-                                  <span className="text-gt-ink font-semibold">
-                                    {v === null ? "Empty" : String(v)}
-                                  </span>
+                      {m.before_records && m.golden_record && (
+                        <div className="space-y-2">
+                          {willMerge && (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                              <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-2">
+                                <div className="font-semibold text-gt-slate">
+                                  Before (Duplicate rows)
                                 </div>
-                              ))}
+                                {m.before_records.map((rec, idx) => {
+                                  const projected = projectRecordKeys(rec, displayKeys);
+                                  return (
+                                    <div
+                                      key={idx}
+                                      className="bg-white border border-gt-border rounded p-2 space-y-1"
+                                    >
+                                      {Object.entries(projected).map(([k, v]) => (
+                                        <div key={k} className="flex justify-between gap-2">
+                                          <span className="text-gt-slate">{k}</span>
+                                          <span className="text-gt-ink font-medium truncate max-w-[200px]">
+                                            {v === null ? "Empty" : String(v)}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              <div className="border border-gt-teal/60 rounded-md p-3 bg-teal-50/30 space-y-2">
+                                <div className="font-semibold text-gt-teal">
+                                  After (Combined record)
+                                </div>
+                                <div className="bg-white border border-gt-border rounded p-2 space-y-1">
+                                  {Object.entries(
+                                    projectRecordKeys(m.golden_record, displayKeys)
+                                  ).map(([k, v]) => (
+                                    <div key={k} className="flex justify-between gap-2">
+                                      <span className="text-gt-slate">{k}</span>
+                                      <span className="text-gt-ink font-semibold truncate max-w-[200px]">
+                                        {v === null ? "Empty" : String(v)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                                <p className="text-gt-slate">{m.reason}</p>
+                              </div>
                             </div>
-                            <p className="text-gt-slate">{m.reason}</p>
-                          </div>
+                          )}
+
+                          {willMerge && (hiddenCount > 0 || showAllFields) && totalKeys > 6 && (
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedDupFields((prev) => ({
+                                    ...prev,
+                                    [cid]: !showAllFields,
+                                  }))
+                                }
+                                data-testid={`toggle-dup-all-fields-${m.golden_source_id}`}
+                                className="text-[11px] font-semibold text-gt-purple hover:underline"
+                              >
+                                {showAllFields
+                                  ? "Show key differences only"
+                                  : `Show all ${totalKeys} fields`}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
                   );
                 })}
+
+                {dupTotalPages > 1 && (
+                  <div
+                    data-testid="dup-pagination-bar"
+                    className="flex items-center justify-between pt-2 border-t border-gt-border text-xs text-gt-slate"
+                  >
+                    <span>
+                      Showing {safeDupPage * DUP_PAGE_SIZE + 1}–
+                      {Math.min((safeDupPage + 1) * DUP_PAGE_SIZE, filteredMerges.length)} of{" "}
+                      {filteredMerges.length} duplicate groups
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safeDupPage === 0}
+                        onClick={() => setDupPage((p) => Math.max(0, p - 1))}
+                        data-testid="dup-page-prev-btn"
+                        className="px-2.5 py-1 rounded border border-gt-border bg-white text-gt-ink font-medium disabled:opacity-40 hover:bg-gt-canvas"
+                      >
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeDupPage >= dupTotalPages - 1}
+                        onClick={() => setDupPage((p) => Math.min(dupTotalPages - 1, p + 1))}
+                        data-testid="dup-page-next-btn"
+                        className="px-2.5 py-1 rounded border border-gt-border bg-white text-gt-ink font-medium disabled:opacity-40 hover:bg-gt-canvas"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -813,7 +1111,7 @@ export function Step3CleanReview({
 
           <button
             type="button"
-            disabled={starting}
+            disabled={starting || Boolean(gateLoadError)}
             onClick={() => void handleApproveAndStart()}
             data-testid="approve-start-transfer-btn"
             className="px-5 py-2.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"

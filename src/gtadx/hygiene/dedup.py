@@ -15,8 +15,162 @@ from pydantic import BaseModel
 
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hygiene.normalize import canonical_entity_match_key, canonical_match_key
+from gtadx.schema.ir import EntitySchema
 
 _DIGITS_TOKEN_RE = re.compile(r"\d+")
+_AUDIT_COL_COMPACT = frozenset({
+    "createdbyid",
+    "lastmodifiedbyid",
+    "ownerid",
+    "recordtypeid",
+    "createddate",
+    "lastmodifieddate",
+    "systemmodstamp",
+    "isdeleted",
+    "createdat",
+    "updatedat",
+    "createdby",
+    "updatedby",
+    "modifiedby",
+    "version",
+    "etag",
+    "rowversion",
+})
+_NON_EXT_CODE_COLS = frozenset({
+    "countrycode",
+    "zipcode",
+    "postalcode",
+    "currencycode",
+    "areacode",
+    "phonecode",
+    "langcode",
+    "languagecode",
+    "statuscode",
+})
+_EXT_KEY_SUFFIX_RE = re.compile(
+    r"^(?:.*_)?(?:external_?id|ext_?id|sku|order_?num(?:ber)?|invoice_?num(?:ber)?|"
+    r"case_?num(?:ber)?|contract_?num(?:ber)?|employee_?id|emp_?id)(?:__c)?$",
+    re.IGNORECASE,
+)
+_CODE_SUFFIX_RE = re.compile(r"^(?:.*_)?code(?:__c)?$", re.IGNORECASE)
+_MONETARY_COL_RE = re.compile(
+    r"^(?:.*_)?(?:amount|total|price|revenue|expectedrevenue|quantity|balance|budget)(?:__c)?$",
+    re.IGNORECASE,
+)
+_PARENT_FK_NAME_RE = re.compile(r"(?:_id|Id)$")
+
+
+def _compact_col_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+def _norm_col_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+def _is_audit_col(name: str) -> bool:
+    return _compact_col_key(name) in _AUDIT_COL_COMPACT
+
+
+def _try_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(float(val)) else None
+    text = str(val).strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return num if math.isfinite(num) else None
+    except ValueError:
+        return None
+
+
+def _values_conflict(val_a: Any, val_b: Any, *, numeric_only: bool = False) -> bool:
+    if val_a in (None, "") or val_b in (None, ""):
+        return False
+    fa = _try_float(val_a)
+    fb = _try_float(val_b)
+    if fa is not None and fb is not None:
+        return abs(fa - fb) > 1e-6
+    if numeric_only:
+        return str(val_a).strip().lower() != str(val_b).strip().lower()
+    return str(val_a).strip().lower() != str(val_b).strip().lower()
+
+
+def _detect_veto_and_scope_cols(
+    column_names: list[str],
+    *,
+    primary_key: str,
+    fuzzy_fields: list[str],
+    exact_scope_fields: list[str] | None,
+    entity_schema: EntitySchema | None,
+) -> tuple[list[str], list[str], list[str]]:
+    fuzzy_set = set(fuzzy_fields)
+    schema_fk_cols: set[str] = set()
+    schema_ext_cols: set[str] = set()
+    if entity_schema is not None:
+        for fk in entity_schema.foreign_keys:
+            if fk.source_field and not _is_audit_col(fk.source_field):
+                schema_fk_cols.add(fk.source_field)
+        if entity_schema.external_id_field:
+            schema_ext_cols.add(entity_schema.external_id_field)
+        for fld in entity_schema.fields:
+            if fld.is_external_id:
+                schema_ext_cols.add(fld.name)
+
+    ext_cols: list[str] = []
+    money_cols: list[str] = []
+    scope_cols: list[str] = []
+    explicit_scope = set(exact_scope_fields or []) | schema_fk_cols
+
+    for col in column_names:
+        if col.startswith("__") or col == primary_key or col in fuzzy_set or _is_audit_col(col):
+            continue
+        norm = _norm_col_key(col)
+        compact = _compact_col_key(col)
+        is_scope = col in explicit_scope
+        is_ext = (
+            col in schema_ext_cols
+            or bool(_EXT_KEY_SUFFIX_RE.match(norm))
+            or (
+                bool(_CODE_SUFFIX_RE.match(norm))
+                and compact not in _NON_EXT_CODE_COLS
+                and not is_scope
+            )
+        )
+        is_money = bool(_MONETARY_COL_RE.match(norm))
+        if not is_scope and not is_ext and _PARENT_FK_NAME_RE.search(col):
+            is_scope = True
+
+        if is_ext:
+            ext_cols.append(col)
+        if is_money:
+            money_cols.append(col)
+        if is_scope:
+            scope_cols.append(col)
+
+    return ext_cols, money_cols, scope_cols
+
+
+def _rows_conflict_on_cols(
+    row_a: dict[str, Any],
+    row_b: dict[str, Any],
+    *,
+    ext_cols: list[str],
+    money_cols: list[str],
+    scope_cols: list[str],
+) -> bool:
+    for c in ext_cols:
+        if _values_conflict(row_a.get(c), row_b.get(c)):
+            return True
+    for c in scope_cols:
+        if _values_conflict(row_a.get(c), row_b.get(c)):
+            return True
+    return any(
+        _values_conflict(row_a.get(c), row_b.get(c), numeric_only=True) for c in money_cols
+    )
 
 
 def _quote_ident(name: str) -> str:
@@ -76,6 +230,7 @@ class MergeProposal(BaseModel):
     match_score: float
     blocking_key: str
     reason: str
+    auto_selected: bool = True
     excluded: bool = False
     before_records: list[dict[str, Any]] | None = None
     golden_record: dict[str, Any] | None = None
@@ -106,6 +261,9 @@ class GoldenRecordDeduplicator:
         blocking_field: str | None = None,
         threshold: float = 0.88,
         excluded_cluster_ids: set[str] | None = None,
+        included_cluster_ids: set[str] | None = None,
+        exact_scope_fields: list[str] | None = None,
+        entity_schema: EntitySchema | None = None,
     ) -> HygieneOutput:
         """Merge duplicate rows into a Golden Record and return complete ID lineage."""
         input_count = table.num_rows
@@ -129,6 +287,13 @@ class GoldenRecordDeduplicator:
             )
 
         rows = table.to_pylist()
+        ext_cols, money_cols, scope_cols = _detect_veto_and_scope_cols(
+            list(table.column_names),
+            primary_key=primary_key,
+            fuzzy_fields=fuzzy_fields,
+            exact_scope_fields=exact_scope_fields,
+            entity_schema=entity_schema,
+        )
         email_cols = [
             f for f in fuzzy_fields if any(tok in f.lower() for tok in ("email", "e_mail", "mail"))
         ]
@@ -181,6 +346,87 @@ class GoldenRecordDeduplicator:
             row["__block_email"] = str(primary_email or "")
             row["__block_phone"] = str(primary_phone or "")
 
+        # Phase 1 (O(N)): Collapse exact normalized-key duplicates BEFORE fuzzy bucketing so
+        # blocks > 50 (identical scope, no veto conflicts) never drop silently or blow up O(N^2).
+        row_by_id: dict[str, dict[str, Any]] = {}
+        exact_buckets: dict[tuple[tuple[str, ...], tuple[str, ...]], list[str]] = defaultdict(list)
+        no_identity_sids: list[str] = []
+        for row in rows:
+            sid = str(row[primary_key])
+            row_by_id[sid] = row
+            id_sig = tuple(str(row.get(f"__ent_{f}") or "") for f in fuzzy_fields)
+            if not any(id_sig):
+                no_identity_sids.append(sid)
+                continue
+            scope_sig = tuple(
+                str(row.get(sc) or "").strip().lower() for sc in scope_cols
+            )
+            exact_buckets[(scope_sig, id_sig)].append(sid)
+
+        rep_members: dict[str, list[str]] = {}
+        rep_rows: list[dict[str, Any]] = []
+        for sid in no_identity_sids:
+            rep_members[sid] = [sid]
+            rep_rows.append(row_by_id[sid])
+
+        def _completeness_key(sid: str) -> tuple[int, str]:
+            r = row_by_id[sid]
+            non_null = sum(
+                1 for k, v in r.items() if not k.startswith("__") and v not in (None, "")
+            )
+            return (-non_null, sid)
+
+        for bucket_sids in exact_buckets.values():
+            if len(bucket_sids) == 1:
+                only_sid = bucket_sids[0]
+                rep_members[only_sid] = [only_sid]
+                rep_rows.append(row_by_id[only_sid])
+                continue
+            # Partition any subgroup conflicting on ext/money/email/phone vetoes in linear passes.
+            ordered_bucket = sorted(bucket_sids, key=_completeness_key)
+            subgroups: list[list[str]] = []
+            for sid in ordered_bucket:
+                cur_row = row_by_id[sid]
+                placed = False
+                for sg in subgroups:
+                    rep_row = row_by_id[sg[0]]
+                    if _rows_conflict_on_cols(
+                        rep_row,
+                        cur_row,
+                        ext_cols=ext_cols,
+                        money_cols=money_cols,
+                        scope_cols=scope_cols,
+                    ):
+                        continue
+                    if any(
+                        rep_row.get(f"__ent_{ec}")
+                        and cur_row.get(f"__ent_{ec}")
+                        and rep_row[f"__ent_{ec}"] != cur_row[f"__ent_{ec}"]
+                        for ec in email_cols
+                    ):
+                        continue
+                    if not (
+                        email_cols
+                        and rep_row.get(f"__ent_{email_cols[0]}")
+                        and rep_row.get(f"__ent_{email_cols[0]}")
+                        == cur_row.get(f"__ent_{email_cols[0]}")
+                    ) and any(
+                        rep_row.get(f"__ent_{pc}")
+                        and cur_row.get(f"__ent_{pc}")
+                        and rep_row[f"__ent_{pc}"] != cur_row[f"__ent_{pc}"]
+                        for pc in phone_cols
+                    ):
+                        continue
+                    sg.append(sid)
+                    placed = True
+                    break
+                if not placed:
+                    subgroups.append([sid])
+            for sg in subgroups:
+                lead = sg[0]
+                rep_members[lead] = sg
+                rep_rows.append(row_by_id[lead])
+
         # Compute IDF weights per text field over rows to down-weight generic words.
         idf_by_col: dict[str, dict[str, float]] = {}
         n_docs = len(rows)
@@ -190,12 +436,11 @@ class GoldenRecordDeduplicator:
                 for tok, freq in token_df[col].items()
             }
 
-        # Build candidate pairs from blocking keys + inverted distinctive token index
-        # so token-reordered firms (e.g. "Northwind Global" vs "Global Northwind") match.
+        # Build candidate pairs over distinct representatives from blocking keys + token index.
         cand_pairs: set[tuple[str, str]] = set()
         buckets: dict[str, list[str]] = defaultdict(list)
-        max_bucket = max(50, int(0.45 * n_docs))
-        for row in rows:
+        max_bucket = max(50, int(0.45 * max(1, len(rep_rows))))
+        for row in rep_rows:
             sid = str(row[primary_key])
             if row["__block_key"]:
                 buckets[f"blk:{row['__block_key']}"].append(sid)
@@ -220,7 +465,7 @@ class GoldenRecordDeduplicator:
 
         raw_pairs: list[tuple[str, str, str, float, float, int, int]] = []
         if cand_pairs:
-            enriched_table = pa.Table.from_pylist(rows)
+            enriched_table = pa.Table.from_pylist(rep_rows)
             cand_table = pa.Table.from_pylist(
                 [{"id_a": a, "id_b": b} for a, b in sorted(cand_pairs)]
             )
@@ -270,16 +515,23 @@ class GoldenRecordDeduplicator:
                 con.close()
 
         graph = nx.Graph()
-        row_by_id: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            sid = str(row[primary_key])
-            row_by_id[sid] = row
-            graph.add_node(sid)
+        for r in rep_rows:
+            graph.add_node(str(r[primary_key]))
 
         pair_scores: dict[tuple[str, str], tuple[str, float]] = {}
         for id_a, id_b, block_key, jw_score, jw_sorted_score, email_exact, phone_exact in raw_pairs:
             row_a = row_by_id[str(id_a)]
             row_b = row_by_id[str(id_b)]
+
+            # Veto pairs with differing external keys, primary monetary values, or parent FKs.
+            if _rows_conflict_on_cols(
+                row_a,
+                row_b,
+                ext_cols=ext_cols,
+                money_cols=money_cols,
+                scope_cols=scope_cols,
+            ):
+                continue
 
             # Veto pairs with conflicting non-empty emails or non-empty phones
             if any(
@@ -343,10 +595,12 @@ class GoldenRecordDeduplicator:
         golden_to_merged: dict[str, list[str]] = {}
         surviving_rows: list[dict[str, Any]] = []
 
-        # Preserve deterministic ordering by iterating components ordered by smallest member ID.
-        components = sorted(nx.connected_components(graph), key=lambda c: min(c))
-        for component in components:
-            member_ids = sorted(component)
+        # Preserve deterministic ordering by expanding exact-collapsed groups into full components.
+        rep_components = sorted(nx.connected_components(graph), key=lambda c: min(c))
+        for rep_comp in rep_components:
+            member_ids = sorted(
+                sid for rep_sid in rep_comp for sid in rep_members.get(rep_sid, [rep_sid])
+            )
             if len(member_ids) == 1:
                 sid = member_ids[0]
                 source_to_golden[sid] = sid
@@ -354,27 +608,9 @@ class GoldenRecordDeduplicator:
                 surviving_rows.append(_strip_internal_match_cols(row_by_id[sid]))
                 continue
 
-            # Survivorship: most populated non-null fields wins; tie-break by lowest source ID.
-            def _completeness(sid: str) -> tuple[int, str]:
-                r = row_by_id[sid]
-                non_null = sum(
-                    1
-                    for k, v in r.items()
-                    if not k.startswith("__") and v not in (None, "")
-                )
-                return (-non_null, sid)
-
-            ordered = sorted(member_ids, key=_completeness)
+            ordered = sorted(member_ids, key=_completeness_key)
             golden_id = ordered[0]
             cluster_id = f"{entity}:{golden_id}"
-            is_excluded = bool(
-                excluded_cluster_ids
-                and (
-                    cluster_id in excluded_cluster_ids
-                    or golden_id in excluded_cluster_ids
-                    or any(f"{entity}:{sid}" in excluded_cluster_ids for sid in member_ids)
-                )
-            )
             golden_row = dict(row_by_id[golden_id])
 
             # Fill missing attributes on the Golden Record from absorbed duplicates.
@@ -386,12 +622,61 @@ class GoldenRecordDeduplicator:
                     if golden_row.get(key) in (None, "") and val not in (None, ""):
                         golden_row[key] = val
 
-            block_key = ""
-            best_score = threshold
+            block_key = str(golden_row.get("__block_key") or "")
+            has_fuzzy_edges = any(
+                a in rep_comp and b in rep_comp for (a, b) in pair_scores
+            )
+            best_score = 1.0 if not has_fuzzy_edges else threshold
             for (a, b), (blk, sc) in pair_scores.items():
-                if a in component and b in component:
-                    block_key = blk
+                if a in rep_comp and b in rep_comp:
+                    if blk:
+                        block_key = blk
                     best_score = max(best_score, sc)
+
+            fuzzy_set_lower = {f.lower() for f in fuzzy_fields}
+            has_non_audit_conflict = False
+            for col in table.column_names:
+                if (
+                    col.startswith("__")
+                    or col == primary_key
+                    or col.lower() in fuzzy_set_lower
+                    or _is_audit_col(col)
+                ):
+                    continue
+                vals = [
+                    row_by_id[sid].get(col)
+                    for sid in ordered
+                    if row_by_id[sid].get(col) not in (None, "")
+                ]
+                if len(vals) >= 2:
+                    is_m = col in money_cols
+                    base_v = vals[0]
+                    if any(_values_conflict(base_v, ov, numeric_only=is_m) for ov in vals[1:]):
+                        has_non_audit_conflict = True
+                        break
+
+            auto_selected = bool(round(best_score, 4) >= 0.95 and not has_non_audit_conflict)
+            explicit_excl = bool(
+                excluded_cluster_ids
+                and (
+                    cluster_id in excluded_cluster_ids
+                    or golden_id in excluded_cluster_ids
+                    or any(f"{entity}:{sid}" in excluded_cluster_ids for sid in member_ids)
+                )
+            )
+            explicit_incl = bool(
+                included_cluster_ids
+                and (
+                    cluster_id in included_cluster_ids
+                    or golden_id in included_cluster_ids
+                    or any(f"{entity}:{sid}" in included_cluster_ids for sid in member_ids)
+                )
+            )
+            is_excluded = (
+                True
+                if explicit_excl
+                else (False if explicit_incl else (not auto_selected))
+            )
 
             if is_excluded:
                 for sid in member_ids:
@@ -430,6 +715,7 @@ class GoldenRecordDeduplicator:
                         f"Combined {len(member_ids)} similar records matching on "
                         f"{', '.join(fuzzy_fields)} into record {golden_id}"
                     ),
+                    auto_selected=auto_selected,
                     excluded=is_excluded,
                     before_records=clean_before,
                     golden_record=clean_golden,
