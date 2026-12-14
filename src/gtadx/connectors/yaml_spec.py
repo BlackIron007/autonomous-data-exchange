@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     BatchRetryableError,
+    BulkJobFailedError,
     CredentialExpiredError,
     WriteOperationResult,
     filter_writable_batch_columns,
@@ -1161,13 +1162,23 @@ class YAMLSpecConnector:
         if ent_spec.async_bulk_job is not None:
             if id_field in filtered.column_names and id_field != external_id_field:
                 filtered = filtered.drop([id_field])
+            ext_fld_meta = ent_schema.get_field(external_id_field) if ent_schema else None
+            confirmed_ext = bool(
+                external_id_field
+                and external_id_field in filtered.column_names
+                and (
+                    ent_spec.external_id_field == external_id_field
+                    or (ext_fld_meta is not None and ext_fld_meta.is_external_id)
+                )
+            )
             return await self._execute_async_bulk_job(
                 entity=entity,
                 ent_spec=ent_spec,
                 batch=filtered,
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
-                explicit_external_id_field=external_id_field,
+                explicit_external_id_field=external_id_field if confirmed_ext else None,
+                force_insert=not confirmed_ext,
             )
         op = ent_spec.upsert or ent_spec.patch
         if op is None:
@@ -1247,7 +1258,27 @@ class YAMLSpecConnector:
 
         source_ids = [str(r.get(source_id_field, "")) for r in rows]
         clean_rows = [{k: v for k, v in r.items() if k != source_id_field} for r in rows]
-        fieldnames = list(clean_rows[0].keys())
+        raw_fieldnames = list(clean_rows[0].keys())
+        ext_candidate = explicit_external_id_field or ent_spec.external_id_field
+        ent_schema = self._catalog.entities.get(entity) if self._catalog else None
+        if ent_schema is not None and ent_schema.is_described and ent_schema.fields:
+            allowed_names = {
+                f.name
+                for f in ent_schema.fields
+                if (f.writable and not f.read_only and not f.is_auto_number)
+                or (
+                    not force_insert
+                    and ext_candidate
+                    and f.name == ext_candidate
+                    and f.is_external_id
+                )
+            }
+            filtered_names = [fn for fn in raw_fieldnames if fn in allowed_names]
+            fieldnames = filtered_names or raw_fieldnames
+            if len(fieldnames) != len(raw_fieldnames):
+                clean_rows = [{k: r.get(k) for k in fieldnames} for r in clean_rows]
+        else:
+            fieldnames = raw_fieldnames
         max_rows = max(1, _BULK_JOB_MAX_ROWS)
         max_bytes = max(1024, _BULK_JOB_MAX_BYTES)
 
@@ -1447,6 +1478,7 @@ class YAMLSpecConnector:
 
         # 4. Poll job status with exponential backoff
         final_status = ""
+        poll_json: dict[str, Any] = {}
         for attempt in range(job_spec.max_poll_attempts):
             poll_resp = await self._request(
                 "GET",
@@ -1457,31 +1489,53 @@ class YAMLSpecConnector:
                 await self._sleep(min(5.0, job_spec.poll_interval_seconds * (1.5**attempt)))
                 continue
             poll_resp.raise_for_status()
-            final_status = str(jmespath.search(job_spec.status_jmespath, poll_resp.json()))
+            poll_json = poll_resp.json() if poll_resp.content else {}
+            final_status = str(jmespath.search(job_spec.status_jmespath, poll_json))
             if final_status in job_spec.complete_statuses:
                 break
             if final_status in job_spec.failed_statuses:
-                raise RuntimeError(f"Async bulk job {job_id!r} failed with state {final_status!r}")
+                upstream_msg = str(
+                    poll_json.get("errorMessage")
+                    or poll_json.get("stateMessage")
+                    or poll_json.get("error")
+                    or ""
+                ).strip()
+                succ_rows, fail_rows = await self._fetch_async_bulk_results(
+                    entity=entity,
+                    job_id=job_id,
+                    job_spec=job_spec,
+                    headers=base_extra,
+                    ignore_errors=True,
+                )
+                if fail_rows or succ_rows:
+                    return _correlate_bulk_results(
+                        source_ids=source_ids,
+                        clean_rows=clean_rows,
+                        succ_rows=succ_rows,
+                        fail_rows=fail_rows,
+                        external_id_field=ext_field if can_upsert else None,
+                        result_id_field=job_spec.result_id_field,
+                        result_error_field=job_spec.result_error_field,
+                    )
+                raise BulkJobFailedError(
+                    job_id=job_id,
+                    state=final_status,
+                    error_message=upstream_msg
+                    or f"Async bulk job failed with state {final_status!r}",
+                    entity=entity,
+                )
             await self._sleep(min(5.0, job_spec.poll_interval_seconds * (1.5**attempt)))
         else:
             raise TimeoutError(f"Async bulk job {job_id!r} timed out (last state={final_status!r})")
 
         # 5. Fetch both succeeded and failed row streams
-        succ_resp = await self._request(
-            "GET",
-            job_spec.succeeded_results_path_template.format(job_id=job_id, entity=entity),
+        succ_rows, fail_rows = await self._fetch_async_bulk_results(
+            entity=entity,
+            job_id=job_id,
+            job_spec=job_spec,
             headers=base_extra,
+            ignore_errors=False,
         )
-        succ_resp.raise_for_status()
-        fail_resp = await self._request(
-            "GET",
-            job_spec.failed_results_path_template.format(job_id=job_id, entity=entity),
-            headers=base_extra,
-        )
-        fail_resp.raise_for_status()
-
-        succ_rows = _parse_bulk_result_stream(succ_resp, job_spec.result_format)
-        fail_rows = _parse_bulk_result_stream(fail_resp, job_spec.result_format)
 
         return _correlate_bulk_results(
             source_ids=source_ids,
@@ -1492,6 +1546,41 @@ class YAMLSpecConnector:
             result_id_field=job_spec.result_id_field,
             result_error_field=job_spec.result_error_field,
         )
+
+    async def _fetch_async_bulk_results(
+        self,
+        *,
+        entity: str,
+        job_id: str,
+        job_spec: AsyncBulkJobSpec,
+        headers: dict[str, str],
+        ignore_errors: bool,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Fetch succeeded and failed async bulk result streams cleanly."""
+        succ_rows: list[dict[str, Any]] = []
+        fail_rows: list[dict[str, Any]] = []
+        for is_fail, tpl in (
+            (False, job_spec.succeeded_results_path_template),
+            (True, job_spec.failed_results_path_template),
+        ):
+            try:
+                resp = await self._request(
+                    "GET",
+                    tpl.format(job_id=job_id, entity=entity),
+                    headers=headers,
+                )
+                if ignore_errors and resp.status_code >= 400:
+                    continue
+                resp.raise_for_status()
+                parsed = _parse_bulk_result_stream(resp, job_spec.result_format)
+                if is_fail:
+                    fail_rows = parsed
+                else:
+                    succ_rows = parsed
+            except Exception:
+                if not ignore_errors:
+                    raise
+        return succ_rows, fail_rows
 
     async def compensate(
         self,

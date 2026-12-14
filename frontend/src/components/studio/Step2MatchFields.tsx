@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
@@ -685,17 +686,33 @@ export function Step2MatchFields({
     return Boolean(
       row.editedManually ||
         (row.mapping_kind && row.mapping_kind !== "direct") ||
-        (row.transform_sql && row.transform_sql.trim())
+        (row.transform_sql && row.transform_sql.trim()) ||
+        (row.default_if_empty && row.default_if_empty.trim())
     );
   }, []);
+
+  const { previewWarningCount, previewWarnFields } = useMemo(() => {
+    const warnFields = new Set<string>();
+    let totalWarns = 0;
+    for (const r of previewData?.rows ?? []) {
+      for (const [col, list] of Object.entries(r.cell_warnings ?? {})) {
+        if (Array.isArray(list) && list.length > 0) {
+          warnFields.add(col);
+          totalWarns += list.length;
+        }
+      }
+    }
+    return { previewWarningCount: totalWarns, previewWarnFields: warnFields };
+  }, [previewData]);
 
   const isRowIssue = useCallback(
     (row: EditableFieldMapping) =>
       Boolean(
         (row.target_field && (targetCounts.get(row.target_field) ?? 0) > 1) ||
-          row.needs_review
+          row.needs_review ||
+          (row.target_field && previewWarnFields.has(row.target_field))
       ),
-    [targetCounts]
+    [targetCounts, previewWarnFields]
   );
 
   const customizedColCount = useMemo(
@@ -770,6 +787,7 @@ export function Step2MatchFields({
       const hasChangeOrRule =
         (m.mapping_kind && m.mapping_kind !== "direct") ||
         Boolean(m.transform_sql && m.transform_sql.trim()) ||
+        Boolean(m.default_if_empty && m.default_if_empty.trim()) ||
         rows.some((r) => {
           const warns = r.cell_warnings[tc];
           if (warns && warns.length > 0) return true;
@@ -1693,6 +1711,30 @@ export function Step2MatchFields({
                           </div>
                         )}
 
+                        {kind !== "constant" && (
+                          <div>
+                            <label
+                              htmlFor={`default-if-empty-input-${idx}`}
+                              className="block text-gt-slate mb-1"
+                            >
+                              Default value if blank (optional)
+                            </label>
+                            <input
+                              id={`default-if-empty-input-${idx}`}
+                              value={row.default_if_empty ?? ""}
+                              onChange={(e) =>
+                                updateRow(idx, {
+                                  default_if_empty: e.target.value ? e.target.value : null,
+                                })
+                              }
+                              placeholder="Leave empty to keep blanks as null (e.g. Unknown)"
+                              data-testid={`default-if-empty-input-${idx}`}
+                              aria-label="Default value if blank (optional)"
+                              className="w-full border border-gt-border rounded px-2.5 py-1.5 bg-white text-xs text-gt-ink"
+                            />
+                          </div>
+                        )}
+
                         {/* Collapsed technical SQL formula */}
                         <div>
                           <button
@@ -1825,6 +1867,31 @@ export function Step2MatchFields({
             {previewError && (
               <div className="border border-gt-coral/60 bg-red-50/60 rounded-md p-3 text-xs text-gt-ink">
                 {previewError}
+              </div>
+            )}
+
+            {previewWarningCount > 0 && !previewLoading && (
+              <div
+                data-testid="preview-warning-banner"
+                className="border border-gt-amber/60 bg-amber-50/70 rounded-md px-4 py-3 text-xs text-gt-ink flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-gt-amber shrink-0" strokeWidth={1.75} />
+                  <span>
+                    {previewWarningCount} destination warning{previewWarningCount === 1 ? "" : "s"} found in sample rows — set a fallback value in Match Fields {"→"} Customize, or filter them out in Step 3.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="fix-in-match-fields-btn"
+                  onClick={() => {
+                    setActiveTab("match");
+                    setColumnFilter(issueColCount > 0 ? "issues" : "all");
+                  }}
+                  className="px-3 py-1.5 rounded-md border border-gt-amber/60 bg-white text-xs font-semibold text-gt-ink hover:bg-amber-50 shrink-0"
+                >
+                  Fix in Match Fields
+                </button>
               </div>
             )}
 

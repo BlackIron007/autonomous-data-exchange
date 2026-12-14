@@ -1748,12 +1748,18 @@ export function Step1Connect({
       }
 
       if (skippedEntities.length > 0) {
-        onToast?.(
-          `${skippedEntities.length} table${skippedEntities.length === 1 ? "" : "s"} could not be prepared and ${
-            skippedEntities.length === 1 ? "was" : "were"
-          } skipped.`,
-          "info"
-        );
+        const detailLine = skippedEntities
+          .map((s) => `${s.entity} (${s.reason || "could not prepare column matches"})`)
+          .join("; ");
+        const summaryMsg = `Could not prepare ${skippedEntities.length} selected table${
+          skippedEntities.length === 1 ? "" : "s"
+        }: ${detailLine}. Uncheck the affected table or retry before continuing.`;
+        const technical = skippedEntities
+          .map((s) => `${s.entity}: ${s.reason || "Compilation failed"}`)
+          .join("\n");
+        setContinueError({ summary: summaryMsg, technical });
+        onToast?.(summaryMsg, "error");
+        return;
       }
 
       if (entitiesSpec.length === 0) {

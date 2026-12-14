@@ -11,7 +11,7 @@ import { Step4TransferReport } from "@/components/studio/Step4TransferReport";
 import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
-import { RunEvent } from "@/types/studio";
+import { RunEvent, RunSummary } from "@/types/studio";
 import { MockStudioTransport } from "./mockStudioTransport";
 
 const BANNED_JARGON_TERMS = [
@@ -3619,5 +3619,321 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     fireEvent.click(screen.getByTestId("toggle-fix-tech-btn"));
     expect(screen.getByTestId("paused-tech-errors-pre")).toHaveTextContent("IDEMPOTENCY_NOT_SUPPORTED");
     assertNoBannedJargonInPrimaryUI(c4, "M7.2 Step 4 grouped quarantine");
+  });
+
+  it("M7.3: Step 1 blocks skipped tables, Step 2 warns/edits default_if_empty, Step 3 shows display_label, Step 4 shows Transfer Stopped recovery", async () => {
+    const transport = new MockStudioTransport();
+
+    // 1. Step 1 blocks advancing with sticky Coral error banner when compileBatch returns skipped_entities
+    const compileSpy = vi.spyOn(transport, "compileBatch").mockResolvedValue({
+      mapping_spec: {
+        entities: [
+          {
+            source_entity: "Client_Accounts",
+            target_entity: "Account",
+            field_mappings: [{ source_field: "Name", target_field: "Name", mapping_kind: "direct" }],
+            match_keys: [],
+            fuzzy_match_fields: [],
+            numeric_reconcile_fields: [],
+          },
+        ],
+      },
+      field_proposals: {},
+      compiled_count: 1,
+      skipped_entities: [
+        { entity: "Key_Contacts", reason: "No writable destination columns matched" },
+      ],
+      requires_hitl_review: false,
+      llm_tokens_at_runtime: 0,
+    });
+    const createRunSpy = vi.spyOn(transport, "createRun");
+    const onCompleteStep1 = vi.fn();
+
+    const { unmount: unmountS1, container: c1 } = render(
+      <Step1Connect
+        transport={transport}
+        initialState={{
+          sourceConn: {
+            conn_id: "src_m73",
+            protocol: "file_upload",
+            endpoint_url: "file://clients.xlsx",
+            allow_private_network: false,
+          },
+          targetConn: {
+            conn_id: "tgt_m73",
+            protocol: "yaml_spec",
+            endpoint_url: "https://api.example.com",
+            allow_private_network: false,
+          },
+          sourceEntities: [
+            { name: "Client_Accounts", primary_key: "Id", field_count: 2, fk_count: 0, side_effect_count: 0, row_count: 10 },
+            { name: "Key_Contacts", primary_key: "Id", field_count: 3, fk_count: 0, side_effect_count: 0, row_count: 10 },
+          ],
+          targetEntities: [
+            { name: "Account", primary_key: "Id", field_count: 2, fk_count: 0, side_effect_count: 0 },
+            { name: "Contact", primary_key: "Id", field_count: 3, fk_count: 0, side_effect_count: 0 },
+          ],
+          targetExportFormat: "xlsx",
+          selectedPairs: [
+            { sourceEntity: "Client_Accounts", targetEntity: "Account" },
+            { sourceEntity: "Key_Contacts", targetEntity: "Contact" },
+          ],
+        }}
+        onCompleteStep1={onCompleteStep1}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+    const banner = await screen.findByTestId("step1-footer-error");
+    expect(banner).toHaveTextContent("Key_Contacts");
+    expect(banner).toHaveTextContent("No writable destination columns matched");
+    expect(compileSpy).toHaveBeenCalledTimes(1);
+    expect(createRunSpy).not.toHaveBeenCalled();
+    expect(onCompleteStep1).not.toHaveBeenCalled();
+    assertNoBannedJargonInPrimaryUI(c1, "M7.3 Step 1 skipped table blocker");
+    unmountS1();
+
+    // 2. Step 2 Preview renders actionable warning banner + Fix in Match Fields + default_if_empty input
+    const previewSpy = vi.spyOn(transport, "previewMapping").mockResolvedValue({
+      rows: [
+        {
+          row_index: 1,
+          source_row: { FirstName: "Aarav", LastName: "" },
+          target_row: { FirstName: "Aarav", LastName: null },
+          cell_warnings: {
+            LastName: [
+              {
+                target_field: "LastName",
+                severity: "warning",
+                code: "NULL_NON_NULLABLE",
+                message: "LastName cannot be blank on destination",
+              },
+            ],
+          },
+        },
+      ],
+      warning_count: 1,
+      error_count: 0,
+      llm_tokens_at_runtime: 0,
+    });
+    const updateMappingSpy = vi.spyOn(transport, "updateMapping");
+
+    const { unmount: unmountS2, container: c2 } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m73_s2"
+        sourceConnId="src_m73"
+        targetConnId="tgt_m73"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "Key_Contacts",
+              target_entity: "Contact",
+              field_mappings: [
+                { source_field: "FirstName", target_field: "FirstName", mapping_kind: "direct" },
+                { source_field: "LastName", target_field: "LastName", mapping_kind: "direct" },
+              ],
+              match_keys: [],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("tab-preview-data"));
+    const warnBanner = await screen.findByTestId("preview-warning-banner");
+    expect(warnBanner).toHaveTextContent("1 destination warning found in sample rows");
+    expect(previewSpy).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("fix-in-match-fields-btn"));
+    expect(await screen.findByTestId("column-filter-issues")).toBeInTheDocument();
+    expect(screen.getByTestId("customize-btn-1")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("customize-btn-1"));
+    const fallbackInput = screen.getByTestId("default-if-empty-input-1") as HTMLInputElement;
+    fireEvent.change(fallbackInput, { target: { value: "Unknown" } });
+    expect(fallbackInput.value).toBe("Unknown");
+
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    await waitFor(() =>
+      expect(updateMappingSpy).toHaveBeenCalledWith(
+        "studio-active-map",
+        expect.objectContaining({
+          run_id: "run_m73_s2",
+          mapping: expect.objectContaining({
+            entities: expect.arrayContaining([
+              expect.objectContaining({
+                field_mappings: expect.arrayContaining([
+                  expect.objectContaining({
+                    target_field: "LastName",
+                    default_if_empty: "Unknown",
+                  }),
+                ]),
+              }),
+            ]),
+          }),
+        })
+      )
+    );
+    assertNoBannedJargonInPrimaryUI(c2, "M7.3 Step 2 preview warning & default_if_empty");
+    unmountS2();
+
+    // 3. Step 3 displays human-readable display_label (Aarav Mehta) and never bare 3-letter blocking_key
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue({
+      run_id: "run_m73_s3",
+      state: "AWAITING_HYGIENE_APPROVAL",
+      record_counts: {},
+      decisions: [],
+      reconciliation: null,
+    });
+    vi.spyOn(transport, "getGateArtifact").mockImplementation(async (rid, gate) => {
+      if (gate === "hygiene_approval") {
+        return {
+          run_id: rid,
+          gate,
+          artifact_hash: "h2_m73",
+          approved: false,
+          payload: {
+            raw_counts: { Key_Contacts: 2 },
+            clean_counts: { Key_Contacts: 1 },
+            proposals: [
+              {
+                cluster_id: "Key_Contacts:C1",
+                entity: "Key_Contacts",
+                golden_source_id: "C1",
+                display_label: "Aarav Mehta",
+                merged_source_ids: ["C1", "C2"],
+                match_score: 0.98,
+                blocking_key: "meh",
+                reason: "Matched identity fields",
+                auto_selected: true,
+                excluded: false,
+                before_records: [{ FirstName: "Aarav", LastName: "Mehta" }],
+                golden_record: { FirstName: "Aarav", LastName: "Mehta" },
+                total_records_in_cluster: 2,
+              },
+            ],
+          },
+        };
+      }
+      return { run_id: rid, gate, artifact_hash: "h_other", approved: false, payload: {} };
+    });
+    vi.spyOn(transport, "getSafetyPreview").mockResolvedValue({
+      affected_entities: ["Contact"],
+      estimated_inserts: { Contact: 1 },
+      sequence_findings: [],
+      side_effects: [],
+      parent_lock_order_applied: true,
+      irreversible_risk_score: 0,
+      warnings: [],
+    });
+
+    const { unmount: unmountS3, container: c3 } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m73_s3"
+        sourceConnId="src_m73"
+        entityNames={["Key_Contacts"]}
+        onBack={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+
+    const dupRow = await screen.findByTestId("duplicate-merge-C1");
+    expect(dupRow).toHaveTextContent("Key_Contacts · Aarav Mehta · 2 matching records → 1");
+    expect(dupRow).not.toHaveTextContent("· meh ·");
+    assertNoBannedJargonInPrimaryUI(c3, "M7.3 Step 3 display_label");
+    unmountS3();
+
+    // 4. Step 4 renders Transfer Stopped Coral recovery card when state === FAILED
+    const resumeSpy = vi.spyOn(transport, "resumeRun").mockResolvedValue({
+      run_id: "run_m73_s4",
+      state: "RUNNING",
+      record_counts: {},
+      decisions: [],
+      reconciliation: null,
+    });
+    vi.spyOn(transport, "getQuarantine").mockResolvedValue({
+      run_id: "run_m73_s4",
+      quarantined: [],
+      blocked_on_parent: [],
+    });
+    const onEditMappings = vi.fn();
+    const onStartNewTransfer = vi.fn();
+
+    const failedSummary: RunSummary = {
+      run_id: "run_m73_s4",
+      state: "FAILED",
+      error: "InvalidBatch : Field name not found : BadCol__c",
+      failure_detail: {
+        code: "BULK_JOB_FAILED",
+        title: "Bulk job failed for Contact",
+        plain_english_reason: "The destination bulk API rejected the upload: InvalidBatch : Field name not found : BadCol__c",
+        suggested_fix: "Open Step 2 Field Matches, unmap any unknown columns, then click Retry Transfer.",
+        technical_detail: "job_id=job-99 state=Failed entity=Contact",
+      },
+      record_counts: { SUCCEEDED: 0, QUARANTINED: 0, BLOCKED_ON_PARENT: 0 },
+      decisions: [],
+      reconciliation: null,
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(failedSummary);
+
+    const { container: c4 } = render(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_m73_s4"
+        targetConnId="tgt_m73"
+        targetProtocol="yaml_spec"
+        targetExportFormat="xlsx"
+        aiEnabled={true}
+        events={[
+          {
+            run_id: "run_m73_s4",
+            seq_no: 2,
+            event_type: "RUN_FAILED",
+            payload: {
+              plain_english_reason: "Bulk job failed: Field name not found : BadCol__c",
+            },
+            timestamp_utc: "2026-12-14T15:30:00Z",
+          },
+        ]}
+        wsStatus="connected"
+        initialRunSummary={failedSummary}
+        onEditMappings={onEditMappings}
+        onStartNewTransfer={onStartNewTransfer}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+
+    const stoppedCard = await screen.findByTestId("transfer-stopped-card");
+    expect(stoppedCard).toHaveTextContent("Transfer Stopped — Bulk job failed for Contact");
+    expect(stoppedCard).toHaveTextContent("InvalidBatch : Field name not found : BadCol__c");
+    expect(screen.queryByTestId("stopped-tech-detail")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("stopped-tech-toggle-btn"));
+    expect(screen.getByTestId("stopped-tech-detail")).toHaveTextContent("job_id=job-99 state=Failed");
+
+    fireEvent.click(screen.getByTestId("edit-field-matches-btn"));
+    expect(onEditMappings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("stopped-start-new-btn"));
+    expect(onStartNewTransfer).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("retry-transfer-btn"));
+    await waitFor(() =>
+      expect(resumeSpy).toHaveBeenCalledWith("run_m73_s4", { background: true })
+    );
+
+    expect(screen.getByTestId("timeline-event-2")).toHaveTextContent(
+      "Bulk job failed: Field name not found : BadCol__c"
+    );
+    assertNoBannedJargonInPrimaryUI(c4, "M7.3 Step 4 Transfer Stopped recovery");
   });
 });

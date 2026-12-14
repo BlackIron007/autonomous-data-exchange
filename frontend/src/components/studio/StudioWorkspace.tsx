@@ -468,32 +468,34 @@ export function StudioWorkspace({
                 <span>
                   {describeConnection(step1State.targetConn, step1State.targetExportFormat, true)}
                 </span>
-                {step1State.selectedPairs.length > 0 && (
-                  <>
-                    <span className="text-gt-border">•</span>
-                    <span className="text-gt-slate font-normal">
-                      {step1State.selectedPairs.length === 1
-                        ? step1State.selectedPairs[0].sourceEntity
-                        : `${step1State.selectedPairs.length} tables`}
-                    </span>
-                  </>
-                )}
                 {(() => {
+                  const activeEntityNames =
+                    mappingSpec && mappingSpec.entities.length > 0
+                      ? mappingSpec.entities.map((em) => em.source_entity)
+                      : step1State.selectedPairs.map((p) => p.sourceEntity);
+                  if (activeEntityNames.length === 0) return null;
                   const selectedRowTotal = step1State.sourceEntities
-                    .filter((se) =>
-                      step1State.selectedPairs.some((p) => p.sourceEntity === se.name)
-                    )
+                    .filter((se) => activeEntityNames.includes(se.name))
                     .reduce(
                       (sum, se) => sum + (typeof se.row_count === "number" ? se.row_count : 0),
                       0
                     );
-                  if (selectedRowTotal <= 0) return null;
                   return (
                     <>
                       <span className="text-gt-border">•</span>
                       <span className="text-gt-slate font-normal">
-                        {selectedRowTotal.toLocaleString()} rows
+                        {activeEntityNames.length === 1
+                          ? activeEntityNames[0]
+                          : `${activeEntityNames.length} tables`}
                       </span>
+                      {selectedRowTotal > 0 && (
+                        <>
+                          <span className="text-gt-border">•</span>
+                          <span className="text-gt-slate font-normal">
+                            {selectedRowTotal.toLocaleString()} rows
+                          </span>
+                        </>
+                      )}
                     </>
                   );
                 })()}
@@ -586,6 +588,7 @@ export function StudioWorkspace({
                 initialRunSummary={runSummary}
                 aiEnabled={Boolean(healthMeta?.ai_enabled)}
                 onStartNewTransfer={handleStartNewTransfer}
+                onEditMappings={() => setCurrentStep(2)}
                 onBack={() => setCurrentStep(3)}
                 onToast={showToast}
                 onRunSummaryChange={setRunSummary}

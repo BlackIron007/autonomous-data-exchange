@@ -610,16 +610,17 @@ export function Step3CleanReview({
                       showAllFields
                     );
                     const sampleRec = m.golden_record ?? m.before_records?.[0] ?? {};
-                    const displayName = String(
-                      sampleRec.Name ??
-                        sampleRec.AccountName ??
-                        sampleRec.DEPT_NAME ??
-                        sampleRec.Title ??
-                        sampleRec.Subject ??
-                        sampleRec.Email ??
-                        m.blocking_key ??
-                        m.golden_source_id
-                    );
+                    const displayName =
+                      (m.display_label && m.display_label.trim()) ||
+                      String(
+                        sampleRec.Name ??
+                          sampleRec.AccountName ??
+                          sampleRec.DEPT_NAME ??
+                          sampleRec.Title ??
+                          sampleRec.Subject ??
+                          sampleRec.Email ??
+                          m.golden_source_id
+                      );
                     const clusterSize =
                       m.total_records_in_cluster ?? m.merged_source_ids.length;
                     const sampleCount = m.before_records?.length ?? 0;

@@ -32,7 +32,16 @@ export type RunEventType =
   | "ROW_QUARANTINED"
   | "SELF_HEAL_PROPOSED"
   | "PARITY_VERIFIED"
-  | "ROLLBACK_COMPLETED";
+  | "ROLLBACK_COMPLETED"
+  | "RUN_FAILED";
+
+export interface RunFailureDetail {
+  code: string;
+  title: string;
+  plain_english_reason: string;
+  suggested_fix: string;
+  technical_detail?: string;
+}
 
 export interface InScopeFkLink {
   child_entity: string;
@@ -332,6 +341,7 @@ export interface EditableFieldMapping {
   target_field: string;
   mapping_kind?: MappingKind;
   transform_sql?: string | null;
+  default_if_empty?: string | null;
   constant_value?: string | number | boolean | null;
   picklist_map?: Record<string, string>;
   picklist_default?: string | null;
@@ -593,6 +603,7 @@ export interface MergeProposal {
   cluster_id?: string;
   entity: string;
   golden_source_id: string;
+  display_label?: string;
   merged_source_ids: string[];
   match_score: number;
   blocking_key: string;
@@ -690,6 +701,7 @@ export interface RunSummary {
   progress?: RunProgress | null;
   live_progress?: RunProgress | null;
   error?: string | null;
+  failure_detail?: RunFailureDetail | null;
   record_counts: Record<string, number>;
   decisions: Array<{
     gate: GateName;

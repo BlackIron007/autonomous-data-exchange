@@ -72,6 +72,7 @@ class StateStore:
                     state TEXT NOT NULL,
                     source_name TEXT NOT NULL,
                     target_name TEXT NOT NULL,
+                    error_detail_json TEXT,
                     created_at_utc TEXT NOT NULL,
                     updated_at_utc TEXT NOT NULL
                 );
@@ -150,6 +151,10 @@ class StateStore:
                     "ALTER TABLE pipeline_runs "
                     "ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'"
                 )
+            if "error_detail_json" not in cols:
+                self.conn.execute(
+                    "ALTER TABLE pipeline_runs ADD COLUMN error_detail_json TEXT"
+                )
             self.conn.commit()
 
     def upsert_run(
@@ -160,33 +165,65 @@ class StateStore:
         source_name: str,
         target_name: str,
         session_id: str | None = None,
+        error_detail: dict[str, Any] | None = None,
+        clear_error_detail: bool = False,
     ) -> None:
         now = datetime.now(UTC).isoformat()
         explicit_session = session_id.strip() if session_id and session_id.strip() else None
         insert_session = explicit_session or "default"
+        err_json = json.dumps(error_detail, default=str) if error_detail is not None else None
         with self._lock:
-            self.conn.execute(
-                """
-                INSERT INTO pipeline_runs
-                    (run_id, session_id, state, source_name, target_name,
-                     created_at_utc, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    state = excluded.state,
-                    session_id = COALESCE(?, pipeline_runs.session_id),
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                (
-                    run_id,
-                    insert_session,
-                    state.value,
-                    source_name,
-                    target_name,
-                    now,
-                    now,
-                    explicit_session,
-                ),
-            )
+            if clear_error_detail:
+                self.conn.execute(
+                    """
+                    INSERT INTO pipeline_runs
+                        (run_id, session_id, state, source_name, target_name,
+                         error_detail_json, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        state = excluded.state,
+                        session_id = COALESCE(?, pipeline_runs.session_id),
+                        error_detail_json = NULL,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        run_id,
+                        insert_session,
+                        state.value,
+                        source_name,
+                        target_name,
+                        now,
+                        now,
+                        explicit_session,
+                    ),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    INSERT INTO pipeline_runs
+                        (run_id, session_id, state, source_name, target_name,
+                         error_detail_json, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        state = excluded.state,
+                        session_id = COALESCE(?, pipeline_runs.session_id),
+                        error_detail_json = COALESCE(
+                            excluded.error_detail_json, pipeline_runs.error_detail_json
+                        ),
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        run_id,
+                        insert_session,
+                        state.value,
+                        source_name,
+                        target_name,
+                        err_json,
+                        now,
+                        now,
+                        explicit_session,
+                    ),
+                )
             self.conn.commit()
 
     def set_run_session(self, run_id: str, session_id: str) -> None:
@@ -216,11 +253,23 @@ class StateStore:
     def get_run_info(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self.conn.execute(
-                "SELECT run_id, session_id, state, source_name, target_name "
+                "SELECT run_id, session_id, state, source_name, target_name, error_detail_json "
                 "FROM pipeline_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        out = dict(row)
+        raw_err = out.pop("error_detail_json", None)
+        out["error_detail"] = json.loads(raw_err) if raw_err else None
+        return out
+
+    def get_run_failure_detail(self, run_id: str) -> dict[str, Any] | None:
+        info = self.get_run_info(run_id)
+        if not info:
+            return None
+        detail = info.get("error_detail")
+        return dict(detail) if isinstance(detail, dict) else None
 
     def list_runs(self, *, session_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:

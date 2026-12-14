@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import (
+    BulkJobFailedError,
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
@@ -45,7 +46,12 @@ from gtadx.hitl.gates import (
     compute_artifact_hash,
 )
 from gtadx.hitl.ledger import HITLLedger
-from gtadx.hygiene.dedup import GoldenRecordDeduplicator, HygieneOutput, MergeProposal
+from gtadx.hygiene.dedup import (
+    GoldenRecordDeduplicator,
+    HygieneOutput,
+    MergeProposal,
+    build_proposal_display_label,
+)
 from gtadx.hygiene.normalize import (
     cleanse_table,
     format_auto_clean_summary,
@@ -57,6 +63,7 @@ from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog
+from gtadx.security.redactor import redact_text
 
 
 class MigrationResult(BaseModel):
@@ -219,6 +226,83 @@ def _split_phases_into_waves(phases: list[WritePhase]) -> list[list[WritePhase]]
     return waves
 
 
+def build_run_failure_detail(exc: Exception) -> dict[str, str]:
+    """Classify an execution exception into a user-actionable failure detail payload."""
+    if isinstance(exc, CredentialExpiredError):
+        return {
+            "code": "CREDENTIAL_EXPIRED",
+            "title": "Connection credentials expired",
+            "plain_english_reason": (
+                "Your destination or source sign-in session expired during the transfer."
+            ),
+            "suggested_fix": "Reconnect your account on Step 1, then click Retry Transfer.",
+            "technical_detail": redact_text(str(exc)),
+        }
+    if isinstance(exc, BulkJobFailedError):
+        raw_err = redact_text(exc.error_message or str(exc))
+        low = raw_err.lower()
+        ent_label = exc.entity or "destination table"
+        if "externalid" in low or "external id" in low:
+            title = f"Bulk load configuration rejected for {ent_label}"
+            reason = (
+                "The destination rejected the bulk upload because no External ID field "
+                "was valid for updates, or the job parameters were not accepted."
+            )
+            fix = "Review your field matches in Step 2 or retry as an insert load."
+        elif any(tok in low for tok in ("invalidbatch", "unable to find", "field", "column")):
+            title = f"Destination rejected columns for {ent_label}"
+            reason = f"The destination bulk API rejected the upload: {raw_err}"
+            fix = (
+                "Open Step 2 Field Matches, unmap any read-only or unknown columns, "
+                "then click Retry Transfer."
+            )
+        else:
+            title = f"Bulk job {exc.state.lower()} for {ent_label}"
+            reason = f"The destination bulk job could not finish: {raw_err}"
+            fix = (
+                "Inspect the error details below, adjust Step 2 field matches if needed, "
+                "or click Retry Transfer."
+            )
+        return {
+            "code": "BULK_JOB_FAILED",
+            "title": title,
+            "plain_english_reason": reason,
+            "suggested_fix": fix,
+            "technical_detail": (
+                f"job_id={exc.job_id or 'unknown'} state={exc.state} "
+                f"entity={exc.entity or 'unknown'}: {raw_err}"
+            ),
+        }
+    if isinstance(exc, (UpstreamNetworkError, httpx.HTTPError)):
+        raw_err = redact_text(str(exc))
+        return {
+            "code": "UPSTREAM_NETWORK_ERROR",
+            "title": "Destination connection interrupted",
+            "plain_english_reason": (
+                "A network or upstream server error interrupted the transfer."
+            ),
+            "suggested_fix": (
+                "Wait a moment and click Retry Transfer to resume from the last checkpoint."
+            ),
+            "technical_detail": raw_err,
+        }
+    raw_err = redact_text(str(exc))
+    return {
+        "code": "TRANSFER_FAILED",
+        "title": "Transfer stopped unexpectedly",
+        "plain_english_reason": (
+            f"The transfer stopped before completing: {raw_err[:240]}"
+            if raw_err
+            else "The transfer stopped unexpectedly before completing."
+        ),
+        "suggested_fix": (
+            "Review the details below, adjust your field matches in Step 2 if needed, "
+            "or click Retry Transfer."
+        ),
+        "technical_detail": raw_err,
+    }
+
+
 def redact_proposals_for_ui(proposals: list[MergeProposal]) -> list[dict[str, Any]]:
     """Serialize MergeProposals with capped redacted samples and cluster totals."""
     out: list[dict[str, Any]] = []
@@ -228,6 +312,13 @@ def redact_proposals_for_ui(proposals: list[MergeProposal]) -> list[dict[str, An
             d["before_records"] = [_mask_pii_fields(r) for r in d["before_records"][:5]]
         if d.get("golden_record"):
             d["golden_record"] = _mask_pii_fields(d["golden_record"])
+            masked_label = build_proposal_display_label(
+                d["golden_record"], [], str(d.get("golden_source_id") or "")
+            )
+            if masked_label:
+                d["display_label"] = masked_label
+        if not d.get("display_label"):
+            d["display_label"] = str(d.get("golden_source_id") or "")
         if d.get("total_records_in_cluster") is None:
             d["total_records_in_cluster"] = len(d.get("merged_source_ids") or []) or len(
                 d.get("before_records") or []
@@ -494,26 +585,43 @@ class MigrationRunner:
             if run_info:
                 source_label = str(run_info.get("source_name") or source_label)
                 target_label = str(run_info.get("target_name") or target_label)
+            detail = build_run_failure_detail(exc)
             self.state.upsert_run(
                 run_id=active_run_id,
                 state=RunState.FAILED,
                 source_name=source_label,
                 target_name=target_label,
                 session_id=session_id,
+                error_detail=detail,
             )
             self._emit(
                 active_run_id,
                 RunEventType.CREDENTIAL_EXPIRED,
                 {
                     "error": str(exc),
-                    "plain_english_reason": (
-                        "Your connection session or credentials expired during transfer. "
-                        "Re-authenticate or update your connection, then resume."
-                    ),
+                    "plain_english_reason": detail["plain_english_reason"],
                     "profile_name": exc.profile_name,
                     "reauth_required": True,
                 },
             )
+            self._emit(active_run_id, RunEventType.RUN_FAILED, detail)
+            self.state.checkpoint_wal()
+            raise
+        except Exception as exc:
+            run_info = self.state.get_run_info(active_run_id)
+            if run_info:
+                source_label = str(run_info.get("source_name") or source_label)
+                target_label = str(run_info.get("target_name") or target_label)
+            detail = build_run_failure_detail(exc)
+            self.state.upsert_run(
+                run_id=active_run_id,
+                state=RunState.FAILED,
+                source_name=source_label,
+                target_name=target_label,
+                session_id=session_id,
+                error_detail=detail,
+            )
+            self._emit(active_run_id, RunEventType.RUN_FAILED, detail)
             self.state.checkpoint_wal()
             raise
 
@@ -534,6 +642,7 @@ class MigrationRunner:
             source_name="source",
             target_name="target",
             session_id=session_id,
+            clear_error_detail=True,
         )
         self._emit_once(
             active_run_id,
@@ -1814,11 +1923,35 @@ class MigrationRunner:
         else:
             final_state = RunState.FAILED
 
+        parity_error_detail: dict[str, str] | None = None
+        if final_state == RunState.FAILED:
+            mismatched = [
+                f"{er.target_entity} (expected {er.expected_target_rows}, "
+                f"found {er.actual_target_rows})"
+                for er in reconcile_report.entities
+                if not er.passed
+            ]
+            parity_error_detail = {
+                "code": "PARITY_CHECK_FAILED",
+                "title": "Destination verification did not match",
+                "plain_english_reason": (
+                    "Post-transfer verification found row-count differences on "
+                    + (", ".join(mismatched) if mismatched else "one or more tables")
+                    + "."
+                ),
+                "suggested_fix": (
+                    "Review your destination records or Step 2 field matches, "
+                    "then click Retry Transfer."
+                ),
+                "technical_detail": "; ".join(mismatched) or "reconcile_report.passed=False",
+            }
+
         self.state.upsert_run(
             run_id=active_run_id,
             state=final_state,
             source_name=source_catalog.system_name,
             target_name=target_catalog.system_name,
+            error_detail=parity_error_detail,
         )
         self._emit(
             active_run_id,
@@ -1828,6 +1961,8 @@ class MigrationRunner:
                 "state": final_state.value,
             },
         )
+        if parity_error_detail is not None:
+            self._emit(active_run_id, RunEventType.RUN_FAILED, parity_error_detail)
 
         return MigrationResult(
             run_id=active_run_id,

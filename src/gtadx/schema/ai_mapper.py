@@ -312,20 +312,156 @@ def _tokenize_name(name: str) -> list[str]:
 
 _SYNONYMS: dict[str, set[str]] = {
     "title": {"name", "label", "dept"},
-    "name": {"title", "full", "label"},
-    "mail": {"email"},
-    "email": {"mail"},
-    "tel": {"phone", "mobile"},
-    "phone": {"tel", "mobile"},
+    "name": {"title", "full", "label", "company", "organization", "client", "account"},
+    "mail": {"email", "emailaddress"},
+    "email": {"mail", "emailaddress"},
+    "tel": {"phone", "mobile", "telephone"},
+    "phone": {"tel", "mobile", "telephone"},
+    "mobile": {"phone", "tel"},
     "mgr": {"manager"},
     "manager": {"mgr"},
     "dept": {"department"},
     "department": {"dept"},
-    "rev": {"revenue"},
-    "revenue": {"rev"},
+    "rev": {"revenue", "annualrevenue"},
+    "revenue": {"rev", "annualrevenue", "budget", "amount"},
+    "budget": {"revenue", "amount", "annualrevenue"},
+    "client": {"account", "company", "customer"},
+    "account": {"client", "company", "customer"},
+    "company": {"account", "client", "organization"},
+    "organization": {"company", "account"},
+    "first": {"given", "firstname"},
+    "given": {"first", "firstname"},
+    "last": {"surname", "family", "lastname"},
+    "surname": {"last", "lastname"},
+    "family": {"last", "lastname"},
     "pk": {"id"},
     "id": {"pk"},
 }
+
+
+def _find_fk_preferred_matches(
+    src_ent: EntitySchema,
+    tgt_ent: EntitySchema,
+    paired_targets_by_source: dict[str, str] | None,
+    existing_items: list[dict[str, Any]],
+    matched_targets: set[str],
+) -> None:
+    """Deterministically bind confirmed source FK columns to matching target FK columns."""
+    if not src_ent.foreign_keys:
+        return
+    used_sources = {str(m.get("source_field", "")) for m in existing_items}
+    writable_by_name = {
+        f.name: f
+        for f in tgt_ent.fields
+        if is_writable_business_target_field(f) and f.name not in matched_targets
+    }
+    if not writable_by_name:
+        return
+    writable_by_norm = {_normalize_col_key(k): k for k in writable_by_name}
+
+    for fk in src_ent.foreign_keys:
+        if fk.source_field in used_sources:
+            continue
+        if fk.source_entity and fk.source_entity != src_ent.name:
+            continue
+        parent_tgt = (paired_targets_by_source or {}).get(fk.target_entity)
+        if not parent_tgt:
+            # Also match directly if target FK references a sibling matching fk.target_entity stem
+            parent_tgt = next(
+                (
+                    tfk.target_entity
+                    for tfk in tgt_ent.foreign_keys
+                    if _normalize_col_key(tfk.target_entity) in _normalize_col_key(fk.target_entity)
+                    or _normalize_col_key(fk.target_entity) in _normalize_col_key(tfk.target_entity)
+                ),
+                None,
+            )
+        if not parent_tgt:
+            continue
+
+        chosen_tf: str | None = None
+        for tfk in tgt_ent.foreign_keys:
+            if (
+                tfk.target_entity.lower() == parent_tgt.lower()
+                and tfk.source_field in writable_by_name
+            ):
+                chosen_tf = tfk.source_field
+                break
+        if chosen_tf is None:
+            p_norm = _normalize_col_key(parent_tgt)
+            for cand_norm in (f"{p_norm}id", f"{p_norm}ref", f"{p_norm}key"):
+                if cand_norm in writable_by_norm:
+                    chosen_tf = writable_by_norm[cand_norm]
+                    break
+        if chosen_tf is not None and chosen_tf not in matched_targets:
+            used_sources.add(fk.source_field)
+            matched_targets.add(chosen_tf)
+            writable_by_name.pop(chosen_tf, None)
+            writable_by_norm = {_normalize_col_key(k): k for k in writable_by_name}
+            existing_items.append(
+                {
+                    "source_field": fk.source_field,
+                    "target_field": chosen_tf,
+                    "mapping_kind": "direct",
+                    "confidence": 0.96,
+                    "rationale": f"Foreign-key relationship to parent {parent_tgt}",
+                }
+            )
+
+
+def _deterministic_backfill_fields(
+    src_ent: EntitySchema,
+    tgt_ent: EntitySchema,
+    *,
+    used_sources: set[str],
+    used_targets: set[str],
+    min_score: float = 0.45,
+) -> list[dict[str, Any]]:
+    """Backfill unmapped writable source->target fields deterministically via synonyms/lexicals."""
+    out: list[dict[str, Any]] = []
+    avail_targets = [
+        tf
+        for tf in tgt_ent.fields
+        if is_writable_business_target_field(tf) and tf.name not in used_targets
+    ]
+    if not avail_targets:
+        return out
+    for sf in src_ent.fields:
+        if sf.name == "__row_id" or sf.is_primary_key or sf.name in used_sources:
+            continue
+        s_tokens = set(_tokenize_name(sf.name))
+        expanded_s = set(s_tokens)
+        for tok in s_tokens:
+            expanded_s |= _SYNONYMS.get(tok, set())
+        best_score = 0.0
+        best_tf: FieldSchema | None = None
+        for tf in avail_targets:
+            if tf.name in used_targets:
+                continue
+            t_tokens = set(_tokenize_name(tf.name))
+            target_cov = len(expanded_s & t_tokens) / max(1, len(t_tokens))
+            seq_ratio = SequenceMatcher(None, sf.name.lower(), tf.name.lower()).ratio()
+            score = round(min(0.99, 0.70 * target_cov + 0.30 * seq_ratio), 3)
+            if sf.semantic_hint and sf.semantic_hint == tf.semantic_hint:
+                score = round(min(0.99, score + 0.25), 3)
+            if score > best_score:
+                best_score = score
+                best_tf = tf
+        if best_tf is not None and best_score >= min_score:
+            used_sources.add(sf.name)
+            used_targets.add(best_tf.name)
+            out.append(
+                {
+                    "source_field": sf.name,
+                    "target_field": best_tf.name,
+                    "mapping_kind": "direct",
+                    "confidence": best_score,
+                    "rationale": (
+                        f"Deterministic column match between {sf.name!r} and {best_tf.name!r}"
+                    ),
+                }
+            )
+    return out
 
 
 class DeterministicMetadataMapper:
@@ -944,6 +1080,7 @@ class AIMetadataCompiler:
         target_catalog: SchemaCatalog,
         sample_rows_by_entity: dict[str, list[dict[str, Any]]] | None = None,
         yaml_connector_spec: YAMLConnectorSpec | None = None,
+        paired_targets_by_source: dict[str, str] | None = None,
     ) -> CompiledMappingProposal:
         """Compile validated MappingSpec (+ optional YAML spec) from metadata & <=3 samples."""
         redacted_samples: dict[str, list[dict[str, Any]]] = {}
@@ -966,8 +1103,10 @@ class AIMetadataCompiler:
         single_tgt_name = next(iter(target_catalog.entities), None) if single_pair else None
 
         for src_name, src_ent in source_catalog.entities.items():
-            cand_tgt_name = single_tgt_name or (
-                src_name if src_name in target_catalog.entities else None
+            cand_tgt_name = (
+                (paired_targets_by_source or {}).get(src_name)
+                or single_tgt_name
+                or (src_name if src_name in target_catalog.entities else None)
             )
             tgt_ent = (
                 target_catalog.entities.get(cand_tgt_name) if cand_tgt_name else None
@@ -976,8 +1115,17 @@ class AIMetadataCompiler:
                 matched_items, matched_targets, coverage = _compute_exact_normalized_matches(
                     src_ent, tgt_ent
                 )
+                _find_fk_preferred_matches(
+                    src_ent,
+                    tgt_ent,
+                    paired_targets_by_source,
+                    matched_items,
+                    matched_targets,
+                )
                 prematched_by_pair[(src_name, tgt_ent.name)] = matched_items
-                if coverage >= 0.95:
+                if coverage >= 0.95 and len(matched_items) >= len(
+                    [f for f in src_ent.fields if f.name != "__row_id" and not f.is_primary_key]
+                ):
                     short_circuit_entities.append(
                         {
                             "source_entity": src_name,
@@ -1046,22 +1194,65 @@ class AIMetadataCompiler:
             llm_samples = {
                 k: v for k, v in redacted_samples.items() if k in llm_src_entities
             }
-            raw_llm = await self.llm.propose_mappings(
-                source_catalog=llm_src_cat,
-                target_catalog=llm_tgt_cat,
-                redacted_samples=llm_samples,
-            )
+            try:
+                raw_llm = await self.llm.propose_mappings(
+                    source_catalog=llm_src_cat,
+                    target_catalog=llm_tgt_cat,
+                    redacted_samples=llm_samples,
+                )
+            except Exception as exc:
+                if type(exc).__name__ == "SSRFBlockedError":
+                    raise
+                logger.warning(
+                    "LLM propose_mappings failed (%s); falling back deterministically "
+                    "so no selected table is dropped.",
+                    exc,
+                )
+                raw_llm = await DeterministicMetadataMapper().propose_mappings(
+                    source_catalog=llm_src_cat,
+                    target_catalog=llm_tgt_cat,
+                    redacted_samples=llm_samples,
+                )
+
+            src_norm_lookup = {_normalize_col_key(k): k for k in source_catalog.entities}
+            tgt_norm_lookup = {_normalize_col_key(k): k for k in target_catalog.entities}
             merged_entities: list[dict[str, Any]] = list(short_circuit_entities)
-            for ent_item in raw_llm.get("entities", []):
-                s_name = str(ent_item["source_entity"])
-                t_name = str(ent_item["target_entity"])
+            handled_sources: set[str] = {
+                str(item["source_entity"]) for item in short_circuit_entities
+            }
+
+            for ent_item in raw_llm.get("entities", []) if isinstance(raw_llm, dict) else []:
+                raw_s = str(ent_item.get("source_entity", ""))
+                raw_t = str(ent_item.get("target_entity", ""))
+                s_name = (
+                    raw_s
+                    if raw_s in source_catalog.entities
+                    else src_norm_lookup.get(
+                        _normalize_col_key(raw_s),
+                        next(iter(llm_src_entities)) if len(llm_src_entities) == 1 else "",
+                    )
+                )
+                if not s_name or s_name not in source_catalog.entities or s_name in handled_sources:
+                    continue
+                expected_t = (paired_targets_by_source or {}).get(s_name) or single_tgt_name
+                t_name = (
+                    raw_t
+                    if raw_t in target_catalog.entities
+                    else expected_t
+                    or tgt_norm_lookup.get(_normalize_col_key(raw_t), "")
+                )
+                if not t_name or t_name not in target_catalog.entities:
+                    continue
+
+                handled_sources.add(s_name)
                 pre = prematched_by_pair.get((s_name, t_name), [])
                 pre_targets = {str(m["target_field"]) for m in pre}
                 pre_sources = {str(m["source_field"]) for m in pre}
                 filtered_llm = [
                     f
                     for f in ent_item.get("fields", [])
-                    if str(f.get("target_field", "")) not in pre_targets
+                    if isinstance(f, dict)
+                    and str(f.get("target_field", "")) not in pre_targets
                     and str(f.get("source_field", "")) not in pre_sources
                 ]
                 merged_entities.append(
@@ -1069,6 +1260,57 @@ class AIMetadataCompiler:
                         "source_entity": s_name,
                         "target_entity": t_name,
                         "fields": [*pre, *filtered_llm],
+                    }
+                )
+
+            # Never silently drop any remaining source entity that LLM omitted or hallucinated
+            for rem_src_name, rem_src_ent in llm_src_entities.items():
+                if rem_src_name in handled_sources:
+                    continue
+                rem_tgt_name = (
+                    (paired_targets_by_source or {}).get(rem_src_name)
+                    or single_tgt_name
+                    or (
+                        rem_src_name
+                        if rem_src_name in target_catalog.entities
+                        else next(iter(target_catalog.entities))
+                    )
+                )
+                rem_tgt_ent = target_catalog.entities[rem_tgt_name]
+                pre = prematched_by_pair.get((rem_src_name, rem_tgt_name), [])
+                det_res = await DeterministicMetadataMapper().propose_mappings(
+                    source_catalog=SchemaCatalog(
+                        system_name=source_catalog.system_name,
+                        protocol=source_catalog.protocol,
+                        entities={rem_src_name: rem_src_ent},
+                    ),
+                    target_catalog=SchemaCatalog(
+                        system_name=target_catalog.system_name,
+                        protocol=target_catalog.protocol,
+                        entities={rem_tgt_name: rem_tgt_ent},
+                    ),
+                    redacted_samples={rem_src_name: redacted_samples.get(rem_src_name, [])},
+                )
+                det_fields = (
+                    det_res["entities"][0].get("fields", [])
+                    if det_res.get("entities")
+                    else []
+                )
+                pre_targets = {str(m["target_field"]) for m in pre}
+                pre_sources = {str(m["source_field"]) for m in pre}
+                merged_entities.append(
+                    {
+                        "source_entity": rem_src_name,
+                        "target_entity": rem_tgt_name,
+                        "fields": [
+                            *pre,
+                            *[
+                                f
+                                for f in det_fields
+                                if str(f.get("target_field", "")) not in pre_targets
+                                and str(f.get("source_field", "")) not in pre_sources
+                            ],
+                        ],
                     }
                 )
             raw = {"entities": merged_entities}
@@ -1190,6 +1432,38 @@ class AIMetadataCompiler:
                         needs_review=needs_review,
                         transform_sql=t_sql,
                         picklist_maps=picklists,
+                    )
+                )
+
+            used_src: set[str] = {
+                s
+                for fm in fms
+                for s in fm.effective_source_fields()
+            }
+            for bf in _deterministic_backfill_fields(
+                src_ent,
+                tgt_ent,
+                used_sources=used_src,
+                used_targets=used_tgt,
+            ):
+                conf = float(bf["confidence"])
+                needs_review = conf < self.confidence_threshold
+                if needs_review:
+                    any_review_needed = True
+                fms.append(
+                    FieldMapping(
+                        source_field=str(bf["source_field"]),
+                        target_field=str(bf["target_field"]),
+                        mapping_kind="direct",
+                    )
+                )
+                proposals.append(
+                    FieldMappingProposal(
+                        source_field=str(bf["source_field"]),
+                        target_field=str(bf["target_field"]),
+                        confidence=conf,
+                        rationale=str(bf["rationale"]),
+                        needs_review=needs_review,
                     )
                 )
 

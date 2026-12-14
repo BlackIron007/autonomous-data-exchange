@@ -40,6 +40,29 @@ class BatchRetryableError(RuntimeError):
         super().__init__(message)
 
 
+class BulkJobFailedError(RuntimeError):
+    """Raised when an upstream async bulk job terminates in a Failed/Aborted state."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        job_id: str,
+        state: str,
+        error_message: str = "",
+        entity: str = "",
+    ) -> None:
+        self.job_id = job_id
+        self.state = state
+        self.error_message = error_message or message or f"Bulk job failed with state {state}"
+        self.entity = entity
+        summary = message or (
+            f"Async bulk job {job_id!r} for {entity or 'table'} failed with state "
+            f"{state!r}: {self.error_message}"
+        )
+        super().__init__(summary)
+
+
 class BatchAtomicFailureError(RuntimeError):
     """Raised when an atomic batch/changeset fails and should be bisected to isolate rows."""
 

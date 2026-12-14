@@ -234,12 +234,88 @@ class MergeProposal(BaseModel):
     merged_source_ids: list[str]
     match_score: float
     blocking_key: str
+    display_label: str = ""
     reason: str
     auto_selected: bool = True
     excluded: bool = False
     before_records: list[dict[str, Any]] | None = None
     golden_record: dict[str, Any] | None = None
     total_records_in_cluster: int | None = None
+
+
+def build_proposal_display_label(
+    golden_row: dict[str, Any] | None,
+    fuzzy_fields: list[str],
+    fallback_id: str,
+) -> str:
+    """Build a human-readable label (e.g. 'Aarav Mehta' or 'Acme Corp') without blocking_key."""
+    if not golden_row:
+        return fallback_id
+    non_empty: dict[str, str] = {}
+    by_norm: dict[str, str] = {}
+    for k, v in golden_row.items():
+        if k.startswith("__") or v is None:
+            continue
+        txt = str(v).strip()
+        if not txt:
+            continue
+        non_empty[k] = txt
+        norm = re.sub(r"[^a-z0-9]+", "", k.lower())
+        if norm and norm not in by_norm:
+            by_norm[norm] = txt
+
+    first_val = next(
+        (
+            by_norm[k]
+            for k in ("firstname", "givenname", "first", "forename")
+            if k in by_norm
+        ),
+        None,
+    )
+    last_val = next(
+        (
+            by_norm[k]
+            for k in ("lastname", "surname", "familyname", "last")
+            if k in by_norm
+        ),
+        None,
+    )
+    if first_val and last_val:
+        return f"{first_val} {last_val}".strip()
+
+    preferred_norms = (
+        "name",
+        "fullname",
+        "accountname",
+        "companyname",
+        "company",
+        "clientname",
+        "customername",
+        "organizationname",
+        "organization",
+        "orgname",
+        "title",
+        "subject",
+        "deptname",
+        "departmentname",
+        "email",
+        "emailaddress",
+        "mail",
+    )
+    for norm_k in preferred_norms:
+        if norm_k in by_norm:
+            return by_norm[norm_k]
+
+    for fld in fuzzy_fields:
+        val = non_empty.get(fld)
+        if val:
+            return val
+
+    for k, val in non_empty.items():
+        norm = re.sub(r"[^a-z0-9]+", "", k.lower())
+        if not norm.endswith(("id", "pk", "key", "uuid", "guid", "ref")):
+            return val
+    return fallback_id
 
 
 @dataclass(slots=True)
@@ -714,6 +790,9 @@ class GoldenRecordDeduplicator:
                     merged_source_ids=member_ids,
                     match_score=round(best_score, 4),
                     blocking_key=block_key,
+                    display_label=build_proposal_display_label(
+                        clean_golden, fuzzy_fields, golden_id
+                    ),
                     reason=(
                         f"Combined {len(member_ids)} similar records matching on "
                         f"{', '.join(fuzzy_fields)} into record {golden_id}"
@@ -1402,6 +1481,9 @@ class GoldenRecordDeduplicator:
                         merged_source_ids=member_ids,
                         match_score=round(best_score, 4),
                         blocking_key=block_key,
+                        display_label=build_proposal_display_label(
+                            clean_golden, fuzzy_fields, golden_id
+                        ),
                         reason=(
                             f"Combined {len(member_ids)} similar records matching on "
                             f"{', '.join(fuzzy_fields)} into record {golden_id}"

@@ -574,7 +574,7 @@ export class MockStudioTransport implements StudioTransport {
       mapping_spec: { entities },
       field_proposals: fieldProposals,
       compiled_count: entities.length,
-      skipped_entities: [],
+      skipped_entities: [] as Array<{ entity: string; reason: string }>,
       requires_hitl_review: results.some((r) => r.requires_hitl_review),
       llm_tokens_at_runtime: 0,
     };

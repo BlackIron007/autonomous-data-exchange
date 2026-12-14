@@ -250,6 +250,7 @@ class FieldMapping(BaseModel):
     picklist_default: str | None = None
     split_delimiter: str = " "
     split_index: int = 1
+    default_if_empty: str | None = None
 
     def effective_source_fields(self) -> list[str]:
         """Return all referenced source field names in deterministic order."""

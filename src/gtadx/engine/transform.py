@@ -147,53 +147,57 @@ def build_field_projection_sql(fm: FieldMapping) -> str:
     if kind == "constant":
         return f"({_sql_literal(fm.constant_value)}) AS {target_ident}"
 
+    expr_sql: str
     if kind == "picklist":
         if not sources:
             raise ValueError(f"Picklist mapping for {fm.target_field!r} requires a source_field")
         src_ident = _quote_ident(sources[0])
         if not fm.picklist_map:
-            fallback_sql = (
+            expr_sql = (
                 _sql_literal(fm.picklist_default)
                 if fm.picklist_default is not None
                 else src_ident
             )
-            return f"({fallback_sql}) AS {target_ident}"
-        clauses = " ".join(
-            f"WHEN {_sql_literal(k)} THEN {_sql_literal(v)}"
-            for k, v in fm.picklist_map.items()
-        )
-        else_sql = (
-            _sql_literal(fm.picklist_default)
-            if fm.picklist_default is not None
-            else f"CAST({src_ident} AS VARCHAR)"
-        )
-        return (
-            f"(CASE CAST({src_ident} AS VARCHAR) {clauses} ELSE {else_sql} END) AS {target_ident}"
-        )
-
-    if fm.transform_sql:
+        else:
+            clauses = " ".join(
+                f"WHEN {_sql_literal(k)} THEN {_sql_literal(v)}"
+                for k, v in fm.picklist_map.items()
+            )
+            else_sql = (
+                _sql_literal(fm.picklist_default)
+                if fm.picklist_default is not None
+                else f"CAST({src_ident} AS VARCHAR)"
+            )
+            expr_sql = f"(CASE CAST({src_ident} AS VARCHAR) {clauses} ELSE {else_sql} END)"
+    elif fm.transform_sql:
         validate_safe_scalar_sql(fm.transform_sql)
-        return f"({fm.transform_sql}) AS {target_ident}"
-
-    if kind == "merge":
+        expr_sql = f"({fm.transform_sql})"
+    elif kind == "merge":
         if not sources:
             raise ValueError(f"Merge mapping for {fm.target_field!r} requires source_fields")
         cols = ", ".join(_quote_ident(s) for s in sources)
-        return f"CONCAT_WS(' ', {cols}) AS {target_ident}"
-
-    if kind == "split":
+        expr_sql = f"CONCAT_WS(' ', {cols})"
+    elif kind == "split":
         if not sources:
             raise ValueError(f"Split mapping for {fm.target_field!r} requires source_field")
         delim = fm.split_delimiter if fm.split_delimiter else " "
         part_idx = int(fm.split_index) if fm.split_index != 0 else 1
-        return (
+        expr_sql = (
             f"SPLIT_PART(CAST({_quote_ident(sources[0])} AS VARCHAR), "
-            f"{_sql_literal(delim)}, {part_idx}) AS {target_ident}"
+            f"{_sql_literal(delim)}, {part_idx})"
         )
+    else:
+        if not sources:
+            raise ValueError(f"Direct mapping for {fm.target_field!r} requires source_field")
+        expr_sql = _quote_ident(sources[0])
 
-    if not sources:
-        raise ValueError(f"Direct mapping for {fm.target_field!r} requires source_field")
-    return f"{_quote_ident(sources[0])} AS {target_ident}"
+    if fm.default_if_empty is not None and fm.default_if_empty != "":
+        fallback_lit = _sql_literal(fm.default_if_empty)
+        return (
+            f"COALESCE(NULLIF(TRIM(CAST(({expr_sql}) AS VARCHAR)), ''), {fallback_lit}) "
+            f"AS {target_ident}"
+        )
+    return f"{expr_sql} AS {target_ident}"
 
 
 def _mask_email_literal(text: str) -> str:

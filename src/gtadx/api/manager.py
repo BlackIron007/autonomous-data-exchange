@@ -100,6 +100,7 @@ from gtadx.engine.runner import (
     MigrationResult,
     MigrationRunner,
     build_hygiene_gate_artifact,
+    build_run_failure_detail,
     build_schema_gate_artifact,
     cleanup_run_stage_db,
     get_run_stage_db_path,
@@ -1526,6 +1527,8 @@ class ControlPlaneManager:
 
         sem = asyncio.Semaphore(8)
 
+        paired_targets_by_source = {p.source_entity: p.target_entity for p in req.pairs}
+
         async def _compile_one(
             pair_idx: int, source_entity: str, target_entity: str
         ) -> tuple[int, CompiledMappingProposal | None, SkippedEntityInfo | None]:
@@ -1570,6 +1573,7 @@ class ControlPlaneManager:
                             entities={tgt_ent.name: tgt_ent},
                         ),
                         sample_rows_by_entity=samples,
+                        paired_targets_by_source=paired_targets_by_source,
                     )
                     self._finalize_file_export_mappings(
                         compiled,
@@ -1741,6 +1745,16 @@ class ControlPlaneManager:
         self._run_errors.pop(run_id, None)
         self._run_progress.pop(run_id, None)
         self.runner._live_progress.pop(run_id, None)
+        prev_info = self.state.get_run_info(run_id)
+        if prev_info and prev_info.get("state") == RunState.FAILED.value:
+            self.state.upsert_run(
+                run_id=run_id,
+                state=RunState.DISCOVERING,
+                source_name=str(prev_info.get("source_name") or cfg["source_conn_id"]),
+                target_name=str(prev_info.get("target_name") or cfg["target_conn_id"]),
+                session_id=sid,
+                clear_error_detail=True,
+            )
         self._active_runs.add(run_id)
 
         async def _bg_worker() -> None:
@@ -1762,18 +1776,18 @@ class ControlPlaneManager:
                 self._run_errors[run_id] = str(exc)
                 logging.getLogger(__name__).exception("Background run %s failed", run_id)
                 with contextlib.suppress(Exception):
+                    existing_detail = self.state.get_run_failure_detail(run_id)
+                    detail = existing_detail or build_run_failure_detail(exc)
                     self.state.upsert_run(
                         run_id=run_id,
                         state=RunState.FAILED,
                         source_name=cfg["source_conn_id"],
                         target_name=cfg["target_conn_id"],
                         session_id=sid,
+                        error_detail=detail,
                     )
-                    self.runner._emit(
-                        run_id,
-                        RunEventType.PHASE_STARTED,
-                        {"stage": "FAILED", "error": str(exc)},
-                    )
+                    if existing_detail is None:
+                        self.runner._emit(run_id, RunEventType.RUN_FAILED, detail)
             finally:
                 self._active_runs.discard(run_id)
                 self._background_tasks.pop(run_id, None)
@@ -1901,6 +1915,24 @@ class ControlPlaneManager:
                 last_error = str(ev.payload["error"])
             if latest_progress is not None and last_error is not None:
                 break
+        failure_detail = (
+            self.state.get_run_failure_detail(run_id) if state == RunState.FAILED else None
+        )
+        if state == RunState.FAILED and failure_detail is None and last_error is not None:
+            failure_detail = {
+                "code": "TRANSFER_FAILED",
+                "title": "Transfer stopped unexpectedly",
+                "plain_english_reason": str(last_error),
+                "suggested_fix": (
+                    "Review the details below, adjust your field matches in Step 2 if needed, "
+                    "or click Retry Transfer."
+                ),
+                "technical_detail": str(last_error),
+            }
+        if last_error is None and failure_detail is not None:
+            last_error = str(
+                failure_detail.get("plain_english_reason") or failure_detail.get("title") or ""
+            )
         summary: dict[str, Any] = {
             "run_id": run_id,
             "state": state.value,
@@ -1915,6 +1947,8 @@ class ControlPlaneManager:
             summary["live_progress"] = latest_progress
         if last_error is not None:
             summary["error"] = last_error
+        if failure_detail is not None:
+            summary["failure_detail"] = failure_detail
         return summary
 
     def list_run_events(

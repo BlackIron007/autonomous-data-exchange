@@ -12,6 +12,7 @@ import {
   Eye,
   FileSpreadsheet,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Wrench,
   X,
@@ -40,6 +41,7 @@ interface Step4TransferReportProps {
   initialRunSummary: RunSummary | null;
   aiEnabled?: boolean;
   onStartNewTransfer?: () => void;
+  onEditMappings?: () => void;
   onBack: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onRunSummaryChange: (summary: RunSummary) => void;
@@ -133,6 +135,8 @@ function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }
         : "Accuracy check completed — review paused records";
     case "ROLLBACK_COMPLETED":
       return "Transfer undone and destination restored";
+    case "RUN_FAILED":
+      return String(p.plain_english_reason ?? p.title ?? "Transfer stopped before completing");
     default:
       return ev.event_type;
   }
@@ -150,6 +154,7 @@ export function Step4TransferReport({
   initialRunSummary,
   aiEnabled = true,
   onStartNewTransfer,
+  onEditMappings,
   onBack,
   onToast,
   onRunSummaryChange,
@@ -191,6 +196,8 @@ export function Step4TransferReport({
   const [showUndoTech, setShowUndoTech] = useState(false);
   const [downloadingFile, setDownloadingFile] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [showStoppedTech, setShowStoppedTech] = useState(false);
   const fixingRef = useRef(false);
   const undoingRef = useRef(false);
   const openingUndoRef = useRef(false);
@@ -536,6 +543,8 @@ export function Step4TransferReport({
         {/* Sleek Completion Progress Bar */}
         {(() => {
           const isRolledBack = runSummary?.state === "ROLLED_BACK";
+          const isFailed =
+            runSummary?.state === "FAILED" || Boolean(runSummary?.failure_detail);
           const latestEvtProg = [...events]
             .reverse()
             .find((e) => e.event_type === "PROGRESS_UPDATED")?.payload as RunProgress | undefined;
@@ -570,7 +579,7 @@ export function Step4TransferReport({
               <div className="flex-1 h-1.5 rounded-full bg-gt-canvas overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${
-                    isRolledBack
+                    isRolledBack || isFailed
                       ? "bg-gt-coral"
                       : isTransferRunning
                         ? "bg-gt-purple"
@@ -584,20 +593,129 @@ export function Step4TransferReport({
               <span className="text-gt-slate font-medium whitespace-nowrap">
                 {isRolledBack
                   ? "0% — Transfer undone"
-                  : isTransferRunning
-                    ? liveProg
-                      ? `Transferring table ${liveProg.completed_tables} of ${liveProg.total_tables}${
-                          liveProg.current_entity ? ` (${liveProg.current_entity})` : ""
-                        }`
-                      : "Transferring records..."
-                    : isZeroRowDone
-                      ? "0 rows needed transfer (excluded by filters)"
-                      : `${pct}% transferred cleanly`}
+                  : isFailed
+                    ? `${pct}% transferred before stopping`
+                    : isTransferRunning
+                      ? liveProg
+                        ? `Transferring table ${liveProg.completed_tables} of ${liveProg.total_tables}${
+                            liveProg.current_entity ? ` (${liveProg.current_entity})` : ""
+                          }`
+                        : "Transferring records..."
+                      : isZeroRowDone
+                        ? "0 rows needed transfer (excluded by filters)"
+                        : `${pct}% transferred cleanly`}
               </span>
             </div>
           );
         })()}
       </div>
+
+      {(runSummary?.state === "FAILED" || Boolean(runSummary?.failure_detail)) && (() => {
+        const fd = runSummary?.failure_detail;
+        const rawTech = fd?.technical_detail ?? runSummary?.error ?? null;
+        return (
+          <div
+            data-testid="transfer-stopped-card"
+            className="bg-white border border-gt-coral rounded-lg p-6 space-y-3.5"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertOctagon className="w-5 h-5 text-gt-coral shrink-0 mt-0.5" strokeWidth={1.75} />
+              <div className="min-w-0 flex-1 space-y-1">
+                <h2 className="text-base font-semibold text-gt-ink">
+                  Transfer Stopped
+                  {fd?.title ? ` — ${fd.title}` : ""}
+                </h2>
+                <p className="text-sm text-gt-ink">
+                  {fd?.plain_english_reason ??
+                    runSummary?.error ??
+                    "The transfer stopped before finishing."}
+                </p>
+                {fd?.suggested_fix && (
+                  <p className="text-xs text-gt-slate">{fd.suggested_fix}</p>
+                )}
+              </div>
+            </div>
+
+            {rawTech && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowStoppedTech((v) => !v)}
+                  data-testid="stopped-tech-toggle-btn"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-gt-slate hover:text-gt-ink"
+                >
+                  {showStoppedTech ? (
+                    <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  )}
+                  <span>Show technical details</span>
+                </button>
+                {showStoppedTech && (
+                  <pre
+                    data-testid="stopped-tech-detail"
+                    className="mt-2 p-2.5 rounded bg-gt-canvas border border-gt-border text-[11px] font-mono text-gt-slate whitespace-pre-wrap break-all"
+                  >
+                    {rawTech}
+                  </pre>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={retrying}
+                data-testid="retry-transfer-btn"
+                onClick={async () => {
+                  if (retrying) return;
+                  setRetrying(true);
+                  setActionError(null);
+                  try {
+                    const res = await transport.resumeRun(runId, { background: true });
+                    const refreshed = await transport.getRunSummary(runId).catch(() => res);
+                    setRunSummary(refreshed);
+                    onRunSummaryChangeRef.current(refreshed);
+                    onToast?.("Retrying transfer from last checkpoint.", "info");
+                  } catch (err) {
+                    reportActionError(err, "Could not retry transfer.");
+                  } finally {
+                    setRetrying(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-md bg-gt-purple text-white text-xs font-semibold hover:bg-gt-purple/90 disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {retrying ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+                )}
+                <span>{retrying ? "Retrying..." : "Retry Transfer"}</span>
+              </button>
+              {onEditMappings && (
+                <button
+                  type="button"
+                  data-testid="edit-field-matches-btn"
+                  onClick={onEditMappings}
+                  className="px-4 py-2 rounded-md border border-gt-border bg-white text-xs font-semibold text-gt-ink hover:bg-gt-canvas"
+                >
+                  Edit Field Matches
+                </button>
+              )}
+              {onStartNewTransfer && (
+                <button
+                  type="button"
+                  data-testid="stopped-start-new-btn"
+                  onClick={onStartNewTransfer}
+                  className="px-4 py-2 rounded-md border border-gt-border bg-white text-xs font-medium text-gt-slate hover:text-gt-ink hover:bg-gt-canvas"
+                >
+                  Start New Transfer
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {fixMessage && (
         <div
@@ -881,20 +999,22 @@ export function Step4TransferReport({
               className="border border-gt-border rounded-md p-4 bg-gt-canvas/30 space-y-2.5 max-h-[400px] overflow-y-auto"
             >
               {displayEvents.map((ev) => {
+                const isFailedEv = ev.event_type === "RUN_FAILED";
                 const isWarn =
                   ev.event_type === "ROW_QUARANTINED" ||
                   (ev.event_type === "GATE_PAUSED" && isRunActivePause);
                 const isUndo = ev.event_type === "ROLLBACK_COMPLETED";
                 const Icon = isUndo
                   ? RotateCcw
-                  : isWarn
+                  : isWarn || isFailedEv
                     ? AlertOctagon
                     : CheckCircle2;
-                const iconColor = isUndo
-                  ? "text-gt-coral"
-                  : isWarn
-                    ? "text-gt-amber"
-                    : "text-gt-teal";
+                const iconColor =
+                  isUndo || isFailedEv
+                    ? "text-gt-coral"
+                    : isWarn
+                      ? "text-gt-amber"
+                      : "text-gt-teal";
                 return (
                   <div
                     key={ev.seq_no}
