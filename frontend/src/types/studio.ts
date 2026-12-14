@@ -554,7 +554,11 @@ export interface CompileBatchResponse {
   mapping_spec: CompiledMappingProposal["mapping_spec"];
   field_proposals: Record<string, FieldMappingProposal[]>;
   compiled_count: number;
-  skipped_entities: Array<{ entity: string; reason: string }>;
+  skipped_entities: Array<{
+    entity: string;
+    reason: string;
+    technical_detail?: string | null;
+  }>;
   requires_hitl_review: boolean;
   llm_tokens_at_runtime: number;
 }

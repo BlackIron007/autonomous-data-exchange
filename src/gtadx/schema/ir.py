@@ -2,10 +2,41 @@
 
 from __future__ import annotations
 
+import math
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def normalize_confidence(value: Any, *, default: float = 0.85) -> float:
+    """Normalize floats, strings, and 0-100 percentages safely into [0.0, 1.0]."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if math.isnan(num) or math.isinf(num):
+            return default
+        if 1.0 < num <= 100.0:
+            num = num / 100.0
+        return round(max(0.0, min(1.0, num)), 4)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return default
+        has_pct = raw.endswith("%")
+        if has_pct:
+            raw = raw[:-1].strip()
+        try:
+            num = float(raw)
+        except ValueError:
+            return default
+        if math.isnan(num) or math.isinf(num):
+            return default
+        if (has_pct and num > 1.0) or (1.0 < num <= 100.0):
+            num = num / 100.0
+        return round(max(0.0, min(1.0, num)), 4)
+    return default
 
 
 class FieldType(StrEnum):
@@ -128,6 +159,7 @@ class FieldSchema(BaseModel):
     sequence_strategy: SequenceStrategy = SequenceStrategy.READ_ONLY_SKIP
     read_only: bool = False
     writable: bool = True
+    updateable: bool = True
     default: Any = None
     semantic_hint: str | None = None
     picklist_values: list[str] = Field(default_factory=list)
@@ -238,6 +270,8 @@ class SchemaCatalog(BaseModel):
 class FieldMapping(BaseModel):
     """Field-level mapping supporting direct, N:1 merge, 1:N split, constants & SQL."""
 
+    model_config = ConfigDict(extra="ignore")
+
     source_field: str = ""
     target_field: str
     transform_sql: str | None = None
@@ -252,6 +286,72 @@ class FieldMapping(BaseModel):
     split_index: int = 1
     default_if_empty: str | None = None
 
+    @field_validator("source_field", mode="before")
+    @classmethod
+    def _coerce_source_field(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+    @field_validator("source_fields", mode="before")
+    @classmethod
+    def _coerce_source_fields(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value] if value else []
+        if isinstance(value, (list, tuple, set)):
+            return [str(v) for v in value if v is not None and str(v)]
+        return [str(value)]
+
+    @field_validator("constant_value", mode="before")
+    @classmethod
+    def _coerce_constant_value(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return value if isinstance(value, str) else str(value)
+
+    @field_validator("picklist_map", mode="before")
+    @classmethod
+    def _coerce_picklist_map(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if isinstance(value, dict):
+            return {
+                str(k): ("" if v is None else str(v))
+                for k, v in value.items()
+                if k is not None and str(k) != ""
+            }
+        if isinstance(value, (list, tuple)):
+            out: dict[str, str] = {}
+            for item in value:
+                if isinstance(item, dict):
+                    src = (
+                        item.get("source_value")
+                        if item.get("source_value") is not None
+                        else item.get("source")
+                        if item.get("source") is not None
+                        else item.get("from")
+                        if item.get("from") is not None
+                        else item.get("src")
+                    )
+                    tgt = (
+                        item.get("target_value")
+                        if item.get("target_value") is not None
+                        else item.get("target")
+                        if item.get("target") is not None
+                        else item.get("to")
+                        if item.get("to") is not None
+                        else item.get("dst")
+                    )
+                    if src is not None and str(src) != "" and tgt is not None:
+                        out[str(src)] = str(tgt)
+            return out
+        return {}
+
+    @field_validator("split_delimiter", mode="before")
+    @classmethod
+    def _coerce_split_delimiter(cls, value: Any) -> str:
+        return " " if value is None else str(value)
+
     def effective_source_fields(self) -> list[str]:
         """Return all referenced source field names in deterministic order."""
         if self.source_fields:
@@ -261,6 +361,8 @@ class FieldMapping(BaseModel):
 
 class EntityMapping(BaseModel):
     """Entity-level mapping specification between source and target entities."""
+
+    model_config = ConfigDict(extra="ignore")
 
     source_entity: str
     target_entity: str
@@ -279,6 +381,8 @@ class EntityMapping(BaseModel):
 
 class MappingSpec(BaseModel):
     """Full pipeline mapping specification."""
+
+    model_config = ConfigDict(extra="ignore")
 
     entities: list[EntityMapping]
 

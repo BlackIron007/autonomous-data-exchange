@@ -3936,4 +3936,77 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     );
     assertNoBannedJargonInPrimaryUI(c4, "M7.3 Step 4 Transfer Stopped recovery");
   });
+
+  it("M7.4: Step 1 keeps raw technical_detail out of primary skipped-table error banner", async () => {
+    const transport = new MockStudioTransport();
+    vi.spyOn(transport, "compileBatch").mockResolvedValue({
+      mapping_spec: {
+        entities: [
+          {
+            source_entity: "Client_Accounts",
+            target_entity: "Account",
+            field_mappings: [{ source_field: "Name", target_field: "Name", mapping_kind: "direct" }],
+            match_keys: [],
+            fuzzy_match_fields: [],
+            numeric_reconcile_fields: [],
+          },
+        ],
+      },
+      field_proposals: {},
+      compiled_count: 1,
+      skipped_entities: [
+        {
+          entity: "Client_Accounts",
+          reason: "Some suggested field matches for 'Client_Accounts' used an unexpected format.",
+          technical_detail:
+            "ValidationError: 1 validation error for PicklistValueMapping\nhttps://errors.pydantic.dev/2.14/v/missing",
+        },
+      ],
+      requires_hitl_review: false,
+      llm_tokens_at_runtime: 0,
+    });
+
+    const { container } = render(
+      <Step1Connect
+        transport={transport}
+        initialState={{
+          sourceConn: {
+            conn_id: "src_m74",
+            protocol: "file_upload",
+            endpoint_url: "file://clients.xlsx",
+            allow_private_network: false,
+          },
+          targetConn: {
+            conn_id: "tgt_m74",
+            protocol: "yaml_spec",
+            endpoint_url: "https://api.example.com",
+            allow_private_network: false,
+          },
+          sourceEntities: [
+            { name: "Client_Accounts", primary_key: "Id", field_count: 2, fk_count: 0, side_effect_count: 0, row_count: 5 },
+          ],
+          targetEntities: [
+            { name: "Account", primary_key: "Id", field_count: 2, fk_count: 0, side_effect_count: 0 },
+          ],
+          targetExportFormat: "xlsx",
+          selectedPairs: [{ sourceEntity: "Client_Accounts", targetEntity: "Account" }],
+        }}
+        onCompleteStep1={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("continue-to-match-btn"));
+    const banner = await screen.findByTestId("step1-footer-error");
+    expect(banner).toHaveTextContent(
+      "Some suggested field matches for 'Client_Accounts' used an unexpected format."
+    );
+    expect(banner).not.toHaveTextContent("ValidationError");
+    expect(banner).not.toHaveTextContent("errors.pydantic.dev");
+    assertNoBannedJargonInPrimaryUI(container, "M7.4 plain-English skipped table banner");
+
+    // Revealing technical details exposes diagnostic text strictly inside disclosure
+    fireEvent.click(screen.getByText("Show technical details"));
+    expect(banner).toHaveTextContent("ValidationError");
+    expect(banner).toHaveTextContent("errors.pydantic.dev");
+  });
 });

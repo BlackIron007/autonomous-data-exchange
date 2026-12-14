@@ -280,6 +280,7 @@ class CompileBatchRequest(BaseModel):
 class SkippedEntityInfo(BaseModel):
     entity: str
     reason: str
+    technical_detail: str | None = None
 
 
 class CompileBatchResponse(BaseModel):

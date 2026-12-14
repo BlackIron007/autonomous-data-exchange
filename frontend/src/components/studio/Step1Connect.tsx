@@ -1709,7 +1709,11 @@ export function Step1Connect({
     try {
       let entitiesSpec: CompiledMappingProposal["mapping_spec"]["entities"] = [];
       const proposalsByEntity: Record<string, CompiledMappingProposal["field_proposals"]> = {};
-      let skippedEntities: Array<{ entity: string; reason: string }> = [];
+      let skippedEntities: Array<{
+        entity: string;
+        reason: string;
+        technical_detail?: string | null;
+      }> = [];
 
       if (typeof transport.compileBatch === "function") {
         const batchRes = await transport.compileBatch({
@@ -1748,14 +1752,27 @@ export function Step1Connect({
       }
 
       if (skippedEntities.length > 0) {
+        const formatPlainReason = (s: {
+          entity: string;
+          reason: string;
+          technical_detail?: string | null;
+        }): string => {
+          const raw = (s.reason || "").trim();
+          const looksRawTechnical =
+            !raw ||
+            /validationerror|pydantic\.dev|traceback|\{'|\{"/i.test(raw);
+          return looksRawTechnical
+            ? `Could not prepare column matches for '${s.entity}'`
+            : raw;
+        };
         const detailLine = skippedEntities
-          .map((s) => `${s.entity} (${s.reason || "could not prepare column matches"})`)
+          .map((s) => `${s.entity} (${formatPlainReason(s)})`)
           .join("; ");
         const summaryMsg = `Could not prepare ${skippedEntities.length} selected table${
           skippedEntities.length === 1 ? "" : "s"
         }: ${detailLine}. Uncheck the affected table or retry before continuing.`;
         const technical = skippedEntities
-          .map((s) => `${s.entity}: ${s.reason || "Compilation failed"}`)
+          .map((s) => `${s.entity}: ${s.technical_detail || s.reason || "Compilation failed"}`)
           .join("\n");
         setContinueError({ summary: summaryMsg, technical });
         onToast?.(summaryMsg, "error");

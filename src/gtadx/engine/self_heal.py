@@ -7,7 +7,7 @@ import re
 from typing import Any, Literal
 
 import pyarrow as pa
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gtadx.connectors.base import ProtocolConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher
@@ -17,7 +17,7 @@ from gtadx.engine.state import RecordStatus, StateStore, WALAction
 from gtadx.hitl.gates import GateDecisionType, GateName, compute_artifact_hash
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.schema.ai_mapper import AIMetadataCompiler, validate_safe_scalar_sql
-from gtadx.schema.ir import MappingSpec, SchemaCatalog
+from gtadx.schema.ir import MappingSpec, SchemaCatalog, normalize_confidence
 from gtadx.security.redactor import redact_dict, redact_text
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -219,20 +219,34 @@ def normalize_error_signature(error_message: str | None) -> str:
 class SelfHealProposal(BaseModel):
     """Proposed deterministic DuckDB repair rule for a grouped error signature."""
 
+    model_config = ConfigDict(extra="ignore")
+
     source_entity: str
     target_entity: str
     error_signature: str
     affected_source_ids: list[str]
     target_field: str
     repair_sql: str
-    confidence: float = Field(ge=0.0, le=1.0)
-    rationale: str
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    rationale: str = ""
     human_summary: str = ""
     human_fix_summary: str = ""
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence(cls, value: Any) -> float:
+        return normalize_confidence(value, default=0.85)
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _coerce_rationale(cls, value: Any) -> str:
+        return "" if value is None else str(value)
 
 
 class SelfHealPlan(BaseModel):
     """Gate 4 artifact locking all proposed quarantine repairs by SHA-256 hash."""
+
+    model_config = ConfigDict(extra="ignore")
 
     run_id: str
     proposals: list[SelfHealProposal] = Field(default_factory=list)
@@ -306,13 +320,13 @@ class QuarantineSelfHealer:
                     affected_source_ids=[str(r["source_id"]) for r in recs],
                     target_field=target_field,
                     repair_sql=repair_sql,
-                    confidence=float(raw_fix.get("confidence", 0.85)),
-                    rationale=str(raw_fix.get("rationale", "")),
+                    confidence=normalize_confidence(raw_fix.get("confidence"), default=0.85),
+                    rationale=str(raw_fix.get("rationale") or ""),
                     human_summary=humanize_quarantine_error(
                         str(recs[0].get("error_message") or "")
                     ),
                     human_fix_summary=humanize_repair_summary(
-                        target_field, repair_sql, str(raw_fix.get("rationale", ""))
+                        target_field, repair_sql, str(raw_fix.get("rationale") or "")
                     ),
                 )
             )

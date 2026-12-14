@@ -475,6 +475,27 @@ class StaleArtifactHashError(RuntimeError):
         )
 
 
+def _sanitize_skipped_entity_reason(entity_name: str, exc: Exception) -> tuple[str, str]:
+    """Return plain-English skipped reason plus sanitized technical diagnostic detail."""
+    tech = redact_text(str(exc))
+    low = tech.lower()
+    cls_name = type(exc).__name__.lower()
+    if "validationerror" in cls_name or "validation error" in low or "pydantic" in low:
+        reason = (
+            f"Some suggested field matches for '{entity_name}' used an unexpected format "
+            "and could not be prepared."
+        )
+    elif "timeout" in low or "timed out" in low:
+        reason = f"Timed out while reading columns for '{entity_name}'."
+    elif any(tok in low for tok in ("permission", "403", "401", "unauthorized", "forbidden")):
+        reason = f"Access was denied when reading '{entity_name}'."
+    elif any(tok in low for tok in ("not found", "404")):
+        reason = f"'{entity_name}' could not be found in the connected source or destination."
+    else:
+        reason = f"Could not automatically prepare column matches for '{entity_name}'."
+    return reason, tech
+
+
 class ControlPlaneManager:
     """Thread/async-safe orchestrator backing the FastAPI + WebSocket control plane."""
 
@@ -1585,10 +1606,15 @@ class ControlPlaneManager:
                 except CredentialExpiredError:
                     raise
                 except Exception as exc:
+                    plain_reason, tech_detail = _sanitize_skipped_entity_reason(source_entity, exc)
                     return (
                         pair_idx,
                         None,
-                        SkippedEntityInfo(entity=source_entity, reason=redact_text(str(exc))),
+                        SkippedEntityInfo(
+                            entity=source_entity,
+                            reason=plain_reason,
+                            technical_detail=tech_detail,
+                        ),
                     )
 
         outcomes = await asyncio.gather(

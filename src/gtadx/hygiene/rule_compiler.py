@@ -7,7 +7,7 @@ import uuid
 from typing import Any, Literal
 
 import pyarrow as pa
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.transform import _mask_pii_fields
@@ -35,6 +35,8 @@ _SPLIT_AND_RE = re.compile(r"\s+\band\b\s+(?=(?:[^']*'[^']*')*[^']*$)", re.IGNOR
 class BusinessRuleSpec(BaseModel):
     """Validated DuckDB business rule compiled from plain English."""
 
+    model_config = ConfigDict(extra="ignore")
+
     rule_id: str
     entity: str
     rule_text: str
@@ -43,6 +45,11 @@ class BusinessRuleSpec(BaseModel):
     rationale: str = ""
     used_fallback: bool = False
     llm_tokens_at_runtime: int = 0
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _coerce_rationale(cls, value: Any) -> str:
+        return "" if value is None else str(value)
 
 
 class RuleSampleDiff(BaseModel):
@@ -343,8 +350,35 @@ class BusinessRuleCompiler:
                 )
                 if not isinstance(raw, dict):
                     raise ValueError("LLM response was not a JSON object")
-                excl_sql = raw.get("exclude_where_sql")
-                raw_updates = raw.get("column_updates") or {}
+                excl_sql = (
+                    raw.get("exclude_where_sql")
+                    or raw.get("exclude_where")
+                    or raw.get("where_sql")
+                )
+                raw_updates = (
+                    raw.get("column_updates")
+                    if raw.get("column_updates") is not None
+                    else raw.get("updates")
+                )
+                if raw_updates is None:
+                    raw_updates = {}
+                if isinstance(raw_updates, list):
+                    folded: dict[str, Any] = {}
+                    for entry in raw_updates:
+                        if isinstance(entry, dict):
+                            col_k = (
+                                entry.get("column")
+                                or entry.get("field")
+                                or entry.get("target_field")
+                            )
+                            col_v = (
+                                entry.get("sql")
+                                if entry.get("sql") is not None
+                                else entry.get("value")
+                            )
+                            if col_k is not None and col_v is not None:
+                                folded[str(col_k)] = col_v
+                    raw_updates = folded
                 if not isinstance(raw_updates, dict):
                     raise ValueError("LLM response column_updates must be a JSON object")
                 col_updates: dict[str, str] = {}
@@ -365,7 +399,7 @@ class BusinessRuleCompiler:
                     rule_text=rule_text,
                     exclude_where_sql=str(excl_sql).strip() if excl_sql else None,
                     column_updates=col_updates,
-                    rationale=str(raw.get("rationale", "Metadata-only AI rule compilation")),
+                    rationale=str(raw.get("rationale") or "Metadata-only AI rule compilation"),
                     used_fallback=False,
                     llm_tokens_at_runtime=0,
                 )

@@ -10,7 +10,7 @@ from difflib import SequenceMatcher
 from typing import Any, Protocol
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from gtadx.connectors.base import READ_ONLY_SYSTEM_AUDIT_FIELDS
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec
@@ -22,6 +22,7 @@ from gtadx.schema.ir import (
     FieldType,
     MappingSpec,
     SchemaCatalog,
+    normalize_confidence,
 )
 from gtadx.security.redactor import redact_dict
 
@@ -255,26 +256,235 @@ def _compute_exact_normalized_matches(
 class PicklistValueMapping(BaseModel):
     """Proposed source-to-target picklist/enum value translation."""
 
+    model_config = ConfigDict(extra="ignore")
+
     source_value: str
     target_value: str
-    confidence: float = Field(ge=0.0, le=1.0)
-    rationale: str
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    rationale: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_picklist_entry(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "source_value" not in out:
+            for alias in ("source", "from", "src", "source_label"):
+                if alias in out and out[alias] is not None:
+                    out["source_value"] = out[alias]
+                    break
+        if "target_value" not in out:
+            for alias in ("target", "to", "dst", "target_label"):
+                if alias in out and out[alias] is not None:
+                    out["target_value"] = out[alias]
+                    break
+        if out.get("source_value") is not None:
+            out["source_value"] = str(out["source_value"])
+        if out.get("target_value") is not None:
+            out["target_value"] = str(out["target_value"])
+        if out.get("rationale") is None:
+            out["rationale"] = ""
+        elif not isinstance(out["rationale"], str):
+            out["rationale"] = str(out["rationale"])
+        return out
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _norm_conf(cls, value: Any) -> float:
+        return normalize_confidence(value, default=0.85)
+
+
+def coerce_picklist_mappings(raw: Any) -> list[PicklistValueMapping]:
+    """Coerce arbitrary LLM picklist outputs (lists, alias keys, shorthand dicts) safely."""
+    if raw is None:
+        return []
+    out: list[PicklistValueMapping] = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if k is None or v is None or str(k) == "":
+                logger.warning("Skipping malformed shorthand picklist entry: %r -> %r", k, v)
+                continue
+            try:
+                out.append(
+                    PicklistValueMapping(
+                        source_value=str(k),
+                        target_value=str(v),
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Skipping invalid shorthand picklist entry %r: %s", k, exc)
+        return out
+    if not isinstance(raw, (list, tuple)):
+        logger.warning("Ignoring non-list/dict picklist_maps payload: %r", type(raw).__name__)
+        return []
+    for item in raw:
+        if item is None:
+            continue
+        if isinstance(item, PicklistValueMapping):
+            out.append(item)
+            continue
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            src, tgt = item[0], item[1]
+            if src is None or tgt is None or str(src) == "":
+                logger.warning("Skipping incomplete tuple picklist entry: %r", item)
+                continue
+            try:
+                out.append(PicklistValueMapping(source_value=str(src), target_value=str(tgt)))
+            except Exception as exc:
+                logger.warning("Skipping invalid tuple picklist entry %r: %s", item, exc)
+            continue
+        if not isinstance(item, dict):
+            logger.warning("Skipping non-object picklist entry: %r", item)
+            continue
+        src = (
+            item.get("source_value")
+            if item.get("source_value") is not None
+            else item.get("source")
+            if item.get("source") is not None
+            else item.get("from")
+            if item.get("from") is not None
+            else item.get("src")
+        )
+        tgt = (
+            item.get("target_value")
+            if item.get("target_value") is not None
+            else item.get("target")
+            if item.get("target") is not None
+            else item.get("to")
+            if item.get("to") is not None
+            else item.get("dst")
+        )
+        if src is None or tgt is None or str(src) == "":
+            logger.warning("Skipping incomplete picklist mapping entry: %r", item)
+            continue
+        try:
+            out.append(PicklistValueMapping.model_validate(item))
+        except Exception as exc:
+            logger.warning("Skipping invalid picklist mapping entry %r: %s", item, exc)
+    return out
+
+
+_VALID_MAPPING_KINDS: frozenset[str] = frozenset(
+    {"direct", "merge", "split", "constant", "sql_expr", "picklist"}
+)
+_MAPPING_KIND_ALIASES: dict[str, str] = {
+    "1:1": "direct",
+    "copy": "direct",
+    "direct_copy": "direct",
+    "concat": "merge",
+    "combine": "merge",
+    "fixed": "constant",
+    "literal": "constant",
+    "enum": "picklist",
+    "lookup": "picklist",
+    "sql": "sql_expr",
+}
+
+
+def coerce_field_proposal_item(raw: Any) -> dict[str, Any] | None:
+    """Normalize untrusted LLM field proposal dicts cleanly before Schema IR validation."""
+    if not isinstance(raw, dict):
+        logger.warning("Skipping non-dict LLM field proposal: %r", raw)
+        return None
+    tf_raw = raw.get("target_field")
+    if tf_raw is None or not str(tf_raw).strip():
+        logger.warning("Skipping LLM field proposal without target_field: %r", raw)
+        return None
+    tf_name = str(tf_raw).strip()
+
+    raw_kind = str(raw.get("mapping_kind") or "direct").strip().lower()
+    mapping_kind = _MAPPING_KIND_ALIASES.get(raw_kind, raw_kind)
+    if mapping_kind not in _VALID_MAPPING_KINDS:
+        mapping_kind = "direct"
+
+    raw_sf_list = raw.get("source_fields")
+    if isinstance(raw_sf_list, str):
+        sf_list = [raw_sf_list] if raw_sf_list.strip() else []
+    elif isinstance(raw_sf_list, (list, tuple, set)):
+        sf_list = [str(s) for s in raw_sf_list if s is not None and str(s)]
+    else:
+        sf_list = []
+
+    raw_sf = raw.get("source_field")
+    sf_name = "" if raw_sf is None else str(raw_sf)
+    if not sf_name and sf_list:
+        sf_name = sf_list[0]
+
+    const_val = raw.get("constant_value")
+    if const_val is not None and not isinstance(const_val, str):
+        const_val = str(const_val)
+
+    raw_picklist_src = (
+        raw.get("picklist_maps")
+        if raw.get("picklist_maps") is not None
+        else raw.get("picklist_map")
+    )
+    picklists = coerce_picklist_mappings(raw_picklist_src)
+    if mapping_kind == "direct" and picklists and raw.get("mapping_kind") is None:
+        mapping_kind = "picklist"
+
+    picklist_map: dict[str, str] = {pm.source_value: pm.target_value for pm in picklists}
+    raw_pmap = raw.get("picklist_map")
+    if isinstance(raw_pmap, dict):
+        for pm in coerce_picklist_mappings(raw_pmap):
+            picklist_map.setdefault(pm.source_value, pm.target_value)
+
+    rationale_raw = raw.get("rationale")
+    rationale = "" if rationale_raw is None else str(rationale_raw)
+
+    return {
+        "source_field": sf_name,
+        "source_fields": sf_list,
+        "target_field": tf_name,
+        "mapping_kind": mapping_kind,
+        "transform_sql": raw.get("transform_sql"),
+        "constant_value": const_val,
+        "confidence": normalize_confidence(raw.get("confidence"), default=0.85),
+        "rationale": rationale,
+        "picklist_maps": picklists,
+        "picklist_map": picklist_map,
+        "picklist_default": (
+            None if raw.get("picklist_default") is None else str(raw.get("picklist_default"))
+        ),
+        "split_delimiter": (
+            " " if raw.get("split_delimiter") is None else str(raw.get("split_delimiter"))
+        ),
+        "split_index": int(raw["split_index"]) if isinstance(raw.get("split_index"), int) else 1,
+        "default_if_empty": (
+            None if raw.get("default_if_empty") is None else str(raw.get("default_if_empty"))
+        ),
+    }
 
 
 class FieldMappingProposal(BaseModel):
     """AI/heuristic field mapping proposal with confidence and HITL review flag."""
 
+    model_config = ConfigDict(extra="ignore")
+
     source_field: str
     target_field: str
-    confidence: float = Field(ge=0.0, le=1.0)
-    rationale: str
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    rationale: str = ""
     needs_review: bool = False
     transform_sql: str | None = None
     picklist_maps: list[PicklistValueMapping] = Field(default_factory=list)
 
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _norm_conf(cls, value: Any) -> float:
+        return normalize_confidence(value, default=0.85)
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _norm_rationale(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
 
 class CompiledMappingProposal(BaseModel):
     """Compile-once output validated against SchemaCatalogs (zero runtime LLM calls)."""
+
+    model_config = ConfigDict(extra="ignore")
 
     mapping_spec: MappingSpec
     field_proposals: dict[str, list[FieldMappingProposal]] = Field(default_factory=dict)
@@ -1245,16 +1455,39 @@ class AIMetadataCompiler:
                     continue
 
                 handled_sources.add(s_name)
-                pre = prematched_by_pair.get((s_name, t_name), [])
+                pre = [dict(m) for m in prematched_by_pair.get((s_name, t_name), [])]
+                pre_by_pair = {
+                    (str(m.get("source_field", "")), str(m.get("target_field", ""))): m
+                    for m in pre
+                }
                 pre_targets = {str(m["target_field"]) for m in pre}
                 pre_sources = {str(m["source_field"]) for m in pre}
-                filtered_llm = [
-                    f
-                    for f in ent_item.get("fields", [])
-                    if isinstance(f, dict)
-                    and str(f.get("target_field", "")) not in pre_targets
-                    and str(f.get("source_field", "")) not in pre_sources
-                ]
+                raw_ent_fields = ent_item.get("fields", [])
+                if not isinstance(raw_ent_fields, (list, tuple)):
+                    raw_ent_fields = []
+                filtered_llm: list[Any] = []
+                for f in raw_ent_fields:
+                    if not isinstance(f, dict):
+                        filtered_llm.append(f)
+                        continue
+                    coerced_f = coerce_field_proposal_item(f)
+                    if coerced_f is None:
+                        continue
+                    f_src = coerced_f["source_field"]
+                    f_tgt = coerced_f["target_field"]
+                    if (f_src, f_tgt) in pre_by_pair and (
+                        coerced_f["picklist_maps"] or coerced_f["picklist_map"]
+                    ):
+                        existing_m = pre_by_pair[(f_src, f_tgt)]
+                        existing_m["picklist_maps"] = coerced_f["picklist_maps"]
+                        existing_m["picklist_map"] = coerced_f["picklist_map"]
+                        existing_m["mapping_kind"] = coerced_f["mapping_kind"]
+                        if coerced_f["confidence"]:
+                            existing_m["confidence"] = coerced_f["confidence"]
+                        if coerced_f["rationale"]:
+                            existing_m["rationale"] = coerced_f["rationale"]
+                    elif f_tgt not in pre_targets and f_src not in pre_sources:
+                        filtered_llm.append(f)
                 merged_entities.append(
                     {
                         "source_entity": s_name,
@@ -1336,104 +1569,119 @@ class AIMetadataCompiler:
             fms: list[FieldMapping] = []
             proposals: list[FieldMappingProposal] = []
             used_tgt: set[str] = set()
-            for f_item in ent_item.get("fields", []):
-                mapping_kind = str(f_item.get("mapping_kind", "direct"))
-                sf_name = str(f_item.get("source_field", ""))
-                sf_list = [str(s) for s in f_item.get("source_fields", [])]
-                tf_name = str(f_item.get("target_field", ""))
-                referenced_sources = sf_list or ([sf_name] if sf_name else [])
+            raw_fields_iter = ent_item.get("fields", [])
+            if not isinstance(raw_fields_iter, (list, tuple)):
+                raw_fields_iter = []
+            for raw_f_item in raw_fields_iter:
+                f_item = coerce_field_proposal_item(raw_f_item)
+                if f_item is None:
+                    continue
+                try:
+                    mapping_kind = str(f_item["mapping_kind"])
+                    sf_name = str(f_item["source_field"])
+                    sf_list = list(f_item["source_fields"])
+                    tf_name = str(f_item["target_field"])
+                    referenced_sources = sf_list or ([sf_name] if sf_name else [])
 
-                # Silently omit synthetic __row_id if target has no __row_id column
-                if (tf_name == "__row_id" or sf_name == "__row_id") and tf_name not in tgt_fields:
-                    continue
+                    # Silently omit synthetic __row_id if target has no __row_id column
+                    if (
+                        tf_name == "__row_id" or sf_name == "__row_id"
+                    ) and tf_name not in tgt_fields:
+                        continue
 
-                if not tf_name or tf_name not in tgt_fields or tf_name in used_tgt:
-                    logger.warning(
-                        "Skipping unknown or duplicate LLM target field mapping: %s -> %s.%s",
-                        src_name,
-                        tgt_name,
-                        tf_name,
-                    )
-                    continue
-                tgt_field_obj = tgt_ent.get_field(tf_name)
-                if tgt_field_obj is not None and not is_writable_business_target_field(
-                    tgt_field_obj
-                ):
-                    logger.warning(
-                        "Skipping non-writable/audit target field mapping: %s -> %s.%s",
-                        src_name,
-                        tgt_name,
-                        tf_name,
-                    )
-                    continue
-                if mapping_kind != "constant" and (
-                    not referenced_sources or any(s not in src_fields for s in referenced_sources)
-                ):
-                    logger.warning(
-                        "Skipping LLM field mapping with invalid source column(s): "
-                        "%s.%s -> %s.%s",
-                        src_name,
-                        referenced_sources,
-                        tgt_name,
-                        tf_name,
-                    )
-                    continue
-                t_sql = f_item.get("transform_sql")
-                if t_sql:
-                    try:
-                        validate_safe_scalar_sql(str(t_sql))
-                    except ValueError as exc:
+                    if not tf_name or tf_name not in tgt_fields or tf_name in used_tgt:
                         logger.warning(
-                            "Cleared unsafe LLM transform_sql on %s.%s -> %s.%s: %s",
+                            "Skipping unknown or duplicate LLM target field mapping: %s -> %s.%s",
                             src_name,
-                            sf_name,
                             tgt_name,
                             tf_name,
-                            exc,
                         )
-                        if mapping_kind in {"direct", "picklist"} and sf_name in src_fields:
-                            t_sql = None
-                        else:
-                            continue
+                        continue
+                    tgt_field_obj = tgt_ent.get_field(tf_name)
+                    if tgt_field_obj is not None and not is_writable_business_target_field(
+                        tgt_field_obj
+                    ):
+                        logger.warning(
+                            "Skipping non-writable/audit target field mapping: %s -> %s.%s",
+                            src_name,
+                            tgt_name,
+                            tf_name,
+                        )
+                        continue
+                    if mapping_kind != "constant" and (
+                        not referenced_sources
+                        or any(s not in src_fields for s in referenced_sources)
+                    ):
+                        logger.warning(
+                            "Skipping LLM field mapping with invalid source column(s): "
+                            "%s.%s -> %s.%s",
+                            src_name,
+                            referenced_sources,
+                            tgt_name,
+                            tf_name,
+                        )
+                        continue
+                    t_sql = f_item.get("transform_sql")
+                    if t_sql:
+                        try:
+                            validate_safe_scalar_sql(str(t_sql))
+                        except ValueError as exc:
+                            logger.warning(
+                                "Cleared unsafe LLM transform_sql on %s.%s -> %s.%s: %s",
+                                src_name,
+                                sf_name,
+                                tgt_name,
+                                tf_name,
+                                exc,
+                            )
+                            if mapping_kind in {"direct", "picklist"} and sf_name in src_fields:
+                                t_sql = None
+                            else:
+                                continue
 
-                used_tgt.add(tf_name)
+                    conf = float(f_item["confidence"])
+                    needs_review = conf < self.confidence_threshold
+                    if needs_review:
+                        any_review_needed = True
 
-                conf = float(f_item.get("confidence", 0.0))
-                needs_review = conf < self.confidence_threshold
-                if needs_review:
-                    any_review_needed = True
+                    picklists: list[PicklistValueMapping] = list(f_item["picklist_maps"])
+                    if any(pm.confidence < self.confidence_threshold for pm in picklists):
+                        needs_review = True
+                        any_review_needed = True
 
-                picklists = [
-                    PicklistValueMapping.model_validate(pm)
-                    for pm in f_item.get("picklist_maps", [])
-                ]
-                if any(pm.confidence < self.confidence_threshold for pm in picklists):
-                    needs_review = True
-                    any_review_needed = True
-
-                fms.append(
-                    FieldMapping(
+                    fm_obj = FieldMapping(
                         source_field=sf_name,
                         source_fields=sf_list,
                         target_field=tf_name,
                         transform_sql=t_sql,
                         mapping_kind=mapping_kind,  # type: ignore[arg-type]
                         constant_value=f_item.get("constant_value"),
-                        picklist_map={pm.source_value: pm.target_value for pm in picklists},
+                        picklist_map=dict(f_item.get("picklist_map") or {}),
                         picklist_default=f_item.get("picklist_default"),
+                        split_delimiter=str(f_item.get("split_delimiter") or " "),
+                        split_index=int(f_item.get("split_index") or 1),
+                        default_if_empty=f_item.get("default_if_empty"),
                     )
-                )
-                proposals.append(
-                    FieldMappingProposal(
+                    prop_obj = FieldMappingProposal(
                         source_field=sf_name,
                         target_field=tf_name,
                         confidence=conf,
-                        rationale=str(f_item.get("rationale", "")),
+                        rationale=str(f_item.get("rationale") or ""),
                         needs_review=needs_review,
                         transform_sql=t_sql,
                         picklist_maps=picklists,
                     )
-                )
+                except Exception as exc:
+                    logger.warning(
+                        "Dropping malformed LLM field proposal for %s -> %s: %s",
+                        src_name,
+                        tgt_name,
+                        exc,
+                    )
+                    continue
+                used_tgt.add(tf_name)
+                fms.append(fm_obj)
+                proposals.append(prop_obj)
 
             used_src: set[str] = {
                 s
@@ -1553,6 +1801,10 @@ class AIMetadataCompiler:
                     **proposal,
                     "target_field": target_field,
                     "repair_sql": repair_sql,
+                    "confidence": normalize_confidence(proposal.get("confidence"), default=0.85),
+                    "rationale": (
+                        "" if proposal.get("rationale") is None else str(proposal.get("rationale"))
+                    ),
                 }
             except (ValueError, TypeError, KeyError) as exc:
                 last_err = exc

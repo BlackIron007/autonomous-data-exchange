@@ -6,8 +6,10 @@ import asyncio
 import csv
 import io
 import json
+import math
 import re
 import urllib.parse
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -657,7 +659,10 @@ class YAMLSpecConnector:
                 is_pk = fname.lower() == "id" or low_raw == "id"
                 is_auto = bool(f_item.get("autoNumber", False))
                 is_ext = bool(f_item.get("externalId", False))
+                is_calculated = bool(f_item.get("calculated", False))
                 createable = bool(f_item.get("createable", True))
+                updateable = bool(f_item.get("updateable", createable))
+                is_writable = bool(createable and not is_calculated and not is_auto)
                 if is_pk:
                     pk_name = fname
                 if is_ext and ext_id is None:
@@ -682,7 +687,9 @@ class YAMLSpecConnector:
                         is_primary_key=is_pk,
                         is_external_id=is_ext,
                         is_auto_number=is_auto,
-                        read_only=(not createable) or is_pk or is_auto,
+                        writable=is_writable,
+                        updateable=updateable,
+                        read_only=(not createable) or is_pk or is_auto or is_calculated,
                         semantic_hint=_infer_semantic_hint(fname, low_raw),
                         picklist_values=picklist_vals,
                         max_length=(
@@ -1279,6 +1286,9 @@ class YAMLSpecConnector:
                 clean_rows = [{k: r.get(k) for k in fieldnames} for r in clean_rows]
         else:
             fieldnames = raw_fieldnames
+        field_types = (
+            {f.name: f.field_type for f in ent_schema.fields} if ent_schema is not None else {}
+        )
         max_rows = max(1, _BULK_JOB_MAX_ROWS)
         max_bytes = max(1024, _BULK_JOB_MAX_BYTES)
 
@@ -1295,7 +1305,10 @@ class YAMLSpecConnector:
             for sid, crow in zip(source_ids, clean_rows, strict=True):
                 row_buf = io.StringIO()
                 csv.DictWriter(row_buf, fieldnames=fieldnames).writerow(
-                    {k: _format_csv_cell(crow.get(k)) for k in fieldnames}
+                    {
+                        k: _format_csv_cell(crow.get(k), field_type=field_types.get(k))
+                        for k in fieldnames
+                    }
                 )
                 row_bytes = len(row_buf.getvalue().encode("utf-8"))
                 if cur_rows and (
@@ -1414,13 +1427,22 @@ class YAMLSpecConnector:
         job_id = str(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
 
         # 2. Upload batch payload (CSV, NDJSON, or JSON)
+        ent_schema = self._catalog.entities.get(entity) if self._catalog else None
+        field_types = (
+            {f.name: f.field_type for f in ent_schema.fields} if ent_schema is not None else {}
+        )
         upload_headers = dict(base_extra)
         if job_spec.upload_format == "csv":
             buf = io.StringIO()
             writer = csv.DictWriter(buf, fieldnames=fieldnames)
             writer.writeheader()
             for r in clean_rows:
-                writer.writerow({k: _format_csv_cell(r.get(k)) for k in fieldnames})
+                writer.writerow(
+                    {
+                        k: _format_csv_cell(r.get(k), field_type=field_types.get(k))
+                        for k in fieldnames
+                    }
+                )
             upload_headers["Content-Type"] = "text/csv"
             up_resp = await self._request(
                 job_spec.upload_method,
@@ -1516,6 +1538,7 @@ class YAMLSpecConnector:
                         external_id_field=ext_field if can_upsert else None,
                         result_id_field=job_spec.result_id_field,
                         result_error_field=job_spec.result_error_field,
+                        field_types=field_types,
                     )
                 raise BulkJobFailedError(
                     job_id=job_id,
@@ -1545,6 +1568,7 @@ class YAMLSpecConnector:
             external_id_field=ext_field if can_upsert else None,
             result_id_field=job_spec.result_id_field,
             result_error_field=job_spec.result_error_field,
+            field_types=field_types,
         )
 
     async def _fetch_async_bulk_results(
@@ -1593,16 +1617,29 @@ class YAMLSpecConnector:
         ent_spec = self._resolve_entity_spec(entity)
         if action == "patch_null" and ent_spec.patch and patch_fields:
             path = ent_spec.patch.path.format(entity=entity, id=target_id)
-            resp = await self._request(
-                ent_spec.patch.method,
-                path,
-                json=dict.fromkeys(patch_fields, None),
+            resp = await send_with_idempotency_fallback(
+                self,
+                idempotency_key=None,
+                send_fn=lambda hdrs: self._request(
+                    ent_spec.patch.method,
+                    path,
+                    headers=hdrs or None,
+                    json=dict.fromkeys(patch_fields, None),
+                ),
             )
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
         elif action == "delete" and ent_spec.delete:
             path = ent_spec.delete.path.format(entity=entity, id=target_id)
-            resp = await self._request(ent_spec.delete.method, path)
+            resp = await send_with_idempotency_fallback(
+                self,
+                idempotency_key=None,
+                send_fn=lambda hdrs: self._request(
+                    ent_spec.delete.method,
+                    path,
+                    headers=hdrs or None,
+                ),
+            )
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
 
@@ -1629,16 +1666,55 @@ def _map_remote_field_type(raw_type: str | None) -> FieldType:
     return normalize_field_type(raw_type)
 
 
-def _format_csv_cell(val: Any) -> str:
+def _format_csv_cell(val: Any, field_type: FieldType | None = None) -> str:
     if val is None:
+        return ""
+    if isinstance(val, float) and math.isnan(val):
         return ""
     if isinstance(val, bool):
         return "true" if val else "false"
-    if isinstance(val, (datetime, date)):
+    if field_type == FieldType.DATE:
+        if isinstance(val, datetime):
+            return val.date().isoformat()
+        if isinstance(val, date):
+            return val.isoformat()
+        txt = str(val).strip()
+        if not txt:
+            return ""
+        if len(txt) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}.*)?$", txt):
+            return txt[:10]
+        return txt
+    if field_type == FieldType.TIMESTAMP_UTC:
+        if isinstance(val, datetime):
+            dt_utc = val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)
+            return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if isinstance(val, date):
+            return f"{val.isoformat()}T00:00:00Z"
+        return str(val).strip()
+    if isinstance(val, datetime):
+        return val.isoformat()
+    if isinstance(val, date):
         return val.isoformat()
     if isinstance(val, (dict, list)):
         return json.dumps(val, default=str)
     return str(val)
+
+
+def _norm_corr_cell(val: Any, field_type: FieldType | None = None) -> str:
+    s = _format_csv_cell(val, field_type=field_type).strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if field_type == FieldType.BOOLEAN or low in {"true", "false"}:
+        return low
+    if field_type == FieldType.DATE and re.match(
+        r"^\d{4}-\d{2}-\d{2}[T ]00:00:00", s
+    ):
+        return s[:10]
+    if re.match(r"^-?\d+\.\d+$", s):
+        stripped = s.rstrip("0").rstrip(".")
+        return stripped or "0"
+    return s
 
 
 def _coerce_arrow_value(val: Any, ft: FieldType) -> Any:
@@ -1705,12 +1781,14 @@ def _correlate_bulk_results(
     external_id_field: str | None,
     result_id_field: str,
     result_error_field: str,
+    field_types: dict[str, FieldType] | None = None,
 ) -> list[WriteOperationResult]:
     """Correlate async bulk job succeeded/failed results cleanly back to source_ids."""
+    ftypes = field_types or {}
     if external_id_field:
         by_ext: dict[str, WriteOperationResult] = {}
         for r in succ_rows:
-            ext_val = str(r.get(external_id_field, ""))
+            ext_val = _norm_corr_cell(r.get(external_id_field), ftypes.get(external_id_field))
             by_ext[ext_val] = WriteOperationResult(
                 source_id="",
                 target_id=str(r.get(result_id_field, "")),
@@ -1719,7 +1797,7 @@ def _correlate_bulk_results(
                 created_payload=r,
             )
         for r in fail_rows:
-            ext_val = str(r.get(external_id_field, ""))
+            ext_val = _norm_corr_cell(r.get(external_id_field), ftypes.get(external_id_field))
             by_ext[ext_val] = WriteOperationResult(
                 source_id="",
                 status="REJECTED",
@@ -1728,7 +1806,7 @@ def _correlate_bulk_results(
             )
         out: list[WriteOperationResult] = []
         for sid, crow in zip(source_ids, clean_rows, strict=True):
-            ext_val = str(crow.get(external_id_field, ""))
+            ext_val = _norm_corr_cell(crow.get(external_id_field), ftypes.get(external_id_field))
             matched = by_ext.get(ext_val)
             if matched is not None:
                 out.append(matched.model_copy(update={"source_id": sid}))
@@ -1765,47 +1843,69 @@ def _correlate_bulk_results(
             for sid, r in zip(source_ids, fail_rows, strict=True)
         ]
 
-    # Mixed insert results without external ID: match via shared column values in FIFO queue
-    fieldnames = list(clean_rows[0].keys()) if clean_rows else []
-    buckets: dict[tuple[str, ...], list[WriteOperationResult]] = {}
-    for r in succ_rows:
-        sig = tuple(_format_csv_cell(r.get(k)) for k in fieldnames)
-        buckets.setdefault(sig, []).append(
-            WriteOperationResult(
-                source_id="",
-                target_id=str(r.get(result_id_field, "")),
-                status="SUCCEEDED",
-                status_code=200,
-                created_payload=r,
-            )
-        )
-    for r in fail_rows:
-        sig = tuple(_format_csv_cell(r.get(k)) for k in fieldnames)
-        buckets.setdefault(sig, []).append(
-            WriteOperationResult(
-                source_id="",
-                status="REJECTED",
-                status_code=422,
-                error=str(r.get(result_error_field, "Bulk row failed")),
-            )
-        )
+    # Mixed insert results without external ID: FIFO queue per normalized echoed column tuple
+    submitted_cols = list(clean_rows[0].keys()) if clean_rows else []
+    all_echo_rows = [*succ_rows, *fail_rows]
+    if all_echo_rows and submitted_cols:
+        echoed_keys = set().union(*(r.keys() for r in all_echo_rows))
+        corr_cols = [c for c in submitted_cols if c in echoed_keys] or submitted_cols
+    else:
+        corr_cols = submitted_cols
 
-    correlated: list[WriteOperationResult] = []
-    for sid, crow in zip(source_ids, clean_rows, strict=True):
-        sig = tuple(_format_csv_cell(crow.get(k)) for k in fieldnames)
+    buckets: dict[tuple[str, ...], deque[WriteOperationResult]] = {}
+    ordered_results: list[WriteOperationResult] = []
+    for r in succ_rows:
+        sig = tuple(_norm_corr_cell(r.get(k), ftypes.get(k)) for k in corr_cols)
+        op_res = WriteOperationResult(
+            source_id="",
+            target_id=str(r.get(result_id_field, "")),
+            status="SUCCEEDED",
+            status_code=200,
+            created_payload=r,
+        )
+        buckets.setdefault(sig, deque()).append(op_res)
+        ordered_results.append(op_res)
+    for r in fail_rows:
+        sig = tuple(_norm_corr_cell(r.get(k), ftypes.get(k)) for k in corr_cols)
+        op_res = WriteOperationResult(
+            source_id="",
+            status="REJECTED",
+            status_code=422,
+            error=str(r.get(result_error_field, "Bulk row failed")),
+        )
+        buckets.setdefault(sig, deque()).append(op_res)
+        ordered_results.append(op_res)
+
+    consumed_ids: set[int] = set()
+    correlated: list[WriteOperationResult | None] = [None] * len(source_ids)
+    unmatched_positions: list[int] = []
+
+    for idx, (sid, crow) in enumerate(zip(source_ids, clean_rows, strict=True)):
+        sig = tuple(_norm_corr_cell(crow.get(k), ftypes.get(k)) for k in corr_cols)
         queue = buckets.get(sig)
         if queue:
-            correlated.append(queue.pop(0).model_copy(update={"source_id": sid}))
+            matched_op = queue.popleft()
+            consumed_ids.add(id(matched_op))
+            correlated[idx] = matched_op.model_copy(update={"source_id": sid})
         else:
-            correlated.append(
-                WriteOperationResult(
-                    source_id=sid,
-                    status="REJECTED",
-                    status_code=422,
-                    error="Unmatched bulk result row",
-                )
-            )
-    return correlated
+            unmatched_positions.append(idx)
+
+    if unmatched_positions:
+        leftover_ops = [op for op in ordered_results if id(op) not in consumed_ids]
+        for pos_idx, op in zip(unmatched_positions, leftover_ops, strict=False):
+            correlated[pos_idx] = op.model_copy(update={"source_id": source_ids[pos_idx]})
+
+    return [
+        item
+        if item is not None
+        else WriteOperationResult(
+            source_id=source_ids[i],
+            status="REJECTED",
+            status_code=422,
+            error="Unmatched bulk result row",
+        )
+        for i, item in enumerate(correlated)
+    ]
 
 
 def _infer_semantic_hint(fname: str, raw_ftype: str) -> str | None:
