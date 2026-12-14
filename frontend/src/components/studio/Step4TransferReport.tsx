@@ -36,6 +36,7 @@ interface Step4TransferReportProps {
   targetExportFormat: "xlsx" | "csv";
   events: RunEvent[];
   wsStatus: string;
+  liveProgress?: RunProgress | null;
   initialRunSummary: RunSummary | null;
   aiEnabled?: boolean;
   onStartNewTransfer?: () => void;
@@ -45,11 +46,29 @@ interface Step4TransferReportProps {
 }
 
 const PREP_EVENT_TYPES = new Set(["PHASE_STARTED", "SCHEMA_DISCOVERED", "GATE_PAUSED"]);
+const EMPTY_TABLES_SUMMARY_TYPE = "EMPTY_TABLES_SUMMARY";
 
 function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
   const seenPrep = new Set<string>();
   const out: RunEvent[] = [];
+  let emptyBatchTables = 0;
+  let emptyBatchFirstTs = "";
+  let emptyBatchRunId = "";
+
   for (const ev of events) {
+    if (ev.event_type === "PROGRESS_UPDATED") {
+      continue;
+    }
+    if (
+      ev.event_type === "BATCH_PROGRESS" &&
+      Number(ev.payload?.succeeded ?? 0) === 0 &&
+      Number(ev.payload?.total ?? 0) === 0
+    ) {
+      emptyBatchTables += 1;
+      if (!emptyBatchFirstTs) emptyBatchFirstTs = ev.timestamp_utc;
+      if (!emptyBatchRunId) emptyBatchRunId = ev.run_id;
+      continue;
+    }
     const label = formatPlainEvent(ev);
     if (PREP_EVENT_TYPES.has(ev.event_type)) {
       if (seenPrep.has(label)) continue;
@@ -63,11 +82,24 @@ function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
     }
     out.push(ev);
   }
+  if (emptyBatchTables > 0) {
+    out.push({
+      run_id: emptyBatchRunId,
+      seq_no: -9000,
+      event_type: EMPTY_TABLES_SUMMARY_TYPE as RunEvent["event_type"],
+      payload: { count: emptyBatchTables },
+      timestamp_utc: emptyBatchFirstTs || new Date().toISOString(),
+    });
+  }
   return out;
 }
 
 function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }): string {
   const p = ev.payload ?? {};
+  if ((ev.event_type as string) === EMPTY_TABLES_SUMMARY_TYPE) {
+    const cnt = Number(p.count ?? 0);
+    return `Verified ${cnt} empty table${cnt === 1 ? "" : "s"} (0 records)`;
+  }
   switch (ev.event_type) {
     case "PHASE_STARTED":
       return "Started preparing your transfer";
@@ -114,6 +146,7 @@ export function Step4TransferReport({
   targetExportFormat,
   events,
   wsStatus,
+  liveProgress = null,
   initialRunSummary,
   aiEnabled = true,
   onStartNewTransfer,
@@ -160,55 +193,95 @@ export function Step4TransferReport({
   const fixingRef = useRef(false);
   const undoingRef = useRef(false);
   const openingUndoRef = useRef(false);
+  const onRunSummaryChangeRef = useRef(onRunSummaryChange);
+  onRunSummaryChangeRef.current = onRunSummaryChange;
+  const detailsInFlightRef = useRef(false);
+  const terminalDetailsKeyRef = useRef<string | null>(null);
+  const mountedRunRef = useRef<string | null>(null);
+
+  const isTerminalRunState = (st?: string | null) =>
+    st === "COMPLETED" ||
+    st === "QUARANTINE_REVIEW" ||
+    st === "FAILED" ||
+    st === "ROLLED_BACK";
+
+  const loadPostRunDetails = useCallback(
+    async (summarySnapshot: RunSummary | null) => {
+      if (!runId || detailsInFlightRef.current) return;
+      detailsInFlightRef.current = true;
+      try {
+        const [q, pre, cert, hygieneGate] = await Promise.all([
+          transport.getQuarantine(runId).catch(() => null),
+          transport.getRollbackPreflight(runId).catch(() => null),
+          transport.getCertificate(runId).catch(() => null),
+          transport.getGateArtifact(runId, "hygiene_approval").catch(() => null),
+        ]);
+        setQuarantine(q);
+        setRollbackPre(pre);
+        setCertData(cert);
+
+        const reconMerged = (summarySnapshot?.reconciliation?.entities ?? []).reduce(
+          (sum, e) => sum + (e.merged_duplicates_count ?? 0),
+          0
+        );
+        const gateMergedMap =
+          (hygieneGate?.payload?.merged_duplicates as Record<string, number> | undefined) ?? {};
+        const gateMerged = Object.values(gateMergedMap).reduce((sum, n) => sum + (n ?? 0), 0);
+        setDuplicatesCleaned(reconMerged || gateMerged);
+
+        if (aiEnabled && q && (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)) {
+          const plan = await transport.proposeSelfHeal(runId).catch(() => null);
+          setHealPlan(plan);
+        } else {
+          setHealPlan(null);
+        }
+      } finally {
+        detailsInFlightRef.current = false;
+      }
+    },
+    [transport, runId, aiEnabled]
+  );
 
   const refreshAll = useCallback(async () => {
     if (!runId) return;
-    const [summary, q, pre, cert, hygieneGate] = await Promise.all([
-      transport.getRunSummary(runId).catch(() => null),
-      transport.getQuarantine(runId).catch(() => null),
-      transport.getRollbackPreflight(runId).catch(() => null),
-      transport.getCertificate(runId).catch(() => null),
-      transport.getGateArtifact(runId, "hygiene_approval").catch(() => null),
-    ]);
-
+    const summary = await transport.getRunSummary(runId).catch(() => null);
     if (summary) {
       setRunSummary(summary);
-      onRunSummaryChange(summary);
+      onRunSummaryChangeRef.current(summary);
+      if (isTerminalRunState(summary.state)) {
+        terminalDetailsKeyRef.current = `${runId}:${summary.state}`;
+      }
     }
-    setQuarantine(q);
-    setRollbackPre(pre);
-    setCertData(cert);
-
-    // Compute duplicates cleaned from reconciliation or hygiene gate artifact
-    const reconMerged = (summary?.reconciliation?.entities ?? []).reduce(
-      (sum, e) => sum + (e.merged_duplicates_count ?? 0),
-      0
-    );
-    const gateMergedMap =
-      (hygieneGate?.payload?.merged_duplicates as Record<string, number> | undefined) ?? {};
-    const gateMerged = Object.values(gateMergedMap).reduce((sum, n) => sum + (n ?? 0), 0);
-    setDuplicatesCleaned(reconMerged || gateMerged);
-
-    if (aiEnabled && q && (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)) {
-      const plan = await transport.proposeSelfHeal(runId).catch(() => null);
-      setHealPlan(plan);
-    } else {
-      setHealPlan(null);
-    }
-  }, [transport, runId, aiEnabled, onRunSummaryChange]);
+    await loadPostRunDetails(summary);
+  }, [transport, runId, loadPostRunDetails]);
 
   useEffect(() => {
+    if (!runId) return;
+    if (mountedRunRef.current === runId) return;
+    mountedRunRef.current = runId;
+    terminalDetailsKeyRef.current = null;
     void refreshAll();
-  }, [refreshAll]);
+  }, [runId, refreshAll]);
 
   const lastParitySeqRef = useRef<number>(0);
   useEffect(() => {
+    if (!runId) return;
     const latestParity = [...events].reverse().find((e) => e.event_type === "PARITY_VERIFIED");
-    if (latestParity && latestParity.seq_no > lastParitySeqRef.current) {
-      lastParitySeqRef.current = latestParity.seq_no;
-      void refreshAll();
-    }
-  }, [events, refreshAll]);
+    if (!latestParity || latestParity.seq_no <= lastParitySeqRef.current) return;
+    lastParitySeqRef.current = latestParity.seq_no;
+    void transport
+      .getRunSummary(runId)
+      .then((s) => {
+        setRunSummary(s);
+        onRunSummaryChangeRef.current(s);
+        const termKey = `${runId}:${s.state}`;
+        if (isTerminalRunState(s.state) && terminalDetailsKeyRef.current !== termKey) {
+          terminalDetailsKeyRef.current = termKey;
+          void loadPostRunDetails(s);
+        }
+      })
+      .catch(() => null);
+  }, [events, runId, transport, loadPostRunDetails]);
 
   const isTransferRunning =
     runSummary?.state === "RUNNING" ||
@@ -225,14 +298,11 @@ export function Step4TransferReport({
         const s = await transport.getRunSummary(runId);
         if (!active) return;
         setRunSummary(s);
-        onRunSummaryChange(s);
-        if (
-          s.state === "COMPLETED" ||
-          s.state === "QUARANTINE_REVIEW" ||
-          s.state === "FAILED" ||
-          s.state === "ROLLED_BACK"
-        ) {
-          void refreshAll();
+        onRunSummaryChangeRef.current(s);
+        const termKey = `${runId}:${s.state}`;
+        if (isTerminalRunState(s.state) && terminalDetailsKeyRef.current !== termKey) {
+          terminalDetailsKeyRef.current = termKey;
+          void loadPostRunDetails(s);
         }
       } catch {
         // transient poll error ignored cleanly
@@ -245,7 +315,7 @@ export function Step4TransferReport({
       active = false;
       clearInterval(timer);
     };
-  }, [runId, isTransferRunning, transport, onRunSummaryChange, refreshAll]);
+  }, [runId, isTransferRunning, transport, loadPostRunDetails]);
 
   const [reportModalOpen, setReportModalOpen] = useState(false);
 
@@ -461,7 +531,14 @@ export function Step4TransferReport({
           const latestEvtProg = [...events]
             .reverse()
             .find((e) => e.event_type === "PROGRESS_UPDATED")?.payload as RunProgress | undefined;
-          const liveProg = latestEvtProg ?? runSummary?.progress ?? null;
+          const summaryProg = runSummary?.live_progress ?? runSummary?.progress ?? null;
+          const liveProg =
+            (liveProgress?.phase === "transferring" ? liveProgress : null) ??
+            (summaryProg?.phase === "transferring" ? summaryProg : null) ??
+            latestEvtProg ??
+            liveProgress ??
+            summaryProg ??
+            null;
           const isZeroRowDone =
             runSummary?.state === "COMPLETED" && transferredCount === 0 && pausedCount === 0;
           const denom = Math.max(1, transferredCount + pausedCount);

@@ -526,10 +526,12 @@ class ControlPlaneManager:
         self.llm_client = (
             compiler_llm if isinstance(compiler_llm, UniversalLLMClient) else default_llm
         )
+        self._run_progress: dict[str, dict[str, Any]] = {}
         self.runner = MigrationRunner(
             self.state,
             event_bus=self.event_bus,
             self_healer=QuarantineSelfHealer(compiler=self.compiler),
+            on_progress=self._on_progress_event,
         )
 
         self._connections: dict[str, RegisterConnectionRequest] = {}
@@ -558,6 +560,9 @@ class ControlPlaneManager:
         self.forensics = RelationshipForensicsAnalyzer()
         self.rule_compiler = BusinessRuleCompiler(llm_client=self.llm_client)
         self.rule_engine = BusinessRuleEngine()
+
+    def _on_progress_event(self, event: RunEvent) -> None:
+        self._run_progress[event.run_id] = dict(event.payload)
 
     @staticmethod
     def _normalize_session_id(session_id: str | None) -> str:
@@ -605,6 +610,7 @@ class ControlPlaneManager:
                     self._run_locks.pop(rid, None)
                     self._run_session.pop(rid, None)
                     self._run_errors.pop(rid, None)
+                    self._run_progress.pop(rid, None)
                     cleanup_run_stage_db(rid, self.settings)
             self._session_last_seen.pop(sid, None)
         return len(expired)
@@ -1683,6 +1689,8 @@ class ControlPlaneManager:
         if run_id in self._active_runs or (bg_task is not None and not bg_task.done()):
             raise RunConflictError(f"Run {run_id!r} is already executing")
         self._run_errors.pop(run_id, None)
+        self._run_progress.pop(run_id, None)
+        self.runner._live_progress.pop(run_id, None)
         return await self._execute_run_locked(
             run_id=run_id,
             source_conn_id=source_conn_id,
@@ -1725,6 +1733,8 @@ class ControlPlaneManager:
             raise RunConflictError(f"Run {run_id!r} is already executing")
 
         self._run_errors.pop(run_id, None)
+        self._run_progress.pop(run_id, None)
+        self.runner._live_progress.pop(run_id, None)
         self._active_runs.add(run_id)
 
         async def _bg_worker() -> None:
@@ -1874,7 +1884,8 @@ class ControlPlaneManager:
         if state is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         events = self.state.list_events(run_id)
-        latest_progress: dict[str, Any] | None = None
+        live_prog = self._run_progress.get(run_id) or self.runner._live_progress.get(run_id)
+        latest_progress: dict[str, Any] | None = dict(live_prog) if live_prog is not None else None
         last_error = self._run_errors.get(run_id)
         for ev in reversed(events):
             if latest_progress is None and ev.event_type == RunEventType.PROGRESS_UPDATED:
@@ -1894,6 +1905,7 @@ class ControlPlaneManager:
         }
         if latest_progress is not None:
             summary["progress"] = latest_progress
+            summary["live_progress"] = latest_progress
         if last_error is not None:
             summary["error"] = last_error
         return summary

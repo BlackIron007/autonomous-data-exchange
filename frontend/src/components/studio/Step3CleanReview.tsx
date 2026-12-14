@@ -139,6 +139,7 @@ export function Step3CleanReview({
   const [inspectedClusters, setInspectedClusters] = useState<Record<string, boolean>>({});
   const [mergeBusy, setMergeBusy] = useState(false);
   const [safety, setSafety] = useState<BlastRadiusReport | null>(null);
+  const [showAllWarnings, setShowAllWarnings] = useState(false);
   const [activeRules, setActiveRules] = useState<BusinessRuleSpec[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -583,7 +584,7 @@ export function Step3CleanReview({
                       data-testid="bulk-include-all-dups"
                       className="px-2.5 py-1 rounded border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-40"
                     >
-                      Include all
+                      Merge all
                     </button>
                     <button
                       type="button"
@@ -1107,14 +1108,34 @@ export function Step3CleanReview({
                     )
                   : safety.warnings;
               if (filteredWarnings.length === 0) return null;
+              const isCollapsible = filteredWarnings.length > 3;
+              const visibleWarnings =
+                isCollapsible && !showAllWarnings
+                  ? filteredWarnings.slice(0, 2)
+                  : filteredWarnings;
               return (
-                <div className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3.5 space-y-1">
-                  {filteredWarnings.map((w) => (
+                <div
+                  data-testid="safety-notices-box"
+                  className="border border-gt-amber/60 bg-amber-50/50 rounded-md p-3.5 space-y-1.5"
+                >
+                  {visibleWarnings.map((w) => (
                     <div key={w} className="flex items-start gap-2 text-gt-ink">
                       <AlertTriangle className="w-4 h-4 text-gt-amber shrink-0 mt-0.5" strokeWidth={1.75} />
                       <span>{w}</span>
                     </div>
                   ))}
+                  {isCollapsible && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllWarnings((prev) => !prev)}
+                      data-testid="toggle-safety-warnings-btn"
+                      className="pt-1 text-xs font-medium text-gt-purple hover:underline"
+                    >
+                      {showAllWarnings
+                        ? "Show fewer notices"
+                        : `Show all ${filteredWarnings.length} notices`}
+                    </button>
+                  )}
                 </div>
               );
             })()}

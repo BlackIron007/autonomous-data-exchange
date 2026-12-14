@@ -92,14 +92,20 @@ def _field_to_arrow_type(ft: FieldType) -> pa.DataType:
 
 def pad_missing_source_fields(table: pa.Table, source_schema: EntitySchema) -> pa.Table:
     """Append user-added custom source fields missing from raw read batches using defaults."""
-    if table.num_rows == 0:
-        return table
     existing = set(table.column_names)
     missing = [f for f in source_schema.fields if f.name not in existing]
-    if not missing:
-        return table
     out = table
     n_rows = out.num_rows
+    if n_rows == 0:
+        for fld in missing:
+            arr = pa.array([], type=_field_to_arrow_type(fld.field_type))
+            out = out.append_column(fld.name, arr)
+        if out.num_columns == 0:
+            pk_name = source_schema.primary_key or "__row_id"
+            out = out.append_column(pk_name, pa.array([], type=pa.string()))
+        return out
+    if not missing:
+        return out
     for fld in missing:
         val = fld.default
         if val is not None:

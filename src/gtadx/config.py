@@ -61,6 +61,7 @@ class RuntimeSettings:
     vault_master_key: str
     api_token: str
     public_base_url: str = ""
+    stage_concurrency: int = 8
 
     @property
     def max_upload_bytes(self) -> int:
@@ -140,6 +141,12 @@ class RuntimeSettings:
         vault_master_key = os.environ.get("GTADX_VAULT_MASTER_KEY", "").strip()
         api_token = os.environ.get("GTADX_API_TOKEN", "").strip()
         public_base_url = os.environ.get("GTADX_PUBLIC_BASE_URL", "").strip().rstrip("/")
+        stage_concurrency = _parse_int_env(
+            "GTADX_STAGE_CONCURRENCY",
+            8,
+            minimum=1,
+            maximum=32,
+        )
 
         return cls(
             env=env_label,
@@ -158,4 +165,5 @@ class RuntimeSettings:
             vault_master_key=vault_master_key,
             api_token=api_token,
             public_base_url=public_base_url,
+            stage_concurrency=stage_concurrency,
         )

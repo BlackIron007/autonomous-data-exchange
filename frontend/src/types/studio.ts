@@ -687,6 +687,7 @@ export interface RunSummary {
   run_id: string;
   state: RunState;
   progress?: RunProgress | null;
+  live_progress?: RunProgress | null;
   error?: string | null;
   record_counts: Record<string, number>;
   decisions: Array<{

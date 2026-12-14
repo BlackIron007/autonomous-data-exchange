@@ -9,7 +9,8 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +116,15 @@ def _cast_null_columns(tbl: pa.Table, schema_hint: EntitySchema | None = None) -
             new_fields.append(field)
             new_cols.append(col)
     return pa.Table.from_arrays(new_cols, schema=pa.schema(new_fields))
+
+
+def _empty_arrow_table_for_schema(src_schema: EntitySchema) -> pa.Table:
+    """Build a zero-row typed PyArrow table preserving schema columns (min 1 column)."""
+    arrow_schema = entity_to_arrow_schema(src_schema)
+    if len(arrow_schema.names) == 0:
+        pk_name = src_schema.primary_key or "__row_id"
+        arrow_schema = pa.schema([pa.field(pk_name, pa.string(), nullable=True)])
+    return pa.Table.from_pylist([], schema=arrow_schema)
 
 
 def _compute_in_scope_links(
@@ -300,6 +310,7 @@ class MigrationRunner:
         dispatcher: BulkDispatcher | None = None,
         event_bus: EventBus | None = None,
         self_healer: QuarantineSelfHealer | None = None,
+        on_progress: Callable[[RunEvent], None] | None = None,
     ) -> None:
         self.state = state_store
         self.ledger = HITLLedger(state_store.conn, lock=state_store._lock)
@@ -311,11 +322,14 @@ class MigrationRunner:
         self.dispatcher = dispatcher or BulkDispatcher()
         self.event_bus = event_bus or EventBus()
         self.self_healer = self_healer or QuarantineSelfHealer(dispatcher=self.dispatcher)
+        self._on_progress = on_progress
+        self._live_progress: dict[str, dict[str, Any]] = {}
         self._stage_paths: dict[str, Path] = {}
 
     def cleanup_stage(self, run_id: str) -> None:
         """Delete the per-run DuckDB staging database for a finished or evicted run."""
         self._stage_paths.pop(run_id, None)
+        self._live_progress.pop(run_id, None)
         cleanup_run_stage_db(run_id)
 
     def close(self) -> None:
@@ -329,6 +343,19 @@ class MigrationRunner:
         event_type: RunEventType,
         payload: dict[str, Any] | None = None,
     ) -> RunEvent:
+        if event_type == RunEventType.PROGRESS_UPDATED:
+            event = RunEvent(
+                run_id=run_id,
+                seq_no=0,
+                event_type=RunEventType.PROGRESS_UPDATED,
+                payload=dict(payload or {}),
+                timestamp_utc=datetime.now(UTC).isoformat(),
+            )
+            self._live_progress[run_id] = dict(event.payload)
+            self.event_bus.publish(event)
+            if self._on_progress is not None:
+                self._on_progress(event)
+            return event
         event = self.state.append_event(run_id=run_id, event_type=event_type, payload=payload)
         self.event_bus.publish(event)
         return event
@@ -570,12 +597,6 @@ class MigrationRunner:
             raise ValueError("; ".join(plan.blocking_warnings))
 
         # --- Stage 2: PROFILING (Single-Pass Disk-Staged DuckDB) -> Gate 2 ---
-        self.state.upsert_run(
-            run_id=active_run_id,
-            state=RunState.PROFILING,
-            source_name=source_catalog.system_name,
-            target_name=target_catalog.system_name,
-        )
         cfg = RuntimeSettings.from_env()
         cfg.temp_dir.mkdir(parents=True, exist_ok=True)
         stage_db_path = get_run_stage_db_path(active_run_id, cfg)
@@ -641,8 +662,147 @@ class MigrationRunner:
                 rec = dict(zip(meta_cols, mr, strict=True))
                 meta_by_source[str(rec["source_entity"])] = rec
 
+            def _compute_hashes(em: Any) -> tuple[str, str]:
+                r_json = json.dumps(em.business_rules, sort_keys=True, default=str)
+                v_json = json.dumps(
+                    {
+                        "excluded": sorted(em.excluded_cluster_ids),
+                        "included": sorted(em.included_cluster_ids),
+                        "threshold": em.fuzzy_threshold,
+                        "fuzzy_fields": em.fuzzy_match_fields,
+                        "exact_scope": em.exact_scope_fields,
+                        "blocking": em.fuzzy_blocking_key,
+                    },
+                    sort_keys=True,
+                )
+                return (
+                    hashlib.sha256(r_json.encode("utf-8")).hexdigest()[:16],
+                    hashlib.sha256(v_json.encode("utf-8")).hexdigest()[:16],
+                )
+
+            def _can_reuse_clean_entry(em: Any) -> tuple[bool, str, str]:
+                s_name = em.source_entity
+                idx_val = idx_by_source[s_name]
+                prev_rec = meta_by_source.get(s_name)
+                r_h, v_h = _compute_hashes(em)
+                if prev_rec is None or int(prev_rec.get("extracted") or 0) != 1:
+                    return False, r_h, v_h
+                if prev_rec.get("entity_warning"):
+                    return True, r_h, v_h
+                ok = (
+                    int(prev_rec.get("cleaned") or 0) == 1
+                    and prev_rec.get("rules_hash") == r_h
+                    and prev_rec.get("vetoes_hash") == v_h
+                    and f"clean_{idx_val}" in existing_tables
+                )
+                return ok, r_h, v_h
+
+            def _restore_entity_from_meta(em: Any, prev_rec: dict[str, Any]) -> None:
+                s_name = em.source_entity
+                idx_val = idx_by_source[s_name]
+                clean_tbl_name = f"clean_{idx_val}"
+                warn_text = prev_rec.get("entity_warning")
+                if warn_text:
+                    entity_warnings.append({"entity": s_name, "reason": str(warn_text)})
+                    raw_source_counts[s_name] = 0
+                    excluded_by_rule_counts[s_name] = 0
+                    merged_duplicate_counts[s_name] = 0
+                    clean_row_counts[s_name] = 0
+                    return
+                src_schema = source_catalog.entities[s_name]
+                raw_cnt = int(prev_rec.get("raw_rows") or 0)
+                excluded_cnt = int(prev_rec.get("excluded_rows") or 0)
+                merged_cnt = int(prev_rec.get("merged_rows") or 0)
+                clean_cnt = int(prev_rec.get("clean_rows") or 0)
+                raw_source_counts[s_name] = raw_cnt
+                excluded_by_rule_counts[s_name] = excluded_cnt
+                merged_duplicate_counts[s_name] = merged_cnt
+                clean_row_counts[s_name] = clean_cnt
+                total_clean_counts["country_standardized"] += int(prev_rec.get("country_cnt") or 0)
+                total_clean_counts["numeric_cleaned"] += int(prev_rec.get("numeric_cnt") or 0)
+                total_clean_counts["dates_standardized"] += int(prev_rec.get("dates_cnt") or 0)
+                raw_props = json.loads(str(prev_rec.get("proposals_json") or "[]"))
+                restored_props = [MergeProposal.model_validate(p) for p in raw_props]
+                all_proposals.extend(restored_props)
+                resolved_cfg = resolve_dedup_config(
+                    em, src_schema, [f.name for f in src_schema.fields]
+                )
+                fuzzy_cfg_by_source[s_name] = (
+                    resolved_cfg[0],
+                    resolved_cfg[1],
+                    resolved_cfg[2],
+                    em.fuzzy_threshold,
+                    src_schema.primary_key,
+                    src_schema,
+                )
+                g_to_m: dict[str, list[str]] = {}
+                for prop in restored_props:
+                    if not prop.excluded:
+                        g_to_m[prop.golden_source_id] = list(prop.merged_source_ids)
+                hygiene_by_source[s_name] = HygieneOutput(
+                    cleaned_table=None,
+                    staged_table=clean_tbl_name,
+                    proposals=restored_props,
+                    source_to_golden={},
+                    golden_to_merged=g_to_m,
+                    input_row_count=max(0, raw_cnt - excluded_cnt),
+                    output_row_count=clean_cnt,
+                )
+
+            all_pre_staged_and_clean = bool(mapping.entities) and all(
+                _can_reuse_clean_entry(em)[0] for em in mapping.entities
+            )
+            skip_stage2_profiling = False
+            if all_pre_staged_and_clean:
+                for em in mapping.entities:
+                    _restore_entity_from_meta(em, meta_by_source[em.source_entity])
+                cached_hygiene_art = build_hygiene_gate_artifact(
+                    raw_counts=raw_source_counts,
+                    excluded_by_rule=excluded_by_rule_counts,
+                    merged_duplicates=merged_duplicate_counts,
+                    mapping=mapping,
+                    auto_clean_counts=total_clean_counts,
+                    proposals=all_proposals,
+                    entity_warnings=entity_warnings,
+                )
+                cached_g2_hash = compute_artifact_hash(cached_hygiene_art)
+                if (
+                    auto_approve
+                    or self.ledger.has_valid_approval(
+                        run_id=active_run_id,
+                        gate=GateName.HYGIENE_APPROVAL,
+                        expected_hash=cached_g2_hash,
+                    )
+                    is not None
+                ):
+                    skip_stage2_profiling = True
+                    hygiene_artifact = cached_hygiene_art
+                else:
+                    # Reset accumulators before pausing or running remaining Stage 2 path
+                    hygiene_by_source.clear()
+                    fuzzy_cfg_by_source.clear()
+                    raw_source_counts.clear()
+                    excluded_by_rule_counts.clear()
+                    merged_duplicate_counts.clear()
+                    clean_row_counts.clear()
+                    total_clean_counts = {
+                        "country_standardized": 0,
+                        "numeric_cleaned": 0,
+                        "dates_standardized": 0,
+                    }
+                    all_proposals.clear()
+                    entity_warnings.clear()
+
+            if not skip_stage2_profiling:
+                self.state.upsert_run(
+                    run_id=active_run_id,
+                    state=RunState.PROFILING,
+                    source_name=source_catalog.system_name,
+                    target_name=target_catalog.system_name,
+                )
+
             # Single-pass bounded concurrent extraction into raw_{idx} tables on disk
-            extract_sem = asyncio.Semaphore(4)
+            extract_sem = asyncio.Semaphore(cfg.stage_concurrency)
 
             async def _extract_entity_to_stage(
                 idx: int, src_name: str
@@ -668,7 +828,7 @@ class MigrationRunner:
                     created = False
                     try:
                         async for raw_chunk in source.read_batches(src_name, batch_size=chunk_size):
-                            if raw_chunk.num_rows == 0:
+                            if raw_chunk.num_rows == 0 or raw_chunk.num_columns == 0:
                                 continue
                             padded = _cast_null_columns(
                                 pad_missing_source_fields(raw_chunk, src_schema),
@@ -694,7 +854,7 @@ class MigrationRunner:
 
                         if not created:
                             empty_tbl = _cast_null_columns(
-                                pad_missing_source_fields(pa.Table.from_pylist([]), src_schema),
+                                _empty_arrow_table_for_schema(src_schema),
                                 src_schema,
                             )
                             async with duck_write_lock:
@@ -722,16 +882,19 @@ class MigrationRunner:
                             stage_con.execute(f'DROP TABLE IF EXISTS "{raw_tbl_name}"')
                         return idx, src_name, "", 0, msg
 
-            extract_results = await asyncio.gather(
-                *(
-                    _extract_entity_to_stage(idx_by_source[em.source_entity], em.source_entity)
-                    for em in mapping.entities
+            if not skip_stage2_profiling:
+                extract_results = await asyncio.gather(
+                    *(
+                        _extract_entity_to_stage(idx_by_source[em.source_entity], em.source_entity)
+                        for em in mapping.entities
+                    )
                 )
-            )
-            extracted_by_source: dict[str, tuple[int, str, int, str | None]] = {
-                s_name: (e_idx, r_tbl, r_cnt, warn_m)
-                for e_idx, s_name, r_tbl, r_cnt, warn_m in extract_results
-            }
+                extracted_by_source: dict[str, tuple[int, str, int, str | None]] = {
+                    s_name: (e_idx, r_tbl, r_cnt, warn_m)
+                    for e_idx, s_name, r_tbl, r_cnt, warn_m in extract_results
+                }
+            else:
+                extracted_by_source = {}
 
             def _materialize_clean_from_raw(
                 *,
@@ -875,45 +1038,89 @@ class MigrationRunner:
                 stage_con.execute(f'DROP TABLE IF EXISTS "{norm_tbl_name}"')
                 return dedup_out, excluded_cnt, ent_clean_totals
 
-            def _compute_hashes(em: Any) -> tuple[str, str]:
-                r_json = json.dumps(em.business_rules, sort_keys=True, default=str)
-                v_json = json.dumps(
-                    {
-                        "excluded": sorted(em.excluded_cluster_ids),
-                        "included": sorted(em.included_cluster_ids),
-                        "threshold": em.fuzzy_threshold,
-                        "fuzzy_fields": em.fuzzy_match_fields,
-                        "exact_scope": em.exact_scope_fields,
-                        "blocking": em.fuzzy_blocking_key,
-                    },
-                    sort_keys=True,
-                )
-                return (
-                    hashlib.sha256(r_json.encode("utf-8")).hexdigest()[:16],
-                    hashlib.sha256(v_json.encode("utf-8")).hexdigest()[:16],
-                )
+            if not skip_stage2_profiling:
+                total_tables = len(mapping.entities)
+                profiled_rows_total = 0
+                for prof_idx, entity_map in enumerate(mapping.entities, start=1):
+                    src_name = entity_map.source_entity
+                    idx, r_tbl_name, raw_cnt, warn_msg = extracted_by_source[src_name]
+                    clean_tbl_name = f"clean_{idx}"
 
-            total_tables = len(mapping.entities)
-            profiled_rows_total = 0
-            for prof_idx, entity_map in enumerate(mapping.entities, start=1):
-                src_name = entity_map.source_entity
-                src_schema = source_catalog.entities[src_name]
-                idx, r_tbl_name, raw_cnt, warn_msg = extracted_by_source[src_name]
-                clean_tbl_name = f"clean_{idx}"
+                    if warn_msg:
+                        entity_warnings.append({"entity": src_name, "reason": warn_msg})
+                        raw_source_counts[src_name] = 0
+                        excluded_by_rule_counts[src_name] = 0
+                        merged_duplicate_counts[src_name] = 0
+                        clean_row_counts[src_name] = 0
+                        stage_con.execute(
+                            """
+                            INSERT OR REPLACE INTO _stage_meta VALUES
+                            (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, '', '', '[]', ?, 1, 1)
+                            """,
+                            [idx, src_name, r_tbl_name, clean_tbl_name, warn_msg],
+                        )
+                        self._emit(
+                            active_run_id,
+                            RunEventType.PROGRESS_UPDATED,
+                            {
+                                "phase": "profiling",
+                                "completed_tables": prof_idx,
+                                "total_tables": total_tables,
+                                "current_entity": src_name,
+                                "rows_processed": profiled_rows_total,
+                            },
+                        )
+                        continue
 
-                if warn_msg:
-                    entity_warnings.append({"entity": src_name, "reason": warn_msg})
-                    raw_source_counts[src_name] = 0
-                    excluded_by_rule_counts[src_name] = 0
-                    merged_duplicate_counts[src_name] = 0
-                    clean_row_counts[src_name] = 0
-                    stage_con.execute(
-                        """
-                        INSERT OR REPLACE INTO _stage_meta VALUES
-                        (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, '', '', '[]', ?, 1, 1)
-                        """,
-                        [idx, src_name, r_tbl_name, clean_tbl_name, warn_msg],
-                    )
+                    profiled_rows_total += raw_cnt
+                    can_reuse_clean, r_hash, v_hash = _can_reuse_clean_entry(entity_map)
+                    if can_reuse_clean:
+                        _restore_entity_from_meta(entity_map, meta_by_source[src_name])
+                    else:
+                        raw_source_counts[src_name] = raw_cnt
+                        dedup_out, excluded_cnt, ent_clean_cnts = _materialize_clean_from_raw(
+                            idx=idx, entity_map=entity_map
+                        )
+                        for k, v in ent_clean_cnts.items():
+                            total_clean_counts[k] = total_clean_counts.get(k, 0) + v
+                        merged_cnt = dedup_out.input_row_count - dedup_out.output_row_count
+                        excluded_by_rule_counts[src_name] = excluded_cnt
+                        merged_duplicate_counts[src_name] = merged_cnt
+                        clean_row_counts[src_name] = dedup_out.output_row_count
+                        hygiene_by_source[src_name] = dedup_out
+                        all_proposals.extend(dedup_out.proposals)
+                        self.state.record_hygiene_lineage(
+                            run_id=active_run_id,
+                            entity=src_name,
+                            golden_to_merged=dedup_out.golden_to_merged,
+                        )
+                        props_serialized = json.dumps(
+                            [p.model_dump(mode="json") for p in dedup_out.proposals], default=str
+                        )
+                        stage_con.execute(
+                            """
+                            INSERT OR REPLACE INTO _stage_meta VALUES
+                            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 1)
+                            """,
+                            [
+                                idx,
+                                src_name,
+                                r_tbl_name,
+                                clean_tbl_name,
+                                raw_cnt,
+                                excluded_cnt,
+                                merged_cnt,
+                                dedup_out.output_row_count,
+                                ent_clean_cnts.get("country_standardized", 0),
+                                ent_clean_cnts.get("numeric_cleaned", 0),
+                                ent_clean_cnts.get("dates_standardized", 0),
+                                r_hash,
+                                v_hash,
+                                props_serialized,
+                            ],
+                        )
+                        existing_tables.add(clean_tbl_name)
+
                     self._emit(
                         active_run_id,
                         RunEventType.PROGRESS_UPDATED,
@@ -925,122 +1132,16 @@ class MigrationRunner:
                             "rows_processed": profiled_rows_total,
                         },
                     )
-                    continue
 
-                raw_source_counts[src_name] = raw_cnt
-                profiled_rows_total += raw_cnt
-                r_hash, v_hash = _compute_hashes(entity_map)
-                prev = meta_by_source.get(src_name)
-                can_reuse_clean = (
-                    prev is not None
-                    and int(prev.get("cleaned") or 0) == 1
-                    and prev.get("rules_hash") == r_hash
-                    and prev.get("vetoes_hash") == v_hash
-                    and clean_tbl_name in existing_tables
+                hygiene_artifact = build_hygiene_gate_artifact(
+                    raw_counts=raw_source_counts,
+                    excluded_by_rule=excluded_by_rule_counts,
+                    merged_duplicates=merged_duplicate_counts,
+                    mapping=mapping,
+                    auto_clean_counts=total_clean_counts,
+                    proposals=all_proposals,
+                    entity_warnings=entity_warnings,
                 )
-
-                if can_reuse_clean:
-                    excluded_cnt = int(prev.get("excluded_rows") or 0)
-                    merged_cnt = int(prev.get("merged_rows") or 0)
-                    clean_cnt = int(prev.get("clean_rows") or 0)
-                    total_clean_counts["country_standardized"] += int(prev.get("country_cnt") or 0)
-                    total_clean_counts["numeric_cleaned"] += int(prev.get("numeric_cnt") or 0)
-                    total_clean_counts["dates_standardized"] += int(prev.get("dates_cnt") or 0)
-                    raw_props = json.loads(str(prev.get("proposals_json") or "[]"))
-                    restored_props = [MergeProposal.model_validate(p) for p in raw_props]
-                    excluded_by_rule_counts[src_name] = excluded_cnt
-                    merged_duplicate_counts[src_name] = merged_cnt
-                    clean_row_counts[src_name] = clean_cnt
-                    all_proposals.extend(restored_props)
-                    resolved_cfg = resolve_dedup_config(
-                        entity_map, src_schema, [f.name for f in src_schema.fields]
-                    )
-                    fuzzy_cfg_by_source[src_name] = (
-                        resolved_cfg[0],
-                        resolved_cfg[1],
-                        resolved_cfg[2],
-                        entity_map.fuzzy_threshold,
-                        src_schema.primary_key,
-                        src_schema,
-                    )
-                    g_to_m: dict[str, list[str]] = {}
-                    for prop in restored_props:
-                        if not prop.excluded:
-                            g_to_m[prop.golden_source_id] = list(prop.merged_source_ids)
-                    hygiene_by_source[src_name] = HygieneOutput(
-                        cleaned_table=None,
-                        staged_table=clean_tbl_name,
-                        proposals=restored_props,
-                        source_to_golden={},
-                        golden_to_merged=g_to_m,
-                        input_row_count=max(0, raw_cnt - excluded_cnt),
-                        output_row_count=clean_cnt,
-                    )
-                else:
-                    dedup_out, excluded_cnt, ent_clean_cnts = _materialize_clean_from_raw(
-                        idx=idx, entity_map=entity_map
-                    )
-                    for k, v in ent_clean_cnts.items():
-                        total_clean_counts[k] = total_clean_counts.get(k, 0) + v
-                    merged_cnt = dedup_out.input_row_count - dedup_out.output_row_count
-                    excluded_by_rule_counts[src_name] = excluded_cnt
-                    merged_duplicate_counts[src_name] = merged_cnt
-                    clean_row_counts[src_name] = dedup_out.output_row_count
-                    hygiene_by_source[src_name] = dedup_out
-                    all_proposals.extend(dedup_out.proposals)
-                    self.state.record_hygiene_lineage(
-                        run_id=active_run_id,
-                        entity=src_name,
-                        golden_to_merged=dedup_out.golden_to_merged,
-                    )
-                    props_serialized = json.dumps(
-                        [p.model_dump(mode="json") for p in dedup_out.proposals], default=str
-                    )
-                    stage_con.execute(
-                        """
-                        INSERT OR REPLACE INTO _stage_meta VALUES
-                        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 1)
-                        """,
-                        [
-                            idx,
-                            src_name,
-                            r_tbl_name,
-                            clean_tbl_name,
-                            raw_cnt,
-                            excluded_cnt,
-                            merged_cnt,
-                            dedup_out.output_row_count,
-                            ent_clean_cnts.get("country_standardized", 0),
-                            ent_clean_cnts.get("numeric_cleaned", 0),
-                            ent_clean_cnts.get("dates_standardized", 0),
-                            r_hash,
-                            v_hash,
-                            props_serialized,
-                        ],
-                    )
-                    existing_tables.add(clean_tbl_name)
-
-                self._emit(
-                    active_run_id,
-                    RunEventType.PROGRESS_UPDATED,
-                    {
-                        "phase": "profiling",
-                        "completed_tables": prof_idx,
-                        "total_tables": total_tables,
-                        "current_entity": src_name,
-                        "rows_processed": profiled_rows_total,
-                    },
-                )
-
-            hygiene_artifact = build_hygiene_gate_artifact(
-                raw_counts=raw_source_counts,
-                excluded_by_rule=excluded_by_rule_counts,
-                merged_duplicates=merged_duplicate_counts,
-                mapping=mapping,
-                auto_clean_counts=total_clean_counts,
-                proposals=all_proposals,
-                entity_warnings=entity_warnings,
-            )
             paused = self._check_or_auto_approve(
                 run_id=active_run_id,
                 gate=GateName.HYGIENE_APPROVAL,

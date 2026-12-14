@@ -93,6 +93,7 @@ from gtadx.connectors.base import CredentialExpiredError
 from gtadx.connectors.file_upload import FileUploadOptions
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.duckdb_config import open_duckdb
+from gtadx.engine.events import RunEventType
 from gtadx.hitl.gates import GateName
 from gtadx.hygiene.rule_compiler import BusinessRuleSpec
 from gtadx.profiles.loader import list_profiles
@@ -1342,7 +1343,9 @@ def create_control_plane_app(
 
                 while True:
                     ev = await queue.get()
-                    if ev.seq_no > last_sent:
+                    if ev.event_type == RunEventType.PROGRESS_UPDATED:
+                        await websocket.send_json(ev.model_dump(mode="json"))
+                    elif ev.seq_no > last_sent:
                         await websocket.send_json(ev.model_dump(mode="json"))
                         last_sent = ev.seq_no
         except WebSocketDisconnect:

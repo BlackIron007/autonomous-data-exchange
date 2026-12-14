@@ -164,7 +164,7 @@ export function StudioWorkspace({
     }
   }, [healthMeta]);
 
-  const { events, wsStatus } = useRunEventStream(runId, transport, {
+  const { events, wsStatus, liveProgress } = useRunEventStream(runId, transport, {
     onRunExpired: handleRunExpired,
     onAuthError: handleStreamAuthError,
   });
@@ -546,6 +546,7 @@ export function StudioWorkspace({
                 proposalsByEntity={proposalsByEntity}
                 initialPlan={plan}
                 events={events}
+                liveProgress={liveProgress}
                 onBack={() => setCurrentStep(1)}
                 onToast={showToast}
                 onCompleteStep2={({ mappingSpec: updatedSpec, runSummary: summary }) => {
@@ -581,6 +582,7 @@ export function StudioWorkspace({
                 targetExportFormat={step1State.targetExportFormat}
                 events={events}
                 wsStatus={wsStatus}
+                liveProgress={liveProgress}
                 initialRunSummary={runSummary}
                 aiEnabled={Boolean(healthMeta?.ai_enabled)}
                 onStartNewTransfer={handleStartNewTransfer}

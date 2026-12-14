@@ -106,6 +106,7 @@ interface SidePanelState {
   uploadNote: string | null;
   exportFormat: "xlsx" | "csv";
   probing: boolean;
+  probingMessage: string | null;
   expanded: boolean;
   steps: ProbeStep[];
   conn: ConnectionSummary | null;
@@ -204,6 +205,7 @@ function makeInitialSide(
     uploadNote: null,
     exportFormat,
     probing: false,
+    probingMessage: null,
     expanded: !existingConn,
     steps: existingConn
       ? [
@@ -475,6 +477,7 @@ export function Step1Connect({
       setTarget((prev) => ({
         ...prev,
         probing: true,
+        probingMessage: "Preparing export destination...",
         conn: existingTgtConnId ? prev.conn : null,
         entities: existingTgtConnId ? prev.entities : [],
         entitiesTotal: existingTgtConnId ? prev.entitiesTotal : 0,
@@ -800,6 +803,7 @@ export function Step1Connect({
       authProfileOverride?: string;
       protocolOverride?: ConnectorProtocol;
       profileTemplateOverride?: string;
+      probingMessageOverride?: string;
     }
   ) => {
     if (probingRef.current[role]) return;
@@ -883,6 +887,7 @@ export function Step1Connect({
     setSide((prev) => ({
       ...prev,
       probing: true,
+      probingMessage: options?.probingMessageOverride ?? null,
       errorDetail: null,
       needsAuthRetry: false,
       uploadNote: null,
@@ -1115,6 +1120,8 @@ export function Step1Connect({
       const resolvedInstanceUrl = outcome.instance_url ?? undefined;
       setSide((prev) => ({
         ...prev,
+        probing: true,
+        probingMessage: "Completing sign-in and loading tables...",
         oauthPending: null,
         oauthAuthProfile: resolvedProfile,
         endpointUrl: resolvedInstanceUrl ?? prev.endpointUrl,
@@ -1125,6 +1132,7 @@ export function Step1Connect({
         authProfileOverride: resolvedProfile,
         protocolOverride: (outcome.protocol as ConnectorProtocol | null) ?? undefined,
         profileTemplateOverride: outcome.profile_template ?? undefined,
+        probingMessageOverride: "Completing sign-in and loading tables...",
       });
       return;
     }
@@ -2713,6 +2721,22 @@ export function Step1Connect({
                 </div>
               </>
             )}
+          </div>
+        )}
+
+        {/* Inline Probing / Export Mirroring Loading Banner */}
+        {side.probing && (
+          <div
+            data-testid={`${role}-loading-banner`}
+            className="border border-gt-purple/30 bg-purple-50/60 rounded-md px-3 py-2.5 flex items-center gap-2 text-xs font-medium text-gt-purpleDark"
+          >
+            <Loader2 className="w-4 h-4 animate-spin text-gt-purple shrink-0" strokeWidth={1.75} />
+            <span>
+              {side.probingMessage ||
+                (isSource
+                  ? "Connecting and loading tables..."
+                  : "Connecting to destination...")}
+            </span>
           </div>
         )}
 

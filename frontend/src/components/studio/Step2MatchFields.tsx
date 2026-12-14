@@ -50,6 +50,7 @@ interface Step2MatchFieldsProps {
   proposalsByEntity: Record<string, Record<string, FieldMappingProposal[]>>;
   initialPlan: MigrationPlan | null;
   events?: RunEvent[];
+  liveProgress?: RunProgress | null;
   onBack: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep2: (result: {
@@ -127,6 +128,7 @@ export function Step2MatchFields({
   proposalsByEntity,
   initialPlan,
   events = [],
+  liveProgress = null,
   onBack,
   onToast,
   onCompleteStep2,
@@ -199,6 +201,7 @@ export function Step2MatchFields({
   const [linkProposals, setLinkProposals] = useState<ProposedForeignKeyEdge[]>([]);
   const [scanningLinks, setScanningLinks] = useState(false);
   const [relMessage, setRelMessage] = useState<string | null>(null);
+  const [relNote, setRelNote] = useState<string | null>(null);
 
   // Save & Advance
   const [advancing, setAdvancing] = useState(false);
@@ -414,6 +417,7 @@ export function Step2MatchFields({
   const handleScanRelationships = async () => {
     setScanningLinks(true);
     setRelMessage(null);
+    setRelNote(null);
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
       const selectedEntities = initialMappingSpec.entities.map((e) => e.source_entity);
@@ -430,13 +434,25 @@ export function Step2MatchFields({
         }),
       ]);
       setLinkProposals(res.proposals);
+      const noteText = res.note?.trim() || null;
       if (res.proposals.length === 0) {
-        setRelMessage(res.note || "No additional hidden links were found.");
-      } else if (res.note) {
-        setRelMessage(res.note);
+        const sampled = res.sampled_entities ?? 0;
+        const checkedPart =
+          sampled > 0
+            ? `checked ${sampled} table${sampled === 1 ? "" : "s"}; `
+            : "";
+        const activePart = `${stableInScopeLinks.length} schema link${stableInScopeLinks.length === 1 ? "" : "s"} already active`;
+        setRelMessage(`No additional hidden links found (${checkedPart}${activePart})`);
+        setRelNote(noteText && !/no additional|no hidden/i.test(noteText) ? noteText : null);
+      } else {
+        setRelMessage(
+          `Found ${res.proposals.length} hidden link${res.proposals.length === 1 ? "" : "s"}`
+        );
+        setRelNote(noteText);
       }
     } catch (err) {
       setRelMessage(err instanceof Error ? err.message : "Could not scan links.");
+      setRelNote(null);
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       setScanningLinks(false);
@@ -512,8 +528,9 @@ export function Step2MatchFields({
       const firstSummary = await transport.resumeRun(runId, { background: true });
       if (continueTokenRef.current !== token) return;
       let summary = firstSummary;
-      if (summary.progress && summary.progress.phase === "profiling") {
-        setProfilingProgress(summary.progress);
+      const firstProg = summary.live_progress ?? summary.progress;
+      if (firstProg && firstProg.phase === "profiling") {
+        setProfilingProgress(firstProg);
       }
       const isPendingProfiling = (st: string) =>
         st === "RUNNING" || st === "DISCOVERING" || st === "PROFILING" || st === "SIMULATING";
@@ -527,8 +544,9 @@ export function Step2MatchFields({
         await new Promise((resolve) => setTimeout(resolve, 650));
         if (continueTokenRef.current !== token) return;
         summary = await transport.getRunSummary(runId);
-        if (summary.progress && summary.progress.phase === "profiling") {
-          setProfilingProgress(summary.progress);
+        const pollProg = summary.live_progress ?? summary.progress;
+        if (pollProg && pollProg.phase === "profiling") {
+          setProfilingProgress(pollProg);
         } else {
           const evProgress = [...eventsRef.current]
             .reverse()
@@ -2208,21 +2226,31 @@ export function Step2MatchFields({
             )}
 
             <div className="border-t border-gt-border pt-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-gt-ink">
-                  Check for hidden links between source tables
-                </span>
+              <div className="flex items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-medium text-gt-ink">
+                    Check for hidden links between source tables
+                  </div>
+                  <p className="text-[11px] text-gt-slate">
+                    Useful for spreadsheets or legacy databases without built-in table links.
+                  </p>
+                </div>
                 <button
                   type="button"
                   disabled={scanningLinks}
                   onClick={() => void handleScanRelationships()}
                   data-testid="scan-hidden-links-btn"
-                  className="px-3 py-1.5 rounded-md border border-gt-purple text-gt-purple text-xs font-medium hover:bg-purple-50 disabled:opacity-50"
+                  className="px-3 py-1.5 rounded-md border border-gt-purple text-gt-purple text-xs font-medium hover:bg-purple-50 disabled:opacity-50 shrink-0"
                 >
                   {scanningLinks ? "Scanning..." : "Scan for hidden links"}
                 </button>
               </div>
-              {relMessage && <p className="text-xs text-gt-slate">{relMessage}</p>}
+              {(relMessage || relNote) && (
+                <div data-testid="relationships-scan-result" className="text-xs text-gt-slate space-y-0.5">
+                  {relMessage && <div>{relMessage}</div>}
+                  {relNote && <div>{relNote}</div>}
+                </div>
+              )}
               {linkProposals.map((edge) => (
                 <div
                   key={`${edge.source_entity}.${edge.source_col}->${edge.target_entity}.${edge.target_col}`}
@@ -2252,6 +2280,38 @@ export function Step2MatchFields({
         data-testid="step2-footer-bar"
         className="mt-auto sticky bottom-0 bg-gt-canvas/95 backdrop-blur-sm border-t border-gt-border py-4 z-10 flex flex-col gap-2.5"
       >
+        {advancing && (() => {
+          const activeProg =
+            (liveProgress?.phase === "profiling" ? liveProgress : null) ?? profilingProgress;
+          const pct =
+            activeProg && activeProg.total_tables > 0
+              ? Math.min(98, Math.round((activeProg.completed_tables / activeProg.total_tables) * 100))
+              : 12;
+          return (
+            <div
+              data-testid="step2-profiling-progress"
+              className="bg-white border border-gt-border rounded-md px-4 py-2.5 flex items-center gap-3 text-xs"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-gt-purple shrink-0" strokeWidth={1.75} />
+              <div className="flex-1 h-1.5 rounded-full bg-gt-canvas overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gt-purple transition-all duration-300"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+              <span className="text-gt-slate font-medium whitespace-nowrap">
+                {activeProg
+                  ? `Analyzing table ${activeProg.completed_tables} of ${activeProg.total_tables}${
+                      activeProg.current_entity ? ` (${activeProg.current_entity})` : ""
+                    }...`
+                  : `Preparing analysis for ${initialMappingSpec.entities.length} table${
+                      initialMappingSpec.entities.length === 1 ? "" : "s"
+                    }...`}
+              </span>
+            </div>
+          );
+        })()}
+
         {advanceError && (
           <FooterErrorBanner
             testId="step2-footer-error"
@@ -2295,15 +2355,18 @@ export function Step2MatchFields({
             {advancing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
             <span>
               {advancing
-                ? profilingProgress
-                  ? `Analyzing table ${profilingProgress.completed_tables} of ${profilingProgress.total_tables}${
-                      profilingProgress.current_entity
-                        ? ` (${profilingProgress.current_entity})`
-                        : ""
-                    }...`
-                  : initialMappingSpec.entities.length > 10
-                    ? `Analyzing ${initialMappingSpec.entities.length} tables for duplicates...`
-                    : "Checking for duplicates..."
+                ? (() => {
+                    const activeProg =
+                      (liveProgress?.phase === "profiling" ? liveProgress : null) ??
+                      profilingProgress;
+                    return activeProg
+                      ? `Analyzing table ${activeProg.completed_tables} of ${activeProg.total_tables}${
+                          activeProg.current_entity ? ` (${activeProg.current_entity})` : ""
+                        }...`
+                      : initialMappingSpec.entities.length > 10
+                        ? `Analyzing ${initialMappingSpec.entities.length} tables for duplicates...`
+                        : "Checking for duplicates...";
+                  })()
                 : "Continue to Clean & Review →"}
             </span>
           </button>

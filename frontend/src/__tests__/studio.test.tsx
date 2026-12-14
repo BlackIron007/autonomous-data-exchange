@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ErrorBoundary } from "@/components/studio/ErrorBoundary";
+import { Step1Connect } from "@/components/studio/Step1Connect";
 import { Step2MatchFields } from "@/components/studio/Step2MatchFields";
 import { Step3CleanReview } from "@/components/studio/Step3CleanReview";
 import { Step4TransferReport } from "@/components/studio/Step4TransferReport";
@@ -2428,7 +2429,7 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     });
     vi.spyOn(transport, "approveGate").mockRejectedValueOnce(new Error("Gate expired on server"));
 
-    const { container: c3 } = render(
+    const { unmount: unmountS3, container: c3 } = render(
       <Step3CleanReview
         transport={transport}
         runId="run_err_s3"
@@ -2976,5 +2977,350 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       "Transferring table 4 of 10 (Contact)"
     );
     assertNoBannedJargonInPrimaryUI(c4, "M7 Step 4 live progress");
+  });
+
+  it("M7.1: Step 3 renders Merge all & collapses >3 safety notices; Step 2 shows explicit 0-link forensics message", async () => {
+    const transport = new MockStudioTransport();
+    vi.spyOn(transport, "getGateArtifact").mockImplementation(async (rid, gate) => ({
+      run_id: rid,
+      gate,
+      artifact_hash: "h2_m71",
+      approved: false,
+      payload: {
+        merged_duplicates: { Account: 1 },
+        excluded_cluster_ids: [],
+        auto_clean_summary: "Found 1 cluster",
+        proposals: [
+          {
+            cluster_id: "Account:A1",
+            entity: "Account",
+            golden_source_id: "A1",
+            merged_source_ids: ["A1", "A2"],
+            match_score: 0.99,
+            blocking_key: "ACME",
+            reason: "Exact match",
+            auto_selected: true,
+            excluded: false,
+            before_records: [{ Id: "A1", Name: "Acme" }, { Id: "A2", Name: "Acme" }],
+            golden_record: { Id: "A1", Name: "Acme" },
+            total_records_in_cluster: 2,
+          },
+        ],
+      },
+    }));
+    vi.spyOn(transport, "getSafetyPreview").mockResolvedValue({
+      affected_entities: ["Account"],
+      estimated_inserts: { Account: 10 },
+      sequence_findings: [],
+      side_effects: [],
+      parent_lock_order_applied: true,
+      irreversible_risk_score: 0.1,
+      warnings: [
+        "Notice one: read-only fields skipped",
+        "Notice two: trigger active on Account",
+        "Notice three: audit timestamp preserved",
+        "Notice four: lookup sort enabled",
+      ],
+    });
+
+    const { unmount: unmountS3, container: c3 } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m71_s3"
+        sourceConnId="src"
+        entityNames={["Account"]}
+        onBack={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+
+    const mergeBtn = await screen.findByTestId("bulk-include-all-dups");
+    expect(mergeBtn).toHaveTextContent("Merge all");
+    expect(screen.getByTestId("bulk-exclude-all-dups")).toHaveTextContent("Keep all separate");
+
+    const noticesBox = await screen.findByTestId("safety-notices-box");
+    expect(noticesBox).toHaveTextContent("Notice one");
+    expect(noticesBox).toHaveTextContent("Notice two");
+    expect(noticesBox).not.toHaveTextContent("Notice three");
+    expect(screen.getByTestId("toggle-safety-warnings-btn")).toHaveTextContent("Show all 4 notices");
+    fireEvent.click(screen.getByTestId("toggle-safety-warnings-btn"));
+    expect(noticesBox).toHaveTextContent("Notice four");
+    assertNoBannedJargonInPrimaryUI(c3, "M7.1 Step 3 Merge all & collapsed warnings");
+    unmountS3();
+
+    // Step 2 explicit "No additional hidden links found" message on 0-link forensics scan
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m71_s2",
+      gate: "schema_approval",
+      artifact_hash: "g1_m71",
+      approved: false,
+      payload: {
+        in_scope_links: [
+          {
+            child_entity: "Contact",
+            child_field: "AccountId",
+            parent_entity: "Account",
+            parent_field: "Id",
+          },
+        ],
+      },
+    });
+    vi.spyOn(transport, "analyzeForensics").mockResolvedValue({
+      conn_id: "src",
+      proposals: [],
+      note: null,
+      sampled_entities: 10,
+      skipped_entities: [],
+    });
+
+    const { container: c2 } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m71_s2"
+        sourceConnId="src"
+        targetConnId="tgt"
+        sourceProtocol="yaml_profile"
+        targetProtocol="file_export"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "Account",
+              target_entity: "Account",
+              field_mappings: [{ source_field: "Name", target_field: "Name" }],
+              match_keys: [],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+    await screen.findByTestId("tab-relationships");
+    fireEvent.click(screen.getByTestId("tab-relationships"));
+    expect(
+      screen.getByText(/Useful for spreadsheets or legacy databases without built-in table links/i)
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("scan-hidden-links-btn"));
+    const scanResult = await screen.findByTestId("relationships-scan-result");
+    expect(scanResult).toHaveTextContent(
+      "No additional hidden links found (checked 10 tables; 1 schema link already active)"
+    );
+    assertNoBannedJargonInPrimaryUI(c2, "M7.1 Step 2 forensics copy");
+  });
+
+  it("M7.1: Step 4 filters PROGRESS_UPDATED from timeline, avoids repeated certificate fetches, and Step 1 shows export loading spinner", async () => {
+    const transport = new MockStudioTransport();
+    const certSpy = vi.spyOn(transport, "getCertificate").mockResolvedValue(null as never);
+    const getSummarySpy = vi.spyOn(transport, "getRunSummary").mockResolvedValue({
+      run_id: "run_m71_s4",
+      state: "EXECUTING",
+      record_counts: { SUCCEEDED: 12 },
+      live_progress: {
+        phase: "transferring",
+        completed_tables: 3,
+        total_tables: 10,
+        current_entity: "Account",
+        rows_processed: 12000,
+      },
+      decisions: [],
+      reconciliation: null,
+    });
+
+    const initialEvents: RunEvent[] = [
+      {
+        run_id: "run_m71_s4",
+        seq_no: 1,
+        event_type: "PHASE_STARTED",
+        payload: { stage: "EXECUTING" },
+        timestamp_utc: "2026-12-14T12:00:00Z",
+      },
+      {
+        run_id: "run_m71_s4",
+        seq_no: 2,
+        event_type: "BATCH_PROGRESS",
+        payload: { entity: "EmptyA", mode: "insert", succeeded: 0, total: 0 },
+        timestamp_utc: "2026-12-14T12:00:01Z",
+      },
+      {
+        run_id: "run_m71_s4",
+        seq_no: 3,
+        event_type: "BATCH_PROGRESS",
+        payload: { entity: "EmptyB", mode: "insert", succeeded: 0, total: 0 },
+        timestamp_utc: "2026-12-14T12:00:02Z",
+      },
+      {
+        run_id: "run_m71_s4",
+        seq_no: 4,
+        event_type: "PROGRESS_UPDATED",
+        payload: {
+          phase: "transferring",
+          completed_tables: 3,
+          total_tables: 10,
+          current_entity: "Account",
+          rows_processed: 12000,
+        },
+        timestamp_utc: "2026-12-14T12:00:03Z",
+      },
+    ];
+
+    const { rerender, container: c4 } = render(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_m71_s4"
+        targetConnId="tgt"
+        targetProtocol="file_export"
+        targetExportFormat="xlsx"
+        events={initialEvents}
+        wsStatus="connected"
+        liveProgress={{
+          phase: "transferring",
+          completed_tables: 3,
+          total_tables: 10,
+          current_entity: "Account",
+          rows_processed: 12000,
+        }}
+        initialRunSummary={{
+          run_id: "run_m71_s4",
+          state: "EXECUTING",
+          record_counts: { SUCCEEDED: 12 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+
+    await waitFor(() => expect(certSpy).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("step4-live-progress")).toHaveTextContent(
+      "Transferring table 3 of 10 (Account)"
+    );
+    const timeline = screen.getByTestId("transfer-timeline-scroll");
+    expect(timeline).not.toHaveTextContent("Transferred table 3 of 10");
+    expect(timeline).toHaveTextContent("Verified 2 empty tables (0 records)");
+
+    // Push additional intermediate stream events -> must NOT re-fetch /certificate
+    const nextEvents: RunEvent[] = [
+      ...initialEvents,
+      {
+        run_id: "run_m71_s4",
+        seq_no: 5,
+        event_type: "BATCH_PROGRESS",
+        payload: { entity: "Account", mode: "insert", succeeded: 12, total: 12 },
+        timestamp_utc: "2026-12-14T12:00:04Z",
+      },
+    ];
+    rerender(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_m71_s4"
+        targetConnId="tgt"
+        targetProtocol="file_export"
+        targetExportFormat="xlsx"
+        events={nextEvents}
+        wsStatus="connected"
+        liveProgress={{
+          phase: "transferring",
+          completed_tables: 6,
+          total_tables: 10,
+          current_entity: "Contact",
+          rows_processed: 24000,
+        }}
+        initialRunSummary={{
+          run_id: "run_m71_s4",
+          state: "EXECUTING",
+          record_counts: { SUCCEEDED: 24 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("step4-live-progress")).toHaveTextContent(
+      "Transferring table 6 of 10 (Contact)"
+    );
+    expect(certSpy).toHaveBeenCalledTimes(1);
+
+    // Transition into terminal PARITY_VERIFIED -> fetches certificate once for COMPLETED
+    getSummarySpy.mockResolvedValue({
+      run_id: "run_m71_s4",
+      state: "COMPLETED",
+      record_counts: { SUCCEEDED: 24 },
+      decisions: [],
+      reconciliation: { passed: true, entities: [] },
+    });
+    rerender(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_m71_s4"
+        targetConnId="tgt"
+        targetProtocol="file_export"
+        targetExportFormat="xlsx"
+        events={[
+          ...nextEvents,
+          {
+            run_id: "run_m71_s4",
+            seq_no: 6,
+            event_type: "PARITY_VERIFIED",
+            payload: { passed: true, state: "COMPLETED" },
+            timestamp_utc: "2026-12-14T12:00:05Z",
+          },
+        ]}
+        wsStatus="connected"
+        initialRunSummary={{
+          run_id: "run_m71_s4",
+          state: "COMPLETED",
+          record_counts: { SUCCEEDED: 24 },
+          decisions: [],
+          reconciliation: { passed: true, entities: [] },
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(certSpy).toHaveBeenCalledTimes(2));
+    assertNoBannedJargonInPrimaryUI(c4, "M7.1 Step 4 fetch dedup & clean timeline");
+
+    // Step 1 shows destination export loading indicator during syncFileExportTarget
+    let resolveReg!: () => void;
+    vi.spyOn(transport, "registerConnection").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveReg = () =>
+            resolve({
+              conn_id: "conn_tgt_slow",
+              protocol: "file_export",
+              endpoint_url: "export://cleaned.xlsx",
+              allow_private_network: false,
+            });
+        })
+    );
+    const { container: c1 } = render(
+      <Step1Connect
+        transport={transport}
+        initialState={{
+          sourceConn: null,
+          targetConn: null,
+          sourceEntities: [],
+          targetEntities: [],
+          targetExportFormat: "xlsx",
+          selectedPairs: [],
+        }}
+        onCompleteStep1={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByTestId("target-file-ready-btn"));
+    expect(await screen.findByTestId("target-loading-banner")).toHaveTextContent(
+      "Preparing export destination..."
+    );
+    await act(async () => {
+      resolveReg();
+    });
+    assertNoBannedJargonInPrimaryUI(c1, "M7.1 Step 1 destination spinner");
   });
 });

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { getErrorStatus, LiveEngineTransport } from "@/lib/transport/liveClient";
-import { RunEvent, StudioTransport } from "@/types/studio";
+import { RunEvent, RunProgress, StudioTransport } from "@/types/studio";
 
 export interface RunEventStreamOptions {
   onRunExpired?: () => void;
@@ -15,6 +15,7 @@ export function useRunEventStream(
   options?: RunEventStreamOptions
 ) {
   const [events, setEvents] = useState<RunEvent[]>([]);
+  const [liveProgress, setLiveProgress] = useState<RunProgress | null>(null);
   const [wsStatus, setWsStatus] = useState<"idle" | "connected" | "reconnecting">(
     "idle"
   );
@@ -31,6 +32,7 @@ export function useRunEventStream(
     lastSeqRef.current = 0;
     seenSeqsRef.current = new Set();
     setEvents([]);
+    setLiveProgress(null);
     if (!runId) {
       setWsStatus("idle");
       return;
@@ -88,6 +90,10 @@ export function useRunEventStream(
       if (cancelled || terminalStopped || incoming.length === 0) return;
       const fresh: RunEvent[] = [];
       for (const ev of incoming) {
+        if (ev.event_type === "PROGRESS_UPDATED") {
+          setLiveProgress(ev.payload as unknown as RunProgress);
+          continue;
+        }
         if (!seenSeqsRef.current.has(ev.seq_no)) {
           seenSeqsRef.current.add(ev.seq_no);
           if (ev.seq_no > lastSeqRef.current) {
@@ -242,5 +248,5 @@ export function useRunEventStream(
     };
   }, [runId, transport]);
 
-  return { events, wsStatus, lastSeq: lastSeqRef.current };
+  return { events, wsStatus, liveProgress, lastSeq: lastSeqRef.current };
 }

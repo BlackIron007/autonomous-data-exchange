@@ -495,20 +495,21 @@ async def test_background_resume_202_progress_events_and_stage_cleanup(
             assert r_bg.json()["status"] == "RUNNING"
 
             # Poll until Gate 2 AWAITING_HYGIENE_APPROVAL completes in background
+            saw_live_progress = False
             for _ in range(40):
                 summary = client.get("/runs/run-bg-1", headers=hdrs).json()
+                lp = summary.get("live_progress") or summary.get("progress")
+                if lp and lp.get("phase") == "profiling" and lp.get("total_tables") == 2:
+                    saw_live_progress = True
                 if summary["state"] == "AWAITING_HYGIENE_APPROVAL":
                     break
                 await asyncio.sleep(0.05)
             assert summary["state"] == "AWAITING_HYGIENE_APPROVAL"
+            assert saw_live_progress is True
 
-            # Verify PROGRESS_UPDATED events streamed
+            # Verify PROGRESS_UPDATED is ephemeral (does NOT pollute StateStore persistent events)
             events = client.get("/runs/run-bg-1/events", headers=hdrs).json()
-            prog_events = [e for e in events if e["event_type"] == "PROGRESS_UPDATED"]
-            assert any(
-                e["payload"].get("phase") == "profiling" and e["payload"].get("total_tables") == 2
-                for e in prog_events
-            )
+            assert not any(e["event_type"] == "PROGRESS_UPDATED" for e in events)
 
             # Approve Gate 2 -> sync to Gate 3 -> Approve Gate 3 -> background=True to COMPLETED
             g2 = client.get("/runs/run-bg-1/gates/hygiene_approval", headers=hdrs).json()

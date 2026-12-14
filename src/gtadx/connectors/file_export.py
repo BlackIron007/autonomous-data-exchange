@@ -171,6 +171,7 @@ class FileExportConnector:
         self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_export_", dir=cfg.temp_dir))
         self._db_path = self._staging_dir / "staging.duckdb"
         self._table_map: dict[str, str] = {}
+        self._created_tables: set[str] = set()
         self._written_entities: set[str] = set()
         self._row_seq = 0
         self._catalog = SchemaCatalog(system_name=system_name, protocol="file_export", entities={})
@@ -216,17 +217,17 @@ class FileExportConnector:
         )
 
     def configure_schema(self, catalog: SchemaCatalog) -> SchemaCatalog:
-        """Initialize target schema and empty DuckDB staging tables from an explicit catalog."""
+        """Initialize target schema metadata in memory; defer DuckDB DDL until first write_batch."""
         self._written_entities.clear()
+        self._created_tables.clear()
+        self._table_map.clear()
+        for p in (self._db_path, Path(f"{self._db_path}.wal")):
+            p.unlink(missing_ok=True)
         cloned_entities: dict[str, EntitySchema] = {}
-        con = open_duckdb(self._db_path)
-        try:
-            for idx, (ent_name, ent) in enumerate(catalog.entities.items(), start=1):
-                cloned = self._clone_entity_for_export(ent)
-                cloned_entities[ent_name] = cloned
-                self._create_or_replace_duckdb_table(ent_name, cloned, idx, con=con)
-        finally:
-            con.close()
+        for idx, (ent_name, ent) in enumerate(catalog.entities.items(), start=1):
+            cloned = self._clone_entity_for_export(ent)
+            cloned_entities[ent_name] = cloned
+            self._table_map[ent_name] = self._safe_table_name(ent_name, idx)
 
         self._catalog = SchemaCatalog(
             system_name=self.system_name,
@@ -236,35 +237,46 @@ class FileExportConnector:
         return self._catalog.model_copy(deep=True)
 
     def sync_entities(self, entities: dict[str, EntitySchema]) -> None:
-        """Update schemas for newly hydrated entities cleanly without disturbing siblings."""
+        """Update schemas for newly hydrated entities cleanly without eager DuckDB DDL."""
         if not entities:
             return
         next_idx = len(self._catalog.entities) + 1
-        con = open_duckdb(self._db_path)
-        try:
-            for ent_name, ent in entities.items():
-                cloned = self._clone_entity_for_export(ent)
-                self._catalog.entities[ent_name] = cloned
-                if ent_name not in self._written_entities:
-                    self._create_or_replace_duckdb_table(ent_name, cloned, next_idx, con=con)
-                    next_idx += 1
-        finally:
-            con.close()
+        to_drop: list[str] = []
+        for ent_name, ent in entities.items():
+            cloned = self._clone_entity_for_export(ent)
+            self._catalog.entities[ent_name] = cloned
+            if ent_name not in self._table_map:
+                self._table_map[ent_name] = self._safe_table_name(ent_name, next_idx)
+                next_idx += 1
+            duck_table = self._table_map[ent_name]
+            if ent_name not in self._written_entities and duck_table in self._created_tables:
+                self._created_tables.discard(duck_table)
+                to_drop.append(duck_table)
+        if to_drop and self._db_path.exists():
+            con = open_duckdb(self._db_path)
+            try:
+                for dt in to_drop:
+                    con.execute(f"DROP TABLE IF EXISTS {_quote_ident(dt)}")
+            finally:
+                con.close()
 
     def configure_from_source(self, source_catalog: SchemaCatalog) -> SchemaCatalog:
         """Clone source catalog entities into writable file_export target schemas."""
         return self.configure_schema(source_catalog)
 
-    def _create_or_replace_duckdb_table(
+    def _ensure_duckdb_table_exists(
         self,
+        con: duckdb.DuckDBPyConnection,
         entity_name: str,
         entity_schema: EntitySchema,
-        idx: int,
-        *,
-        con: duckdb.DuckDBPyConnection | None = None,
-    ) -> None:
-        duck_table = self._table_map.get(entity_name) or self._safe_table_name(entity_name, idx)
-        self._table_map[entity_name] = duck_table
+    ) -> str:
+        """Lazily create the target DuckDB staging table only when data is written."""
+        duck_table = self._table_map.get(entity_name)
+        if duck_table is None:
+            duck_table = self._safe_table_name(entity_name, len(self._table_map) + 1)
+            self._table_map[entity_name] = duck_table
+        if duck_table in self._created_tables:
+            return duck_table
         col_defs = [
             '"__source_id" VARCHAR',
             '"__target_id" VARCHAR',
@@ -275,16 +287,11 @@ class FileExportConnector:
                 continue
             seen.add(fld.name)
             col_defs.append(f"{_quote_ident(fld.name)} {_field_type_to_duckdb(fld.field_type)}")
-
-        owns_con = con is None
-        conn = con or open_duckdb(self._db_path)
-        try:
-            conn.execute(
-                f"CREATE OR REPLACE TABLE {_quote_ident(duck_table)} ({', '.join(col_defs)})"
-            )
-        finally:
-            if owns_con:
-                conn.close()
+        con.execute(
+            f"CREATE TABLE IF NOT EXISTS {_quote_ident(duck_table)} ({', '.join(col_defs)})"
+        )
+        self._created_tables.add(duck_table)
+        return duck_table
 
     def _ensure_duckdb_columns(
         self, con: duckdb.DuckDBPyConnection, duck_table: str, batch: pa.Table
@@ -320,7 +327,11 @@ class FileExportConnector:
 
     def row_count(self, entity: str) -> int | None:
         duck_table = self._table_map.get(entity)
-        if duck_table is None or not self._db_path.exists():
+        if (
+            duck_table is None
+            or duck_table not in self._created_tables
+            or not self._db_path.exists()
+        ):
             return 0 if entity in self._catalog.entities else None
         con = open_duckdb(self._db_path, read_only=True)
         try:
@@ -346,7 +357,11 @@ class FileExportConnector:
         if entity not in self._catalog.entities:
             raise KeyError(f"Entity {entity!r} not found in file_export {self.system_name!r}")
         duck_table = self._table_map.get(entity)
-        if duck_table is None or not self._db_path.exists():
+        if (
+            duck_table is None
+            or duck_table not in self._created_tables
+            or not self._db_path.exists()
+        ):
             return
 
         cap = max(1, int(max_rows)) if max_rows is not None else None
@@ -446,6 +461,7 @@ class FileExportConnector:
 
         con = open_duckdb(self._db_path)
         try:
+            duck_table = self._ensure_duckdb_table_exists(con, entity, entity_schema)
             table_cols = self._ensure_duckdb_columns(con, duck_table, batch)
             table_col_set = set(table_cols)
 
@@ -634,7 +650,11 @@ class FileExportConnector:
         if entity not in self._catalog.entities:
             return
         duck_table = self._table_map.get(entity)
-        if duck_table is None or not self._db_path.exists():
+        if (
+            duck_table is None
+            or duck_table not in self._created_tables
+            or not self._db_path.exists()
+        ):
             return
         pk_col = self._catalog.entities[entity].primary_key
 
@@ -670,7 +690,11 @@ class FileExportConnector:
 
     def _read_entity_rows_for_export(self, entity: str) -> tuple[list[str], list[dict[str, Any]]]:
         duck_table = self._table_map.get(entity)
-        if duck_table is None or not self._db_path.exists():
+        if (
+            duck_table is None
+            or duck_table not in self._created_tables
+            or not self._db_path.exists()
+        ):
             ent = self._catalog.entities[entity]
             return [f.name for f in ent.fields if f.name != "__row_id"], []
 
@@ -694,7 +718,7 @@ class FileExportConnector:
         self, con: duckdb.DuckDBPyConnection | None, entity: str
     ) -> list[str]:
         duck_table = self._table_map.get(entity)
-        if duck_table is None or con is None:
+        if duck_table is None or duck_table not in self._created_tables or con is None:
             ent = self._catalog.entities[entity]
             return [f.name for f in ent.fields if f.name != "__row_id"]
         info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
@@ -713,7 +737,12 @@ class FileExportConnector:
         chunk_size: int = _EXPORT_CHUNK_SIZE,
     ):
         duck_table = self._table_map.get(entity)
-        if duck_table is None or con is None or not cols:
+        if (
+            duck_table is None
+            or duck_table not in self._created_tables
+            or con is None
+            or not cols
+        ):
             return
         select_sql = ", ".join(_quote_ident(c) for c in cols)
         rel = con.sql(f"SELECT {select_sql} FROM {_quote_ident(duck_table)}")
