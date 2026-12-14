@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
+import re
 import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
+from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import (
     CredentialExpiredError,
     LazyDescribingConnector,
@@ -19,8 +25,9 @@ from gtadx.connectors.base import (
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
+from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
-from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan
+from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
 from gtadx.engine.state import RecordStatus, StateStore, WALAction
@@ -46,7 +53,8 @@ from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
-from gtadx.schema.ir import MappingSpec, SchemaCatalog
+from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog
 
 
 class MigrationResult(BaseModel):
@@ -67,15 +75,152 @@ class MigrationResult(BaseModel):
     sequence_gap_warnings: list[str] = Field(default_factory=list)
 
 
+def get_run_stage_db_path(run_id: str, settings: RuntimeSettings | None = None) -> Path:
+    """Return canonical per-run disk DuckDB staging path inside configured temp_dir."""
+    cfg = settings or RuntimeSettings.from_env()
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_id).strip("._") or "run"
+    return cfg.temp_dir / f"run_{safe_id}_stage.duckdb"
+
+
+def cleanup_run_stage_db(run_id: str, settings: RuntimeSettings | None = None) -> None:
+    """Remove per-run DuckDB staging file and any WAL/temp sidecars safely."""
+    db_path = get_run_stage_db_path(run_id, settings=settings)
+    for suffix_path in (
+        db_path,
+        Path(f"{db_path}.wal"),
+        Path(f"{db_path}.tmp"),
+        db_path.with_suffix(".duckdb.wal"),
+    ):
+        with contextlib.suppress(OSError):
+            suffix_path.unlink(missing_ok=True)
+
+
+def _cast_null_columns(tbl: pa.Table, schema_hint: EntitySchema | None = None) -> pa.Table:
+    """Promote Arrow null-typed columns to concrete types so multi-chunk DuckDB inserts align."""
+    has_null_type = any(pa.types.is_null(f.type) for f in tbl.schema)
+    if not has_null_type:
+        return tbl
+    hint_arrow = entity_to_arrow_schema(schema_hint) if schema_hint is not None else None
+    new_fields: list[pa.Field] = []
+    new_cols: list[pa.Array] = []
+    for idx, field in enumerate(tbl.schema):
+        col = tbl.column(idx)
+        if pa.types.is_null(field.type):
+            tgt_type: pa.DataType = pa.string()
+            if hint_arrow is not None and field.name in hint_arrow.names:
+                tgt_type = hint_arrow.field(field.name).type
+            new_fields.append(pa.field(field.name, tgt_type, nullable=True))
+            new_cols.append(col.cast(tgt_type))
+        else:
+            new_fields.append(field)
+            new_cols.append(col)
+    return pa.Table.from_arrays(new_cols, schema=pa.schema(new_fields))
+
+
+def _compute_in_scope_links(
+    source_catalog: SchemaCatalog,
+    target_catalog: SchemaCatalog,
+    mapping: MappingSpec,
+) -> list[dict[str, str]]:
+    """Compute complete deduplicated FK links across all selected entities in mapping."""
+    in_scope_sources = {em.source_entity for em in mapping.entities}
+    target_to_source = {em.target_entity: em.source_entity for em in mapping.entities}
+    em_by_source = {em.source_entity: em for em in mapping.entities}
+
+    seen: set[tuple[str, str, str, str]] = set()
+    for em in mapping.entities:
+        src_ent = source_catalog.entities.get(em.source_entity)
+        if src_ent is not None:
+            for fk in src_ent.foreign_keys:
+                if fk.target_entity in in_scope_sources:
+                    seen.add(
+                        (
+                            em.source_entity,
+                            fk.source_field,
+                            fk.target_entity,
+                            fk.target_field,
+                        )
+                    )
+        tgt_ent = target_catalog.entities.get(em.target_entity)
+        if tgt_ent is not None:
+            tgt_to_src_field = {
+                fm.target_field: fm.source_field for fm in em.field_mappings if fm.source_field
+            }
+            for fk in tgt_ent.foreign_keys:
+                parent_src = target_to_source.get(fk.target_entity)
+                if parent_src is None:
+                    continue
+                child_field = tgt_to_src_field.get(fk.source_field, fk.source_field)
+                parent_em = em_by_source.get(parent_src)
+                parent_fld = fk.target_field
+                if parent_em is not None:
+                    p_rev = {
+                        fm.target_field: fm.source_field
+                        for fm in parent_em.field_mappings
+                        if fm.source_field
+                    }
+                    parent_fld = p_rev.get(fk.target_field, fk.target_field)
+                seen.add((em.source_entity, child_field, parent_src, parent_fld))
+
+    return [
+        {
+            "child_entity": c_ent,
+            "child_field": c_fld,
+            "parent_entity": p_ent,
+            "parent_field": p_fld,
+        }
+        for c_ent, c_fld, p_ent, p_fld in sorted(seen)
+    ]
+
+
+def _split_phases_into_waves(phases: list[WritePhase]) -> list[list[WritePhase]]:
+    """Group independent insert phases into parallel waves while keeping topological/patch order."""
+    waves: list[list[WritePhase]] = []
+    cur_wave: list[WritePhase] = []
+    cur_wave_entities: set[str] = set()
+    completed_insert_entities: set[str] = set()
+
+    for phase in phases:
+        if phase.mode != "insert":
+            if cur_wave:
+                waves.append(cur_wave)
+                completed_insert_entities.update(cur_wave_entities)
+                cur_wave = []
+                cur_wave_entities = set()
+            waves.append([phase])
+            if phase.mode == "atomic_graph":
+                completed_insert_entities.update(phase.cluster_entities)
+            continue
+
+        deps = set(phase.depends_on_entities)
+        deps_in_cur = bool(deps & cur_wave_entities)
+        unmet_deps = not deps.issubset(completed_insert_entities | {phase.entity})
+        if ((phase.entity in cur_wave_entities) or deps_in_cur or unmet_deps) and cur_wave:
+            waves.append(cur_wave)
+            completed_insert_entities.update(cur_wave_entities)
+            cur_wave = []
+            cur_wave_entities = set()
+        cur_wave.append(phase)
+        cur_wave_entities.add(phase.entity)
+
+    if cur_wave:
+        waves.append(cur_wave)
+    return waves
+
+
 def redact_proposals_for_ui(proposals: list[MergeProposal]) -> list[dict[str, Any]]:
-    """Serialize MergeProposals with sensitive PII masked in before_records and golden_record."""
+    """Serialize MergeProposals with capped redacted samples and cluster totals."""
     out: list[dict[str, Any]] = []
     for p in proposals:
         d = p.model_dump(mode="json")
         if d.get("before_records"):
-            d["before_records"] = [_mask_pii_fields(r) for r in d["before_records"]]
+            d["before_records"] = [_mask_pii_fields(r) for r in d["before_records"][:5]]
         if d.get("golden_record"):
             d["golden_record"] = _mask_pii_fields(d["golden_record"])
+        if d.get("total_records_in_cluster") is None:
+            d["total_records_in_cluster"] = len(d.get("merged_source_ids") or []) or len(
+                d.get("before_records") or []
+            )
         out.append(d)
     return out
 
@@ -108,6 +253,7 @@ def build_schema_gate_artifact(
         "target_catalog": target_catalog.model_dump(mode="json"),
         "mapping": mapping_payload,
         "plan": plan.model_dump(mode="json"),
+        "in_scope_links": _compute_in_scope_links(source_catalog, target_catalog, mapping),
     }
 
 
@@ -165,6 +311,17 @@ class MigrationRunner:
         self.dispatcher = dispatcher or BulkDispatcher()
         self.event_bus = event_bus or EventBus()
         self.self_healer = self_healer or QuarantineSelfHealer(dispatcher=self.dispatcher)
+        self._stage_paths: dict[str, Path] = {}
+
+    def cleanup_stage(self, run_id: str) -> None:
+        """Delete the per-run DuckDB staging database for a finished or evicted run."""
+        self._stage_paths.pop(run_id, None)
+        cleanup_run_stage_db(run_id)
+
+    def close(self) -> None:
+        """Clean up any run-scoped DuckDB staging databases tracked by this runner."""
+        for run_id in list(self._stage_paths.keys()):
+            self.cleanup_stage(run_id)
 
     def _emit(
         self,
@@ -412,19 +569,30 @@ class MigrationRunner:
         if plan.blocking_warnings:
             raise ValueError("; ".join(plan.blocking_warnings))
 
-        # --- Stage 2: PROFILING (Normalize & Golden-Record Dedup) -> Gate 2 ---
+        # --- Stage 2: PROFILING (Single-Pass Disk-Staged DuckDB) -> Gate 2 ---
         self.state.upsert_run(
             run_id=active_run_id,
             state=RunState.PROFILING,
             source_name=source_catalog.system_name,
             target_name=target_catalog.system_name,
         )
+        cfg = RuntimeSettings.from_env()
+        cfg.temp_dir.mkdir(parents=True, exist_ok=True)
+        stage_db_path = get_run_stage_db_path(active_run_id, cfg)
+        self._stage_paths[active_run_id] = stage_db_path
+
+        chunk_size = 10_000
+        idx_by_source: dict[str, int] = {
+            em.source_entity: idx for idx, em in enumerate(mapping.entities, start=1)
+        }
         hygiene_by_source: dict[str, HygieneOutput] = {}
-        cleansed_by_source: dict[str, pa.Table] = {}
-        fuzzy_cfg_by_source: dict[str, tuple[list[str], str | None, float, str]] = {}
+        fuzzy_cfg_by_source: dict[
+            str, tuple[list[str], str | None, list[str], float, str, EntitySchema]
+        ] = {}
         raw_source_counts: dict[str, int] = {}
         excluded_by_rule_counts: dict[str, int] = {}
         merged_duplicate_counts: dict[str, int] = {}
+        clean_row_counts: dict[str, int] = {}
         total_clean_counts = {
             "country_standardized": 0,
             "numeric_cleaned": 0,
@@ -433,422 +601,896 @@ class MigrationRunner:
         all_proposals: list[MergeProposal] = []
         entity_warnings: list[dict[str, str]] = []
         rule_engine = BusinessRuleEngine()
-        read_sem = asyncio.Semaphore(6)
+        duck_write_lock = asyncio.Lock()
 
-        async def _safe_read_source(src_name: str) -> tuple[str, pa.Table | None, str | None]:
-            async with read_sem:
-                try:
-                    tbl = await _read_all_batches(source, src_name)
-                    return src_name, tbl, None
-                except CredentialExpiredError:
-                    raise
-                except (httpx.HTTPStatusError, UpstreamNetworkError) as exc:
-                    msg = f"Could not read source table {src_name!r}: {exc}"
-                    logging.getLogger(__name__).warning(msg)
-                    return src_name, None, msg
-                except Exception as exc:
-                    msg = f"Skipped restricted or unreadable table {src_name!r}: {exc}"
-                    logging.getLogger(__name__).warning(msg)
-                    return src_name, None, msg
-
-        source_read_results = await asyncio.gather(
-            *(_safe_read_source(em.source_entity) for em in mapping.entities)
-        )
-        raw_by_source: dict[str, pa.Table | None] = {}
-        for s_name, raw_tbl, warn_msg in source_read_results:
-            raw_by_source[s_name] = raw_tbl
-            if warn_msg:
-                entity_warnings.append({"entity": s_name, "reason": warn_msg})
-
-        for entity_map in mapping.entities:
-            src_name = entity_map.source_entity
-            src_schema = source_catalog.entities[src_name]
-            tgt_schema = target_catalog.entities.get(entity_map.target_entity)
-            raw_tbl = raw_by_source.get(src_name)
-            if raw_tbl is None:
-                raw_source_counts[src_name] = 0
-                excluded_by_rule_counts[src_name] = 0
-                merged_duplicate_counts[src_name] = 0
-                continue
-
-            raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
-            raw_source_counts[src_name] = raw_tbl.num_rows
-            if tgt_schema is not None:
-                raw_tbl, ent_clean_counts = standardize_table_for_mapping(
-                    raw_tbl,
-                    mapping=entity_map,
-                    target_schema=tgt_schema,
-                    source_schema=src_schema,
+        stage_con = open_duckdb(stage_db_path, settings=cfg)
+        try:
+            stage_con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS _stage_meta (
+                    idx INTEGER PRIMARY KEY,
+                    source_entity VARCHAR,
+                    raw_table VARCHAR,
+                    clean_table VARCHAR,
+                    raw_rows BIGINT,
+                    excluded_rows BIGINT,
+                    merged_rows BIGINT,
+                    clean_rows BIGINT,
+                    country_cnt BIGINT,
+                    numeric_cnt BIGINT,
+                    dates_cnt BIGINT,
+                    rules_hash VARCHAR,
+                    vetoes_hash VARCHAR,
+                    proposals_json VARCHAR,
+                    entity_warning VARCHAR,
+                    extracted TINYINT,
+                    cleaned TINYINT
                 )
-                for k, v in ent_clean_counts.items():
-                    total_clean_counts[k] = total_clean_counts.get(k, 0) + v
-            excluded_cnt = 0
-            if entity_map.business_rules:
-                rules = [BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules]
-                raw_tbl, excluded_cnt = rule_engine.apply_rules(table=raw_tbl, rules=rules)
-            excluded_by_rule_counts[src_name] = excluded_cnt
-            resolved_fuzzy_fields, resolved_blocking, resolved_scope = resolve_dedup_config(
-                entity_map, src_schema, list(raw_tbl.column_names)
+                """
             )
-            hints = {
-                f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
+            existing_tables = {
+                str(r[0])
+                for r in stage_con.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+                ).fetchall()
             }
-            cleansed = cleanse_table(
-                raw_tbl,
-                semantic_hints=hints,
-                match_columns=resolved_fuzzy_fields or None,
-            )
-            cleansed_by_source[src_name] = cleansed
-            fuzzy_cfg_by_source[src_name] = (
-                resolved_fuzzy_fields,
-                resolved_blocking,
-                resolved_scope,
-                entity_map.fuzzy_threshold,
-                src_schema.primary_key,
-                src_schema,
-            )
-            excluded_set = set(entity_map.excluded_cluster_ids)
-            included_set = set(entity_map.included_cluster_ids)
-            dedup_out = self.deduplicator.deduplicate(
-                entity=src_name,
-                table=cleansed,
-                primary_key=src_schema.primary_key,
-                fuzzy_fields=resolved_fuzzy_fields,
-                blocking_field=resolved_blocking,
-                threshold=entity_map.fuzzy_threshold,
-                excluded_cluster_ids=excluded_set or None,
-                included_cluster_ids=included_set or None,
-                exact_scope_fields=resolved_scope or None,
-                entity_schema=src_schema,
-            )
-            hygiene_by_source[src_name] = dedup_out
-            merged_duplicate_counts[src_name] = (
-                dedup_out.input_row_count - dedup_out.output_row_count
-            )
-            all_proposals.extend(dedup_out.proposals)
-            self.state.record_hygiene_lineage(
-                run_id=active_run_id,
-                entity=src_name,
-                golden_to_merged=dedup_out.golden_to_merged,
-            )
+            meta_rows = stage_con.execute("SELECT * FROM _stage_meta").fetchall()
+            meta_cols = [d[0] for d in stage_con.description]
+            meta_by_source: dict[str, dict[str, Any]] = {}
+            for mr in meta_rows:
+                rec = dict(zip(meta_cols, mr, strict=True))
+                meta_by_source[str(rec["source_entity"])] = rec
 
-        hygiene_artifact = build_hygiene_gate_artifact(
-            raw_counts=raw_source_counts,
-            excluded_by_rule=excluded_by_rule_counts,
-            merged_duplicates=merged_duplicate_counts,
-            mapping=mapping,
-            auto_clean_counts=total_clean_counts,
-            proposals=all_proposals,
-            entity_warnings=entity_warnings,
-        )
-        paused = self._check_or_auto_approve(
-            run_id=active_run_id,
-            gate=GateName.HYGIENE_APPROVAL,
-            paused_state=RunState.AWAITING_HYGIENE_APPROVAL,
-            artifact_payload=hygiene_artifact,
-            auto_approve=auto_approve,
-        )
-        if paused is not None:
-            paused.plan = plan
-            paused.merge_proposals = all_proposals
-            return paused
+            # Single-pass bounded concurrent extraction into raw_{idx} tables on disk
+            extract_sem = asyncio.Semaphore(4)
 
-        # Also honor any excluded_cluster_ids passed via Gate 2 approve policy_overrides
-        g2_hash = compute_artifact_hash(hygiene_artifact)
-        g2_decision = self.ledger.has_valid_approval(
-            run_id=active_run_id,
-            gate=GateName.HYGIENE_APPROVAL,
-            expected_hash=g2_hash,
-        )
-        override_excluded = set(
-            (g2_decision.policy_overrides or {}).get("excluded_cluster_ids", [])
-            if g2_decision is not None
-            else []
-        )
-        if override_excluded:
-            for em in mapping.entities:
-                src_name = em.source_entity
-                if src_name not in cleansed_by_source:
-                    continue
-                combined_excl = set(em.excluded_cluster_ids) | override_excluded
-                combined_incl = set(em.included_cluster_ids) - override_excluded
-                f_fields, blk, scope_flds, thresh, src_pk, src_ent_schema = fuzzy_cfg_by_source[
-                    src_name
-                ]
-                re_dedup = self.deduplicator.deduplicate(
-                    entity=src_name,
-                    table=cleansed_by_source[src_name],
-                    primary_key=src_pk,
-                    fuzzy_fields=f_fields,
-                    blocking_field=blk,
-                    threshold=thresh,
-                    excluded_cluster_ids=combined_excl,
-                    included_cluster_ids=combined_incl or None,
-                    exact_scope_fields=scope_flds or None,
-                    entity_schema=src_ent_schema,
-                )
-                hygiene_by_source[src_name] = re_dedup
-                merged_duplicate_counts[src_name] = (
-                    re_dedup.input_row_count - re_dedup.output_row_count
-                )
-                self.state.record_hygiene_lineage(
-                    run_id=active_run_id,
-                    entity=src_name,
-                    golden_to_merged=re_dedup.golden_to_merged,
-                )
-
-        # --- Stage 3: SIMULATING (Pre-Flight Blast Radius & Sequence Guard) -> Gate 3 ---
-        self.state.upsert_run(
-            run_id=active_run_id,
-            state=RunState.SIMULATING,
-            source_name=source_catalog.system_name,
-            target_name=target_catalog.system_name,
-        )
-        estimated_counts = {
-            src_name: h.output_row_count for src_name, h in hygiene_by_source.items()
-        }
-        blast_report = self.blast_analyzer.analyze(
-            target_catalog=target_catalog,
-            mapping=mapping,
-            estimated_row_counts=estimated_counts,
-            extra_side_effects=side_effects,
-        )
-
-        # Prepare transformed Arrow batches sorted by parent ID to avoid lock contention.
-        prepared_batches: dict[str, pa.Table] = {}
-        for entity_map in mapping.entities:
-            src_name = entity_map.source_entity
-            tgt_name = entity_map.target_entity
-            h_out = hygiene_by_source.get(src_name)
-            if h_out is None or h_out.cleaned_table.num_rows == 0:
-                continue
-            src_schema = source_catalog.entities[src_name]
-            tgt_schema = target_catalog.entities[tgt_name]
-            parent_fk_field = (
-                tgt_schema.foreign_keys[0].source_field if tgt_schema.foreign_keys else None
-            )
-            prepared_batches[tgt_name] = self.transformer.transform_and_dedup(
-                source_table=h_out.cleaned_table,
-                source_pk=src_schema.primary_key,
-                mapping=entity_map,
-                target_schema=tgt_schema,
-                parent_sort_field=parent_fk_field,
-            )
-
-        paused = self._check_or_auto_approve(
-            run_id=active_run_id,
-            gate=GateName.EXECUTION_APPROVAL,
-            paused_state=RunState.AWAITING_EXECUTION_APPROVAL,
-            artifact_payload=blast_report.model_dump(mode="json"),
-            auto_approve=auto_approve,
-        )
-        if paused is not None:
-            paused.plan = plan
-            paused.merge_proposals = all_proposals
-            paused.blast_radius = blast_report
-            return paused
-
-        # --- Stage 4: EXECUTING (Cycle-Broken Two-Phase Load + Quarantine Cascade) ---
-        self.state.upsert_run(
-            run_id=active_run_id,
-            state=RunState.EXECUTING,
-            source_name=source_catalog.system_name,
-            target_name=target_catalog.system_name,
-        )
-
-        # Cache Phase 1 source rows keyed by (target_entity, golden_source_id) for Phase 2 PATCH.
-        cached_rows_by_target: dict[str, dict[str, dict[str, Any]]] = {}
-        quarantined_or_blocked_counts: dict[str, int] = {
-            em.source_entity: 0 for em in mapping.entities
-        }
-        expected_written_for_reconcile: dict[str, pa.Table] = {}
-
-        for phase in plan.phases:
-            entity_map = mapping.by_target(phase.entity)
-            if entity_map is None:
-                continue
-            tgt_schema = target_catalog.entities[phase.entity]
-            src_name = entity_map.source_entity
-            h_out = hygiene_by_source.get(src_name)
-
-            if phase.mode == "insert":
-                batch = prepared_batches.get(phase.entity)
-                if batch is None or batch.num_rows == 0:
-                    continue
-
-                rows = batch.to_pylist()
-                cached_rows_by_target[phase.entity] = {str(r["__source_id"]): dict(r) for r in rows}
-
-                sendable_rows: list[dict[str, Any]] = []
-                already_succeeded_rows: list[dict[str, Any]] = []
-                deferred_set = set(phase.deferred_fk_fields)
-
-                for row in rows:
-                    raw_row = dict(row)
-                    golden_sid = str(row["__source_id"])
-                    if (
-                        self.state.get_record_status(active_run_id, src_name, golden_sid)
-                        == RecordStatus.SUCCEEDED
-                    ):
-                        already_succeeded_rows.append(raw_row)
-                        continue
-                    # Check non-deferred FK edges for parent quarantine/block before calling target!
-                    blocked_reason: str | None = None
-                    for fk in tgt_schema.foreign_keys:
-                        if fk.source_field in deferred_set:
-                            continue
-                        raw_parent_ref = row.get(fk.source_field)
-                        if raw_parent_ref is None:
-                            continue
-                        parent_map = mapping.by_target(fk.target_entity)
-                        if parent_map is None:
-                            continue
-                        parent_src_entity = parent_map.source_entity
-                        resolved_parent_golden = self.state.resolve_golden_source_id(
-                            active_run_id, parent_src_entity, str(raw_parent_ref)
-                        )
-                        parent_status = self.state.get_record_status(
-                            active_run_id, parent_src_entity, resolved_parent_golden
-                        )
-                        if parent_status in {
-                            RecordStatus.QUARANTINED,
-                            RecordStatus.BLOCKED_ON_PARENT,
-                            RecordStatus.REJECTED,
-                        }:
-                            blocked_reason = (
-                                f"Blocked on parent {fk.target_entity} "
-                                f"(source_id={resolved_parent_golden}, "
-                                f"status={parent_status.value})"
-                            )
-                            break
-
-                        # Translate source FK ID -> minted target surrogate ID via key_map.
-                        target_parent_id = self.state.lookup_target_id(
-                            active_run_id, parent_src_entity, str(raw_parent_ref)
-                        )
-                        if target_parent_id is not None:
-                            row[fk.source_field] = _coerce_fk_value(
-                                target_parent_id, tgt_schema, fk.source_field
-                            )
-
-                    if blocked_reason is not None:
-                        self.state.set_record_state(
-                            run_id=active_run_id,
-                            entity=src_name,
-                            source_id=golden_sid,
-                            status=RecordStatus.BLOCKED_ON_PARENT,
-                            error_message=blocked_reason,
-                            payload=raw_row,
-                        )
-                        quarantined_or_blocked_counts[src_name] += 1
-                        continue
-
-                    # Null out deferred cyclic FK fields for Phase 1 insert.
-                    for df in phase.deferred_fk_fields:
-                        if df in row:
-                            row[df] = None
-                    sendable_rows.append(row)
-
-                if sendable_rows:
-                    send_table = pa.Table.from_pylist(sendable_rows)
-                    write_mode = (
-                        "upsert"
-                        if tgt_schema.supports_upsert and tgt_schema.external_id_field
-                        else "insert"
+            async def _extract_entity_to_stage(
+                idx: int, src_name: str
+            ) -> tuple[int, str, str, int, str | None]:
+                prev = meta_by_source.get(src_name)
+                raw_tbl_name = f"raw_{idx}"
+                if (
+                    prev is not None
+                    and int(prev.get("extracted") or 0) == 1
+                    and (prev.get("entity_warning") or (raw_tbl_name in existing_tables))
+                ):
+                    return (
+                        idx,
+                        src_name,
+                        str(prev.get("raw_table") or raw_tbl_name),
+                        int(prev.get("raw_rows") or 0),
+                        prev.get("entity_warning"),
                     )
-                    results = await self.dispatcher.dispatch_batch(
-                        run_id=active_run_id,
-                        connector=target,
-                        entity=phase.entity,
-                        batch=send_table,
-                        mode=write_mode,
-                        id_field=tgt_schema.primary_key,
-                        external_id_field=tgt_schema.external_id_field,
-                    )
-                    succeeded_rows: list[dict[str, Any]] = []
-                    row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
-                    for res in results:
-                        merged_ids = (
-                            h_out.golden_to_merged.get(res.source_id, [res.source_id])
-                            if h_out is not None
-                            else [res.source_id]
-                        )
-                        if res.status == "SUCCEEDED" and res.target_id is not None:
-                            self.state.put_key_mapping(
-                                run_id=active_run_id,
-                                source_entity=src_name,
-                                source_ids=merged_ids,
-                                golden_source_id=res.source_id,
-                                target_entity=phase.entity,
-                                target_id=res.target_id,
-                            )
-                            self.state.set_record_state(
-                                run_id=active_run_id,
-                                entity=src_name,
-                                source_id=res.source_id,
-                                status=RecordStatus.SUCCEEDED,
-                                target_id=res.target_id,
-                                payload=row_lookup.get(res.source_id),
-                            )
-                            self.state.append_wal(
-                                run_id=active_run_id,
-                                action=WALAction.INSERT,
-                                target_entity=phase.entity,
-                                target_id=res.target_id,
-                                source_id=res.source_id,
-                            )
-                            succeeded_rows.append(row_lookup[res.source_id])
-                        else:
-                            self.state.set_record_state(
-                                run_id=active_run_id,
-                                entity=src_name,
-                                source_id=res.source_id,
-                                status=RecordStatus.QUARANTINED,
-                                error_message=res.error,
-                                payload=row_lookup.get(res.source_id),
-                            )
-                            quarantined_or_blocked_counts[src_name] += 1
-                            self._emit(
-                                active_run_id,
-                                RunEventType.ROW_QUARANTINED,
-                                {
-                                    "entity": src_name,
-                                    "source_id": res.source_id,
-                                    "error": res.error,
-                                },
-                            )
 
+                src_schema = source_catalog.entities[src_name]
+                async with extract_sem:
+                    raw_rows_total = 0
+                    created = False
+                    try:
+                        async for raw_chunk in source.read_batches(src_name, batch_size=chunk_size):
+                            if raw_chunk.num_rows == 0:
+                                continue
+                            padded = _cast_null_columns(
+                                pad_missing_source_fields(raw_chunk, src_schema),
+                                src_schema,
+                            )
+                            async with duck_write_lock:
+                                stage_con.register("_m7_ext_chunk", padded)
+                                try:
+                                    if not created:
+                                        stage_con.execute(
+                                            f'CREATE OR REPLACE TABLE "{raw_tbl_name}" '
+                                            "AS SELECT * FROM _m7_ext_chunk"
+                                        )
+                                        created = True
+                                    else:
+                                        stage_con.execute(
+                                            f'INSERT INTO "{raw_tbl_name}" BY NAME '
+                                            "SELECT * FROM _m7_ext_chunk"
+                                        )
+                                finally:
+                                    stage_con.unregister("_m7_ext_chunk")
+                            raw_rows_total += padded.num_rows
+
+                        if not created:
+                            empty_tbl = _cast_null_columns(
+                                pad_missing_source_fields(pa.Table.from_pylist([]), src_schema),
+                                src_schema,
+                            )
+                            async with duck_write_lock:
+                                stage_con.register("_m7_ext_empty", empty_tbl)
+                                try:
+                                    stage_con.execute(
+                                        f'CREATE OR REPLACE TABLE "{raw_tbl_name}" '
+                                        "AS SELECT * FROM _m7_ext_empty"
+                                    )
+                                finally:
+                                    stage_con.unregister("_m7_ext_empty")
+                        return idx, src_name, raw_tbl_name, raw_rows_total, None
+                    except CredentialExpiredError:
+                        raise
+                    except (httpx.HTTPStatusError, UpstreamNetworkError) as exc:
+                        msg = f"Could not read source table {src_name!r}: {exc}"
+                        logging.getLogger(__name__).warning(msg)
+                        async with duck_write_lock:
+                            stage_con.execute(f'DROP TABLE IF EXISTS "{raw_tbl_name}"')
+                        return idx, src_name, "", 0, msg
+                    except Exception as exc:
+                        msg = f"Skipped restricted or unreadable table {src_name!r}: {exc}"
+                        logging.getLogger(__name__).warning(msg)
+                        async with duck_write_lock:
+                            stage_con.execute(f'DROP TABLE IF EXISTS "{raw_tbl_name}"')
+                        return idx, src_name, "", 0, msg
+
+            extract_results = await asyncio.gather(
+                *(
+                    _extract_entity_to_stage(idx_by_source[em.source_entity], em.source_entity)
+                    for em in mapping.entities
+                )
+            )
+            extracted_by_source: dict[str, tuple[int, str, int, str | None]] = {
+                s_name: (e_idx, r_tbl, r_cnt, warn_m)
+                for e_idx, s_name, r_tbl, r_cnt, warn_m in extract_results
+            }
+
+            def _materialize_clean_from_raw(
+                *,
+                idx: int,
+                entity_map: Any,
+                override_excl: set[str] | None = None,
+                override_incl: set[str] | None = None,
+            ) -> tuple[HygieneOutput, int, dict[str, int]]:
+                src_name = entity_map.source_entity
+                src_schema = source_catalog.entities[src_name]
+                tgt_schema = target_catalog.entities.get(entity_map.target_entity)
+                raw_tbl_name = f"raw_{idx}"
+                norm_tbl_name = f"norm_{idx}"
+                clean_tbl_name = f"clean_{idx}"
+
+                rules = (
+                    [BusinessRuleSpec.model_validate(r) for r in entity_map.business_rules]
+                    if entity_map.business_rules
+                    else []
+                )
+                ent_clean_totals = {
+                    "country_standardized": 0,
+                    "numeric_cleaned": 0,
+                    "dates_standardized": 0,
+                }
+                excluded_cnt = 0
+                resolved_cfg: tuple[list[str], str | None, list[str]] | None = None
+                hints = {
+                    f.name: f.semantic_hint
+                    for f in src_schema.fields
+                    if f.semantic_hint is not None
+                }
+
+                norm_created = False
+                read_cur = stage_con.cursor()
+                rel = read_cur.sql(f'SELECT * FROM "{raw_tbl_name}"')
+                reader = (
+                    rel.to_arrow_reader(batch_size=chunk_size)
+                    if hasattr(rel, "to_arrow_reader")
+                    else rel.fetch_record_batch(chunk_size)
+                )
+                try:
+                    for batch in reader:
+                        if batch.num_rows == 0:
+                            continue
+                        chunk_tbl = pa.Table.from_batches([batch])
+                        if tgt_schema is not None:
+                            chunk_tbl, c_counts = standardize_table_for_mapping(
+                                chunk_tbl,
+                                mapping=entity_map,
+                                target_schema=tgt_schema,
+                                source_schema=src_schema,
+                            )
+                            for k, v in c_counts.items():
+                                ent_clean_totals[k] = ent_clean_totals.get(k, 0) + v
+                        if rules:
+                            chunk_tbl, chunk_excl = rule_engine.apply_rules(
+                                table=chunk_tbl, rules=rules
+                            )
+                            excluded_cnt += chunk_excl
+                        if resolved_cfg is None:
+                            resolved_cfg = resolve_dedup_config(
+                                entity_map, src_schema, list(chunk_tbl.column_names)
+                            )
+                        cleansed_chunk = cleanse_table(
+                            chunk_tbl,
+                            semantic_hints=hints,
+                            match_columns=resolved_cfg[0] or None,
+                        )
+                        cleansed_chunk = _cast_null_columns(cleansed_chunk, src_schema)
+                        stage_con.register("_m7_norm_chunk", cleansed_chunk)
+                        try:
+                            if not norm_created:
+                                stage_con.execute(
+                                    f'CREATE OR REPLACE TABLE "{norm_tbl_name}" '
+                                    "AS SELECT * FROM _m7_norm_chunk"
+                                )
+                                norm_created = True
+                            else:
+                                stage_con.execute(
+                                    f'INSERT INTO "{norm_tbl_name}" BY NAME '
+                                    "SELECT * FROM _m7_norm_chunk"
+                                )
+                        finally:
+                            stage_con.unregister("_m7_norm_chunk")
+                finally:
+                    read_cur.close()
+
+                if resolved_cfg is None:
+                    resolved_cfg = resolve_dedup_config(
+                        entity_map, src_schema, [f.name for f in src_schema.fields]
+                    )
+                resolved_fuzzy, resolved_blocking, resolved_scope = resolved_cfg
+                fuzzy_cfg_by_source[src_name] = (
+                    resolved_fuzzy,
+                    resolved_blocking,
+                    resolved_scope,
+                    entity_map.fuzzy_threshold,
+                    src_schema.primary_key,
+                    src_schema,
+                )
+
+                if not norm_created:
+                    stage_con.execute(
+                        f'CREATE OR REPLACE TABLE "{clean_tbl_name}" '
+                        f'AS SELECT * FROM "{raw_tbl_name}" WHERE FALSE'
+                    )
+                    out = HygieneOutput(
+                        cleaned_table=None,
+                        staged_table=clean_tbl_name,
+                        proposals=[],
+                        source_to_golden={},
+                        golden_to_merged={},
+                        input_row_count=0,
+                        output_row_count=0,
+                    )
+                    return out, excluded_cnt, ent_clean_totals
+
+                excl_set = set(entity_map.excluded_cluster_ids) | (override_excl or set())
+                incl_set = set(entity_map.included_cluster_ids)
+                if override_incl is not None:
+                    incl_set = override_incl
+                elif override_excl:
+                    incl_set -= override_excl
+
+                dedup_out = self.deduplicator.deduplicate_duckdb(
+                    con=stage_con,
+                    entity=src_name,
+                    source_table=norm_tbl_name,
+                    dest_table=clean_tbl_name,
+                    primary_key=src_schema.primary_key,
+                    fuzzy_fields=resolved_fuzzy,
+                    blocking_field=resolved_blocking,
+                    threshold=entity_map.fuzzy_threshold,
+                    excluded_cluster_ids=excl_set or None,
+                    included_cluster_ids=incl_set or None,
+                    exact_scope_fields=resolved_scope or None,
+                    entity_schema=src_schema,
+                    chunk_size=chunk_size,
+                )
+                stage_con.execute(f'DROP TABLE IF EXISTS "{norm_tbl_name}"')
+                return dedup_out, excluded_cnt, ent_clean_totals
+
+            def _compute_hashes(em: Any) -> tuple[str, str]:
+                r_json = json.dumps(em.business_rules, sort_keys=True, default=str)
+                v_json = json.dumps(
+                    {
+                        "excluded": sorted(em.excluded_cluster_ids),
+                        "included": sorted(em.included_cluster_ids),
+                        "threshold": em.fuzzy_threshold,
+                        "fuzzy_fields": em.fuzzy_match_fields,
+                        "exact_scope": em.exact_scope_fields,
+                        "blocking": em.fuzzy_blocking_key,
+                    },
+                    sort_keys=True,
+                )
+                return (
+                    hashlib.sha256(r_json.encode("utf-8")).hexdigest()[:16],
+                    hashlib.sha256(v_json.encode("utf-8")).hexdigest()[:16],
+                )
+
+            total_tables = len(mapping.entities)
+            profiled_rows_total = 0
+            for prof_idx, entity_map in enumerate(mapping.entities, start=1):
+                src_name = entity_map.source_entity
+                src_schema = source_catalog.entities[src_name]
+                idx, r_tbl_name, raw_cnt, warn_msg = extracted_by_source[src_name]
+                clean_tbl_name = f"clean_{idx}"
+
+                if warn_msg:
+                    entity_warnings.append({"entity": src_name, "reason": warn_msg})
+                    raw_source_counts[src_name] = 0
+                    excluded_by_rule_counts[src_name] = 0
+                    merged_duplicate_counts[src_name] = 0
+                    clean_row_counts[src_name] = 0
+                    stage_con.execute(
+                        """
+                        INSERT OR REPLACE INTO _stage_meta VALUES
+                        (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, '', '', '[]', ?, 1, 1)
+                        """,
+                        [idx, src_name, r_tbl_name, clean_tbl_name, warn_msg],
+                    )
                     self._emit(
                         active_run_id,
-                        RunEventType.BATCH_PROGRESS,
+                        RunEventType.PROGRESS_UPDATED,
                         {
-                            "entity": phase.entity,
-                            "mode": "insert",
-                            "succeeded": len(succeeded_rows),
-                            "total": len(sendable_rows),
+                            "phase": "profiling",
+                            "completed_tables": prof_idx,
+                            "total_tables": total_tables,
+                            "current_entity": src_name,
+                            "rows_processed": profiled_rows_total,
                         },
                     )
-                    combined_succeeded = [*already_succeeded_rows, *succeeded_rows]
-                    if combined_succeeded:
-                        expected_written_for_reconcile[src_name] = pa.Table.from_pylist(
-                            combined_succeeded
-                        )
-                elif already_succeeded_rows:
-                    expected_written_for_reconcile[src_name] = pa.Table.from_pylist(
-                        already_succeeded_rows
+                    continue
+
+                raw_source_counts[src_name] = raw_cnt
+                profiled_rows_total += raw_cnt
+                r_hash, v_hash = _compute_hashes(entity_map)
+                prev = meta_by_source.get(src_name)
+                can_reuse_clean = (
+                    prev is not None
+                    and int(prev.get("cleaned") or 0) == 1
+                    and prev.get("rules_hash") == r_hash
+                    and prev.get("vetoes_hash") == v_hash
+                    and clean_tbl_name in existing_tables
+                )
+
+                if can_reuse_clean:
+                    excluded_cnt = int(prev.get("excluded_rows") or 0)
+                    merged_cnt = int(prev.get("merged_rows") or 0)
+                    clean_cnt = int(prev.get("clean_rows") or 0)
+                    total_clean_counts["country_standardized"] += int(prev.get("country_cnt") or 0)
+                    total_clean_counts["numeric_cleaned"] += int(prev.get("numeric_cnt") or 0)
+                    total_clean_counts["dates_standardized"] += int(prev.get("dates_cnt") or 0)
+                    raw_props = json.loads(str(prev.get("proposals_json") or "[]"))
+                    restored_props = [MergeProposal.model_validate(p) for p in raw_props]
+                    excluded_by_rule_counts[src_name] = excluded_cnt
+                    merged_duplicate_counts[src_name] = merged_cnt
+                    clean_row_counts[src_name] = clean_cnt
+                    all_proposals.extend(restored_props)
+                    resolved_cfg = resolve_dedup_config(
+                        entity_map, src_schema, [f.name for f in src_schema.fields]
+                    )
+                    fuzzy_cfg_by_source[src_name] = (
+                        resolved_cfg[0],
+                        resolved_cfg[1],
+                        resolved_cfg[2],
+                        entity_map.fuzzy_threshold,
+                        src_schema.primary_key,
+                        src_schema,
+                    )
+                    g_to_m: dict[str, list[str]] = {}
+                    for prop in restored_props:
+                        if not prop.excluded:
+                            g_to_m[prop.golden_source_id] = list(prop.merged_source_ids)
+                    hygiene_by_source[src_name] = HygieneOutput(
+                        cleaned_table=None,
+                        staged_table=clean_tbl_name,
+                        proposals=restored_props,
+                        source_to_golden={},
+                        golden_to_merged=g_to_m,
+                        input_row_count=max(0, raw_cnt - excluded_cnt),
+                        output_row_count=clean_cnt,
+                    )
+                else:
+                    dedup_out, excluded_cnt, ent_clean_cnts = _materialize_clean_from_raw(
+                        idx=idx, entity_map=entity_map
+                    )
+                    for k, v in ent_clean_cnts.items():
+                        total_clean_counts[k] = total_clean_counts.get(k, 0) + v
+                    merged_cnt = dedup_out.input_row_count - dedup_out.output_row_count
+                    excluded_by_rule_counts[src_name] = excluded_cnt
+                    merged_duplicate_counts[src_name] = merged_cnt
+                    clean_row_counts[src_name] = dedup_out.output_row_count
+                    hygiene_by_source[src_name] = dedup_out
+                    all_proposals.extend(dedup_out.proposals)
+                    self.state.record_hygiene_lineage(
+                        run_id=active_run_id,
+                        entity=src_name,
+                        golden_to_merged=dedup_out.golden_to_merged,
+                    )
+                    props_serialized = json.dumps(
+                        [p.model_dump(mode="json") for p in dedup_out.proposals], default=str
+                    )
+                    stage_con.execute(
+                        """
+                        INSERT OR REPLACE INTO _stage_meta VALUES
+                        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 1)
+                        """,
+                        [
+                            idx,
+                            src_name,
+                            r_tbl_name,
+                            clean_tbl_name,
+                            raw_cnt,
+                            excluded_cnt,
+                            merged_cnt,
+                            dedup_out.output_row_count,
+                            ent_clean_cnts.get("country_standardized", 0),
+                            ent_clean_cnts.get("numeric_cleaned", 0),
+                            ent_clean_cnts.get("dates_standardized", 0),
+                            r_hash,
+                            v_hash,
+                            props_serialized,
+                        ],
+                    )
+                    existing_tables.add(clean_tbl_name)
+
+                self._emit(
+                    active_run_id,
+                    RunEventType.PROGRESS_UPDATED,
+                    {
+                        "phase": "profiling",
+                        "completed_tables": prof_idx,
+                        "total_tables": total_tables,
+                        "current_entity": src_name,
+                        "rows_processed": profiled_rows_total,
+                    },
+                )
+
+            hygiene_artifact = build_hygiene_gate_artifact(
+                raw_counts=raw_source_counts,
+                excluded_by_rule=excluded_by_rule_counts,
+                merged_duplicates=merged_duplicate_counts,
+                mapping=mapping,
+                auto_clean_counts=total_clean_counts,
+                proposals=all_proposals,
+                entity_warnings=entity_warnings,
+            )
+            paused = self._check_or_auto_approve(
+                run_id=active_run_id,
+                gate=GateName.HYGIENE_APPROVAL,
+                paused_state=RunState.AWAITING_HYGIENE_APPROVAL,
+                artifact_payload=hygiene_artifact,
+                auto_approve=auto_approve,
+            )
+            if paused is not None:
+                paused.plan = plan
+                paused.merge_proposals = all_proposals
+                return paused
+
+            # Honor any excluded_cluster_ids passed via Gate 2 approve policy_overrides
+            g2_hash = compute_artifact_hash(hygiene_artifact)
+            g2_decision = self.ledger.has_valid_approval(
+                run_id=active_run_id,
+                gate=GateName.HYGIENE_APPROVAL,
+                expected_hash=g2_hash,
+            )
+            override_excluded = set(
+                (g2_decision.policy_overrides or {}).get("excluded_cluster_ids", [])
+                if g2_decision is not None
+                else []
+            )
+            if override_excluded:
+                for em in mapping.entities:
+                    src_name = em.source_entity
+                    if raw_source_counts.get(src_name, 0) == 0:
+                        continue
+                    idx = idx_by_source[src_name]
+                    re_dedup, _, _ = _materialize_clean_from_raw(
+                        idx=idx,
+                        entity_map=em,
+                        override_excl=override_excluded,
+                    )
+                    hygiene_by_source[src_name] = re_dedup
+                    clean_row_counts[src_name] = re_dedup.output_row_count
+                    merged_duplicate_counts[src_name] = (
+                        re_dedup.input_row_count - re_dedup.output_row_count
+                    )
+                    self.state.record_hygiene_lineage(
+                        run_id=active_run_id,
+                        entity=src_name,
+                        golden_to_merged=re_dedup.golden_to_merged,
                     )
 
-            elif phase.mode == "atomic_graph":
+            # --- Stage 3: SIMULATING (Pre-Flight Blast Radius & Sequence Guard) -> Gate 3 ---
+            self.state.upsert_run(
+                run_id=active_run_id,
+                state=RunState.SIMULATING,
+                source_name=source_catalog.system_name,
+                target_name=target_catalog.system_name,
+            )
+            estimated_counts = {
+                src_name: clean_row_counts.get(src_name, 0) for src_name in raw_source_counts
+            }
+            blast_report = self.blast_analyzer.analyze(
+                target_catalog=target_catalog,
+                mapping=mapping,
+                estimated_row_counts=estimated_counts,
+                extra_side_effects=side_effects,
+            )
+
+            paused = self._check_or_auto_approve(
+                run_id=active_run_id,
+                gate=GateName.EXECUTION_APPROVAL,
+                paused_state=RunState.AWAITING_EXECUTION_APPROVAL,
+                artifact_payload=blast_report.model_dump(mode="json"),
+                auto_approve=auto_approve,
+            )
+            if paused is not None:
+                paused.plan = plan
+                paused.merge_proposals = all_proposals
+                paused.blast_radius = blast_report
+                return paused
+
+            # --- Stage 4: EXECUTING (Parallel DAG Waves + Clean-Staged Streaming) ---
+            self.state.upsert_run(
+                run_id=active_run_id,
+                state=RunState.EXECUTING,
+                source_name=source_catalog.system_name,
+                target_name=target_catalog.system_name,
+            )
+
+            patch_targets = {p.entity for p in plan.phases if p.mode == "patch"}
+            cached_rows_by_target: dict[str, dict[str, dict[str, Any]]] = {}
+            quarantined_or_blocked_counts: dict[str, int] = {
+                em.source_entity: 0 for em in mapping.entities
+            }
+            expected_numeric_sums: dict[str, dict[str, float]] = {
+                em.source_entity: {fld: 0.0 for fld in em.numeric_reconcile_fields}
+                for em in mapping.entities
+                if em.numeric_reconcile_fields
+            }
+
+            async def _iter_clean_chunks(
+                src_name: str,
+                tgt_schema: EntitySchema,
+            ) -> AsyncIterator[pa.Table]:
+                idx = idx_by_source.get(src_name)
+                clean_tbl_name = f"clean_{idx}" if idx is not None else ""
+                if idx is not None and clean_tbl_name in existing_tables:
+                    async with duck_write_lock:
+                        clean_cols = [
+                            str(r[1])
+                            for r in stage_con.execute(
+                                f'PRAGMA table_info("{clean_tbl_name}")'
+                            ).fetchall()
+                        ]
+                        parent_fk = (
+                            tgt_schema.foreign_keys[0].source_field
+                            if tgt_schema.foreign_keys
+                            else None
+                        )
+                        order_clause = (
+                            f' ORDER BY "{parent_fk}" ASC NULLS FIRST'
+                            if parent_fk and parent_fk in clean_cols
+                            else ""
+                        )
+                        cur = stage_con.cursor()
+                        rel = cur.sql(f'SELECT * FROM "{clean_tbl_name}"{order_clause}')
+                        reader = (
+                            rel.to_arrow_reader(batch_size=chunk_size)
+                            if hasattr(rel, "to_arrow_reader")
+                            else rel.fetch_record_batch(chunk_size)
+                        )
+                        chunk_tables: list[pa.Table] = []
+                        # Yield one 10k chunk at a time without holding reader lock open
+                        try:
+                            while True:
+                                try:
+                                    batch = reader.read_next_batch()
+                                except StopIteration:
+                                    break
+                                if batch.num_rows > 0:
+                                    chunk_tables.append(pa.Table.from_batches([batch]))
+                                    break
+                        finally:
+                            if not chunk_tables:
+                                cur.close()
+                    if chunk_tables:
+                        try:
+                            yield chunk_tables[0]
+                            while True:
+                                next_tbl: pa.Table | None = None
+                                async with duck_write_lock:
+                                    try:
+                                        batch = reader.read_next_batch()
+                                        while batch.num_rows == 0:
+                                            batch = reader.read_next_batch()
+                                        next_tbl = pa.Table.from_batches([batch])
+                                    except StopIteration:
+                                        next_tbl = None
+                                if next_tbl is None:
+                                    break
+                                yield next_tbl
+                        finally:
+                            async with duck_write_lock:
+                                cur.close()
+                    return
+
+                # Fallback if stage table is missing (e.g., unit test bypassing Stage 2)
+                src_schema = source_catalog.entities[src_name]
+                async for fallback_chunk in source.read_batches(src_name, batch_size=chunk_size):
+                    if fallback_chunk.num_rows > 0:
+                        yield pad_missing_source_fields(fallback_chunk, src_schema)
+
+            total_exec_tables = max(
+                1, sum(1 for p in plan.phases if p.mode in {"insert", "atomic_graph"})
+            )
+            exec_done_lock = asyncio.Lock()
+            exec_progress_state = {"done": 0, "rows": 0}
+            wave_sem = asyncio.Semaphore(4)
+
+            async def _run_insert_phase(phase: WritePhase) -> None:
+                entity_map = mapping.by_target(phase.entity)
+                if entity_map is None:
+                    return
+                tgt_schema = target_catalog.entities[phase.entity]
+                src_name = entity_map.source_entity
+                src_schema = source_catalog.entities[src_name]
+                h_out = hygiene_by_source.get(src_name)
+                g_to_m = h_out.golden_to_merged if h_out is not None else {}
+                num_fields = entity_map.numeric_reconcile_fields
+                needs_patch_cache = phase.entity in patch_targets
+                parent_fk_field = (
+                    tgt_schema.foreign_keys[0].source_field if tgt_schema.foreign_keys else None
+                )
+
+                # Load immutable parent lookup dicts once (parent waves have completed!)
+                deferred_set = set(phase.deferred_fk_fields)
+                active_fks = [
+                    fk for fk in tgt_schema.foreign_keys if fk.source_field not in deferred_set
+                ]
+                parent_lineage_maps: dict[str, dict[str, str]] = {}
+                parent_status_maps: dict[str, dict[str, RecordStatus]] = {}
+                parent_target_maps: dict[str, dict[str, str]] = {}
+                for fk in active_fks:
+                    pmap = mapping.by_target(fk.target_entity)
+                    if pmap is None:
+                        continue
+                    psrc = pmap.source_entity
+                    if psrc not in parent_status_maps:
+                        parent_lineage_maps[psrc] = self.state.get_hygiene_lineage_map(
+                            active_run_id, psrc
+                        )
+                        parent_status_maps[psrc] = self.state.get_record_statuses_map(
+                            active_run_id, psrc
+                        )
+                        parent_target_maps[psrc] = self.state.lookup_target_ids_map(
+                            active_run_id, psrc
+                        )
+
+                existing_statuses = self.state.get_record_statuses_map(active_run_id, src_name)
+                write_mode = (
+                    "upsert"
+                    if tgt_schema.supports_upsert and tgt_schema.external_id_field
+                    else "insert"
+                )
+                entity_rows_processed = 0
+                patch_cache: dict[str, dict[str, Any]] = {}
+
+                async for clean_chunk in _iter_clean_chunks(src_name, tgt_schema):
+                    transformed = self.transformer.transform_and_dedup(
+                        source_table=clean_chunk,
+                        source_pk=src_schema.primary_key,
+                        mapping=entity_map,
+                        target_schema=tgt_schema,
+                        parent_sort_field=parent_fk_field,
+                    )
+                    if transformed.num_rows == 0:
+                        continue
+
+                    rows = transformed.to_pylist()
+                    sendable_rows: list[dict[str, Any]] = []
+                    blocked_entries: list[dict[str, Any]] = []
+
+                    for row in rows:
+                        raw_row = dict(row)
+                        golden_sid = str(row["__source_id"])
+                        if needs_patch_cache:
+                            patch_cache[golden_sid] = raw_row
+
+                        if existing_statuses.get(golden_sid) == RecordStatus.SUCCEEDED:
+                            for nf in num_fields:
+                                v = raw_row.get(nf)
+                                if v is not None:
+                                    expected_numeric_sums[src_name][nf] += float(v)
+                            continue
+
+                        blocked_reason: str | None = None
+                        for fk in active_fks:
+                            raw_parent_ref = row.get(fk.source_field)
+                            if raw_parent_ref is None:
+                                continue
+                            parent_map = mapping.by_target(fk.target_entity)
+                            if parent_map is None:
+                                continue
+                            psrc = parent_map.source_entity
+                            p_ref_str = str(raw_parent_ref)
+                            resolved_parent_golden = parent_lineage_maps.get(psrc, {}).get(
+                                p_ref_str, p_ref_str
+                            )
+                            parent_status = parent_status_maps.get(psrc, {}).get(
+                                resolved_parent_golden
+                            )
+                            if parent_status in {
+                                RecordStatus.QUARANTINED,
+                                RecordStatus.BLOCKED_ON_PARENT,
+                                RecordStatus.REJECTED,
+                            }:
+                                blocked_reason = (
+                                    f"Blocked on parent {fk.target_entity} "
+                                    f"(source_id={resolved_parent_golden}, "
+                                    f"status={parent_status.value})"
+                                )
+                                break
+                            target_parent_id = parent_target_maps.get(psrc, {}).get(p_ref_str)
+                            if target_parent_id is not None:
+                                row[fk.source_field] = _coerce_fk_value(
+                                    target_parent_id, tgt_schema, fk.source_field
+                                )
+
+                        if blocked_reason is not None:
+                            blocked_entries.append(
+                                {
+                                    "run_id": active_run_id,
+                                    "entity": src_name,
+                                    "source_id": golden_sid,
+                                    "status": RecordStatus.BLOCKED_ON_PARENT,
+                                    "error_message": blocked_reason,
+                                    "payload": raw_row,
+                                }
+                            )
+                            quarantined_or_blocked_counts[src_name] += 1
+                            continue
+
+                        for df in deferred_set:
+                            if df in row:
+                                row[df] = None
+                        sendable_rows.append(row)
+
+                    if blocked_entries:
+                        self.state.set_record_states_bulk(blocked_entries)
+
+                    if sendable_rows:
+                        send_table = pa.Table.from_pylist(sendable_rows)
+                        results = await self.dispatcher.dispatch_batch(
+                            run_id=active_run_id,
+                            connector=target,
+                            entity=phase.entity,
+                            batch=send_table,
+                            mode=write_mode,
+                            id_field=tgt_schema.primary_key,
+                            external_id_field=tgt_schema.external_id_field,
+                        )
+                        row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
+                        km_entries: list[tuple[str, list[str], str, str, str]] = []
+                        rs_entries: list[dict[str, Any]] = []
+                        wal_entries: list[
+                            tuple[WALAction, str, str, str, dict[str, Any] | None]
+                        ] = []
+                        q_events: list[dict[str, Any]] = []
+                        chunk_succeeded = 0
+
+                        for res in results:
+                            merged_ids = g_to_m.get(res.source_id, [res.source_id])
+                            r_payload = row_lookup.get(res.source_id)
+                            if res.status == "SUCCEEDED" and res.target_id is not None:
+                                km_entries.append(
+                                    (
+                                        src_name,
+                                        merged_ids,
+                                        res.source_id,
+                                        phase.entity,
+                                        res.target_id,
+                                    )
+                                )
+                                compact_payload = (
+                                    {fld: r_payload.get(fld) for fld in num_fields}
+                                    if (len(rows) > 5_000 and num_fields and r_payload)
+                                    else ({} if len(rows) > 5_000 else r_payload)
+                                )
+                                rs_entries.append(
+                                    {
+                                        "run_id": active_run_id,
+                                        "entity": src_name,
+                                        "source_id": res.source_id,
+                                        "status": RecordStatus.SUCCEEDED,
+                                        "target_id": res.target_id,
+                                        "payload": compact_payload,
+                                    }
+                                )
+                                wal_entries.append(
+                                    (
+                                        WALAction.INSERT,
+                                        phase.entity,
+                                        res.target_id,
+                                        res.source_id,
+                                        None,
+                                    )
+                                )
+                                chunk_succeeded += 1
+                                if r_payload is not None:
+                                    for nf in num_fields:
+                                        v = r_payload.get(nf)
+                                        if v is not None:
+                                            expected_numeric_sums[src_name][nf] += float(v)
+                            else:
+                                rs_entries.append(
+                                    {
+                                        "run_id": active_run_id,
+                                        "entity": src_name,
+                                        "source_id": res.source_id,
+                                        "status": RecordStatus.QUARANTINED,
+                                        "error_message": res.error,
+                                        "payload": r_payload,
+                                    }
+                                )
+                                quarantined_or_blocked_counts[src_name] += 1
+                                q_events.append(
+                                    {
+                                        "entity": src_name,
+                                        "source_id": res.source_id,
+                                        "error": res.error,
+                                    }
+                                )
+
+                        self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
+                        self.state.set_record_states_bulk(rs_entries)
+                        self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
+                        for qe in q_events:
+                            self._emit(active_run_id, RunEventType.ROW_QUARANTINED, qe)
+                        self._emit(
+                            active_run_id,
+                            RunEventType.BATCH_PROGRESS,
+                            {
+                                "entity": phase.entity,
+                                "mode": "insert",
+                                "succeeded": chunk_succeeded,
+                                "total": len(sendable_rows),
+                            },
+                        )
+                    entity_rows_processed += len(rows)
+
+                if needs_patch_cache and patch_cache:
+                    cached_rows_by_target[phase.entity] = patch_cache
+                async with exec_done_lock:
+                    exec_progress_state["done"] += 1
+                    exec_progress_state["rows"] += entity_rows_processed
+                    self._emit(
+                        active_run_id,
+                        RunEventType.PROGRESS_UPDATED,
+                        {
+                            "phase": "transferring",
+                            "completed_tables": exec_progress_state["done"],
+                            "total_tables": total_exec_tables,
+                            "current_entity": phase.entity,
+                            "rows_processed": exec_progress_state["rows"],
+                        },
+                    )
+
+            async def _run_atomic_phase(phase: WritePhase) -> None:
                 cluster_fn = getattr(target, "write_atomic_graph_cluster", None)
                 if not callable(cluster_fn):
                     raise RuntimeError(
                         f"Target lacks write_atomic_graph_cluster for {phase.cluster_entities}"
                     )
-                cluster_batches = {
-                    ent: prepared_batches[ent]
-                    for ent in phase.cluster_entities
-                    if ent in prepared_batches and prepared_batches[ent].num_rows > 0
-                }
+                cluster_batches: dict[str, pa.Table] = {}
+                for ent in phase.cluster_entities:
+                    emap = mapping.by_target(ent)
+                    if emap is None:
+                        continue
+                    t_schema = target_catalog.entities[ent]
+                    s_schema = source_catalog.entities[emap.source_entity]
+                    p_fk = t_schema.foreign_keys[0].source_field if t_schema.foreign_keys else None
+                    chunks = [
+                        self.transformer.transform_and_dedup(
+                            source_table=c,
+                            source_pk=s_schema.primary_key,
+                            mapping=emap,
+                            target_schema=t_schema,
+                            parent_sort_field=p_fk,
+                        )
+                        async for c in _iter_clean_chunks(emap.source_entity, t_schema)
+                    ]
+                    non_empty = [c for c in chunks if c.num_rows > 0]
+                    if non_empty:
+                        cluster_batches[ent] = pa.concat_tables(non_empty)
+
                 if cluster_batches:
                     cluster_res = await cluster_fn(
                         phase.cluster_entities,
@@ -862,65 +1504,97 @@ class MigrationRunner:
                             continue
                         src_e = emap.source_entity
                         h_e = hygiene_by_source.get(src_e)
+                        g_to_m_e = h_e.golden_to_merged if h_e is not None else {}
                         rows_map = {
                             str(r["__source_id"]): r for r in cluster_batches[tgt_ent].to_pylist()
                         }
-                        succ_rows: list[dict[str, Any]] = []
+                        km_entries: list[tuple[str, list[str], str, str, str]] = []
+                        rs_entries: list[dict[str, Any]] = []
+                        wal_entries: list[
+                            tuple[WALAction, str, str, str, dict[str, Any] | None]
+                        ] = []
+                        num_fields = emap.numeric_reconcile_fields
                         for res in res_list:
-                            merged_ids = (
-                                h_e.golden_to_merged.get(res.source_id, [res.source_id])
-                                if h_e is not None
-                                else [res.source_id]
-                            )
+                            merged_ids = g_to_m_e.get(res.source_id, [res.source_id])
+                            r_payload = rows_map.get(res.source_id)
                             if res.status == "SUCCEEDED" and res.target_id is not None:
-                                self.state.put_key_mapping(
-                                    run_id=active_run_id,
-                                    source_entity=src_e,
-                                    source_ids=merged_ids,
-                                    golden_source_id=res.source_id,
-                                    target_entity=tgt_ent,
-                                    target_id=res.target_id,
+                                km_entries.append(
+                                    (src_e, merged_ids, res.source_id, tgt_ent, res.target_id)
                                 )
-                                self.state.set_record_state(
-                                    run_id=active_run_id,
-                                    entity=src_e,
-                                    source_id=res.source_id,
-                                    status=RecordStatus.SUCCEEDED,
-                                    target_id=res.target_id,
-                                    payload=rows_map.get(res.source_id),
+                                rs_entries.append(
+                                    {
+                                        "run_id": active_run_id,
+                                        "entity": src_e,
+                                        "source_id": res.source_id,
+                                        "status": RecordStatus.SUCCEEDED,
+                                        "target_id": res.target_id,
+                                        "payload": r_payload,
+                                    }
                                 )
-                                self.state.append_wal(
-                                    run_id=active_run_id,
-                                    action=WALAction.INSERT,
-                                    target_entity=tgt_ent,
-                                    target_id=res.target_id,
-                                    source_id=res.source_id,
+                                wal_entries.append(
+                                    (WALAction.INSERT, tgt_ent, res.target_id, res.source_id, None)
                                 )
-                                succ_rows.append(rows_map[res.source_id])
+                                if r_payload is not None:
+                                    for nf in num_fields:
+                                        v = r_payload.get(nf)
+                                        if v is not None:
+                                            expected_numeric_sums[src_e][nf] += float(v)
                             else:
-                                self.state.set_record_state(
-                                    run_id=active_run_id,
-                                    entity=src_e,
-                                    source_id=res.source_id,
-                                    status=RecordStatus.QUARANTINED,
-                                    error_message=res.error,
-                                    payload=rows_map.get(res.source_id),
+                                rs_entries.append(
+                                    {
+                                        "run_id": active_run_id,
+                                        "entity": src_e,
+                                        "source_id": res.source_id,
+                                        "status": RecordStatus.QUARANTINED,
+                                        "error_message": res.error,
+                                        "payload": r_payload,
+                                    }
                                 )
                                 quarantined_or_blocked_counts[src_e] += 1
-                        if succ_rows:
-                            expected_written_for_reconcile[src_e] = pa.Table.from_pylist(succ_rows)
+                        self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
+                        self.state.set_record_states_bulk(rs_entries)
+                        self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
+                async with exec_done_lock:
+                    exec_progress_state["done"] += 1
+                    self._emit(
+                        active_run_id,
+                        RunEventType.PROGRESS_UPDATED,
+                        {
+                            "phase": "transferring",
+                            "completed_tables": exec_progress_state["done"],
+                            "total_tables": total_exec_tables,
+                            "current_entity": phase.entity,
+                            "rows_processed": exec_progress_state["rows"],
+                        },
+                    )
 
-            else:
-                # Phase 2: PATCH deferred cyclic FK fields once all Phase 1 IDs are minted.
+            async def _run_patch_phase(phase: WritePhase) -> None:
+                entity_map = mapping.by_target(phase.entity)
+                if entity_map is None:
+                    return
+                tgt_schema = target_catalog.entities[phase.entity]
+                src_name = entity_map.source_entity
                 orig_rows = cached_rows_by_target.get(phase.entity, {})
+                status_map = self.state.get_record_statuses_map(active_run_id, src_name)
+                self_keymap = self.state.lookup_target_ids_map(active_run_id, src_name)
+                ref_keymaps: dict[str, dict[str, str]] = {}
+                for df in phase.deferred_fk_fields:
+                    fk_edge = next(
+                        (fk for fk in tgt_schema.foreign_keys if fk.source_field == df),
+                        None,
+                    )
+                    if fk_edge is not None:
+                        rmap = mapping.by_target(fk_edge.target_entity)
+                        if rmap is not None and rmap.source_entity not in ref_keymaps:
+                            ref_keymaps[rmap.source_entity] = self.state.lookup_target_ids_map(
+                                active_run_id, rmap.source_entity
+                            )
+
                 patch_rows: list[dict[str, Any]] = []
                 for golden_sid, orig_row in orig_rows.items():
-                    if (
-                        self.state.get_record_status(active_run_id, src_name, golden_sid)
-                        != RecordStatus.SUCCEEDED
-                    ):
+                    if status_map.get(golden_sid) != RecordStatus.SUCCEEDED:
                         continue
-                    target_id = self.state.lookup_target_id(active_run_id, src_name, golden_sid)
+                    target_id = self_keymap.get(golden_sid)
                     if target_id is None:
                         continue
                     patch_payload: dict[str, Any] = {
@@ -943,8 +1617,8 @@ class MigrationRunner:
                         ref_map = mapping.by_target(fk_edge.target_entity)
                         if ref_map is None:
                             continue
-                        resolved_target_id = self.state.lookup_target_id(
-                            active_run_id, ref_map.source_entity, str(raw_ref)
+                        resolved_target_id = ref_keymaps.get(ref_map.source_entity, {}).get(
+                            str(raw_ref)
                         )
                         if resolved_target_id is not None:
                             patch_payload[df] = _coerce_fk_value(resolved_target_id, tgt_schema, df)
@@ -952,8 +1626,10 @@ class MigrationRunner:
                     if has_any_patch:
                         patch_rows.append(patch_payload)
 
-                if patch_rows:
-                    patch_table = pa.Table.from_pylist(patch_rows)
+                patched_count = 0
+                for start in range(0, len(patch_rows), chunk_size):
+                    chunk_patch = patch_rows[start : start + chunk_size]
+                    patch_table = pa.Table.from_pylist(chunk_patch)
                     patch_results = await self.dispatcher.dispatch_batch(
                         run_id=active_run_id,
                         connector=target,
@@ -962,8 +1638,8 @@ class MigrationRunner:
                         mode="patch",
                         id_field=tgt_schema.primary_key,
                     )
-                    patch_lookup = {str(r["__source_id"]): r for r in patch_rows}
-                    patched_count = 0
+                    patch_lookup = {str(r["__source_id"]): r for r in chunk_patch}
+                    wal_entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]] = []
                     for res in patch_results:
                         if res.status == "SUCCEEDED" and res.target_id is not None:
                             patched_cols = {
@@ -971,24 +1647,43 @@ class MigrationRunner:
                                 for k, v in patch_lookup[res.source_id].items()
                                 if k not in {"__source_id", tgt_schema.primary_key}
                             }
-                            self.state.append_wal(
-                                run_id=active_run_id,
-                                action=WALAction.PATCH_CYCLE_FK,
-                                target_entity=phase.entity,
-                                target_id=res.target_id,
-                                source_id=res.source_id,
-                                patch_fields=patched_cols,
+                            wal_entries.append(
+                                (
+                                    WALAction.PATCH_CYCLE_FK,
+                                    phase.entity,
+                                    res.target_id,
+                                    res.source_id,
+                                    patched_cols,
+                                )
                             )
                             patched_count += 1
-                    if patched_count > 0:
-                        self._emit(
-                            active_run_id,
-                            RunEventType.PASS2_PATCHED,
-                            {
-                                "entity": phase.entity,
-                                "records_patched": patched_count,
-                            },
-                        )
+                    self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
+                if patched_count > 0:
+                    self._emit(
+                        active_run_id,
+                        RunEventType.PASS2_PATCHED,
+                        {
+                            "entity": phase.entity,
+                            "records_patched": patched_count,
+                        },
+                    )
+
+            async def _guarded_wave_phase(phase: WritePhase) -> None:
+                async with wave_sem:
+                    if phase.mode == "insert":
+                        await _run_insert_phase(phase)
+                    elif phase.mode == "atomic_graph":
+                        await _run_atomic_phase(phase)
+                    else:
+                        await _run_patch_phase(phase)
+
+            for wave in _split_phases_into_waves(plan.phases):
+                if len(wave) == 1:
+                    await _guarded_wave_phase(wave[0])
+                else:
+                    await asyncio.gather(*(_guarded_wave_phase(p) for p in wave))
+        finally:
+            stage_con.close()
 
         # --- Stage 5: Post-Migration Parity Reconciliation & Final State ---
         reconcile_report = await self.reconciler.reconcile(
@@ -996,11 +1691,12 @@ class MigrationRunner:
             mapping=mapping,
             target_catalog=target_catalog,
             target_connector=target,
-            expected_source_tables=expected_written_for_reconcile,
+            expected_source_tables={},
             raw_source_counts=raw_source_counts,
             merged_duplicate_counts=merged_duplicate_counts,
             quarantined_or_blocked_counts=quarantined_or_blocked_counts,
             excluded_by_rule_counts=excluded_by_rule_counts,
+            expected_numeric_sums=expected_numeric_sums,
             ledger=self.ledger,
         )
 

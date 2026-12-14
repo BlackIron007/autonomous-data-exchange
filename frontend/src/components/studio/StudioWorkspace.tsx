@@ -545,6 +545,7 @@ export function StudioWorkspace({
                 initialMappingSpec={mappingSpec}
                 proposalsByEntity={proposalsByEntity}
                 initialPlan={plan}
+                events={events}
                 onBack={() => setCurrentStep(1)}
                 onToast={showToast}
                 onCompleteStep2={({ mappingSpec: updatedSpec, runSummary: summary }) => {

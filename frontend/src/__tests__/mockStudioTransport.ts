@@ -703,6 +703,7 @@ export class MockStudioTransport implements StudioTransport {
                 { ID: "D001_DUP", DEPT_CODE: "FIN", DEPT_NAME: "Finance Dept" },
               ],
               golden_record: { ID: "D001", DEPT_CODE: "FIN", DEPT_NAME: "Finance" },
+              total_records_in_cluster: 2,
             },
           ],
         },
@@ -715,6 +716,14 @@ export class MockStudioTransport implements StudioTransport {
       artifact_hash: hash,
       approved: false,
       payload: {
+        in_scope_links: [
+          {
+            child_entity: "Employees",
+            child_field: "DEPT_CODE",
+            parent_entity: "Departments",
+            parent_field: "DEPT_CODE",
+          },
+        ],
         plan: {
           sccs: [],
           phases: [
@@ -788,8 +797,8 @@ export class MockStudioTransport implements StudioTransport {
     }
   }
 
-  async resumeRun(runId: string): Promise<RunSummary> {
-    this.record("resumeRun", runId);
+  async resumeRun(runId: string, options?: { background?: boolean }): Promise<RunSummary> {
+    this.record("resumeRun", runId, options);
     const current = this.runStates.get(runId);
     if (current === "AWAITING_SCHEMA_APPROVAL") {
       this.runStates.set(runId, "AWAITING_HYGIENE_APPROVAL");

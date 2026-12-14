@@ -309,6 +309,7 @@ class ApproveGateRequest(BaseModel):
 
 class ResumeRunRequest(BaseModel):
     auto_approve: bool = False
+    background: bool = False
 
 
 class ApplySelfHealRequest(BaseModel):

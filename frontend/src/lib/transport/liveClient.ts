@@ -482,12 +482,22 @@ export class LiveEngineTransport implements StudioTransport {
     });
   }
 
-  async resumeRun(runId: string): Promise<RunSummary> {
-    await this.request(`/runs/${encodeURIComponent(runId)}/resume`, {
-      method: "POST",
-      body: JSON.stringify({ auto_approve: false }),
-    });
-    return this.getRunSummary(runId);
+  async resumeRun(runId: string, options?: { background?: boolean }): Promise<RunSummary> {
+    const res = await this.request<{ state?: string; status?: string }>(
+      `/runs/${encodeURIComponent(runId)}/resume`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          auto_approve: false,
+          background: Boolean(options?.background),
+        }),
+      }
+    );
+    const summary = await this.getRunSummary(runId);
+    if (options?.background && res?.status === "RUNNING" && summary.state.startsWith("AWAITING_")) {
+      return { ...summary, state: "RUNNING" };
+    }
+    return summary;
   }
 
   getQuarantine(runId: string) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import logging
 import re
 import secrets
 import shutil
@@ -92,12 +93,15 @@ from gtadx.connectors.probe import (
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
-from gtadx.engine.events import EventBus, RunEvent
+from gtadx.engine.duckdb_config import open_duckdb
+from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.runner import (
     MigrationResult,
     MigrationRunner,
     build_hygiene_gate_artifact,
     build_schema_gate_artifact,
+    cleanup_run_stage_db,
+    get_run_stage_db_path,
 )
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan, humanize_quarantine_error
 from gtadx.engine.state import RecordStatus, StateStore
@@ -129,6 +133,7 @@ from gtadx.schema.ir import (
     EntitySchema,
     FieldMapping,
     FieldSchema,
+    FieldType,
     ForeignKeyEdge,
     MappingSpec,
     SchemaCatalog,
@@ -543,13 +548,13 @@ class ControlPlaneManager:
         self._mappings: dict[str, MappingSpec] = {}
         self._catalog_cache: dict[str, SchemaCatalog] = {}
         self._pooled_connectors: dict[str, ProtocolConnector] = {}
-        self._preview_sample_cache: dict[
-            tuple[str, str, str], tuple[pa.Table, frozenset[str]]
-        ] = {}
+        self._preview_sample_cache: dict[tuple[str, str, str], tuple[pa.Table, frozenset[str]]] = {}
         self._describe_locks: dict[str, asyncio.Lock] = {}
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._run_locks: dict[str, asyncio.Lock] = {}
         self._active_runs: set[str] = set()
+        self._background_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._run_errors: dict[str, str] = {}
         self.forensics = RelationshipForensicsAnalyzer()
         self.rule_compiler = BusinessRuleCompiler(llm_client=self.llm_client)
         self.rule_engine = BusinessRuleEngine()
@@ -585,13 +590,11 @@ class ControlPlaneManager:
         """Close and evict idle sessions + staging directories past TTL."""
         ttl = self.settings.session_ttl_seconds if ttl_seconds is None else ttl_seconds
         now = time.monotonic()
-        active_sessions = {
-            self._run_session.get(rid, "default") for rid in self._active_runs
-        }
+        active_sessions = {self._run_session.get(rid, "default") for rid in self._active_runs}
         expired = [
             sid
             for sid, last_ts in list(self._session_last_seen.items())
-            if sid not in active_sessions and (now - last_ts) > ttl
+            if sid not in active_sessions and (ttl <= 0 or (now - last_ts) > ttl)
         ]
         for sid in expired:
             for cid in [c for c, owner in list(self._conn_session.items()) if owner == sid]:
@@ -601,6 +604,8 @@ class ControlPlaneManager:
                     self._run_configs.pop(rid, None)
                     self._run_locks.pop(rid, None)
                     self._run_session.pop(rid, None)
+                    self._run_errors.pop(rid, None)
+                    cleanup_run_stage_db(rid, self.settings)
             self._session_last_seen.pop(sid, None)
         return len(expired)
 
@@ -977,9 +982,7 @@ class ControlPlaneManager:
         self._enforce_connection_quota(sid, conn_id, extra_bytes=len(payload))
         opts = options or FileUploadOptions(max_upload_bytes=self.settings.max_upload_bytes)
         if options is not None and options.max_upload_bytes > self.settings.max_upload_bytes:
-            opts = options.model_copy(
-                update={"max_upload_bytes": self.settings.max_upload_bytes}
-            )
+            opts = options.model_copy(update={"max_upload_bytes": self.settings.max_upload_bytes})
         old_file = self._file_connectors.pop(conn_id, None)
         if old_file is not None:
             old_file.close()
@@ -1613,29 +1616,23 @@ class ControlPlaneManager:
             llm_tokens_at_runtime=0,
         )
 
-    async def start_or_resume_run(
+    async def _execute_run_locked(
         self,
         *,
         run_id: str,
         source_conn_id: str,
         target_conn_id: str,
         mapping: MappingSpec,
-        auto_approve: bool = False,
-        session_id: str = "default",
+        auto_approve: bool,
+        sid: str,
+        already_claimed: bool = False,
     ) -> MigrationResult:
-        sid = self._assert_conn_access(source_conn_id, session_id)
-        self._assert_conn_access(target_conn_id, sid)
-        existing_owner = self._run_session.get(run_id) or self.state.get_run_session_id(run_id)
-        if existing_owner is not None and existing_owner != sid:
-            raise KeyError(f"Unknown run_id={run_id!r}")
-        if run_id in self._active_runs:
-            raise RunConflictError(f"Run {run_id!r} is already executing")
         lock = self._lock_for_run(run_id)
         if lock.locked():
             raise RunConflictError(f"Run {run_id!r} is already executing")
-
         async with lock:
-            self._active_runs.add(run_id)
+            if not already_claimed:
+                self._active_runs.add(run_id)
             self._run_session[run_id] = sid
             self._run_configs[run_id] = {
                 "source_conn_id": source_conn_id,
@@ -1667,6 +1664,34 @@ class ControlPlaneManager:
             finally:
                 self._active_runs.discard(run_id)
 
+    async def start_or_resume_run(
+        self,
+        *,
+        run_id: str,
+        source_conn_id: str,
+        target_conn_id: str,
+        mapping: MappingSpec,
+        auto_approve: bool = False,
+        session_id: str = "default",
+    ) -> MigrationResult:
+        sid = self._assert_conn_access(source_conn_id, session_id)
+        self._assert_conn_access(target_conn_id, sid)
+        existing_owner = self._run_session.get(run_id) or self.state.get_run_session_id(run_id)
+        if existing_owner is not None and existing_owner != sid:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        bg_task = self._background_tasks.get(run_id)
+        if run_id in self._active_runs or (bg_task is not None and not bg_task.done()):
+            raise RunConflictError(f"Run {run_id!r} is already executing")
+        self._run_errors.pop(run_id, None)
+        return await self._execute_run_locked(
+            run_id=run_id,
+            source_conn_id=source_conn_id,
+            target_conn_id=target_conn_id,
+            mapping=mapping,
+            auto_approve=auto_approve,
+            sid=sid,
+        )
+
     async def resume_existing_run(
         self, run_id: str, *, auto_approve: bool = False, session_id: str = "default"
     ) -> MigrationResult:
@@ -1682,6 +1707,78 @@ class ControlPlaneManager:
             auto_approve=auto_approve,
             session_id=sid,
         )
+
+    async def start_resume_background(
+        self, run_id: str, *, auto_approve: bool = False, session_id: str = "default"
+    ) -> dict[str, Any]:
+        """Launch run resume in a tracked asyncio.Task and return HTTP 202 payload immediately."""
+        sid = self._assert_run_access(run_id, session_id)
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run configuration for run_id={run_id!r}")
+        existing_task = self._background_tasks.get(run_id)
+        if (
+            run_id in self._active_runs
+            or self._lock_for_run(run_id).locked()
+            or (existing_task is not None and not existing_task.done())
+        ):
+            raise RunConflictError(f"Run {run_id!r} is already executing")
+
+        self._run_errors.pop(run_id, None)
+        self._active_runs.add(run_id)
+
+        async def _bg_worker() -> None:
+            try:
+                await self._execute_run_locked(
+                    run_id=run_id,
+                    source_conn_id=cfg["source_conn_id"],
+                    target_conn_id=cfg["target_conn_id"],
+                    mapping=cfg["mapping"],
+                    auto_approve=auto_approve,
+                    sid=sid,
+                    already_claimed=True,
+                )
+            except CredentialExpiredError as exc:
+                self._run_errors[run_id] = str(exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._run_errors[run_id] = str(exc)
+                logging.getLogger(__name__).exception("Background run %s failed", run_id)
+                with contextlib.suppress(Exception):
+                    self.state.upsert_run(
+                        run_id=run_id,
+                        state=RunState.FAILED,
+                        source_name=cfg["source_conn_id"],
+                        target_name=cfg["target_conn_id"],
+                        session_id=sid,
+                    )
+                    self.runner._emit(
+                        run_id,
+                        RunEventType.PHASE_STARTED,
+                        {"stage": "FAILED", "error": str(exc)},
+                    )
+            finally:
+                self._active_runs.discard(run_id)
+                self._background_tasks.pop(run_id, None)
+
+        task = asyncio.create_task(_bg_worker())
+        self._background_tasks[run_id] = task
+        return {"run_id": run_id, "state": "RUNNING", "status": "RUNNING"}
+
+    async def cancel_background_tasks(self) -> None:
+        """Cancel and cleanly await any active background migration tasks during shutdown."""
+        tasks = [t for t in self._background_tasks.values() if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()
+        self._active_runs.clear()
+
+    async def shutdown(self) -> None:
+        await self.cancel_background_tasks()
+        self.close()
 
     def approve_gate(
         self,
@@ -1734,9 +1831,7 @@ class ControlPlaneManager:
             "payload": artifact["payload"],
         }
 
-    def get_quarantine_records(
-        self, run_id: str, *, session_id: str = "default"
-    ) -> dict[str, Any]:
+    def get_quarantine_records(self, run_id: str, *, session_id: str = "default") -> dict[str, Any]:
         self._assert_run_access(run_id, session_id)
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1756,9 +1851,7 @@ class ControlPlaneManager:
             "blocked_on_parent": blocked,
         }
 
-    def get_rollback_preflight(
-        self, run_id: str, *, session_id: str = "default"
-    ) -> dict[str, Any]:
+    def get_rollback_preflight(self, run_id: str, *, session_id: str = "default") -> dict[str, Any]:
         self._assert_run_access(run_id, session_id)
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1780,7 +1873,17 @@ class ControlPlaneManager:
         state = self.state.get_run_state(run_id)
         if state is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
-        return {
+        events = self.state.list_events(run_id)
+        latest_progress: dict[str, Any] | None = None
+        last_error = self._run_errors.get(run_id)
+        for ev in reversed(events):
+            if latest_progress is None and ev.event_type == RunEventType.PROGRESS_UPDATED:
+                latest_progress = dict(ev.payload)
+            if last_error is None and ev.payload.get("error"):
+                last_error = str(ev.payload["error"])
+            if latest_progress is not None and last_error is not None:
+                break
+        summary: dict[str, Any] = {
             "run_id": run_id,
             "state": state.value,
             "record_counts": self.state.count_record_statuses(run_id),
@@ -1789,6 +1892,11 @@ class ControlPlaneManager:
             ],
             "reconciliation": self.runner.ledger.get_reconciliation_report(run_id),
         }
+        if latest_progress is not None:
+            summary["progress"] = latest_progress
+        if last_error is not None:
+            summary["error"] = last_error
+        return summary
 
     def list_run_events(
         self, run_id: str, *, since_seq: int = 0, session_id: str = "default"
@@ -1796,9 +1904,7 @@ class ControlPlaneManager:
         self._assert_run_access(run_id, session_id)
         return self.state.list_events(run_id, since_seq=since_seq)
 
-    async def propose_self_heal(
-        self, run_id: str, *, session_id: str = "default"
-    ) -> SelfHealPlan:
+    async def propose_self_heal(self, run_id: str, *, session_id: str = "default") -> SelfHealPlan:
         sid = self._assert_run_access(run_id, session_id)
         cfg = self._run_configs.get(run_id)
         if cfg is None:
@@ -2064,15 +2170,8 @@ class ControlPlaneManager:
         elif (
             not req.refresh
             and cached_entry is not None
-            and (
-                not cached_entry[1]
-                or needed_cols_set.issubset(cached_entry[1])
-            )
-            and (
-                cached_entry[0].num_rows >= limit
-                or cached_entry[0].num_rows == 0
-                or limit <= 10
-            )
+            and (not cached_entry[1] or needed_cols_set.issubset(cached_entry[1]))
+            and (cached_entry[0].num_rows >= limit or cached_entry[0].num_rows == 0 or limit <= 10)
         ):
             rows = cached_entry[0].to_pylist()[:limit]
         elif req.source_conn_id in self._file_connectors:
@@ -2134,10 +2233,18 @@ class ControlPlaneManager:
         )
 
     async def _sample_entity_table(
-        self, conn_id: str, entity_name: str, *, limit: int = 5000
+        self,
+        conn_id: str,
+        entity_name: str,
+        *,
+        limit: int = 50,
+        columns: list[str] | None = None,
     ) -> pa.Table | None:
         if conn_id in self._file_connectors:
             rows = self._file_connectors[conn_id].sample_rows(entity_name, limit=limit)
+            if columns and rows:
+                col_set = set(columns)
+                rows = [{k: v for k, v in r.items() if k in col_set} for r in rows]
             return pa.Table.from_pylist(rows) if rows else None
         conn = self.build_connector(conn_id)
         ephemeral = (
@@ -2147,13 +2254,16 @@ class ControlPlaneManager:
             and conn_id not in self._pooled_connectors
         )
         rows: list[dict[str, Any]] = []
+        supports_columns = "columns" in inspect.signature(conn.read_batches).parameters
         try:
             with use_ssrf_resolver(self._resolver):
-                async for batch in conn.read_batches(
-                    entity_name,
-                    batch_size=min(limit, 1000),
-                    max_rows=limit,
-                ):
+                kwargs: dict[str, Any] = {
+                    "batch_size": min(limit, 1000),
+                    "max_rows": limit,
+                }
+                if supports_columns and columns:
+                    kwargs["columns"] = columns
+                async for batch in conn.read_batches(entity_name, **kwargs):
                     rows.extend(batch.to_pylist())
                     if len(rows) >= limit:
                         rows = rows[:limit]
@@ -2163,12 +2273,68 @@ class ControlPlaneManager:
                 conn.close()
         return pa.Table.from_pylist(rows) if rows else None
 
+    @staticmethod
+    def _select_forensics_columns(ent: EntitySchema) -> list[str]:
+        """Select ONLY PK and candidate unlinked ID/reference columns for fast forensics."""
+        declared_fks = {fk.source_field for fk in ent.foreign_keys}
+        cols: list[str] = []
+        seen: set[str] = set()
+        if ent.primary_key and ent.get_field(ent.primary_key) is not None:
+            cols.append(ent.primary_key)
+            seen.add(ent.primary_key)
+        for fld in ent.fields:
+            if fld.name in seen or fld.name.startswith("__"):
+                continue
+            if fld.field_type not in {FieldType.STRING, FieldType.INT64}:
+                continue
+            if fld.name in declared_fks:
+                continue
+            col_tokens = {
+                tok
+                for tok in re.split(
+                    r"[^a-z0-9]+",
+                    re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", fld.name).lower(),
+                )
+                if tok
+            }
+            is_candidate = (
+                fld.is_primary_key
+                or fld.is_natural_key
+                or fld.is_external_id
+                or bool(
+                    re.search(
+                        r"(?:^id$|(?:^|[\s_\-])(?:id|pk|key|code|ref|fk|num|number)(?:__c)?$)",
+                        fld.name,
+                        re.IGNORECASE,
+                    )
+                )
+                or bool(
+                    col_tokens
+                    & {
+                        "id",
+                        "ref",
+                        "code",
+                        "key",
+                        "fk",
+                        "parent",
+                        "account",
+                        "user",
+                        "owner",
+                        "dealer",
+                    }
+                )
+            )
+            if is_candidate:
+                cols.append(fld.name)
+                seen.add(fld.name)
+        return cols
+
     async def analyze_forensics(
         self,
         conn_id: str,
         *,
         entity_names: list[str] | None = None,
-        max_scan_rows: int = 5000,
+        max_scan_rows: int = 50,
         session_id: str = "default",
     ) -> list[ProposedForeignKeyEdge]:
         proposals, _note, _sampled, _skipped = await self.run_relationship_forensics(
@@ -2184,9 +2350,9 @@ class ControlPlaneManager:
         conn_id: str,
         *,
         entity_names: list[str] | None = None,
-        max_scan_rows: int = 5000,
+        max_scan_rows: int = 50,
         timeout_seconds: float = 15.0,
-        max_entities: int = 20,
+        max_entities: int = 10,
         session_id: str = "default",
     ) -> tuple[list[ProposedForeignKeyEdge], str | None, int, list[str]]:
         sid = self._assert_conn_access(conn_id, session_id)
@@ -2217,17 +2383,31 @@ class ControlPlaneManager:
                 with contextlib.suppress(Exception):
                     await self.ensure_entities_described(conn_id, to_describe, session_id=sid)
             fresh_catalog = await self.get_catalog(conn_id, session_id=sid)
-            for ent_name in scan_targets:
-                try:
-                    tbl = await asyncio.wait_for(
-                        self._sample_entity_table(conn_id, ent_name, limit=max_scan_rows),
-                        timeout=4.0,
-                    )
-                except Exception:
-                    skipped_entities.append(ent_name)
-                    continue
-                if tbl is not None and tbl.num_rows > 0:
-                    tables[ent_name] = tbl
+            sem = asyncio.Semaphore(5)
+
+            async def _fetch_one(ent_name: str) -> None:
+                ent_schema = fresh_catalog.entities.get(ent_name)
+                proj_cols = (
+                    self._select_forensics_columns(ent_schema) if ent_schema is not None else None
+                )
+                async with sem:
+                    try:
+                        tbl = await asyncio.wait_for(
+                            self._sample_entity_table(
+                                conn_id,
+                                ent_name,
+                                limit=max_scan_rows,
+                                columns=proj_cols or None,
+                            ),
+                            timeout=4.0,
+                        )
+                    except Exception:
+                        skipped_entities.append(ent_name)
+                        return
+                    if tbl is not None and tbl.num_rows > 0:
+                        tables[ent_name] = tbl
+
+            await asyncio.gather(*(_fetch_one(ent_name) for ent_name in scan_targets))
             return fresh_catalog
 
         fresh_catalog = catalog
@@ -2242,9 +2422,7 @@ class ControlPlaneManager:
             system_name=fresh_catalog.system_name,
             protocol=fresh_catalog.protocol,
             entities={
-                n: fresh_catalog.entities[n]
-                for n in scan_targets
-                if n in fresh_catalog.entities
+                n: fresh_catalog.entities[n] for n in scan_targets if n in fresh_catalog.entities
             },
         )
         proposals = (
@@ -2343,59 +2521,86 @@ class ControlPlaneManager:
         }
         proposals = []
 
-        for em in mapping.entities:
-            src_name = em.source_entity
-            src_schema = source_catalog.entities[src_name]
-            tgt_schema = target_catalog.entities.get(em.target_entity)
-            raw_tbl = await self._sample_entity_table(source_conn_id, src_name, limit=50000)
-            if raw_tbl is None:
-                raw_counts[src_name] = 0
-                excluded_counts[src_name] = 0
-                merged_counts[src_name] = 0
-                continue
+        stage_db_path = get_run_stage_db_path(run_id, self.settings)
+        stage_con = (
+            open_duckdb(stage_db_path, read_only=True, settings=self.settings)
+            if stage_db_path.exists()
+            else None
+        )
+        try:
+            stage_tables: set[str] = set()
+            if stage_con is not None:
+                stage_tables = {
+                    str(r[0])
+                    for r in stage_con.execute(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = 'main'"
+                    ).fetchall()
+                }
+            for idx, em in enumerate(mapping.entities, start=1):
+                src_name = em.source_entity
+                src_schema = source_catalog.entities[src_name]
+                tgt_schema = target_catalog.entities.get(em.target_entity)
+                raw_stage_tbl = f"raw_{idx}"
+                if stage_con is not None and raw_stage_tbl in stage_tables:
+                    raw_tbl = stage_con.sql(
+                        f'SELECT * FROM "{raw_stage_tbl}" LIMIT 50000'
+                    ).to_arrow_table()
+                else:
+                    raw_tbl = await self._sample_entity_table(source_conn_id, src_name, limit=50000)
+                if raw_tbl is None:
+                    raw_counts[src_name] = 0
+                    excluded_counts[src_name] = 0
+                    merged_counts[src_name] = 0
+                    continue
 
-            raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
-            raw_counts[src_name] = raw_tbl.num_rows
-            if tgt_schema is not None:
-                raw_tbl, ent_clean = standardize_table_for_mapping(
-                    raw_tbl,
-                    mapping=em,
-                    target_schema=tgt_schema,
-                    source_schema=src_schema,
+                raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
+                raw_counts[src_name] = raw_tbl.num_rows
+                if tgt_schema is not None:
+                    raw_tbl, ent_clean = standardize_table_for_mapping(
+                        raw_tbl,
+                        mapping=em,
+                        target_schema=tgt_schema,
+                        source_schema=src_schema,
+                    )
+                    for k, v in ent_clean.items():
+                        total_clean_counts[k] = total_clean_counts.get(k, 0) + v
+                excl_cnt = 0
+                if em.business_rules:
+                    rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
+                    raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
+                excluded_counts[src_name] = excl_cnt
+
+                fuzzy_fields, blocking, scope_fields = resolve_dedup_config(
+                    em, src_schema, list(raw_tbl.column_names)
                 )
-                for k, v in ent_clean.items():
-                    total_clean_counts[k] = total_clean_counts.get(k, 0) + v
-            excl_cnt = 0
-            if em.business_rules:
-                rules = [BusinessRuleSpec.model_validate(r) for r in em.business_rules]
-                raw_tbl, excl_cnt = self.rule_engine.apply_rules(table=raw_tbl, rules=rules)
-            excluded_counts[src_name] = excl_cnt
-
-            fuzzy_fields, blocking, scope_fields = resolve_dedup_config(
-                em, src_schema, list(raw_tbl.column_names)
-            )
-            hints = {
-                f.name: f.semantic_hint for f in src_schema.fields if f.semantic_hint is not None
-            }
-            cleansed = cleanse_table(
-                raw_tbl,
-                semantic_hints=hints,
-                match_columns=fuzzy_fields or None,
-            )
-            dedup = self.runner.deduplicator.deduplicate(
-                entity=src_name,
-                table=cleansed,
-                primary_key=src_schema.primary_key,
-                fuzzy_fields=fuzzy_fields,
-                blocking_field=blocking,
-                threshold=em.fuzzy_threshold,
-                excluded_cluster_ids=set(em.excluded_cluster_ids) or None,
-                included_cluster_ids=set(em.included_cluster_ids) or None,
-                exact_scope_fields=scope_fields or None,
-                entity_schema=src_schema,
-            )
-            merged_counts[src_name] = dedup.input_row_count - dedup.output_row_count
-            proposals.extend(dedup.proposals)
+                hints = {
+                    f.name: f.semantic_hint
+                    for f in src_schema.fields
+                    if f.semantic_hint is not None
+                }
+                cleansed = cleanse_table(
+                    raw_tbl,
+                    semantic_hints=hints,
+                    match_columns=fuzzy_fields or None,
+                )
+                dedup = self.runner.deduplicator.deduplicate(
+                    entity=src_name,
+                    table=cleansed,
+                    primary_key=src_schema.primary_key,
+                    fuzzy_fields=fuzzy_fields,
+                    blocking_field=blocking,
+                    threshold=em.fuzzy_threshold,
+                    excluded_cluster_ids=set(em.excluded_cluster_ids) or None,
+                    included_cluster_ids=set(em.included_cluster_ids) or None,
+                    exact_scope_fields=scope_fields or None,
+                    entity_schema=src_schema,
+                )
+                merged_counts[src_name] = dedup.input_row_count - dedup.output_row_count
+                proposals.extend(dedup.proposals)
+        finally:
+            if stage_con is not None:
+                stage_con.close()
 
         hygiene_artifact = build_hygiene_gate_artifact(
             raw_counts=raw_counts,
@@ -2626,9 +2831,7 @@ class ControlPlaneManager:
                 estimated_row_counts[src] = max(0, raw_n - excl_n - merged_n)
             for w_item in payload.get("entity_warnings", []) or []:
                 if isinstance(w_item, dict) and w_item.get("reason"):
-                    sampling_warnings.append(
-                        f"{w_item.get('entity', 'Table')}: {w_item['reason']}"
-                    )
+                    sampling_warnings.append(f"{w_item.get('entity', 'Table')}: {w_item['reason']}")
         else:
             src_counts = self._entity_row_counts(
                 source_conn_id, [em.source_entity for em in mapping.entities]
@@ -3195,9 +3398,7 @@ class ControlPlaneManager:
             if clean_origin.lower() not in allowed and clean_origin.lower() != cb_origin.lower():
                 raise ValueError("Origin is not permitted to receive OAuth sign-in results.")
         elif (
-            self.settings.is_production
-            and cb_origin
-            and clean_origin.lower() != cb_origin.lower()
+            self.settings.is_production and cb_origin and clean_origin.lower() != cb_origin.lower()
         ):
             raise ValueError(
                 "Cross-origin OAuth sign-in requires GTADX_CORS_ORIGINS "
@@ -3206,9 +3407,7 @@ class ControlPlaneManager:
         return clean_origin
 
     def list_oauth_providers(self) -> OAuthProviderListResponse:
-        providers = [
-            p.model_dump(mode="json") for p in self.oauth_registry.list_public_providers()
-        ]
+        providers = [p.model_dump(mode="json") for p in self.oauth_registry.list_public_providers()]
         return OAuthProviderListResponse(providers=providers, byoa_enabled=True)
 
     async def discover_oauth(
@@ -3461,9 +3660,7 @@ class ControlPlaneManager:
         )
         raw_detail = session.result_error_detail
         parsed_detail = (
-            ProbeErrorDetail.model_validate(raw_detail)
-            if isinstance(raw_detail, dict)
-            else None
+            ProbeErrorDetail.model_validate(raw_detail) if isinstance(raw_detail, dict) else None
         )
         return OAuthStatusResponse(
             state=session.state,
@@ -3471,9 +3668,7 @@ class ControlPlaneManager:
             conn_id=session.result_conn_id,
             profile_name=session.profile_name,
             auth_profile=(
-                session.profile_name
-                if session.status == AuthSessionStatus.COMPLETED
-                else None
+                session.profile_name if session.status == AuthSessionStatus.COMPLETED else None
             ),
             instance_url=session.instance_url,
             protocol=session.result_protocol or session.protocol,
@@ -3877,8 +4072,7 @@ class ControlPlaneManager:
                             400,
                             title="Redirect blocked by security policy",
                             reason=(
-                                "The server redirected to a restricted or internal "
-                                "network address."
+                                "The server redirected to a restricted or internal network address."
                             ),
                             fix=(
                                 "Ensure the endpoint does not redirect to private or "
@@ -4217,15 +4411,16 @@ class ControlPlaneManager:
                 # Live HTTP reachability & auth check for yaml_profile (non-odata) and yaml_spec
                 if detected_protocol in {"yaml_profile", "yaml_spec"}:
                     try:
-                        live_resp, resolved_endpoint_url = (
-                            await probe_declared_profile_reachability(
-                                probe_client,
-                                normalized=normalized,
-                                probe_paths=probe_paths,
-                                auth_headers=auth_headers,
-                                overall_timeout=probe_budget,
-                                transient_attempts=transient_attempts,
-                            )
+                        (
+                            live_resp,
+                            resolved_endpoint_url,
+                        ) = await probe_declared_profile_reachability(
+                            probe_client,
+                            normalized=normalized,
+                            probe_paths=probe_paths,
+                            auth_headers=auth_headers,
+                            overall_timeout=probe_budget,
+                            transient_attempts=transient_attempts,
                         )
                         if (
                             live_resp.status_code == 401
@@ -4241,15 +4436,16 @@ class ControlPlaneManager:
                                     ),
                                     timeout=probe_budget,
                                 )
-                                live_resp, resolved_endpoint_url = (
-                                    await probe_declared_profile_reachability(
-                                        probe_client,
-                                        normalized=normalized,
-                                        probe_paths=probe_paths,
-                                        auth_headers=auth_headers,
-                                        overall_timeout=probe_budget,
-                                        transient_attempts=transient_attempts,
-                                    )
+                                (
+                                    live_resp,
+                                    resolved_endpoint_url,
+                                ) = await probe_declared_profile_reachability(
+                                    probe_client,
+                                    normalized=normalized,
+                                    probe_paths=probe_paths,
+                                    auth_headers=auth_headers,
+                                    overall_timeout=probe_budget,
+                                    transient_attempts=transient_attempts,
                                 )
                             except CredentialExpiredError:
                                 pass
@@ -4410,9 +4606,7 @@ class ControlPlaneManager:
                 "file_export",
             ]
             reg_protocol = (
-                "yaml_profile"
-                if req.protocol == "yaml_profile"
-                else detected_protocol  # type: ignore[assignment]
+                "yaml_profile" if req.protocol == "yaml_profile" else detected_protocol  # type: ignore[assignment]
             )
 
             temp_req = RegisterConnectionRequest(
@@ -4495,8 +4689,7 @@ class ControlPlaneManager:
                             raise
                         await asyncio.sleep(0.5)
                 if any(
-                    r.status_code == 200 and self._is_html_login_response(r)
-                    for r in last_responses
+                    r.status_code == 200 and self._is_html_login_response(r) for r in last_responses
                 ):
                     _raise_auth_failure(
                         401,
@@ -4555,8 +4748,7 @@ class ControlPlaneManager:
                     title="Connection blocked by security policy",
                     reason="The server redirected to a restricted or internal network address.",
                     fix=(
-                        "Ensure the endpoint does not redirect to private or "
-                        "metadata IP addresses."
+                        "Ensure the endpoint does not redirect to private or metadata IP addresses."
                     ),
                     technical=str(exc),
                     code="SSRF_BLOCKED",
@@ -4642,8 +4834,7 @@ class ControlPlaneManager:
                     502,
                     title="Could not read service metadata",
                     reason=(
-                        "The server responded, but its metadata format was invalid "
-                        "or incomplete."
+                        "The server responded, but its metadata format was invalid or incomplete."
                     ),
                     fix="Confirm the URL points to a valid API metadata endpoint.",
                     technical=str(exc),
@@ -4718,6 +4909,15 @@ class ControlPlaneManager:
             await probe_token_client.aclose()
 
     def close(self) -> None:
+        for task in list(self._background_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._background_tasks.clear()
+        self._active_runs.clear()
+        for rid in list(self._run_configs.keys()):
+            cleanup_run_stage_db(rid, self.settings)
+        with contextlib.suppress(Exception):
+            self.runner.close()
         for pooled in list(self._pooled_connectors.values()):
             self._close_connector_sync(pooled)
         self._pooled_connectors.clear()

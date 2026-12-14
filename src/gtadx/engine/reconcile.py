@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
+from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import ProtocolConnector
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hitl.ledger import HITLLedger
@@ -50,6 +55,35 @@ async def _collect_table(connector: ProtocolConnector, entity: str) -> pa.Table 
     return pa.concat_tables(tables)
 
 
+async def _stream_target_to_duckdb(
+    con: Any,
+    connector: ProtocolConnector,
+    entity: str,
+    duck_table: str,
+) -> tuple[int, list[str]]:
+    """Stream target batches directly into a disk-backed DuckDB table without RAM buffering."""
+    total_rows = 0
+    col_names: list[str] = []
+    created = False
+    tbl_q = f'"{duck_table.replace(chr(34), chr(34) * 2)}"'
+    async for batch in connector.read_batches(entity, batch_size=10_000):
+        if batch.num_rows == 0:
+            continue
+        if not col_names:
+            col_names = list(batch.column_names)
+        con.register("_m7_rec_chunk", batch)
+        try:
+            if not created:
+                con.execute(f"CREATE OR REPLACE TABLE {tbl_q} AS SELECT * FROM _m7_rec_chunk")
+                created = True
+            else:
+                con.execute(f"INSERT INTO {tbl_q} SELECT * FROM _m7_rec_chunk")
+        finally:
+            con.unregister("_m7_rec_chunk")
+        total_rows += batch.num_rows
+    return total_rows, col_names
+
+
 class ParityReconciler:
     """Runs DuckDB parity checks (row counts, sums, zero orphaned FKs) before COMPLETED."""
 
@@ -65,23 +99,35 @@ class ParityReconciler:
         merged_duplicate_counts: dict[str, int],
         quarantined_or_blocked_counts: dict[str, int],
         excluded_by_rule_counts: dict[str, int] | None = None,
+        expected_numeric_sums: dict[str, dict[str, float]] | None = None,
         ledger: HITLLedger,
     ) -> ReconciliationReport:
-        """Verify parity against target connector and persist ReconciliationReport."""
-        target_tables: dict[str, pa.Table | None] = {}
-        for entity_map in mapping.entities:
-            target_tables[entity_map.target_entity] = await _collect_table(
-                target_connector, entity_map.target_entity
-            )
-
-        con = open_duckdb(":memory:")
+        """Verify parity via streaming disk-backed DuckDB without full-table RAM concatenation."""
+        cfg = RuntimeSettings.from_env()
+        cfg.temp_dir.mkdir(parents=True, exist_ok=True)
+        rec_dir = Path(tempfile.mkdtemp(prefix="gtadx_reconcile_", dir=cfg.temp_dir))
+        rec_db = rec_dir / "reconcile.duckdb"
+        con = open_duckdb(rec_db, settings=cfg)
         entity_reports: list[EntityReconciliation] = []
         all_passed = True
 
+        tgt_table_map: dict[str, str] = {}
+        tgt_row_counts: dict[str, int] = {}
+        tgt_col_map: dict[str, list[str]] = {}
+
         try:
-            for target_name, tgt_tbl in target_tables.items():
-                if tgt_tbl is not None and tgt_tbl.num_rows > 0:
-                    con.register(f"tgt_{target_name}", tgt_tbl)
+            for idx, entity_map in enumerate(mapping.entities):
+                tgt_name = entity_map.target_entity
+                if tgt_name in tgt_table_map:
+                    continue
+                duck_name = f"tgt_{idx}"
+                cnt, cols = await _stream_target_to_duckdb(
+                    con, target_connector, tgt_name, duck_name
+                )
+                tgt_table_map[tgt_name] = duck_name
+                tgt_row_counts[tgt_name] = cnt
+                tgt_col_map[tgt_name] = cols
+
             for src_name, src_tbl in expected_source_tables.items():
                 if src_tbl is not None and src_tbl.num_rows > 0:
                     con.register(f"src_{src_name}", src_tbl)
@@ -90,14 +136,16 @@ class ParityReconciler:
                 src_name = entity_map.source_entity
                 tgt_name = entity_map.target_entity
                 src_tbl = expected_source_tables.get(src_name)
-                tgt_tbl = target_tables.get(tgt_name)
+                tgt_duck = tgt_table_map.get(tgt_name, "")
+                tgt_duck_q = f'"{tgt_duck.replace(chr(34), chr(34) * 2)}"'
+                tgt_cols = tgt_col_map.get(tgt_name, [])
+                actual_rows = tgt_row_counts.get(tgt_name, 0)
 
                 raw_total = raw_source_counts.get(src_name, 0)
                 excluded_cnt = (excluded_by_rule_counts or {}).get(src_name, 0)
                 merged_cnt = merged_duplicate_counts.get(src_name, 0)
                 q_or_b_cnt = quarantined_or_blocked_counts.get(src_name, 0)
                 expected_rows = max(0, raw_total - excluded_cnt - merged_cnt - q_or_b_cnt)
-                actual_rows = tgt_tbl.num_rows if tgt_tbl is not None else 0
 
                 notes: list[str] = []
                 passed = True
@@ -111,10 +159,13 @@ class ParityReconciler:
                 src_sums: dict[str, float] = {}
                 tgt_sums: dict[str, float] = {}
                 if entity_map.numeric_reconcile_fields:
+                    streamed_sums = (expected_numeric_sums or {}).get(src_name)
                     for fld in entity_map.numeric_reconcile_fields:
                         s_val = 0.0
                         t_val = 0.0
-                        if (
+                        if streamed_sums is not None and fld in streamed_sums:
+                            s_val = float(streamed_sums[fld])
+                        elif (
                             src_tbl is not None
                             and src_tbl.num_rows > 0
                             and fld in src_tbl.column_names
@@ -124,14 +175,10 @@ class ParityReconciler:
                                 f'FROM "src_{src_name}"'
                             ).fetchall()
                             s_val = float(rows[0][0]) if rows else 0.0
-                        if (
-                            tgt_tbl is not None
-                            and tgt_tbl.num_rows > 0
-                            and fld in tgt_tbl.column_names
-                        ):
+                        if actual_rows > 0 and fld in tgt_cols:
                             rows = con.execute(
                                 f'SELECT COALESCE(SUM(CAST("{fld}" AS DOUBLE)), 0.0) '
-                                f'FROM "tgt_{tgt_name}"'
+                                f"FROM {tgt_duck_q}"
                             ).fetchall()
                             t_val = float(rows[0][0]) if rows else 0.0
                         src_sums[fld] = round(s_val, 6)
@@ -146,16 +193,18 @@ class ParityReconciler:
                 migrated_target_entities = {em.target_entity for em in mapping.entities}
                 orphan_count = 0
                 tgt_schema = target_catalog.entities.get(tgt_name)
-                if tgt_schema is not None and tgt_tbl is not None and tgt_tbl.num_rows > 0:
+                if tgt_schema is not None and actual_rows > 0:
                     for fk in tgt_schema.foreign_keys:
                         if fk.target_entity not in migrated_target_entities:
                             continue
-                        parent_tbl = target_tables.get(fk.target_entity)
-                        if fk.source_field not in tgt_tbl.column_names:
+                        if fk.source_field not in tgt_cols:
                             continue
-                        if parent_tbl is None or parent_tbl.num_rows == 0:
+                        parent_rows = tgt_row_counts.get(fk.target_entity, 0)
+                        parent_duck = tgt_table_map.get(fk.target_entity, "")
+                        parent_duck_q = f'"{parent_duck.replace(chr(34), chr(34) * 2)}"'
+                        if parent_rows == 0:
                             cnt_rows = con.execute(
-                                f'SELECT COUNT(*) FROM "tgt_{tgt_name}" '
+                                f"SELECT COUNT(*) FROM {tgt_duck_q} "
                                 f'WHERE "{fk.source_field}" IS NOT NULL'
                             ).fetchall()
                             orphans = int(cnt_rows[0][0]) if cnt_rows else 0
@@ -163,8 +212,8 @@ class ParityReconciler:
                             cnt_rows = con.execute(
                                 f"""
                                 SELECT COUNT(*)
-                                FROM "tgt_{tgt_name}" c
-                                LEFT JOIN "tgt_{fk.target_entity}" p
+                                FROM {tgt_duck_q} c
+                                LEFT JOIN {parent_duck_q} p
                                   ON CAST(c."{fk.source_field}" AS VARCHAR)
                                    = CAST(p."{fk.target_field}" AS VARCHAR)
                                 WHERE c."{fk.source_field}" IS NOT NULL
@@ -200,6 +249,7 @@ class ParityReconciler:
                 )
         finally:
             con.close()
+            shutil.rmtree(rec_dir, ignore_errors=True)
 
         report = ReconciliationReport(
             run_id=run_id,

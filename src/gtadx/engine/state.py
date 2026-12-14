@@ -253,20 +253,38 @@ class StateStore:
         entity: str,
         golden_to_merged: dict[str, list[str]],
     ) -> None:
+        rows_to_write: list[tuple[str, str, str, str]] = []
+        for golden_id, merged_ids in golden_to_merged.items():
+            g_str = str(golden_id)
+            if len(merged_ids) <= 1 and (not merged_ids or str(merged_ids[0]) == g_str):
+                continue
+            for sid in merged_ids:
+                rows_to_write.append((run_id, entity, g_str, str(sid)))
+        if not rows_to_write:
+            return
         with self._lock:
-            for golden_id, merged_ids in golden_to_merged.items():
-                for sid in merged_ids:
-                    self.conn.execute(
-                        """
-                        INSERT INTO hygiene_lineage
-                            (run_id, entity, golden_source_id, merged_source_id)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(run_id, entity, merged_source_id) DO UPDATE SET
-                            golden_source_id = excluded.golden_source_id
-                        """,
-                        (run_id, entity, str(golden_id), str(sid)),
-                    )
+            self.conn.executemany(
+                """
+                INSERT INTO hygiene_lineage
+                    (run_id, entity, golden_source_id, merged_source_id)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(run_id, entity, merged_source_id) DO UPDATE SET
+                    golden_source_id = excluded.golden_source_id
+                """,
+                rows_to_write,
+            )
             self.conn.commit()
+
+    def get_hygiene_lineage_map(self, run_id: str, entity: str) -> dict[str, str]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT merged_source_id, golden_source_id FROM hygiene_lineage
+                WHERE run_id = ? AND entity = ?
+                """,
+                (run_id, entity),
+            ).fetchall()
+        return {str(r["merged_source_id"]): str(r["golden_source_id"]) for r in rows}
 
     def resolve_golden_source_id(self, run_id: str, entity: str, source_id: str) -> str:
         with self._lock:
@@ -326,6 +344,51 @@ class StateStore:
                     ),
                 )
             self.conn.commit()
+
+    def put_key_mappings_bulk(
+        self,
+        *,
+        run_id: str,
+        entries: list[tuple[str, list[str], str, str, str]],
+    ) -> None:
+        """Persist batches of mapped keys (source_entity, source_ids, golden, target, target_id)."""
+        if not entries:
+            return
+        rows_to_write: list[tuple[str, str, str, str, str, int, str]] = []
+        for src_ent, src_ids, golden_sid, tgt_ent, tgt_id in entries:
+            g_str = str(golden_sid)
+            t_str = str(tgt_id)
+            for sid in src_ids:
+                s_str = str(sid)
+                rows_to_write.append(
+                    (run_id, src_ent, s_str, tgt_ent, t_str, 1 if s_str == g_str else 0, g_str)
+                )
+        with self._lock:
+            self.conn.executemany(
+                """
+                INSERT INTO key_map
+                    (run_id, source_entity, source_id, target_entity, target_id,
+                     is_canonical, merged_into_source_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, source_entity, source_id) DO UPDATE SET
+                    target_id = excluded.target_id,
+                    is_canonical = excluded.is_canonical,
+                    merged_into_source_id = excluded.merged_into_source_id
+                """,
+                rows_to_write,
+            )
+            self.conn.commit()
+
+    def lookup_target_ids_map(self, run_id: str, source_entity: str) -> dict[str, str]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT source_id, target_id FROM key_map
+                WHERE run_id = ? AND source_entity = ?
+                """,
+                (run_id, source_entity),
+            ).fetchall()
+        return {str(r["source_id"]): str(r["target_id"]) for r in rows}
 
     def lookup_target_id(
         self,
@@ -387,6 +450,63 @@ class StateStore:
                 ),
             )
             self.conn.commit()
+
+    def set_record_states_bulk(self, entries: list[dict[str, Any]]) -> None:
+        """Persist batches of record states in a single SQLite transaction."""
+        if not entries:
+            return
+        now = datetime.now(UTC).isoformat()
+        params_list: list[tuple[Any, ...]] = []
+        for entry in entries:
+            payload = entry.get("payload")
+            payload_json = json.dumps(payload, default=str) if payload is not None else None
+            heal_attempt = entry.get("heal_attempt")
+            params_list.append(
+                (
+                    entry["run_id"],
+                    entry["entity"],
+                    str(entry["source_id"]),
+                    entry["status"].value
+                    if isinstance(entry["status"], RecordStatus)
+                    else str(entry["status"]),
+                    entry.get("target_id"),
+                    entry.get("error_message"),
+                    payload_json,
+                    heal_attempt,
+                    now,
+                    payload_json,
+                    heal_attempt,
+                )
+            )
+        with self._lock:
+            self.conn.executemany(
+                """
+                INSERT INTO record_states
+                    (run_id, entity, source_id, status, target_id, error_message,
+                     payload_json, heal_attempt, updated_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), COALESCE(?, 0), ?)
+                ON CONFLICT(run_id, entity, source_id) DO UPDATE SET
+                    status = excluded.status,
+                    target_id = COALESCE(excluded.target_id, record_states.target_id),
+                    error_message = excluded.error_message,
+                    payload_json = COALESCE(?, record_states.payload_json),
+                    heal_attempt = COALESCE(?, record_states.heal_attempt),
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                params_list,
+            )
+            self.conn.commit()
+
+    def get_record_statuses_map(self, run_id: str, entity: str) -> dict[str, RecordStatus]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT source_id, status FROM record_states
+                WHERE run_id = ? AND entity = ?
+                """,
+                (run_id, entity),
+            ).fetchall()
+        return {str(r["source_id"]): RecordStatus(str(r["status"])) for r in rows}
 
     def list_quarantined_records(self, run_id: str) -> list[dict[str, Any]]:
         """Return all QUARANTINED records with stored payloads and heal_attempt counters."""
@@ -560,6 +680,47 @@ class StateStore:
             )
             for r in rows
         ]
+
+    def append_wal_bulk(
+        self,
+        *,
+        run_id: str,
+        entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]],
+    ) -> int:
+        """Append a batch of WAL entries in a single atomic SQLite commit."""
+        if not entries:
+            return 0
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM wal_entries WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            base_seq = int(row["max_seq"])
+            rows_to_insert = [
+                (
+                    run_id,
+                    base_seq + idx,
+                    action.value,
+                    tgt_entity,
+                    str(tgt_id),
+                    str(src_id),
+                    json.dumps(patch_fields or {}, default=str),
+                )
+                for idx, (action, tgt_entity, tgt_id, src_id, patch_fields) in enumerate(
+                    entries, start=1
+                )
+            ]
+            self.conn.executemany(
+                """
+                INSERT INTO wal_entries
+                    (run_id, seq_no, action, target_entity, target_id,
+                     source_id, patch_fields_json, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED')
+                """,
+                rows_to_insert,
+            )
+            self.conn.commit()
+        return base_seq + len(entries)
 
     def mark_wal_compensated(self, entry_id: int) -> None:
         with self._lock:

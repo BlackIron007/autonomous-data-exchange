@@ -16,6 +16,7 @@ from typing import Any, Literal
 import duckdb
 import openpyxl
 import pyarrow as pa
+from openpyxl.cell import WriteOnlyCell
 
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import WriteOperationResult
@@ -29,6 +30,8 @@ from gtadx.schema.ir import (
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
 _SIGNED_FINITE_NUMBER_RE = re.compile(r"^\s*-\d+(?:\.\d+)?\s*$")
+_EXCEL_MAX_DATA_ROWS = 1_048_575
+_EXPORT_CHUNK_SIZE = 10_000
 
 
 def sanitize_formula_cell(val: Any) -> Any:
@@ -49,8 +52,36 @@ def _safe_filename_stem(name: str, default: str = "export") -> str:
     return cleaned or default
 
 
+def _build_write_only_row(ws: Any, values: list[Any]) -> list[Any]:
+    """Build WriteOnlyCell-protected row values (never writing literal ' prefixes)."""
+    cells: list[Any] = []
+    for val in values:
+        if isinstance(val, datetime) and val.tzinfo is not None:
+            val = val.astimezone(UTC).replace(tzinfo=None)
+        if isinstance(val, str):
+            stripped = val.lstrip("\t\r\n ")
+            needs_text = stripped.startswith(("=", "+", "-", "@")) or val.startswith(
+                ("\t", "\r", "\n")
+            )
+            if needs_text and not (
+                stripped.startswith("-") and _SIGNED_FINITE_NUMBER_RE.match(val)
+            ):
+                cell = WriteOnlyCell(ws, value=val)
+                cell.data_type = "s"
+                cell.number_format = "@"
+                if stripped.startswith(("=", "+", "-", "@")):
+                    cell.quotePrefix = True
+                cells.append(cell)
+                continue
+        cells.append(val)
+    return cells
+
+
 def _write_xlsx_row_safe(ws: Any, values: list[Any]) -> None:
     """Write an .xlsx row preserving raw strings via OOXML text metadata (zero literal ' prefix)."""
+    if getattr(ws, "_is_write_only", False) or type(ws).__name__ == "WriteOnlyWorksheet":
+        ws.append(_build_write_only_row(ws, values))
+        return
     ws.append(values)
     row_idx = ws.max_row
     for col_idx, val in enumerate(values, start=1):
@@ -99,10 +130,14 @@ def _arrow_type_to_duckdb(dt: pa.DataType) -> str:
     return "VARCHAR"
 
 
-def _unique_excel_sheet_name(raw_name: str, used: set[str]) -> str:
+def _unique_excel_sheet_name(raw_name: str, used: set[str], *, part: int = 1) -> str:
     """Sanitize and deduplicate Excel sheet names to <= 31 characters cleanly."""
     cleaned = re.sub(r"[\[\]:*?/\\]", "_", raw_name).strip() or "Sheet"
-    base = cleaned[:31]
+    if part > 1:
+        part_suffix = f"_p{part}"
+        base = f"{cleaned[: max(1, 31 - len(part_suffix))]}{part_suffix}"
+    else:
+        base = cleaned[:31]
     used_lower = {u.lower() for u in used}
     candidate = base
     idx = 2
@@ -258,7 +293,8 @@ class FileExportConnector:
         existing_cols = [str(r[1]) for r in info_rows]
         existing_types = {str(r[1]): str(r[2]).upper() for r in info_rows}
         existing_set = set(existing_cols)
-        row_cnt_row = con.execute(f"SELECT COUNT(*) FROM {_quote_ident(duck_table)}").fetchone()
+        row_cnt_rows = con.execute(f"SELECT COUNT(*) FROM {_quote_ident(duck_table)}").fetchall()
+        row_cnt_row = row_cnt_rows[0] if row_cnt_rows else None
         is_empty = (int(row_cnt_row[0]) if row_cnt_row else 0) == 0
         for field in batch.schema:
             if field.name in {"__source_id", "__target_id", "__row_id"}:
@@ -288,7 +324,8 @@ class FileExportConnector:
             return 0 if entity in self._catalog.entities else None
         con = open_duckdb(self._db_path, read_only=True)
         try:
-            row = con.execute(f"SELECT COUNT(*) FROM {_quote_ident(duck_table)}").fetchone()
+            rows_cnt = con.execute(f"SELECT COUNT(*) FROM {_quote_ident(duck_table)}").fetchall()
+            row = rows_cnt[0] if rows_cnt else None
             return int(row[0]) if row else 0
         finally:
             con.close()
@@ -312,9 +349,10 @@ class FileExportConnector:
         if duck_table is None or not self._db_path.exists():
             return
 
-        offset = 0
         cap = max(1, int(max_rows)) if max_rows is not None else None
         yielded = 0
+        last_rowid = -1
+        offset = 0
         while True:
             step = min(batch_size, cap - yielded) if cap is not None else batch_size
             if step <= 0:
@@ -322,18 +360,29 @@ class FileExportConnector:
             con = open_duckdb(self._db_path, read_only=True)
             try:
                 info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
+                all_names = [str(r[1]) for r in info_rows]
                 user_cols = [
-                    str(r[1])
-                    for r in info_rows
-                    if str(r[1]) not in {"__source_id", "__target_id", "__row_id"}
+                    c for c in all_names if c not in {"__source_id", "__target_id", "__row_id"}
                 ]
                 if not user_cols:
                     return
                 select_sql = ", ".join(_quote_ident(c) for c in user_cols)
-                tbl = con.sql(
-                    f"SELECT {select_sql} FROM {_quote_ident(duck_table)} LIMIT ? OFFSET ?",
-                    params=[step, offset],
-                ).to_arrow_table()
+                has_user_rowid = any(c.lower() == "rowid" for c in all_names)
+                if not has_user_rowid:
+                    tbl_with_rid = con.sql(
+                        f'SELECT rowid AS "__duck_rid", {select_sql} '
+                        f"FROM {_quote_ident(duck_table)} "
+                        "WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                        params=[last_rowid, step],
+                    ).to_arrow_table()
+                    if tbl_with_rid.num_rows > 0:
+                        last_rowid = int(tbl_with_rid.column("__duck_rid")[-1].as_py())
+                    tbl = tbl_with_rid.drop(["__duck_rid"])
+                else:
+                    tbl = con.sql(
+                        f"SELECT {select_sql} FROM {_quote_ident(duck_table)} LIMIT ? OFFSET ?",
+                        params=[step, offset],
+                    ).to_arrow_table()
             finally:
                 con.close()
 
@@ -389,92 +438,186 @@ class FileExportConnector:
         entity_schema = self._catalog.entities[entity]
         duck_table = self._table_map[entity]
         self._written_entities.add(entity)
-        rows = batch.to_pylist()
         present_cols = set(batch.column_names)
         results: list[WriteOperationResult] = []
+        n_rows = batch.num_rows
+        if n_rows == 0:
+            return results
 
         con = open_duckdb(self._db_path)
         try:
             table_cols = self._ensure_duckdb_columns(con, duck_table, batch)
             table_col_set = set(table_cols)
 
-            for row in rows:
-                src_id = str(row.pop(source_id_field, row.get(id_field, "")))
-                row.pop("__row_id", None)
+            if mode == "insert":
+                col_lists = {c: batch.column(c).to_pylist() for c in batch.column_names}
+                src_col = col_lists.get(source_id_field) or col_lists.get(id_field)
+                pk_col = col_lists.get(id_field)
+                # Fast vectorized check for which columns even require per-row checks
+                schema_fields = [f for f in entity_schema.fields if f.name != "__row_id"]
+                check_fields = []
+                for fld in schema_fields:
+                    arr = batch.column(fld.name) if fld.name in present_cols else None
+                    needs_nn = (
+                        not fld.nullable
+                        and (fld.name != entity_schema.primary_key or fld.name in present_cols)
+                        and (arr is None or arr.null_count > 0)
+                    )
+                    needs_cast = arr is not None and (
+                        (fld.field_type == FieldType.INT64 and not pa.types.is_integer(arr.type))
+                        or (
+                            fld.field_type == FieldType.FLOAT64
+                            and not (
+                                pa.types.is_integer(arr.type) or pa.types.is_floating(arr.type)
+                            )
+                        )
+                    )
+                    if needs_nn or needs_cast:
+                        check_fields.append(fld)
 
-                if mode == "insert":
-                    coerced, err = self._validate_and_coerce_row(entity_schema, row, present_cols)
-                    if err is not None or coerced is None:
+                user_cols = [
+                    c
+                    for c in batch.column_names
+                    if c in table_col_set and c not in {"__source_id", "__target_id", "__row_id"}
+                ]
+                valid_indices: list[int] = []
+                valid_src_ids: list[str] = []
+                valid_target_ids: list[str] = []
+                cast_overrides: dict[str, dict[int, Any]] = {}
+
+                for i in range(n_rows):
+                    src_id = (
+                        str(src_col[i]) if src_col is not None and src_col[i] is not None else ""
+                    )
+                    err: str | None = None
+                    for fld in check_fields:
+                        val = col_lists[fld.name][i] if fld.name in col_lists else None
+                        if (
+                            not fld.nullable
+                            and val is None
+                            and (fld.name != entity_schema.primary_key or fld.name in present_cols)
+                        ):
+                            err = f"Validation failed: field {fld.name!r} cannot be null"
+                            break
+                        if val is None:
+                            continue
+                        if fld.field_type == FieldType.INT64:
+                            try:
+                                cast_overrides.setdefault(fld.name, {})[i] = int(val)
+                            except (ValueError, TypeError):
+                                err = f"Invalid integer value for {fld.name!r}: {val!r}"
+                                break
+                        elif fld.field_type == FieldType.FLOAT64:
+                            try:
+                                cast_overrides.setdefault(fld.name, {})[i] = float(val)
+                            except (ValueError, TypeError):
+                                err = f"Invalid numeric value for {fld.name!r}: {val!r}"
+                                break
+
+                    if err is not None:
                         results.append(
                             WriteOperationResult(
                                 source_id=src_id,
                                 status="REJECTED",
-                                error=err or "Row validation failed",
+                                error=err,
                             )
                         )
                         continue
 
                     self._row_seq += 1
-                    raw_pk = coerced.get(id_field)
+                    raw_pk = pk_col[i] if pk_col is not None else None
+                    if id_field in cast_overrides and i in cast_overrides[id_field]:
+                        raw_pk = cast_overrides[id_field][i]
                     target_id = (
                         str(raw_pk)
                         if raw_pk is not None and str(raw_pk) != ""
                         else (src_id or f"exp-{self._row_seq}")
                     )
-
-                    insert_cols = ["__source_id", "__target_id"] + [
-                        c
-                        for c in coerced
-                        if c in table_col_set and c not in {"__source_id", "__target_id"}
-                    ]
-                    insert_vals = [src_id, target_id] + [coerced[c] for c in insert_cols[2:]]
-                    placeholders = ", ".join("?" for _ in insert_cols)
-                    col_sql = ", ".join(_quote_ident(c) for c in insert_cols)
-                    tbl_ident = _quote_ident(duck_table)
-                    con.execute(
-                        f"INSERT INTO {tbl_ident} ({col_sql}) VALUES ({placeholders})",
-                        insert_vals,
-                    )
+                    valid_indices.append(i)
+                    valid_src_ids.append(src_id)
+                    valid_target_ids.append(target_id)
                     results.append(
                         WriteOperationResult(
                             source_id=src_id,
                             target_id=target_id,
                             status="SUCCEEDED",
-                            created_payload=coerced,
                         )
                     )
-                else:
-                    raw_target_id = row.pop(id_field, None)
-                    lookup_id = str(raw_target_id) if raw_target_id is not None else src_id
-                    update_cols = [
-                        c
-                        for c in row
-                        if c in table_col_set and c not in {"__source_id", "__target_id"}
-                    ]
-                    if update_cols:
-                        set_sql = ", ".join(f"{_quote_ident(c)} = ?" for c in update_cols)
-                        params = [row[c] for c in update_cols]
-                        if id_field in table_col_set:
-                            where_sql = (
-                                f'"__target_id" = ? OR "__source_id" = ? '
-                                f"OR CAST({_quote_ident(id_field)} AS VARCHAR) = ?"
+
+                if valid_indices:
+                    stage_arrays: dict[str, pa.Array] = {
+                        "__source_id": pa.array(valid_src_ids, type=pa.string()),
+                        "__target_id": pa.array(valid_target_ids, type=pa.string()),
+                    }
+                    all_valid = len(valid_indices) == n_rows
+                    idx_arr = pa.array(valid_indices, type=pa.int64()) if not all_valid else None
+                    for uc in user_cols:
+                        if uc in cast_overrides:
+                            vals = [
+                                cast_overrides[uc].get(idx, col_lists[uc][idx])
+                                for idx in valid_indices
+                            ]
+                            fld_match = next((f for f in schema_fields if f.name == uc), None)
+                            arr_type = (
+                                pa.int64()
+                                if fld_match and fld_match.field_type == FieldType.INT64
+                                else (
+                                    pa.float64()
+                                    if fld_match and fld_match.field_type == FieldType.FLOAT64
+                                    else None
+                                )
                             )
-                            params.extend([lookup_id, src_id, lookup_id])
+                            stage_arrays[uc] = pa.array(vals, type=arr_type)
                         else:
-                            where_sql = '"__target_id" = ? OR "__source_id" = ?'
-                            params.extend([lookup_id, src_id])
+                            col_arr = batch.column(uc)
+                            stage_arrays[uc] = col_arr if all_valid else col_arr.take(idx_arr)
+                    insert_cols = ["__source_id", "__target_id", *user_cols]
+                    col_sql = ", ".join(_quote_ident(c) for c in insert_cols)
+                    tbl_ident = _quote_ident(duck_table)
+                    stage_tbl = pa.table(stage_arrays)
+                    con.register("_m7_fe_insert", stage_tbl)
+                    try:
                         con.execute(
-                            f"UPDATE {_quote_ident(duck_table)} SET {set_sql} WHERE {where_sql}",
-                            params,
+                            f"INSERT INTO {tbl_ident} ({col_sql}) "
+                            f"SELECT {col_sql} FROM _m7_fe_insert"
                         )
-                    results.append(
-                        WriteOperationResult(
-                            source_id=src_id,
-                            target_id=lookup_id,
-                            status="SUCCEEDED",
-                            created_payload=row,
+                    finally:
+                        con.unregister("_m7_fe_insert")
+                return results
+
+            # Pass-2 PATCH mode
+            rows = batch.to_pylist()
+            for row in rows:
+                src_id = str(row.pop(source_id_field, row.get(id_field, "")))
+                row.pop("__row_id", None)
+                raw_target_id = row.pop(id_field, None)
+                lookup_id = str(raw_target_id) if raw_target_id is not None else src_id
+                update_cols = [
+                    c for c in row if c in table_col_set and c not in {"__source_id", "__target_id"}
+                ]
+                if update_cols:
+                    set_sql = ", ".join(f"{_quote_ident(c)} = ?" for c in update_cols)
+                    params = [row[c] for c in update_cols]
+                    if id_field in table_col_set:
+                        where_sql = (
+                            f'"__target_id" = ? OR "__source_id" = ? '
+                            f"OR CAST({_quote_ident(id_field)} AS VARCHAR) = ?"
                         )
+                        params.extend([lookup_id, src_id, lookup_id])
+                    else:
+                        where_sql = '"__target_id" = ? OR "__source_id" = ?'
+                        params.extend([lookup_id, src_id])
+                    con.execute(
+                        f"UPDATE {_quote_ident(duck_table)} SET {set_sql} WHERE {where_sql}",
+                        params,
                     )
+                results.append(
+                    WriteOperationResult(
+                        source_id=src_id,
+                        target_id=lookup_id,
+                        status="SUCCEEDED",
+                    )
+                )
         finally:
             con.close()
 
@@ -547,13 +690,47 @@ class FileExportConnector:
         finally:
             con.close()
 
+    def _entity_export_columns(
+        self, con: duckdb.DuckDBPyConnection | None, entity: str
+    ) -> list[str]:
+        duck_table = self._table_map.get(entity)
+        if duck_table is None or con is None:
+            ent = self._catalog.entities[entity]
+            return [f.name for f in ent.fields if f.name != "__row_id"]
+        info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
+        return [
+            str(r[1])
+            for r in info_rows
+            if str(r[1]) not in {"__source_id", "__target_id", "__row_id"}
+        ]
+
+    def _iter_entity_export_batches(
+        self,
+        con: duckdb.DuckDBPyConnection | None,
+        entity: str,
+        cols: list[str],
+        *,
+        chunk_size: int = _EXPORT_CHUNK_SIZE,
+    ):
+        duck_table = self._table_map.get(entity)
+        if duck_table is None or con is None or not cols:
+            return
+        select_sql = ", ".join(_quote_ident(c) for c in cols)
+        rel = con.sql(f"SELECT {select_sql} FROM {_quote_ident(duck_table)}")
+        reader = (
+            rel.to_arrow_reader(batch_size=chunk_size)
+            if hasattr(rel, "to_arrow_reader")
+            else rel.fetch_record_batch(chunk_size)
+        )
+        yield from reader
+
     def export_bytes(
         self,
         fmt: Literal["xlsx", "csv"] | None = None,
         *,
         entity: str | None = None,
     ) -> tuple[bytes, str, str]:
-        """Serialize staged target tables to formula-sanitized .xlsx or .csv bytes."""
+        """Serialize staged target tables via streaming .xlsx (write_only=True) or chunked .csv."""
         chosen_fmt: Literal["xlsx", "csv"] = fmt or self.export_format
         if entity is not None:
             if entity not in self._catalog.entities:
@@ -561,82 +738,124 @@ class FileExportConnector:
             entity_names = [entity]
         else:
             if self._written_entities:
-                entity_names = [
-                    e for e in self._catalog.entities if e in self._written_entities
-                ]
+                entity_names = [e for e in self._catalog.entities if e in self._written_entities]
             else:
                 entity_names = list(self._catalog.entities.keys())
 
-        if chosen_fmt == "xlsx":
-            wb = openpyxl.Workbook()
-            # Remove default sheet once we add entity sheets
-            default_ws = wb.active
-            used_titles: set[str] = set()
-            if not entity_names:
-                default_ws.title = "Export"
-            else:
-                wb.remove(default_ws)
-                for ent_name in entity_names:
-                    cols, rows = self._read_entity_rows_for_export(ent_name)
-                    ws = wb.create_sheet(title=_unique_excel_sheet_name(ent_name, used_titles))
-                    if cols:
-                        _write_xlsx_row_safe(ws, list(cols))
-                        for row in rows:
-                            out_row: list[Any] = []
-                            for c in cols:
-                                val = row.get(c)
-                                if isinstance(val, datetime) and val.tzinfo is not None:
-                                    val = val.astimezone(UTC).replace(tzinfo=None)
-                                out_row.append(val)
-                            _write_xlsx_row_safe(ws, out_row)
-            buf = io.BytesIO()
-            wb.save(buf)
-            return (
-                buf.getvalue(),
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                f"{_safe_filename_stem(self.system_name)}.xlsx",
-            )
+        con = open_duckdb(self._db_path, read_only=True) if self._db_path.exists() else None
+        try:
+            if chosen_fmt == "xlsx":
+                wb = openpyxl.Workbook(write_only=True)
+                used_titles: set[str] = set()
+                if not entity_names:
+                    wb.create_sheet(title="Export")
+                else:
+                    for ent_name in entity_names:
+                        cols = self._entity_export_columns(con, ent_name)
+                        part_num = 1
+                        ws = wb.create_sheet(
+                            title=_unique_excel_sheet_name(ent_name, used_titles, part=part_num)
+                        )
+                        rows_in_sheet = 0
+                        if cols:
+                            ws.append(_build_write_only_row(ws, list(cols)))
+                            for batch in self._iter_entity_export_batches(con, ent_name, cols):
+                                col_arrays = [batch.column(i).to_pylist() for i in range(len(cols))]
+                                for r_idx in range(batch.num_rows):
+                                    if rows_in_sheet >= _EXCEL_MAX_DATA_ROWS:
+                                        part_num += 1
+                                        ws = wb.create_sheet(
+                                            title=_unique_excel_sheet_name(
+                                                ent_name, used_titles, part=part_num
+                                            )
+                                        )
+                                        ws.append(_build_write_only_row(ws, list(cols)))
+                                        rows_in_sheet = 0
+                                    out_row = [col_arrays[c_i][r_idx] for c_i in range(len(cols))]
+                                    ws.append(_build_write_only_row(ws, out_row))
+                                    rows_in_sheet += 1
 
-        # CSV export (single CSV for 1 entity, ZIP of CSVs for multiple entities)
-        if len(entity_names) <= 1:
-            target_ent = entity_names[0] if entity_names else "export"
-            cols, rows = self._read_entity_rows_for_export(target_ent) if entity_names else ([], [])
-            sbuf = io.StringIO()
-            writer = csv.writer(sbuf)
-            if cols:
-                writer.writerow([sanitize_formula_cell(c) for c in cols])
-                for row in rows:
-                    writer.writerow([sanitize_formula_cell(row.get(c)) for c in cols])
-            return (
-                sbuf.getvalue().encode("utf-8"),
-                "text/csv; charset=utf-8",
-                f"{_safe_filename_stem(target_ent)}.csv",
-            )
+                with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as spooled:
+                    wb.save(spooled)
+                    spooled.seek(0)
+                    data = spooled.read()
+                wb.close()
+                return (
+                    data,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    f"{_safe_filename_stem(self.system_name)}.xlsx",
+                )
 
-        zbuf = io.BytesIO()
-        used_zip_names: set[str] = set()
-        with zipfile.ZipFile(zbuf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for ent_name in entity_names:
-                cols, rows = self._read_entity_rows_for_export(ent_name)
-                sbuf = io.StringIO()
-                writer = csv.writer(sbuf)
-                if cols:
-                    writer.writerow([sanitize_formula_cell(c) for c in cols])
-                    for row in rows:
-                        writer.writerow([sanitize_formula_cell(row.get(c)) for c in cols])
-                stem = _safe_filename_stem(ent_name, default="sheet")
-                candidate = f"{stem}.csv"
-                idx = 2
-                while candidate in used_zip_names:
-                    candidate = f"{stem}_{idx}.csv"
-                    idx += 1
-                used_zip_names.add(candidate)
-                zf.writestr(candidate, sbuf.getvalue().encode("utf-8"))
-        return (
-            zbuf.getvalue(),
-            "application/zip",
-            f"{_safe_filename_stem(self.system_name)}.zip",
-        )
+            # Streaming CSV export (single CSV for 1 entity, streaming ZIP for multiple entities)
+            if len(entity_names) <= 1:
+                target_ent = entity_names[0] if entity_names else "export"
+                with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as spooled:
+                    tw = io.TextIOWrapper(spooled, encoding="utf-8", newline="")
+                    writer = csv.writer(tw)
+                    if entity_names:
+                        cols = self._entity_export_columns(con, target_ent)
+                        if cols:
+                            writer.writerow([sanitize_formula_cell(c) for c in cols])
+                            for batch in self._iter_entity_export_batches(con, target_ent, cols):
+                                col_arrays = [batch.column(i).to_pylist() for i in range(len(cols))]
+                                for r_idx in range(batch.num_rows):
+                                    writer.writerow(
+                                        [
+                                            sanitize_formula_cell(col_arrays[c_i][r_idx])
+                                            for c_i in range(len(cols))
+                                        ]
+                                    )
+                    tw.flush()
+                    tw.detach()
+                    spooled.seek(0)
+                    csv_bytes = spooled.read()
+                return (
+                    csv_bytes,
+                    "text/csv; charset=utf-8",
+                    f"{_safe_filename_stem(target_ent)}.csv",
+                )
+
+            with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as spooled_zip:
+                used_zip_names: set[str] = set()
+                with zipfile.ZipFile(spooled_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for ent_name in entity_names:
+                        stem = _safe_filename_stem(ent_name, default="sheet")
+                        candidate = f"{stem}.csv"
+                        idx = 2
+                        while candidate in used_zip_names:
+                            candidate = f"{stem}_{idx}.csv"
+                            idx += 1
+                        used_zip_names.add(candidate)
+
+                        cols = self._entity_export_columns(con, ent_name)
+                        with zf.open(candidate, mode="w") as zentry:
+                            tw = io.TextIOWrapper(zentry, encoding="utf-8", newline="")
+                            writer = csv.writer(tw)
+                            if cols:
+                                writer.writerow([sanitize_formula_cell(c) for c in cols])
+                                for batch in self._iter_entity_export_batches(con, ent_name, cols):
+                                    col_arrays = [
+                                        batch.column(i).to_pylist() for i in range(len(cols))
+                                    ]
+                                    for r_idx in range(batch.num_rows):
+                                        writer.writerow(
+                                            [
+                                                sanitize_formula_cell(col_arrays[c_i][r_idx])
+                                                for c_i in range(len(cols))
+                                            ]
+                                        )
+                            tw.flush()
+                            tw.detach()
+                spooled_zip.seek(0)
+                zip_bytes = spooled_zip.read()
+            return (
+                zip_bytes,
+                "application/zip",
+                f"{_safe_filename_stem(self.system_name)}.zip",
+            )
+        finally:
+            if con is not None:
+                con.close()
 
     def close(self) -> None:
         """Delete the ephemeral DuckDB staging directory cleanly."""

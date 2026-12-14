@@ -12,8 +12,8 @@ flowchart TB
   end
 
   subgraph ControlPlane["FastAPI Control Plane (Single Worker)"]
-    API["src/gtadx/api/app.py (REST + WS + Probes)"]
-    Mgr["src/gtadx/api/manager.py (Session Isolation & Quotas)"]
+    API["src/gtadx/api/app.py (REST + WS + Non-Blocking 202 Resume)"]
+    Mgr["src/gtadx/api/manager.py (Session Isolation, Quotas & Background Tasks)"]
     Config["src/gtadx/config.py (12-Factor RuntimeSettings)"]
   end
 
@@ -24,11 +24,11 @@ flowchart TB
   end
 
   subgraph DataPlane["Embedded Zero-Cost Data Plane"]
-    Conn["Connectors: SQLAlchemy, OpenAPI, OData, GraphQL, Excel/CSV, YAML"]
-    Duck["DuckDB Out-of-Core Engine (open_duckdb memory/thread/spill caps)"]
-    Hygiene["ISO 20275 Legal Forms + IDF Hybrid Dedup + Rule Compiler"]
-    Ledger["SQLite WAL + RLock (key_map, record_states, WAL, HITLLedger)"]
-    Graph["NetworkX Tarjan SCC Cycle Breaker & Parity Reconciler"]
+    Conn["Connectors: SQLAlchemy, OpenAPI, OData, GraphQL, Streaming CSV/Excel, YAML"]
+    Duck["DuckDB Out-of-Core Staging (run_{id}_stage.duckdb memory/spill caps)"]
+    Hygiene["ISO 20275 Legal Forms + Chunked SQL Dedup + Rule Compiler"]
+    Ledger["SQLite WAL + RLock (Bulk key_map, record_states, WAL, HITLLedger)"]
+    Graph["NetworkX Wave-Parallel Tarjan SCC Solver & Streaming Parity Reconciler"]
   end
 
   UI --> API
@@ -70,6 +70,7 @@ Because uploaded file staging, active export artifacts, and live event streams a
 - **Universal Config-Driven OAuth 2.0 PKCE & M2M Broker (`src/gtadx/auth/oauth_registry.py`, `oauth.py`, `broker.py`):** `OAuthProviderRegistry.from_env()` merges declarative non-secret templates (`src/gtadx/profiles/oauth_templates.yaml`), `GTADX_OAUTH_<ID>_*` env vars, and RFC 8414 / OIDC `.well-known` discovery (`discover_oauth_metadata`, SSRF-guarded including `follow_redirects=False` on token POSTs). Single-use `state` tokens bind strictly to `X-GTADX-Session` and deliver completion events via XSS-safe HTML `postMessage` targeting the exact validated frontend origin (with `/auth/oauth/status/{state}` fallback polling). Confidential secrets, custom non-Bearer API key headers, and `client_credentials` secrets reside strictly in `SecretVault`, and rotating `refresh_token` / `expires_at_epoch` / `scopes` updates are persisted atomically.
 - **Secret Resolvers (`src/gtadx/auth/vault.py`):** `SecretReferenceResolver` resolves `env://` references cleanly and abstracts vault URI schemes (`aws-sm://`, `azure-kv://`, `gcp-sm://`, `vault://`) outside connector drivers.
 - **Metadata-Only AI (`src/gtadx/schema/llm_provider.py`, `ai_mapper.py`, `rule_compiler.py`):** AI prompts carry only entity schemas, field hints, and error signatures—never bulk production rows—and seamlessly fall back to deterministic compilation offline.
+- **Single-Pass Disk-Staged Execution & Non-Blocking Async Control (`src/gtadx/engine/runner.py`, `dedup.py`, `file_upload.py`, `file_export.py`, `api/manager.py`):** Stage 2 extracts sources once concurrently (`asyncio.Semaphore(4)`, `batch_size=10_000`) into per-run on-disk `{temp_dir}/run_{run_id}_stage.duckdb` (`raw_{idx}` -> `clean_{idx}` via chunked `deduplicate_duckdb()`, keeping `before_records` UI samples capped at `5` rows + `total_records_in_cluster`), and Stage 3 reads `10,000`-row Arrow RecordBatches straight from `clean_{idx}` across wave-parallel topological workers (`asyncio.Semaphore(4)`) with universal `writable=False` audit-field stripping on `INSERT` and Bulk 2.0 `10k`/`50MB` chunking before cleanup on run eviction/TTL/`close()`. `FileUploadConnector` streams CSV/Parquet directly into DuckDB (`rowid` keyset pagination), while `FileExportConnector` streams `openpyxl.Workbook(write_only=True)` workbooks (splitting `>1,048,575` rows across `{sheet}_pN`) and chunked CSV/ZIP archives. `POST /runs/{run_id}/resume` accepts `background: bool = False` (returning `HTTP 202` and streaming `RunEventType.PROGRESS_UPDATED` live over WS/polling with clean lifespan cancellation), `schema_approval` includes complete deduplicated `in_scope_links`, and `run_relationship_forensics` projects only `pk` + candidate ID columns (`max_rows=50`, `max_entities=10`, `Semaphore(5)`).
 
 ## 4. Security, Multi-Session Isolation & Zero-Data-Retention Posture
 

@@ -18,6 +18,7 @@ from gtadx.connectors.base import (
     BatchAtomicFailureError,
     BatchRetryableError,
     WriteOperationResult,
+    filter_writable_batch_columns,
 )
 from gtadx.connectors.http_resilience import request_with_transient_retry
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
@@ -701,8 +702,15 @@ class ODataConnector:
         """Execute OData $batch (multipart/mixed or JSON) with SAP CSRF handshake."""
         catalog = self._catalog or await self.discover_schema()
         ent_schema = catalog.entities[entity]
+        filtered = filter_writable_batch_columns(
+            batch,
+            mode=mode,
+            entity_schema=ent_schema,
+            id_field=id_field,
+            source_id_field=source_id_field,
+        )
         key_fields = ent_schema.effective_key_fields()
-        rows = batch.to_pylist()
+        rows = filtered.to_pylist()
         if not rows:
             return []
 

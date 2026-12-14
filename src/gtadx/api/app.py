@@ -234,8 +234,9 @@ def create_control_plane_app(
             yield
         finally:
             if owns_manager:
-                mgr.close()
+                await mgr.shutdown()
             else:
+                await mgr.cancel_background_tasks()
                 with contextlib.suppress(Exception):
                     mgr.state.checkpoint_wal()
 
@@ -1188,8 +1189,13 @@ def create_control_plane_app(
         run_id: str,
         req: ResumeRunRequest,
         session_id: str = Depends(_get_session_id),
-    ) -> dict[str, Any]:
+    ) -> Any:
         try:
+            if req.background:
+                payload = await mgr.start_resume_background(
+                    run_id, auto_approve=req.auto_approve, session_id=session_id
+                )
+                return JSONResponse(status_code=202, content=payload)
             result = await mgr.resume_existing_run(
                 run_id, auto_approve=req.auto_approve, session_id=session_id
             )

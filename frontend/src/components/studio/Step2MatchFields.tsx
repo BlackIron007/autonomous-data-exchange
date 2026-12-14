@@ -25,10 +25,13 @@ import {
   EditableFieldMapping,
   EntitySchema,
   FieldMappingProposal,
+  InScopeFkLink,
   MappingKind,
   MappingPreviewResponse,
   MigrationPlan,
   ProposedForeignKeyEdge,
+  RunEvent,
+  RunProgress,
   RunSummary,
   StaleArtifactHashError,
   StudioTransport,
@@ -46,6 +49,7 @@ interface Step2MatchFieldsProps {
   initialMappingSpec: CompiledMappingProposal["mapping_spec"];
   proposalsByEntity: Record<string, Record<string, FieldMappingProposal[]>>;
   initialPlan: MigrationPlan | null;
+  events?: RunEvent[];
   onBack: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
   onCompleteStep2: (result: {
@@ -122,6 +126,7 @@ export function Step2MatchFields({
   initialMappingSpec,
   proposalsByEntity,
   initialPlan,
+  events = [],
   onBack,
   onToast,
   onCompleteStep2,
@@ -131,8 +136,12 @@ export function Step2MatchFields({
   const [entityComboQuery, setEntityComboQuery] = useState("");
   const [entityComboOpen, setEntityComboOpen] = useState(false);
   const [showAllPass1Entities, setShowAllPass1Entities] = useState(false);
-  const [showAllFkLinks, setShowAllFkLinks] = useState(false);
+  const [inScopeLinks, setInScopeLinks] = useState<InScopeFkLink[] | null>(null);
+  const [linksSearch, setLinksSearch] = useState("");
+  const [onlyActiveEntityLinks, setOnlyActiveEntityLinks] = useState(false);
   const continueTokenRef = useRef(0);
+  const eventsRef = useRef<RunEvent[]>(events);
+  eventsRef.current = events;
   const [columnSearch, setColumnSearch] = useState("");
   const [columnFilter, setColumnFilter] = useState<ColumnFilterMode>("all");
   const [columnPage, setColumnPage] = useState(0);
@@ -193,6 +202,7 @@ export function Step2MatchFields({
 
   // Save & Advance
   const [advancing, setAdvancing] = useState(false);
+  const [profilingProgress, setProfilingProgress] = useState<RunProgress | null>(null);
   const [advanceError, setAdvanceError] = useState<{
     summary: string;
     technical: string | null;
@@ -220,6 +230,9 @@ export function Step2MatchFields({
     setTargetSchema(tDetail);
     if (gate1?.payload?.plan) {
       setPlan(gate1.payload.plan as MigrationPlan);
+    }
+    if (Array.isArray(gate1?.payload?.in_scope_links)) {
+      setInScopeLinks(gate1.payload.in_scope_links as InScopeFkLink[]);
     }
   }, [transport, sourceConnId, targetConnId, activeSourceName, activeTargetName, runId]);
 
@@ -496,7 +509,38 @@ export function Step2MatchFields({
       }
       if (continueTokenRef.current !== token) return;
 
-      const summary = await transport.resumeRun(runId);
+      const firstSummary = await transport.resumeRun(runId, { background: true });
+      if (continueTokenRef.current !== token) return;
+      let summary = firstSummary;
+      if (summary.progress && summary.progress.phase === "profiling") {
+        setProfilingProgress(summary.progress);
+      }
+      const isPendingProfiling = (st: string) =>
+        st === "RUNNING" || st === "DISCOVERING" || st === "PROFILING" || st === "SIMULATING";
+      while (isPendingProfiling(summary.state)) {
+        const latestEvt = [...eventsRef.current]
+          .reverse()
+          .find((ev) => ev.event_type === "PROGRESS_UPDATED");
+        if (latestEvt?.payload && latestEvt.payload.phase === "profiling") {
+          setProfilingProgress(latestEvt.payload as unknown as RunProgress);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        if (continueTokenRef.current !== token) return;
+        summary = await transport.getRunSummary(runId);
+        if (summary.progress && summary.progress.phase === "profiling") {
+          setProfilingProgress(summary.progress);
+        } else {
+          const evProgress = [...eventsRef.current]
+            .reverse()
+            .find((ev) => ev.event_type === "PROGRESS_UPDATED");
+          if (evProgress?.payload && evProgress.payload.phase === "profiling") {
+            setProfilingProgress(evProgress.payload as unknown as RunProgress);
+          }
+        }
+      }
+      if (summary.state === "FAILED") {
+        throw new Error(summary.error || "Could not complete duplicate and data review.");
+      }
       if (continueTokenRef.current !== token) return;
       onCompleteStep2({
         mappingSpec: updatedSpec,
@@ -513,18 +557,73 @@ export function Step2MatchFields({
     } finally {
       if (continueTokenRef.current === token) {
         setAdvancing(false);
+        setProfilingProgress(null);
       }
     }
   };
+
+  const stableInScopeLinks = useMemo<InScopeFkLink[]>(() => {
+    if (inScopeLinks !== null) {
+      return inScopeLinks;
+    }
+    const seen = new Set<string>();
+    const fallback: InScopeFkLink[] = [];
+    for (const fk of sourceSchema?.foreign_keys ?? []) {
+      const key = `${activeSourceName}|${fk.source_field}|${fk.target_entity}|${fk.target_field}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        fallback.push({
+          child_entity: activeSourceName,
+          child_field: fk.source_field,
+          parent_entity: fk.target_entity,
+          parent_field: fk.target_field,
+        });
+      }
+    }
+    for (const fk of targetSchema?.foreign_keys ?? []) {
+      const key = `${activeTargetName}|${fk.source_field}|${fk.target_entity}|${fk.target_field}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        fallback.push({
+          child_entity: activeTargetName,
+          child_field: fk.source_field,
+          parent_entity: fk.target_entity,
+          parent_field: fk.target_field,
+        });
+      }
+    }
+    return fallback;
+  }, [inScopeLinks, sourceSchema, targetSchema, activeSourceName, activeTargetName]);
+
+  const filteredInScopeLinks = useMemo(() => {
+    const q = linksSearch.trim().toLowerCase();
+    return stableInScopeLinks.filter((lnk) => {
+      if (
+        onlyActiveEntityLinks &&
+        lnk.child_entity !== activeSourceName &&
+        lnk.parent_entity !== activeSourceName
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        lnk.child_entity.toLowerCase().includes(q) ||
+        lnk.child_field.toLowerCase().includes(q) ||
+        lnk.parent_entity.toLowerCase().includes(q) ||
+        lnk.parent_field.toLowerCase().includes(q)
+      );
+    });
+  }, [stableInScopeLinks, linksSearch, onlyActiveEntityLinks, activeSourceName]);
 
   const hasLinksOrCycles = useMemo(() => {
     const hasCycles = (plan?.sccs.length ?? 0) > 0;
     const hasPatch = (plan?.phases ?? []).some((p) => p.mode === "patch");
     const hasFks =
+      stableInScopeLinks.length > 0 ||
       (sourceSchema?.foreign_keys.length ?? 0) > 0 ||
       (targetSchema?.foreign_keys.length ?? 0) > 0;
     return hasCycles || hasPatch || hasFks;
-  }, [plan, sourceSchema, targetSchema]);
+  }, [plan, sourceSchema, targetSchema, stableInScopeLinks.length]);
 
   const targetCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -671,39 +770,6 @@ export function Step2MatchFields({
     }
     return out;
   }, [activeMappings, previewData]);
-
-  const discoveredFkLinks = useMemo(() => {
-    const seen = new Set<string>();
-    const links: string[] = [];
-    for (const fk of sourceSchema?.foreign_keys ?? []) {
-      const label = `${activeSourceName}.${fk.source_field} → ${fk.target_entity}.${fk.target_field}`;
-      if (!seen.has(label)) {
-        seen.add(label);
-        links.push(label);
-      }
-    }
-    for (const fk of targetSchema?.foreign_keys ?? []) {
-      const label = `${activeTargetName}.${fk.source_field} → ${fk.target_entity}.${fk.target_field}`;
-      if (!seen.has(label)) {
-        seen.add(label);
-        links.push(label);
-      }
-    }
-    return links;
-  }, [sourceSchema, targetSchema, activeSourceName, activeTargetName]);
-
-  const allFkLinks = useMemo(() => {
-    const out: string[] = [...discoveredFkLinks];
-    const prefix = `${sourceConnId}:`;
-    for (const [key, sch] of schemaCacheRef.current.entries()) {
-      if (!key.startsWith(prefix)) continue;
-      const entName = key.slice(prefix.length);
-      for (const fk of sch.foreign_keys ?? []) {
-        out.push(`${entName}.${fk.source_field} → ${fk.target_entity}.${fk.target_field}`);
-      }
-    }
-    return Array.from(new Set(out));
-  }, [sourceSchema, targetSchema, plan, sourceConnId, discoveredFkLinks]);
 
   const comboboxFilteredEntities = useMemo(() => {
     const needle = entityComboQuery.trim().toLowerCase();
@@ -2050,40 +2116,81 @@ export function Step2MatchFields({
                   );
                 })()}
 
-                {(discoveredFkLinks.length > 0 || allFkLinks.length > 0) && (
+                {stableInScopeLinks.length > 0 && (
                   <div
                     data-testid="relationships-fk-links"
-                    className="border border-gt-border rounded-md p-3.5 bg-white space-y-2 text-xs"
+                    className="border border-gt-border rounded-md p-3.5 bg-white space-y-3 text-xs"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="font-semibold text-gt-ink">
-                        {showAllFkLinks
-                          ? `All links across selected tables (${allFkLinks.length})`
-                          : `Links for ${activeSourceName} (${discoveredFkLinks.length})`}
+                        Foreign key links across selected tables ({filteredInScopeLinks.length}
+                        {filteredInScopeLinks.length !== stableInScopeLinks.length
+                          ? ` of ${stableInScopeLinks.length}`
+                          : ""}
+                        )
                       </div>
-                      {allFkLinks.length > discoveredFkLinks.length && (
-                        <button
-                          type="button"
-                          onClick={() => setShowAllFkLinks((v) => !v)}
-                          data-testid="toggle-all-fk-links-btn"
-                          className="text-[11px] font-semibold text-gt-purple hover:underline"
-                        >
-                          {showAllFkLinks
-                            ? `Show only ${activeSourceName}`
-                            : `Show all links across selected tables (${allFkLinks.length})`}
-                        </button>
-                      )}
+                      <label className="inline-flex items-center gap-1.5 text-xs text-gt-slate cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={onlyActiveEntityLinks}
+                          onChange={(e) => setOnlyActiveEntityLinks(e.target.checked)}
+                          data-testid="only-active-entity-links-checkbox"
+                          className="rounded border-gt-border text-gt-purple focus:ring-gt-purple"
+                        />
+                        <span>Only show links for {activeSourceName}</span>
+                      </label>
                     </div>
-                    {(showAllFkLinks ? allFkLinks : discoveredFkLinks).length === 0 ? (
-                      <div className="text-gt-slate">
-                        No outgoing links configured for {activeSourceName}.
+
+                    <div className="relative">
+                      <Search
+                        className="w-3.5 h-3.5 text-gt-slate absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        strokeWidth={1.5}
+                      />
+                      <input
+                        type="text"
+                        value={linksSearch}
+                        onChange={(e) => setLinksSearch(e.target.value)}
+                        placeholder="Filter links by table or column..."
+                        data-testid="links-search-input"
+                        className="w-full pl-8 pr-3 py-1.5 rounded border border-gt-border bg-gt-canvas/30 text-xs text-gt-ink focus:outline-none focus:ring-1 focus:ring-gt-purple"
+                      />
+                    </div>
+
+                    {filteredInScopeLinks.length === 0 ? (
+                      <div className="text-gt-slate py-2">
+                        {onlyActiveEntityLinks
+                          ? `No links configured for ${activeSourceName}.`
+                          : "No matching links found."}
                       </div>
                     ) : (
-                      <ul className="space-y-1 text-gt-slate max-h-48 overflow-y-auto">
-                        {(showAllFkLinks ? allFkLinks : discoveredFkLinks).map((link) => (
-                          <li key={link}>{link}</li>
-                        ))}
-                      </ul>
+                      <div className="border border-gt-border rounded overflow-hidden max-h-60 overflow-y-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead className="bg-gt-canvas/60 text-gt-slate border-b border-gt-border">
+                            <tr>
+                              <th className="py-1.5 px-3 font-medium">Child Table</th>
+                              <th className="py-1.5 px-3 font-medium">Link Field</th>
+                              <th className="py-1.5 px-3 font-medium">Parent Table</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gt-border bg-white">
+                            {filteredInScopeLinks.map((lnk) => (
+                              <tr
+                                key={`${lnk.child_entity}.${lnk.child_field}->${lnk.parent_entity}.${lnk.parent_field}`}
+                              >
+                                <td className="py-1.5 px-3 font-medium text-gt-ink">
+                                  {lnk.child_entity}
+                                </td>
+                                <td className="py-1.5 px-3 text-gt-slate font-mono text-[11px]">
+                                  {lnk.child_field} → {lnk.parent_field}
+                                </td>
+                                <td className="py-1.5 px-3 font-medium text-gt-ink">
+                                  {lnk.parent_entity}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
                     )}
                   </div>
                 )}
@@ -2188,9 +2295,15 @@ export function Step2MatchFields({
             {advancing && <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />}
             <span>
               {advancing
-                ? initialMappingSpec.entities.length > 10
-                  ? `Analyzing ${initialMappingSpec.entities.length} tables for duplicates...`
-                  : "Checking for duplicates..."
+                ? profilingProgress
+                  ? `Analyzing table ${profilingProgress.completed_tables} of ${profilingProgress.total_tables}${
+                      profilingProgress.current_entity
+                        ? ` (${profilingProgress.current_entity})`
+                        : ""
+                    }...`
+                  : initialMappingSpec.entities.length > 10
+                    ? `Analyzing ${initialMappingSpec.entities.length} tables for duplicates...`
+                    : "Checking for duplicates..."
                 : "Continue to Clean & Review →"}
             </span>
           </button>

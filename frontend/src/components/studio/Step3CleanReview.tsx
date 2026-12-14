@@ -7,6 +7,8 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Eye,
   Loader2,
   ShieldCheck,
@@ -134,6 +136,7 @@ export function Step3CleanReview({
   const [dupTableFilter, setDupTableFilter] = useState<string>("all");
   const [dupPage, setDupPage] = useState<number>(0);
   const [expandedDupFields, setExpandedDupFields] = useState<Record<string, boolean>>({});
+  const [inspectedClusters, setInspectedClusters] = useState<Record<string, boolean>>({});
   const [mergeBusy, setMergeBusy] = useState(false);
   const [safety, setSafety] = useState<BlastRadiusReport | null>(null);
   const [activeRules, setActiveRules] = useState<BusinessRuleSpec[]>([]);
@@ -392,9 +395,10 @@ export function Step3CleanReview({
 
       if (current.state === "AWAITING_EXECUTION_APPROVAL") {
         await approveWithFreshHash("execution_approval");
-        current = await transport.resumeRun(runId);
-      } else if (current.state === "EXECUTING") {
-        current = await transport.resumeRun(runId);
+        current = await transport.resumeRun(runId, { background: true });
+      } else if (current.state === "EXECUTING" || current.state === "RUNNING") {
+        onCompleteStep3(current);
+        return;
       }
 
       onCompleteStep3(current);
@@ -593,69 +597,99 @@ export function Step3CleanReview({
                   </div>
                 </div>
 
-                {pagedMerges.map((m) => {
-                  const cid = m.cluster_id || `${m.entity}:${m.golden_source_id}`;
-                  const willMerge = !m.excluded && !excludedClusterIds.includes(cid);
-                  const showAllFields = Boolean(expandedDupFields[cid]);
-                  const { keys: displayKeys, totalKeys, hiddenCount } = pickDuplicateDisplayKeys(
-                    m.before_records,
-                    m.golden_record,
-                    showAllFields
-                  );
-                  return (
-                    <div
-                      key={`${m.entity}-${m.golden_source_id}`}
-                      data-testid={`duplicate-merge-${m.golden_source_id}`}
-                      className={`border rounded-md p-4 space-y-3 transition-colors ${
-                        willMerge
-                          ? "border-gt-border bg-white"
-                          : "border-gt-border bg-gt-canvas/40"
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-gt-ink">
-                            {m.entity}: Combining {m.merged_source_ids.length} matching records into{" "}
-                            {m.golden_source_id}
-                          </span>
-                          <span
-                            className={`px-2 py-0.5 rounded-full border font-medium ${
-                              willMerge
-                                ? "bg-teal-50 border-gt-teal/40 text-gt-teal"
+                <div className="border border-gt-border rounded-md max-h-[480px] overflow-y-auto divide-y divide-gt-border bg-white">
+                  {pagedMerges.map((m) => {
+                    const cid = m.cluster_id || `${m.entity}:${m.golden_source_id}`;
+                    const willMerge = !m.excluded && !excludedClusterIds.includes(cid);
+                    const isInspected = Boolean(inspectedClusters[cid]);
+                    const showAllFields = Boolean(expandedDupFields[cid]);
+                    const { keys: displayKeys, totalKeys, hiddenCount } = pickDuplicateDisplayKeys(
+                      m.before_records,
+                      m.golden_record,
+                      showAllFields
+                    );
+                    const sampleRec = m.golden_record ?? m.before_records?.[0] ?? {};
+                    const displayName = String(
+                      sampleRec.Name ??
+                        sampleRec.AccountName ??
+                        sampleRec.DEPT_NAME ??
+                        sampleRec.Title ??
+                        sampleRec.Subject ??
+                        sampleRec.Email ??
+                        m.blocking_key ??
+                        m.golden_source_id
+                    );
+                    const clusterSize =
+                      m.total_records_in_cluster ?? m.merged_source_ids.length;
+                    const sampleCount = m.before_records?.length ?? 0;
+                    const remainingRecords = Math.max(0, clusterSize - sampleCount);
+                    return (
+                      <div
+                        key={`${m.entity}-${m.golden_source_id}`}
+                        data-testid={`duplicate-merge-${m.golden_source_id}`}
+                        className={`p-3 space-y-3 transition-colors ${
+                          willMerge ? "bg-white" : "bg-gt-canvas/35"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={willMerge}
+                              disabled={mergeBusy}
+                              onChange={() => void handleToggleMergeCluster(cid)}
+                              data-testid={`merge-toggle-${m.golden_source_id}`}
+                              aria-label={`Merge duplicate group ${m.golden_source_id}`}
+                              className="rounded border-gt-border text-gt-purple focus:ring-gt-purple"
+                            />
+                            <span className="font-semibold text-gt-ink truncate">
+                              {m.entity} · {displayName} · {clusterSize} matching records → 1
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full border font-medium shrink-0 ${
+                                willMerge
+                                  ? "bg-teal-50 border-gt-teal/40 text-gt-teal"
+                                  : m.auto_selected === false
+                                    ? "bg-amber-50 border-gt-amber text-amber-900"
+                                    : "bg-white border-gt-border text-gt-slate"
+                              }`}
+                            >
+                              {willMerge
+                                ? `${Math.round(m.match_score * 100)}% match`
                                 : m.auto_selected === false
-                                  ? "bg-amber-50 border-gt-amber text-amber-900"
-                                  : "bg-white border-gt-border text-gt-slate"
-                            }`}
-                          >
-                            {willMerge
-                              ? `${Math.round(m.match_score * 100)}% match`
-                              : m.auto_selected === false
-                                ? "Needs review — kept separate"
-                                : "Kept separate"}
-                          </span>
-                        </div>
-                        <label className="inline-flex items-center gap-2 text-xs font-medium text-gt-ink cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={willMerge}
-                            disabled={mergeBusy}
-                            onChange={() => void handleToggleMergeCluster(cid)}
-                            data-testid={`merge-toggle-${m.golden_source_id}`}
-                            className="rounded border-gt-border text-gt-purple focus:ring-gt-purple"
-                          />
-                          <span>Merge these records</span>
-                        </label>
-                      </div>
+                                  ? "Needs review — kept separate"
+                                  : "Kept separate"}
+                            </span>
+                          </div>
 
-                      {m.before_records && m.golden_record && (
-                        <div className="space-y-2">
-                          {willMerge && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setInspectedClusters((prev) => ({
+                                ...prev,
+                                [cid]: !isInspected,
+                              }))
+                            }
+                            data-testid={`inspect-dup-${m.golden_source_id}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas shrink-0"
+                          >
+                            <span>Inspect</span>
+                            {isInspected ? (
+                              <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                            )}
+                          </button>
+                        </div>
+
+                        {isInspected && m.before_records && m.golden_record && (
+                          <div className="space-y-2 pt-2 border-t border-gt-border">
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                               <div className="border border-gt-border rounded-md p-3 bg-gt-canvas/50 space-y-2">
                                 <div className="font-semibold text-gt-slate">
                                   Before (Duplicate rows)
                                 </div>
-                                {m.before_records.map((rec, idx) => {
+                                {m.before_records.slice(0, 5).map((rec, idx) => {
                                   const projected = projectRecordKeys(rec, displayKeys);
                                   return (
                                     <div
@@ -673,6 +707,11 @@ export function Step3CleanReview({
                                     </div>
                                   );
                                 })}
+                                {clusterSize > 5 && remainingRecords > 0 && (
+                                  <div className="text-[11px] font-medium text-gt-slate pt-1">
+                                    + {remainingRecords.toLocaleString()} more matching records
+                                  </div>
+                                )}
                               </div>
 
                               <div className="border border-gt-teal/60 rounded-md p-3 bg-teal-50/30 space-y-2">
@@ -694,32 +733,32 @@ export function Step3CleanReview({
                                 <p className="text-gt-slate">{m.reason}</p>
                               </div>
                             </div>
-                          )}
 
-                          {willMerge && (hiddenCount > 0 || showAllFields) && totalKeys > 6 && (
-                            <div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedDupFields((prev) => ({
-                                    ...prev,
-                                    [cid]: !showAllFields,
-                                  }))
-                                }
-                                data-testid={`toggle-dup-all-fields-${m.golden_source_id}`}
-                                className="text-[11px] font-semibold text-gt-purple hover:underline"
-                              >
-                                {showAllFields
-                                  ? "Show key differences only"
-                                  : `Show all ${totalKeys} fields`}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                            {(hiddenCount > 0 || showAllFields) && totalKeys > 6 && (
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedDupFields((prev) => ({
+                                      ...prev,
+                                      [cid]: !showAllFields,
+                                    }))
+                                  }
+                                  data-testid={`toggle-dup-all-fields-${m.golden_source_id}`}
+                                  className="text-[11px] font-semibold text-gt-purple hover:underline"
+                                >
+                                  {showAllFields
+                                    ? "Show key differences only"
+                                    : `Show all ${totalKeys} fields`}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
 
                 {dupTotalPages > 1 && (
                   <div

@@ -2390,12 +2390,15 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(previewTable).toHaveTextContent("bharat");
     expect(previewTable).toHaveTextContent("India");
 
-    // 4. Relationships renders numbered passes + FK links and NEVER auto-calls analyzeForensics
+    // 4. Relationships renders numbered passes + FK links table and NEVER auto-calls analyzeForensics
     fireEvent.click(screen.getByTestId("tab-relationships"));
     const orderPanel = await screen.findByTestId("relationships-transfer-order");
     expect(orderPanel).toHaveTextContent("Pass 1 — Create base records");
     expect(orderPanel).toHaveTextContent("Pass 2 — Link circular references");
-    expect(screen.getByTestId("relationships-fk-links")).toHaveTextContent("Wide_A.OwnerRef → Wide_B.Id");
+    const fkPanel = screen.getByTestId("relationships-fk-links");
+    expect(fkPanel).toHaveTextContent("Wide_A");
+    expect(fkPanel).toHaveTextContent("OwnerRef → Id");
+    expect(fkPanel).toHaveTextContent("Wide_B");
     expect(forensicsSpy).toHaveBeenCalledTimes(0);
 
     fireEvent.click(screen.getByTestId("scan-hidden-links-btn"));
@@ -2649,10 +2652,12 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     );
 
     await screen.findByTestId("dup-review-toolbar");
-    // Unchanged extra fields hidden initially, differing Description visible, Needs review pill on G2
+    // Unchanged extra fields hidden initially, Needs review pill on G2; click Inspect to view diff
     expect(screen.getByTestId("duplicate-merge-G2")).toHaveTextContent(
       "Needs review — kept separate"
     );
+    expect(screen.getByTestId("duplicate-merge-G1")).not.toHaveTextContent("Extra_Same_7");
+    fireEvent.click(screen.getByTestId("inspect-dup-G1"));
     expect(screen.getByTestId("duplicate-merge-G1")).not.toHaveTextContent("Extra_Same_7");
     fireEvent.click(screen.getByTestId("toggle-dup-all-fields-G1"));
     expect(screen.getByTestId("duplicate-merge-G1")).toHaveTextContent("Extra_Same_7");
@@ -2723,5 +2728,253 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(scrollBox).toHaveTextContent("Linked 15 circular references on Contact");
     expect(screen.getAllByText(/Accuracy check verified — 100% match/i)).toHaveLength(1);
     assertNoBannedJargonInPrimaryUI(container, "M6.6 Step 4 timeline");
+  });
+
+  it("M7: Step 2 Relationships renders complete backend in_scope_links consistently across Next navigation and filters by activeEntity", async () => {
+    const transport = new MockStudioTransport();
+    vi.spyOn(transport, "getEntityDetail").mockImplementation(async (_conn, ent) => ({
+      name: ent,
+      primary_key: "Id",
+      natural_keys: [],
+      fields: [
+        {
+          name: "Id",
+          field_type: "string",
+          nullable: false,
+          is_primary_key: true,
+          is_natural_key: false,
+          is_auto_number: false,
+          read_only: false,
+        },
+      ],
+      foreign_keys: [],
+      side_effects: [],
+    }));
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m7_links",
+      gate: "schema_approval",
+      artifact_hash: "h1",
+      approved: false,
+      payload: {
+        in_scope_links: [
+          {
+            child_entity: "Orders",
+            child_field: "AccountId",
+            parent_entity: "Accounts",
+            parent_field: "Id",
+          },
+          {
+            child_entity: "Invoices",
+            child_field: "OrderId",
+            parent_entity: "Orders",
+            parent_field: "Id",
+          },
+          {
+            child_entity: "Payments",
+            child_field: "VendorId",
+            parent_entity: "Vendors",
+            parent_field: "Id",
+          },
+        ],
+        plan: {
+          sccs: [],
+          phases: [
+            { phase_index: 0, mode: "insert", entity: "Accounts", cluster_entities: [], deferred_fk_fields: [], depends_on_entities: [] },
+            { phase_index: 1, mode: "insert", entity: "Orders", cluster_entities: [], deferred_fk_fields: [], depends_on_entities: ["Accounts"] },
+          ],
+          rollback_order: ["Orders", "Accounts"],
+          blocking_warnings: [],
+        },
+      },
+    });
+
+    const { container } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m7_links"
+        sourceConnId="src"
+        targetConnId="tgt"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "Accounts",
+              target_entity: "Accounts",
+              field_mappings: [{ source_field: "Id", target_field: "Id", mapping_kind: "direct" }],
+              match_keys: ["Id"],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+            {
+              source_entity: "Orders",
+              target_entity: "Orders",
+              field_mappings: [{ source_field: "Id", target_field: "Id", mapping_kind: "direct" }],
+              match_keys: ["Id"],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("tab-relationships"));
+    const fkPanel = await screen.findByTestId("relationships-fk-links");
+    expect(fkPanel).toHaveTextContent("Orders");
+    expect(fkPanel).toHaveTextContent("Invoices");
+    expect(fkPanel).toHaveTextContent("Payments");
+
+    // Switching entity keeps ALL backend links stable
+    fireEvent.click(screen.getByTestId("switch-entity-Orders"));
+    expect(fkPanel).toHaveTextContent("Orders");
+    expect(fkPanel).toHaveTextContent("Invoices");
+    expect(fkPanel).toHaveTextContent("Payments");
+
+    // Checking "Only show links for Orders" excludes unrelated Payments -> Vendors link
+    fireEvent.click(screen.getByTestId("only-active-entity-links-checkbox"));
+    expect(fkPanel).toHaveTextContent("Orders");
+    expect(fkPanel).toHaveTextContent("Invoices");
+    expect(fkPanel).not.toHaveTextContent("Payments");
+
+    fireEvent.click(screen.getByTestId("only-active-entity-links-checkbox"));
+    fireEvent.change(screen.getByTestId("links-search-input"), { target: { value: "VendorId" } });
+    expect(fkPanel).toHaveTextContent("Payments");
+    expect(fkPanel).not.toHaveTextContent("AccountId");
+    assertNoBannedJargonInPrimaryUI(container, "M7 Step 2 Relationships");
+  });
+
+  it("M7: Step 3 renders collapsed accordion rows, lets users Inspect unchecked Needs review groups (+39 more), and transitions Step 3->4 with background:true", async () => {
+    const transport = new MockStudioTransport();
+    const samples5 = Array.from({ length: 5 }, (_, idx) => ({
+      Id: `A${idx + 1}`,
+      Name: idx === 0 ? "Acme West Coast" : `Acme West Coast v${idx + 1}`,
+      Tier: idx === 0 ? "Gold" : "Silver",
+    }));
+    vi.spyOn(transport, "getRunSummary").mockImplementation(async (rid) => ({
+      run_id: rid,
+      state: "AWAITING_EXECUTION_APPROVAL",
+      record_counts: {},
+      decisions: [],
+      reconciliation: null,
+    }));
+    vi.spyOn(transport, "getGateArtifact").mockImplementation(async (rid, gate) => {
+      if (gate === "hygiene_approval") {
+        return {
+          run_id: rid,
+          gate,
+          artifact_hash: "h2_m7",
+          approved: false,
+          payload: {
+            merged_duplicates: { Account: 0 },
+            excluded_cluster_ids: ["Account:A44"],
+            auto_clean_summary: "Found 1 cluster",
+            proposals: [
+              {
+                cluster_id: "Account:A44",
+                entity: "Account",
+                golden_source_id: "A44",
+                merged_source_ids: Array.from({ length: 44 }, (_, i) => `A${i + 1}`),
+                match_score: 0.91,
+                blocking_key: "ACME",
+                reason: "Matched 44 accounts on Name",
+                auto_selected: false,
+                excluded: true,
+                before_records: samples5,
+                golden_record: samples5[0],
+                total_records_in_cluster: 44,
+              },
+            ],
+          },
+        };
+      }
+      return {
+        run_id: rid,
+        gate,
+        artifact_hash: "h3_m7",
+        approved: false,
+        payload: {},
+      };
+    });
+    const resumeSpy = vi.spyOn(transport, "resumeRun").mockResolvedValue({
+      run_id: "run_m7_s3",
+      state: "RUNNING",
+      record_counts: {},
+      decisions: [],
+      reconciliation: null,
+    });
+    const onCompleteStep3 = vi.fn();
+
+    const { container } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m7_s3"
+        sourceConnId="src"
+        entityNames={["Account"]}
+        onBack={vi.fn()}
+        onCompleteStep3={onCompleteStep3}
+      />
+    );
+
+    const card = await screen.findByTestId("duplicate-merge-A44");
+    expect(card).toHaveTextContent("Account · Acme West Coast · 44 matching records → 1");
+    expect(card).toHaveTextContent("Needs review — kept separate");
+    // Collapsed by default: Before/After diff not rendered until Inspect is clicked
+    expect(card).not.toHaveTextContent("Before (Duplicate rows)");
+
+    fireEvent.click(screen.getByTestId("inspect-dup-A44"));
+    expect(card).toHaveTextContent("Before (Duplicate rows)");
+    expect(card).toHaveTextContent("+ 39 more matching records");
+
+    // Approve & Start Transfer triggers background:true and navigates immediately to Step 4
+    fireEvent.click(screen.getByTestId("approve-start-transfer-btn"));
+    await waitFor(() =>
+      expect(resumeSpy).toHaveBeenCalledWith("run_m7_s3", { background: true })
+    );
+    await waitFor(() => expect(onCompleteStep3).toHaveBeenCalledTimes(1));
+    assertNoBannedJargonInPrimaryUI(container, "M7 Step 3 accordion & async");
+
+    // Step 4 displays live transfer progress bar from PROGRESS_UPDATED events
+    const liveEvents: RunEvent[] = [
+      {
+        run_id: "run_m7_s3",
+        seq_no: 1,
+        event_type: "PROGRESS_UPDATED",
+        payload: {
+          phase: "transferring",
+          completed_tables: 4,
+          total_tables: 10,
+          current_entity: "Contact",
+          rows_processed: 40000,
+        },
+        timestamp_utc: "2026-12-14T12:00:00Z",
+      },
+    ];
+    const { container: c4 } = render(
+      <Step4TransferReport
+        transport={transport}
+        runId="run_m7_s3"
+        targetConnId="tgt"
+        targetProtocol="yaml_profile"
+        targetExportFormat="xlsx"
+        events={liveEvents}
+        wsStatus="connected"
+        initialRunSummary={{
+          run_id: "run_m7_s3",
+          state: "EXECUTING",
+          record_counts: { SUCCEEDED: 40000 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("step4-live-progress")).toHaveTextContent(
+      "Transferring table 4 of 10 (Contact)"
+    );
+    assertNoBannedJargonInPrimaryUI(c4, "M7 Step 4 live progress");
   });
 });

@@ -14,6 +14,7 @@ export type RunState =
   | "SIMULATING"
   | "AWAITING_EXECUTION_APPROVAL"
   | "EXECUTING"
+  | "RUNNING"
   | "QUARANTINE_REVIEW"
   | "COMPLETED"
   | "ROLLING_BACK"
@@ -24,6 +25,7 @@ export type RunEventType =
   | "PHASE_STARTED"
   | "SCHEMA_DISCOVERED"
   | "GATE_PAUSED"
+  | "PROGRESS_UPDATED"
   | "BATCH_PROGRESS"
   | "CYCLE_PATCH_APPLIED"
   | "PASS2_PATCHED"
@@ -31,6 +33,21 @@ export type RunEventType =
   | "SELF_HEAL_PROPOSED"
   | "PARITY_VERIFIED"
   | "ROLLBACK_COMPLETED";
+
+export interface InScopeFkLink {
+  child_entity: string;
+  child_field: string;
+  parent_entity: string;
+  parent_field: string;
+}
+
+export interface RunProgress {
+  phase: "profiling" | "transferring";
+  completed_tables: number;
+  total_tables: number;
+  current_entity?: string;
+  rows_processed?: number;
+}
 
 export type ConnectorProtocol =
   | "auto"
@@ -584,6 +601,7 @@ export interface MergeProposal {
   excluded?: boolean;
   before_records?: Array<Record<string, string | number | null>>;
   golden_record?: Record<string, string | number | null>;
+  total_records_in_cluster?: number;
 }
 
 export interface SequenceFinding {
@@ -668,6 +686,8 @@ export interface RunEvent {
 export interface RunSummary {
   run_id: string;
   state: RunState;
+  progress?: RunProgress | null;
+  error?: string | null;
   record_counts: Record<string, number>;
   decisions: Array<{
     gate: GateName;
@@ -745,7 +765,7 @@ export interface StudioTransport {
     runId: string,
     input: { gate: GateName; approver: string; expected_artifact_hash?: string; notes?: string }
   ): Promise<void>;
-  resumeRun(runId: string): Promise<RunSummary>;
+  resumeRun(runId: string, options?: { background?: boolean }): Promise<RunSummary>;
   getQuarantine(runId: string): Promise<QuarantineSnapshot>;
   proposeSelfHeal(runId: string): Promise<SelfHealPlan>;
   applySelfHeal(

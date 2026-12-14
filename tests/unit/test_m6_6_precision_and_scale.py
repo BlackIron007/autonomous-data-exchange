@@ -381,9 +381,9 @@ async def test_run_relationship_forensics_bounds_to_20_and_handles_timeout(
         _props, note, sampled, skipped = await mgr.run_relationship_forensics(
             "sql_40", session_id="sess-f"
         )
-        assert sampled <= 20
+        assert sampled <= 10
         assert skipped == []
-        assert note is not None and "Scanned top 20 of 40 tables" in note
+        assert note is not None and f"Scanned top {sampled} of 40 tables" in note
 
         async def _slow_sample(*args: Any, **kwargs: Any) -> pa.Table:
             await asyncio.sleep(0.5)

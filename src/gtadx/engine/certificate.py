@@ -733,12 +733,12 @@ class AuditCertificateGenerator:
                         meta_style,
                     ),
                     Paragraph(
-                        f"<para align='right'>Run Reference: {p_esc(cert.run_id)}</para>",
+                        f"<para align='right'>Run Reference:\u00a0{p_esc(cert.run_id)}</para>",
                         meta_style,
                     ),
                 ]
             ],
-            colWidths=[content_width * 0.65, content_width * 0.35],
+            colWidths=[content_width * 0.54, content_width * 0.46],
         )
         route_tbl.setStyle(
             TableStyle(

@@ -114,3 +114,75 @@ class LazyDescribingConnector(Protocol):
 
     async def describe_entities(self, entity_names: list[str]) -> list[EntitySchema]:
         """Hydrate full field and relationship schemas for selected entities on demand."""
+
+
+READ_ONLY_SYSTEM_AUDIT_FIELDS: frozenset[str] = frozenset(
+    {
+        "createddate",
+        "createdbyid",
+        "lastmodifieddate",
+        "lastmodifiedbyid",
+        "systemmodstamp",
+        "lastactivitydate",
+        "lastvieweddate",
+        "lastreferenceddate",
+        "isdeleted",
+        "masterrecordid",
+        "createdat",
+        "updatedat",
+        "created_at",
+        "updated_at",
+    }
+)
+
+
+def filter_writable_batch_columns(
+    batch: pa.Table,
+    *,
+    mode: Literal["insert", "patch"],
+    entity_schema: EntitySchema | None = None,
+    id_field: str = "id",
+    external_id_field: str | None = None,
+    source_id_field: str = "__source_id",
+) -> pa.Table:
+    """Drop non-writable / read-only system audit fields on INSERT while preserving keys & PATCH."""
+    if mode != "insert" or batch.num_columns == 0:
+        return batch
+
+    preserve_lower: set[str] = {source_id_field.lower()}
+    if external_id_field:
+        preserve_lower.add(external_id_field.lower())
+
+    fields_by_lower = (
+        {f.name.lower(): f for f in entity_schema.fields} if entity_schema is not None else {}
+    )
+
+    keep_cols: list[str] = []
+    dropped_id_col = False
+    for col_name in batch.column_names:
+        low = col_name.lower()
+        if low in preserve_lower:
+            keep_cols.append(col_name)
+            continue
+        fld = fields_by_lower.get(low)
+        is_explicit_ext = bool(fld is not None and fld.is_external_id)
+        if fld is not None and (not fld.writable or fld.read_only) and not is_explicit_ext:
+            if low == id_field.lower():
+                dropped_id_col = True
+            continue
+        if low in READ_ONLY_SYSTEM_AUDIT_FIELDS and not is_explicit_ext:
+            continue
+        keep_cols.append(col_name)
+
+    if len(keep_cols) == len(batch.column_names):
+        return batch
+
+    result = batch.select(keep_cols)
+    # Preserve source_id fallback when an auto-generated id column was stripped cleanly on INSERT
+    if (
+        dropped_id_col
+        and source_id_field not in batch.column_names
+        and id_field in batch.column_names
+    ):
+        result = result.append_column(source_id_field, batch.column(id_field))
+    return result

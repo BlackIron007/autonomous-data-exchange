@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class FieldType(StrEnum):
@@ -127,12 +127,27 @@ class FieldSchema(BaseModel):
     sequence_name: str | None = None
     sequence_strategy: SequenceStrategy = SequenceStrategy.READ_ONLY_SKIP
     read_only: bool = False
+    writable: bool = True
     default: Any = None
     semantic_hint: str | None = None
     picklist_values: list[str] = Field(default_factory=list)
     max_length: int | None = None
     readable: bool = True
     compound: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_writable_and_read_only(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        writable = out.get("writable")
+        read_only = out.get("read_only")
+        if writable is False:
+            out["read_only"] = True
+        elif read_only is True:
+            out["writable"] = False
+        return out
 
 
 class ForeignKeyEdge(BaseModel):

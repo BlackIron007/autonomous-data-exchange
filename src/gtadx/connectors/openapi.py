@@ -9,7 +9,7 @@ import httpx
 import pyarrow as pa
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.base import WriteOperationResult, filter_writable_batch_columns
 from gtadx.connectors.http_resilience import request_with_transient_retry
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -344,9 +344,17 @@ class OpenAPIConnector:
         """Execute POST (insert) or PATCH (deferred FK update) per record."""
         if self._catalog is None:
             await self.discover_schema()
+        ent_schema = self._catalog.entities.get(entity) if self._catalog else None
+        filtered = filter_writable_batch_columns(
+            batch,
+            mode=mode,
+            entity_schema=ent_schema,
+            id_field=id_field,
+            source_id_field=source_id_field,
+        )
         path = self._entity_paths.get(entity, f"/{entity}")
         results: list[WriteOperationResult] = []
-        for row in batch.to_pylist():
+        for row in filtered.to_pylist():
             src_id = str(row.pop(source_id_field, ""))
             if mode == "insert":
                 resp = await self._request("POST", path, json=row)

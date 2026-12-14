@@ -21,6 +21,7 @@ import {
   QuarantineSnapshot,
   RollbackPreflight,
   RunEvent,
+  RunProgress,
   RunSummary,
   SelfHealPlan,
   StudioTransport,
@@ -76,6 +77,10 @@ function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }
       return options?.isRunActivePause
         ? "Waiting for confirmation before continuing"
         : "Review checkpoint approved";
+    case "PROGRESS_UPDATED":
+      return `${p.phase === "profiling" ? "Analyzed" : "Transferred"} table ${String(
+        p.completed_tables ?? 0
+      )} of ${String(p.total_tables ?? 0)} (${String(p.current_entity ?? "data")})`;
     case "BATCH_PROGRESS":
       return `Transferred ${String(p.succeeded ?? 0)} of ${String(p.total ?? 0)} records into ${String(p.entity ?? "destination")}`;
     case "CYCLE_PATCH_APPLIED":
@@ -204,6 +209,43 @@ export function Step4TransferReport({
       void refreshAll();
     }
   }, [events, refreshAll]);
+
+  const isTransferRunning =
+    runSummary?.state === "RUNNING" ||
+    runSummary?.state === "EXECUTING" ||
+    runSummary?.state === "DISCOVERING" ||
+    runSummary?.state === "PROFILING" ||
+    runSummary?.state === "SIMULATING";
+
+  useEffect(() => {
+    if (!runId || !isTransferRunning) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const s = await transport.getRunSummary(runId);
+        if (!active) return;
+        setRunSummary(s);
+        onRunSummaryChange(s);
+        if (
+          s.state === "COMPLETED" ||
+          s.state === "QUARANTINE_REVIEW" ||
+          s.state === "FAILED" ||
+          s.state === "ROLLED_BACK"
+        ) {
+          void refreshAll();
+        }
+      } catch {
+        // transient poll error ignored cleanly
+      }
+    };
+    const timer = setInterval(() => {
+      void poll();
+    }, 800);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [runId, isTransferRunning, transport, onRunSummaryChange, refreshAll]);
 
   const [reportModalOpen, setReportModalOpen] = useState(false);
 
@@ -416,24 +458,40 @@ export function Step4TransferReport({
         {/* Sleek Completion Progress Bar */}
         {(() => {
           const isRolledBack = runSummary?.state === "ROLLED_BACK";
+          const latestEvtProg = [...events]
+            .reverse()
+            .find((e) => e.event_type === "PROGRESS_UPDATED")?.payload as RunProgress | undefined;
+          const liveProg = latestEvtProg ?? runSummary?.progress ?? null;
           const isZeroRowDone =
             runSummary?.state === "COMPLETED" && transferredCount === 0 && pausedCount === 0;
           const denom = Math.max(1, transferredCount + pausedCount);
           const pct = isRolledBack
             ? 0
-            : isZeroRowDone
-              ? 100
-              : Math.round((transferredCount / denom) * 100);
+            : isTransferRunning
+              ? liveProg && liveProg.total_tables > 0
+                ? Math.min(99, Math.round((liveProg.completed_tables / liveProg.total_tables) * 100))
+                : 15
+              : isZeroRowDone
+                ? 100
+                : Math.round((transferredCount / denom) * 100);
           return (
-            <div className="bg-white border border-gt-border rounded-md px-4 py-2.5 flex items-center gap-3 text-xs">
+            <div
+              data-testid="step4-live-progress"
+              className="bg-white border border-gt-border rounded-md px-4 py-2.5 flex items-center gap-3 text-xs"
+            >
+              {isTransferRunning && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-gt-purple shrink-0" strokeWidth={1.75} />
+              )}
               <div className="flex-1 h-1.5 rounded-full bg-gt-canvas overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${
                     isRolledBack
                       ? "bg-gt-coral"
-                      : pausedCount > 0
-                        ? "bg-gt-amber"
-                        : "bg-gt-teal"
+                      : isTransferRunning
+                        ? "bg-gt-purple"
+                        : pausedCount > 0
+                          ? "bg-gt-amber"
+                          : "bg-gt-teal"
                   }`}
                   style={{ width: `${pct}%` }}
                 />
@@ -441,9 +499,15 @@ export function Step4TransferReport({
               <span className="text-gt-slate font-medium whitespace-nowrap">
                 {isRolledBack
                   ? "0% — Transfer undone"
-                  : isZeroRowDone
-                    ? "0 rows needed transfer (excluded by filters)"
-                    : `${pct}% transferred cleanly`}
+                  : isTransferRunning
+                    ? liveProg
+                      ? `Transferring table ${liveProg.completed_tables} of ${liveProg.total_tables}${
+                          liveProg.current_entity ? ` (${liveProg.current_entity})` : ""
+                        }`
+                      : "Transferring records..."
+                    : isZeroRowDone
+                      ? "0 rows needed transfer (excluded by filters)"
+                      : `${pct}% transferred cleanly`}
               </span>
             </div>
           );

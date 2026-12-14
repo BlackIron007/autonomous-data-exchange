@@ -18,7 +18,12 @@ import yaml
 from pydantic import BaseModel, Field
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.connectors.base import BatchRetryableError, CredentialExpiredError, WriteOperationResult
+from gtadx.connectors.base import (
+    BatchRetryableError,
+    CredentialExpiredError,
+    WriteOperationResult,
+    filter_writable_batch_columns,
+)
 from gtadx.connectors.http_resilience import request_with_transient_retry
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
@@ -35,6 +40,9 @@ from gtadx.schema.ir import (
 from gtadx.security.ssrf import ResolverFn, create_guarded_async_client
 
 SleepFn = Callable[[float], Awaitable[None]]
+
+_BULK_JOB_MAX_ROWS = 10_000
+_BULK_JOB_MAX_BYTES = 50 * 1024 * 1024
 
 
 class EndpointOpSpec(BaseModel):
@@ -1012,11 +1020,21 @@ class YAMLSpecConnector:
         if self._catalog is None:
             await self.discover_schema()
         ent_spec = self._resolve_entity_spec(entity)
+        ent_schema = self._catalog.entities.get(entity) if self._catalog else None
+        filtered = filter_writable_batch_columns(
+            batch,
+            mode=mode,
+            entity_schema=ent_schema,
+            id_field=id_field,
+            source_id_field=source_id_field,
+        )
         if mode == "insert" and ent_spec.async_bulk_job is not None:
+            if id_field in filtered.column_names:
+                filtered = filtered.drop([id_field])
             return await self._execute_async_bulk_job(
                 entity=entity,
                 ent_spec=ent_spec,
-                batch=batch,
+                batch=filtered,
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
                 force_insert=True,
@@ -1031,7 +1049,7 @@ class YAMLSpecConnector:
             extra_headers["Idempotency-Key"] = idempotency_key
 
         results: list[WriteOperationResult] = []
-        for row in batch.to_pylist():
+        for row in filtered.to_pylist():
             payload = dict(row)
             src_id = str(payload.pop(source_id_field, ""))
             if mode == "patch":
@@ -1083,11 +1101,22 @@ class YAMLSpecConnector:
         if self._catalog is None:
             await self.discover_schema()
         ent_spec = self._resolve_entity_spec(entity)
+        ent_schema = self._catalog.entities.get(entity) if self._catalog else None
+        filtered = filter_writable_batch_columns(
+            batch,
+            mode="insert",
+            entity_schema=ent_schema,
+            id_field=id_field,
+            external_id_field=external_id_field,
+            source_id_field=source_id_field,
+        )
         if ent_spec.async_bulk_job is not None:
+            if id_field in filtered.column_names and id_field != external_id_field:
+                filtered = filtered.drop([id_field])
             return await self._execute_async_bulk_job(
                 entity=entity,
                 ent_spec=ent_spec,
-                batch=batch,
+                batch=filtered,
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
                 explicit_external_id_field=external_id_field,
@@ -1096,7 +1125,7 @@ class YAMLSpecConnector:
         if op is None:
             return await self.write_batch(
                 entity,
-                batch,
+                filtered,
                 mode="insert",
                 id_field=id_field,
                 source_id_field=source_id_field,
@@ -1158,7 +1187,7 @@ class YAMLSpecConnector:
         explicit_external_id_field: str | None = None,
         force_insert: bool = False,
     ) -> list[WriteOperationResult]:
-        """Run create_job -> upload_batch -> close_job -> poll_status -> fetch_results."""
+        """Chunk large Bulk API 2.0 payloads (max 10k rows / 50 MB) across safe bulk jobs."""
         job_spec = ent_spec.async_bulk_job
         assert job_spec is not None
         rows = batch.to_pylist()
@@ -1168,6 +1197,95 @@ class YAMLSpecConnector:
         source_ids = [str(r.get(source_id_field, "")) for r in rows]
         clean_rows = [{k: v for k, v in r.items() if k != source_id_field} for r in rows]
         fieldnames = list(clean_rows[0].keys())
+        max_rows = max(1, _BULK_JOB_MAX_ROWS)
+        max_bytes = max(1024, _BULK_JOB_MAX_BYTES)
+
+        chunks: list[tuple[list[str], list[dict[str, Any]]]] = []
+        if job_spec.upload_format == "csv":
+            header_buf = io.StringIO()
+            header_writer = csv.DictWriter(header_buf, fieldnames=fieldnames)
+            header_writer.writeheader()
+            header_len = len(header_buf.getvalue().encode("utf-8"))
+
+            cur_sids: list[str] = []
+            cur_rows: list[dict[str, Any]] = []
+            cur_bytes = header_len
+            for sid, crow in zip(source_ids, clean_rows, strict=True):
+                row_buf = io.StringIO()
+                csv.DictWriter(row_buf, fieldnames=fieldnames).writerow(
+                    {k: _format_csv_cell(crow.get(k)) for k in fieldnames}
+                )
+                row_bytes = len(row_buf.getvalue().encode("utf-8"))
+                if cur_rows and (
+                    len(cur_rows) >= max_rows or (cur_bytes + row_bytes) > max_bytes
+                ):
+                    chunks.append((cur_sids, cur_rows))
+                    cur_sids = []
+                    cur_rows = []
+                    cur_bytes = header_len
+                cur_sids.append(sid)
+                cur_rows.append(crow)
+                cur_bytes += row_bytes
+            if cur_rows:
+                chunks.append((cur_sids, cur_rows))
+        else:
+            cur_sids = []
+            cur_rows = []
+            cur_bytes = 2
+            for sid, crow in zip(source_ids, clean_rows, strict=True):
+                row_bytes = len(json.dumps(crow, default=str).encode("utf-8")) + 2
+                if cur_rows and (
+                    len(cur_rows) >= max_rows or (cur_bytes + row_bytes) > max_bytes
+                ):
+                    chunks.append((cur_sids, cur_rows))
+                    cur_sids = []
+                    cur_rows = []
+                    cur_bytes = 2
+                cur_sids.append(sid)
+                cur_rows.append(crow)
+                cur_bytes += row_bytes
+            if cur_rows:
+                chunks.append((cur_sids, cur_rows))
+
+        all_results: list[WriteOperationResult] = []
+        multi_chunk = len(chunks) > 1
+        for chunk_idx, (chunk_sids, chunk_rows) in enumerate(chunks):
+            chunk_idem = (
+                f"{idempotency_key}-chunk{chunk_idx}"
+                if (idempotency_key and multi_chunk)
+                else idempotency_key
+            )
+            chunk_res = await self._execute_single_async_bulk_job(
+                entity=entity,
+                ent_spec=ent_spec,
+                source_ids=chunk_sids,
+                clean_rows=chunk_rows,
+                fieldnames=fieldnames,
+                idempotency_key=chunk_idem,
+                explicit_external_id_field=explicit_external_id_field,
+                force_insert=force_insert,
+            )
+            all_results.extend(chunk_res)
+        return all_results
+
+    async def _execute_single_async_bulk_job(
+        self,
+        *,
+        entity: str,
+        ent_spec: YAMLEntitySpec,
+        source_ids: list[str],
+        clean_rows: list[dict[str, Any]],
+        fieldnames: list[str],
+        idempotency_key: str | None,
+        explicit_external_id_field: str | None = None,
+        force_insert: bool = False,
+    ) -> list[WriteOperationResult]:
+        """Run create_job -> upload_batch -> close_job -> poll_status -> fetch_results."""
+        job_spec = ent_spec.async_bulk_job
+        assert job_spec is not None
+        if not clean_rows:
+            return []
+
         ext_field = explicit_external_id_field or ent_spec.external_id_field
         can_upsert = (not force_insert) and bool(ext_field and ext_field in fieldnames)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
@@ -9,7 +10,7 @@ import pyarrow as pa
 import sqlalchemy as sa
 from sqlalchemy import MetaData, Table, create_engine, inspect, text
 
-from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.base import WriteOperationResult, filter_writable_batch_columns
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -63,6 +64,15 @@ class SQLConnector:
             fk_edges: list[ForeignKeyEdge] = []
             col_nullability: dict[str, bool] = {}
             fields: list[FieldSchema] = []
+            table_ddl = ""
+            if self._engine.dialect.name == "sqlite":
+                with self._engine.connect() as ddl_conn:
+                    ddl_rows = ddl_conn.execute(
+                        text("SELECT sql FROM sqlite_master WHERE type='table' AND name=:tname"),
+                        {"tname": table_name},
+                    ).fetchall()
+                    if ddl_rows and ddl_rows[0][0]:
+                        table_ddl = str(ddl_rows[0][0])
 
             for col in insp.get_columns(table_name):
                 col_name = col["name"]
@@ -70,7 +80,16 @@ class SQLConnector:
                 col_nullability[col_name] = nullable
                 is_pk = col_name in pk_cols
                 auto_inc = col.get("autoincrement", False)
-                is_auto = bool(auto_inc is True or (is_pk and auto_inc == "auto"))
+                sqlite_auto = bool(
+                    table_ddl
+                    and is_pk
+                    and re.search(
+                        rf'(?:["`\[]?{re.escape(col_name)}["`\]]?\s+[^,)]*\bAUTOINCREMENT\b)',
+                        table_ddl,
+                        re.IGNORECASE,
+                    )
+                )
+                is_auto = bool(auto_inc is True or (is_pk and auto_inc == "auto") or sqlite_auto)
                 seq_name: str | None = None
                 if isinstance(col.get("identity"), dict):
                     is_auto = True
@@ -152,6 +171,7 @@ class SQLConnector:
         *,
         batch_size: int = 1000,
         max_rows: int | None = None,
+        columns: list[str] | None = None,
     ) -> AsyncIterator[pa.Table]:
         """Stream rows from a SQL table as pyarrow.Table batches."""
         catalog = self._catalog or await self.discover_schema()
@@ -162,7 +182,18 @@ class SQLConnector:
         yielded = 0
         metadata = MetaData()
         table = Table(entity, metadata, autoload_with=self._engine)
-        stmt = sa.select(table).limit(cap) if cap is not None else sa.select(table)
+        if columns:
+            selected_cols = [c for c in columns if c in table.c]
+            if selected_cols:
+                arrow_schema = pa.schema(
+                    [arrow_schema.field(c) for c in selected_cols if c in arrow_schema.names]
+                )
+                sel = sa.select(*(table.c[c] for c in selected_cols))
+            else:
+                sel = sa.select(table)
+        else:
+            sel = sa.select(table)
+        stmt = sel.limit(cap) if cap is not None else sel
         with self._engine.connect() as conn:
             result = conn.execute(stmt)
             while True:
@@ -188,10 +219,19 @@ class SQLConnector:
         source_id_field: str = "__source_id",
     ) -> list[WriteOperationResult]:
         """Insert or patch rows into a SQL table."""
+        catalog = self._catalog or await self.discover_schema()
+        ent_schema = catalog.entities.get(entity)
+        filtered = filter_writable_batch_columns(
+            batch,
+            mode=mode,
+            entity_schema=ent_schema,
+            id_field=id_field,
+            source_id_field=source_id_field,
+        )
         metadata = MetaData()
         table = Table(entity, metadata, autoload_with=self._engine)
         results: list[WriteOperationResult] = []
-        rows = batch.to_pylist()
+        rows = filtered.to_pylist()
         with self._engine.begin() as conn:
             for row in rows:
                 src_id = str(row.pop(source_id_field, row.get(id_field, "")))
@@ -214,9 +254,7 @@ class SQLConnector:
                     else:
                         target_id = row.pop(id_field)
                         conn.execute(
-                            table.update()
-                            .where(table.c[id_field] == target_id)
-                            .values(**row)
+                            table.update().where(table.c[id_field] == target_id).values(**row)
                         )
                         results.append(
                             WriteOperationResult(

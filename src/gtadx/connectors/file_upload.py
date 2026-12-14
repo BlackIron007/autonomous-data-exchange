@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import re
@@ -14,9 +15,9 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import duckdb
 import openpyxl
 import pyarrow as pa
-import pyarrow.parquet as pq
 import xlrd
 from pydantic import BaseModel
 
@@ -190,9 +191,7 @@ def _normalize_cell(val: Any, *, preserve_str: bool = False) -> tuple[Any, bool]
     return val, False
 
 
-def _infer_column_type(
-    values: list[Any], *, force_string: bool = False
-) -> FieldType:
+def _infer_column_type(values: list[Any], *, force_string: bool = False) -> FieldType:
     """Infer FieldType while protecting leading-zero numeric IDs from int/float coercion."""
     if force_string:
         return FieldType.STRING
@@ -540,9 +539,8 @@ class FileUploadConnector:
                             val = xlrd.xldate_as_datetime(val, book.datemode)
                         elif ctype == xlrd.XL_CELL_ERROR:
                             val = "#VALUE!"
-                        elif (
-                            ctype == xlrd.XL_CELL_TEXT
-                            and _LEADING_ZERO_RE.match(str(val).strip())
+                        elif ctype == xlrd.XL_CELL_TEXT and _LEADING_ZERO_RE.match(
+                            str(val).strip()
                         ):
                             force_text_cols.add(c)
                         row_vals.append(val)
@@ -558,49 +556,10 @@ class FileUploadConnector:
                 self._diagnostics["sheets"][sh.name]["header_row"] = sheet_h_idx + 1
 
         elif ext in {".csv", ".tsv", ".txt"}:
-            text, encoding_used = _decode_text_bytes(payload)
-            delim = _sniff_delimiter(text, ext, self.options.delimiter)
-            self._diagnostics["detected_encoding"] = encoding_used
-            self._diagnostics["detected_delimiter"] = delim
-            parsed_rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-            csv_h_idx = _detect_header_row_idx(
-                parsed_rows,
-                requested_header_row=self.options.header_row,
-                auto_detect=self.options.auto_detect_header,
-            )
-            self._diagnostics["detected_header_row"] = csv_h_idx + 1
-            if csv_h_idx < len(parsed_rows):
-                headers = _sanitize_headers(parsed_rows[csv_h_idx])
-                body = parsed_rows[csv_h_idx + 1 :]
-                if footer_skip > 0:
-                    body = body[:-footer_skip] if footer_skip < len(body) else []
-                body = [r for r in body if any(str(v).strip() != "" for v in r)]
-                entity_name = Path(filename).stem or "uploaded_csv"
-                entities[entity_name] = self._stage_rows(
-                    entity_name=entity_name,
-                    headers=headers,
-                    raw_rows=body,
-                    idx=1,
-                )
-                self._diagnostics["sheets"][entity_name]["header_row"] = csv_h_idx + 1
+            self._ingest_csv_duckdb(filename, payload, ext, entities, footer_skip=footer_skip)
 
         elif ext == ".parquet":
-            try:
-                table = pq.read_table(io.BytesIO(payload))
-            except (pa.ArrowInvalid, pa.ArrowIOError, OSError, ValueError) as exc:
-                raise ValueError(
-                    f"Could not read {Path(filename).name!r} as a valid Parquet file."
-                ) from exc
-            entity_name = Path(filename).stem or "uploaded_parquet"
-            raw_dicts = table.to_pylist()
-            headers = _sanitize_headers(table.column_names)
-            raw_rows = [[row.get(col) for col in table.column_names] for row in raw_dicts]
-            entities[entity_name] = self._stage_rows(
-                entity_name=entity_name,
-                headers=headers,
-                raw_rows=raw_rows,
-                idx=1,
-            )
+            self._ingest_parquet_duckdb(filename, payload, entities, footer_skip=footer_skip)
         else:
             raise ValueError(
                 f"Unsupported file extension {ext!r}; supported formats: "
@@ -613,6 +572,446 @@ class FileUploadConnector:
         self._infer_cross_sheet_fks(entities)
         return SchemaCatalog(
             system_name=self.system_name, protocol="file_upload", entities=entities
+        )
+
+    def _ingest_csv_duckdb(
+        self,
+        filename: str,
+        payload: bytes,
+        ext: str,
+        entities: dict[str, EntitySchema],
+        *,
+        footer_skip: int,
+    ) -> None:
+        """Stream CSV/TSV bytes straight into DuckDB via read_csv without Python row buffering."""
+        sample_limit = min(len(payload), 131_072)
+        sample_text, encoding_used = _decode_text_bytes(payload[:sample_limit])
+        delim = _sniff_delimiter(sample_text, ext, self.options.delimiter)
+        self._diagnostics["detected_encoding"] = encoding_used
+        self._diagnostics["detected_delimiter"] = delim
+
+        preview_rows = list(csv.reader(io.StringIO(sample_text), delimiter=delim))[:20]
+        csv_h_idx = _detect_header_row_idx(
+            preview_rows,
+            requested_header_row=self.options.header_row,
+            auto_detect=self.options.auto_detect_header,
+        )
+        self._diagnostics["detected_header_row"] = csv_h_idx + 1
+        if csv_h_idx >= len(preview_rows):
+            return
+
+        raw_headers = preview_rows[csv_h_idx]
+        headers = _sanitize_headers(raw_headers)
+        entity_name = Path(filename).stem or "uploaded_csv"
+
+        header_buf = io.StringIO()
+        csv.writer(header_buf, delimiter=delim, lineterminator="\n").writerow(headers)
+        clean_header_bytes = header_buf.getvalue().encode("utf-8")
+
+        tmp_csv = self._staging_dir / "ingest_source.csv"
+        has_body_data = False
+        if encoding_used in {"utf-8", "utf-8-sig"}:
+            bom_offset = 3 if payload.startswith(b"\xef\xbb\xbf") else 0
+            # Locate end of header line csv_h_idx using csv.reader on UTF-8 prefix if needed
+            pos = bom_offset
+            for _ in range(csv_h_idx + 1):
+                nl_idx = payload.find(b"\n", pos)
+                if nl_idx == -1:
+                    pos = len(payload)
+                    break
+                pos = nl_idx + 1
+            remaining_view = memoryview(payload)[pos:]
+            has_body_data = len(remaining_view) > 0 and any(
+                b not in b" \t\r\n" for b in payload[pos : min(len(payload), pos + 4096)]
+            )
+            if has_body_data:
+                with tmp_csv.open("wb") as fout:
+                    fout.write(clean_header_bytes)
+                    chunk_bytes = 4 * 1024 * 1024
+                    for start in range(0, len(remaining_view), chunk_bytes):
+                        fout.write(remaining_view[start : start + chunk_bytes])
+        else:
+            # Incremental streaming transcode to UTF-8 temp file without full string decode
+            py_enc = "utf-16" if encoding_used == "utf-16" else encoding_used
+            decoder = codecs.getincrementaldecoder(py_enc)(errors="replace")
+            bom_skip = 2 if payload.startswith((b"\xff\xfe", b"\xfe\xff")) else 0
+            raw_buf = memoryview(payload)[bom_skip:]
+            newline_target = csv_h_idx + 1
+            skipped = 0
+            carry = ""
+            with tmp_csv.open("wb") as fout:
+                fout.write(clean_header_bytes)
+                chunk_bytes = 1024 * 1024
+                for start in range(0, len(raw_buf), chunk_bytes):
+                    piece = bytes(raw_buf[start : start + chunk_bytes])
+                    is_final = start + chunk_bytes >= len(raw_buf)
+                    txt = carry + decoder.decode(piece, final=is_final)
+                    carry = ""
+                    if skipped < newline_target:
+                        lines = txt.splitlines(keepends=True)
+                        for idx_l, ln in enumerate(lines):
+                            if not ln.endswith(("\n", "\r")) and not is_final:
+                                carry = "".join(lines[idx_l:])
+                                break
+                            skipped += 1
+                            if skipped == newline_target:
+                                rest = "".join(lines[idx_l + 1 :])
+                                if rest:
+                                    if rest.strip():
+                                        has_body_data = True
+                                    fout.write(rest.encode("utf-8"))
+                                break
+                    else:
+                        if txt:
+                            if not has_body_data and txt.strip():
+                                has_body_data = True
+                            fout.write(txt.encode("utf-8"))
+
+        if not has_body_data:
+            entities[entity_name] = self._stage_rows(
+                entity_name=entity_name,
+                headers=headers,
+                raw_rows=[],
+                idx=1,
+            )
+            self._diagnostics["sheets"][entity_name]["header_row"] = csv_h_idx + 1
+            return
+
+        con = open_duckdb(self._db_path)
+        try:
+            raw_tbl = "_m7_raw_csv"
+            con.execute(
+                f'CREATE OR REPLACE TABLE "{raw_tbl}" AS '
+                "SELECT * FROM read_csv(?, header=True, sep=?, quote='\"', escape='\"', "
+                "all_varchar=True, null_padding=True, strict_mode=False, normalize_names=False)",
+                [str(tmp_csv), delim],
+            )
+            entities[entity_name] = self._finalize_duckdb_table(
+                con=con,
+                raw_table=raw_tbl,
+                entity_name=entity_name,
+                headers=headers,
+                idx=1,
+                footer_skip=footer_skip,
+            )
+            self._diagnostics["sheets"][entity_name]["header_row"] = csv_h_idx + 1
+        finally:
+            con.execute('DROP TABLE IF EXISTS "_m7_raw_csv"')
+            con.close()
+            tmp_csv.unlink(missing_ok=True)
+
+    def _ingest_parquet_duckdb(
+        self,
+        filename: str,
+        payload: bytes,
+        entities: dict[str, EntitySchema],
+        *,
+        footer_skip: int,
+    ) -> None:
+        """Ingest Parquet payload directly through DuckDB read_parquet without Python buffering."""
+        tmp_pq = self._staging_dir / "ingest_source.parquet"
+        entity_name = Path(filename).stem or "uploaded_parquet"
+        con: duckdb.DuckDBPyConnection | None = None
+        try:
+            with tmp_pq.open("wb") as fout:
+                fout.write(payload)
+            con = open_duckdb(self._db_path)
+            try:
+                raw_tbl = "_m7_raw_pq"
+                con.execute(
+                    f'CREATE OR REPLACE TABLE "{raw_tbl}" AS SELECT * FROM read_parquet(?)',
+                    [str(tmp_pq)],
+                )
+            except duckdb.Error as exc:
+                raise ValueError(
+                    f"Could not read {Path(filename).name!r} as a valid Parquet file."
+                ) from exc
+            info_rows = con.execute(f'PRAGMA table_info("{raw_tbl}")').fetchall()
+            raw_cols = [str(r[1]) for r in info_rows]
+            orig_types = {str(r[1]): str(r[2]).upper() for r in info_rows}
+            headers = _sanitize_headers(raw_cols)
+            if headers != raw_cols:
+                rename_sql = ", ".join(
+                    f'"{rc.replace(chr(34), chr(34) * 2)}" AS "{hc.replace(chr(34), chr(34) * 2)}"'
+                    for rc, hc in zip(raw_cols, headers, strict=True)
+                )
+                con.execute(
+                    f'CREATE OR REPLACE TABLE "_m7_raw_pq2" AS SELECT {rename_sql} FROM "{raw_tbl}"'
+                )
+                con.execute(f'DROP TABLE "{raw_tbl}"')
+                con.execute('ALTER TABLE "_m7_raw_pq2" RENAME TO "_m7_raw_pq"')
+                orig_types = {hc: orig_types[rc] for rc, hc in zip(raw_cols, headers, strict=True)}
+            entities[entity_name] = self._finalize_duckdb_table(
+                con=con,
+                raw_table=raw_tbl,
+                entity_name=entity_name,
+                headers=headers,
+                idx=1,
+                footer_skip=footer_skip,
+                orig_types=orig_types,
+            )
+        finally:
+            if con is not None:
+                con.execute('DROP TABLE IF EXISTS "_m7_raw_pq"')
+                con.close()
+            tmp_pq.unlink(missing_ok=True)
+
+    def _finalize_duckdb_table(
+        self,
+        *,
+        con: duckdb.DuckDBPyConnection,
+        raw_table: str,
+        entity_name: str,
+        headers: list[str],
+        idx: int,
+        footer_skip: int,
+        orig_types: dict[str, str] | None = None,
+    ) -> EntitySchema:
+        """Profile column types, guard leading zeros, assign PK, and finalize DuckDB table."""
+
+        def _q(name: str) -> str:
+            return f'"{name.replace(chr(34), chr(34) * 2)}"'
+
+        raw_info = con.execute(f"PRAGMA table_info({_q(raw_table)})").fetchall()
+        actual_cols = [str(r[1]) for r in raw_info]
+        # Align active columns to headers present in table (positional rename fallback)
+        if actual_cols == headers:
+            col_pairs = [(c, c) for c in headers]
+        elif orig_types and len(actual_cols) >= len(headers):
+            col_pairs = [(c, c) for c in actual_cols[: len(headers)]]
+        elif len(actual_cols) >= len(headers):
+            col_pairs = list(zip(actual_cols[: len(headers)], headers, strict=True))
+        else:
+            col_pairs = [(c, c) for c in actual_cols]
+        cols = [tgt for _src, tgt in col_pairs]
+
+        # Drop trailing footer_skip raw rows, then drop completely empty rows
+        if footer_skip > 0:
+            total_raw_rows = con.execute(f"SELECT COUNT(*) FROM {_q(raw_table)}").fetchall()
+            total_raw = int(total_raw_rows[0][0]) if total_raw_rows else 0
+            keep_n = max(0, total_raw - footer_skip)
+            con.execute(
+                f"CREATE OR REPLACE TEMP TABLE _m7_f1 AS "
+                f"SELECT * EXCLUDE (__rn) FROM "
+                f"(SELECT *, ROW_NUMBER() OVER () AS __rn FROM {_q(raw_table)}) "
+                f"WHERE __rn <= {keep_n}"
+            )
+            work_tbl = "_m7_f1"
+        else:
+            work_tbl = raw_table
+
+        if col_pairs:
+            non_empty_pred = " OR ".join(
+                f"({_q(src)} IS NOT NULL AND TRIM(CAST({_q(src)} AS VARCHAR)) <> '')"
+                for src, _tgt in col_pairs
+            )
+            con.execute(
+                f"CREATE OR REPLACE TEMP TABLE _m7_f2 AS "
+                f"SELECT * FROM {_q(work_tbl)} WHERE {non_empty_pred}"
+            )
+        else:
+            con.execute(
+                f"CREATE OR REPLACE TEMP TABLE _m7_f2 AS SELECT * FROM {_q(work_tbl)} WHERE FALSE"
+            )
+
+        err_literals = ", ".join(f"'{e}'" for e in sorted(_EXCEL_ERRORS))
+        err_sum_exprs = [
+            f"SUM(CASE WHEN UPPER(TRIM(CAST({_q(src)} AS VARCHAR))) "
+            f"IN ({err_literals}) THEN 1 ELSE 0 END)"
+            for src, _tgt in col_pairs
+        ]
+        err_rows = (
+            con.execute(f"SELECT {' + '.join(err_sum_exprs)} FROM _m7_f2").fetchall()
+            if col_pairs
+            else [(0,)]
+        )
+        err_row = err_rows[0] if err_rows else (0,)
+        formula_errs = int(err_row[0] or 0) if err_row else 0
+        self._diagnostics["formula_errors_coerced"] += formula_errs
+
+        clean_proj = [
+            f"CASE WHEN UPPER(TRIM(CAST({_q(src)} AS VARCHAR))) IN ({err_literals}) "
+            f"THEN NULL ELSE {_q(src)} END AS {_q(tgt)}"
+            if (not orig_types or "VARCHAR" in orig_types.get(tgt, "VARCHAR"))
+            else f"{_q(src)} AS {_q(tgt)}"
+            for src, tgt in col_pairs
+        ]
+        if clean_proj:
+            con.execute(
+                f"CREATE OR REPLACE TEMP TABLE _m7_clean AS "
+                f"SELECT {', '.join(clean_proj)} FROM _m7_f2"
+            )
+        else:
+            con.execute("CREATE OR REPLACE TEMP TABLE _m7_clean AS SELECT * FROM _m7_f2")
+
+        total_rows_res = con.execute("SELECT COUNT(*) FROM _m7_clean").fetchall()
+        total_rows = int(total_rows_res[0][0]) if total_rows_res else 0
+        pk_candidates: set[str] = set()
+        for c in cols:
+            if re.search(r"(?:^|[\s_\-])(?:id|pk|code|key)$", c.lower()):
+                pk_candidates.add(c)
+
+        agg_parts: list[str] = []
+        for i, c in enumerate(cols):
+            cq = _q(c)
+            vs = f"TRIM(CAST({cq} AS VARCHAR))"
+            ne = f"({cq} IS NOT NULL AND {vs} <> '')"
+            agg_parts.append(f"SUM(CASE WHEN {ne} THEN 1 ELSE 0 END) AS c{i}_ne")
+            agg_parts.append(
+                f"SUM(CASE WHEN {ne} AND regexp_matches({vs}, '^0[0-9]+$') "
+                "THEN 1 ELSE 0 END) AS c{i}_lz".format(i=i)
+            )
+            agg_parts.append(
+                f"SUM(CASE WHEN {ne} AND regexp_matches(LOWER({vs}), '^(true|false)$') "
+                f"THEN 1 ELSE 0 END) AS c{i}_bool"
+            )
+            agg_parts.append(
+                f"SUM(CASE WHEN {ne} AND regexp_matches({vs}, '^-?(?:[1-9][0-9]*|0)$') "
+                f"AND TRY_CAST({vs} AS BIGINT) IS NOT NULL THEN 1 ELSE 0 END) AS c{i}_int"
+            )
+            agg_parts.append(
+                f"SUM(CASE WHEN {ne} AND ("
+                f"regexp_matches({vs}, '^-?(?:[1-9][0-9]*|0)$') OR "
+                f"regexp_matches({vs}, '^-?(?:[0-9]+\\.[0-9]+|[0-9]+e[+-]?[0-9]+)$', 'i')"
+                f") AND TRY_CAST({vs} AS DOUBLE) IS NOT NULL THEN 1 ELSE 0 END) AS c{i}_flt"
+            )
+            if c in pk_candidates:
+                agg_parts.append(f"COUNT(DISTINCT NULLIF({vs}, '')) AS c{i}_dist")
+            else:
+                agg_parts.append(f"0 AS c{i}_dist")
+
+        stats_rows = (
+            con.execute(f"SELECT {', '.join(agg_parts)} FROM _m7_clean").fetchall()
+            if cols and total_rows > 0
+            else []
+        )
+        stats_row = stats_rows[0] if stats_rows else ()
+
+        field_types: list[FieldType] = []
+        non_empty_counts: list[int] = []
+        distinct_counts: list[int] = []
+        for i, c in enumerate(cols):
+            base = i * 6
+            ne_cnt = int(stats_row[base] or 0) if stats_row else 0
+            lz_cnt = int(stats_row[base + 1] or 0) if stats_row else 0
+            bool_cnt = int(stats_row[base + 2] or 0) if stats_row else 0
+            int_cnt = int(stats_row[base + 3] or 0) if stats_row else 0
+            flt_cnt = int(stats_row[base + 4] or 0) if stats_row else 0
+            dist_cnt = int(stats_row[base + 5] or 0) if stats_row else 0
+            non_empty_counts.append(ne_cnt)
+            distinct_counts.append(dist_cnt)
+
+            dtype = (orig_types or {}).get(c, "VARCHAR")
+            if lz_cnt > 0:
+                field_types.append(FieldType.STRING)
+            elif dtype != "VARCHAR":
+                if "BOOL" in dtype:
+                    field_types.append(FieldType.BOOLEAN)
+                elif "BIGINT" in dtype or "INT" in dtype or "HUGEINT" in dtype:
+                    field_types.append(FieldType.INT64)
+                elif "DOUBLE" in dtype or "FLOAT" in dtype or "DECIMAL" in dtype:
+                    field_types.append(FieldType.FLOAT64)
+                elif "TIMESTAMP" in dtype:
+                    field_types.append(FieldType.TIMESTAMP_UTC)
+                elif "DATE" in dtype:
+                    field_types.append(FieldType.DATE)
+                else:
+                    field_types.append(FieldType.STRING)
+            elif ne_cnt == 0:
+                field_types.append(FieldType.STRING)
+            elif bool_cnt == ne_cnt:
+                field_types.append(FieldType.BOOLEAN)
+            elif int_cnt == ne_cnt:
+                field_types.append(FieldType.INT64)
+            elif flt_cnt == ne_cnt:
+                field_types.append(FieldType.FLOAT64)
+            else:
+                field_types.append(FieldType.STRING)
+
+        pk_name: str | None = None
+        if total_rows > 0:
+            for i, c in enumerate(cols):
+                if (
+                    c in pk_candidates
+                    and non_empty_counts[i] == total_rows
+                    and distinct_counts[i] == total_rows
+                ):
+                    pk_name = c
+                    break
+        needs_synthetic_pk = pk_name is None
+        if needs_synthetic_pk:
+            pk_name = "__row_id"
+
+        cast_exprs: list[str] = []
+        fields: list[FieldSchema] = []
+        if needs_synthetic_pk:
+            cast_exprs.append('CAST(ROW_NUMBER() OVER () AS BIGINT) AS "__row_id"')
+            fields.append(
+                FieldSchema(
+                    name="__row_id",
+                    field_type=FieldType.INT64,
+                    nullable=False,
+                    is_primary_key=True,
+                    read_only=True,
+                )
+            )
+
+        for i, (c, ft) in enumerate(zip(cols, field_types, strict=True)):
+            cq = _q(c)
+            dtype = (orig_types or {}).get(c, "VARCHAR")
+            if dtype != "VARCHAR" and not (ft == FieldType.STRING and dtype != "VARCHAR"):
+                cast_exprs.append(cq)
+            elif ft == FieldType.INT64:
+                cast_exprs.append(
+                    f"TRY_CAST(NULLIF(TRIM(CAST({cq} AS VARCHAR)), '') AS BIGINT) AS {cq}"
+                )
+            elif ft == FieldType.FLOAT64:
+                cast_exprs.append(
+                    f"TRY_CAST(NULLIF(TRIM(CAST({cq} AS VARCHAR)), '') AS DOUBLE) AS {cq}"
+                )
+            elif ft == FieldType.BOOLEAN:
+                cast_exprs.append(
+                    f"CASE WHEN {cq} IS NULL OR TRIM(CAST({cq} AS VARCHAR)) = '' THEN NULL "
+                    f"ELSE LOWER(TRIM(CAST({cq} AS VARCHAR))) IN ('1', 'true', 'yes') END AS {cq}"
+                )
+            else:
+                cast_exprs.append(f"NULLIF(CAST({cq} AS VARCHAR), '') AS {cq}")
+
+            is_pk = c == pk_name
+            nullable = non_empty_counts[i] < total_rows
+            fields.append(
+                FieldSchema(
+                    name=c,
+                    field_type=ft,
+                    nullable=False if is_pk else nullable,
+                    is_primary_key=is_pk,
+                    is_natural_key=is_pk and not needs_synthetic_pk,
+                )
+            )
+
+        duck_table = self._safe_table_name(entity_name, idx)
+        self._table_map[entity_name] = duck_table
+        con.execute(
+            f"CREATE OR REPLACE TABLE {_q(duck_table)} AS "
+            f"SELECT {', '.join(cast_exprs)} FROM _m7_clean"
+        )
+        for tmp_t in ("_m7_f1", "_m7_f2", "_m7_clean"):
+            con.execute(f"DROP TABLE IF EXISTS {tmp_t}")
+
+        self._diagnostics["sheets"][entity_name] = {
+            "row_count": total_rows,
+            "columns": cols,
+            "formula_errors_coerced": formula_errs,
+            "primary_key": pk_name,
+        }
+        return EntitySchema(
+            name=entity_name,
+            primary_key=pk_name,
+            natural_keys=[pk_name] if not needs_synthetic_pk else [],
+            fields=fields,
+            supports_patch=False,
+            supports_delete=False,
+            supports_upsert=False,
         )
 
     @staticmethod
@@ -685,6 +1084,7 @@ class FileUploadConnector:
         watermark_column: str | None = None,
         since_value: Any = None,
         max_rows: int | None = None,
+        columns: list[str] | None = None,
     ) -> AsyncIterator[pa.Table]:
         duck_table = self._table_map.get(entity)
         if duck_table is None:
@@ -692,13 +1092,20 @@ class FileUploadConnector:
         wm_col = watermark_column or (
             self.options.watermark_column if self.options.sync_mode == "incremental" else None
         )
-        if wm_col and since_value is not None:
-            valid_fields = {f.name for f in self._catalog.entities[entity].fields}
-            if wm_col not in valid_fields:
-                raise ValueError(f"Unknown watermark column {wm_col!r} for entity {entity!r}")
-        offset = 0
+        valid_fields = {f.name for f in self._catalog.entities[entity].fields}
+        if wm_col and since_value is not None and wm_col not in valid_fields:
+            raise ValueError(f"Unknown watermark column {wm_col!r} for entity {entity!r}")
+        proj_cols = [c for c in columns if c in valid_fields] if columns else []
+        select_expr = (
+            ", ".join(f'"{c.replace(chr(34), chr(34) * 2)}"' for c in proj_cols)
+            if proj_cols
+            else "*"
+        )
         cap = max(1, int(max_rows)) if max_rows is not None else None
         yielded = 0
+        last_rowid = -1
+        offset = 0
+        has_user_rowid = any(f.lower() == "rowid" for f in valid_fields)
         while True:
             step = min(batch_size, cap - yielded) if cap is not None else batch_size
             if step <= 0:
@@ -707,14 +1114,33 @@ class FileUploadConnector:
             try:
                 if wm_col and since_value is not None:
                     safe_col = wm_col.replace('"', '""')
-                    tbl = con.sql(
-                        f'SELECT * FROM "{duck_table}" WHERE "{safe_col}" > ? '
-                        "LIMIT ? OFFSET ?",
-                        params=[since_value, step, offset],
+                    if not has_user_rowid:
+                        tbl_rid = con.sql(
+                            f'SELECT rowid AS "__duck_rid", {select_expr} FROM "{duck_table}" '
+                            f'WHERE "{safe_col}" > ? AND rowid > ? ORDER BY rowid LIMIT ?',
+                            params=[since_value, last_rowid, step],
+                        ).to_arrow_table()
+                        if tbl_rid.num_rows > 0:
+                            last_rowid = int(tbl_rid.column("__duck_rid")[-1].as_py())
+                        tbl = tbl_rid.drop(["__duck_rid"])
+                    else:
+                        tbl = con.sql(
+                            f'SELECT {select_expr} FROM "{duck_table}" WHERE "{safe_col}" > ? '
+                            "LIMIT ? OFFSET ?",
+                            params=[since_value, step, offset],
+                        ).to_arrow_table()
+                elif not has_user_rowid:
+                    tbl_rid = con.sql(
+                        f'SELECT rowid AS "__duck_rid", {select_expr} FROM "{duck_table}" '
+                        "WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                        params=[last_rowid, step],
                     ).to_arrow_table()
+                    if tbl_rid.num_rows > 0:
+                        last_rowid = int(tbl_rid.column("__duck_rid")[-1].as_py())
+                    tbl = tbl_rid.drop(["__duck_rid"])
                 else:
                     tbl = con.sql(
-                        f'SELECT * FROM "{duck_table}" LIMIT ? OFFSET ?',
+                        f'SELECT {select_expr} FROM "{duck_table}" LIMIT ? OFFSET ?',
                         params=[step, offset],
                     ).to_arrow_table()
             finally:
