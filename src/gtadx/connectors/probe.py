@@ -216,6 +216,11 @@ async def probe_declared_profile_reachability(
                     timeout=overall_timeout,
                 )
                 break
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "Access token or credential contains invalid characters, line breaks, or "
+                    "terminal borders. Copy only the raw token text and try again."
+                ) from exc
             except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
                 if attempt + 1 >= attempts:
                     raise

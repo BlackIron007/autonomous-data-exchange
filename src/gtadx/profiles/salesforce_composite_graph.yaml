@@ -15,7 +15,7 @@ metadata_discovery:
   field_name_field: name
   field_type_field: type
   lazy_describe: true
-  max_entities: 250
+  max_entities: 5000
   max_described_entities: 25
   max_concurrent_describes: 8
   priority_entities:

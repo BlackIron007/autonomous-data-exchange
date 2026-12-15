@@ -177,6 +177,7 @@ class EntityListItem(BaseModel):
     side_effect_count: int
     row_count: int | None = None
     is_described: bool = True
+    writable: bool = True
 
 
 class ProbeStep(BaseModel):

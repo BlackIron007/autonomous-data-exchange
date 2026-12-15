@@ -22,7 +22,13 @@ from gtadx.auth.oauth import (
     build_jwt_client_assertion,
     generate_pkce_pair,
 )
-from gtadx.auth.vault import AuthType, CredentialRecord, SecretVault, validate_header_name
+from gtadx.auth.vault import (
+    AuthType,
+    CredentialRecord,
+    SecretVault,
+    validate_header_name,
+    validate_http_credential_value,
+)
 
 
 class AuthFlowType(StrEnum):
@@ -287,8 +293,28 @@ class ConnectionBroker:
             )
         else:
             resolved_prefix = header_prefix.strip()
+        clean_api_key = (
+            validate_http_credential_value(api_key, "API key") if api_key is not None else None
+        )
+        clean_access_token = (
+            validate_http_credential_value(access_token, "Access token")
+            if access_token is not None
+            else None
+        )
+        clean_client_id = (
+            validate_http_credential_value(client_id, "Client ID")
+            if client_id is not None
+            else None
+        )
+        clean_client_secret = (
+            validate_http_credential_value(client_secret, "Client secret")
+            if client_secret is not None
+            else None
+        )
+        if resolved_prefix:
+            resolved_prefix = validate_http_credential_value(resolved_prefix, "Header prefix")
         if auth_type == AuthType.CLIENT_CREDENTIALS and (
-            not token_url or not client_id or not client_secret
+            not token_url or not clean_client_id or not clean_client_secret
         ):
             raise ValueError(
                 "OAuth client credentials require token_url, client_id, and client_secret."
@@ -296,13 +322,13 @@ class ConnectionBroker:
         record = CredentialRecord(
             profile_name=profile_name,
             auth_type=auth_type,
-            api_key=api_key,
-            access_token=access_token,
+            api_key=clean_api_key,
+            access_token=clean_access_token,
             db_uri=db_uri,
             header_name=clean_header,
             header_prefix=resolved_prefix,
-            client_id=client_id,
-            client_secret=client_secret,
+            client_id=clean_client_id,
+            client_secret=clean_client_secret,
             token_url=token_url,
             scopes=list(scopes or []),
         )

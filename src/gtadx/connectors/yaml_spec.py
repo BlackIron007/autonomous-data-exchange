@@ -112,7 +112,7 @@ class MetadataDiscoverySpec(BaseModel):
     field_name_field: str = "name"
     field_type_field: str = "type"
     lazy_describe: bool = True
-    max_entities: int = 250
+    max_entities: int = 5000
     max_described_entities: int = 25
     max_concurrent_describes: int = 8
     priority_entities: list[str] = Field(default_factory=list)
@@ -557,12 +557,16 @@ class YAMLSpecConnector:
         for item in ordered:
             obj_name = str(item[md.object_name_field]).strip()
             self._object_meta[obj_name] = item
+            is_writable = bool(item.get("createable", True))
             static_ent = static_entities.get(obj_name)
             has_describe = bool(md.describe_path_template)
             if static_ent is not None:
                 entities[obj_name] = static_ent.model_copy(
                     deep=True,
-                    update={"is_described": not has_describe},
+                    update={
+                        "is_described": not has_describe,
+                        "writable": static_ent.writable and is_writable,
+                    },
                 )
             else:
                 entities[obj_name] = EntitySchema(
@@ -575,6 +579,7 @@ class YAMLSpecConnector:
                     supports_delete=default_del or bool(item.get("deletable", False)),
                     supports_upsert=False,
                     is_described=not has_describe,
+                    writable=is_writable,
                 )
         return entities, ordered_names
 
@@ -775,6 +780,9 @@ class YAMLSpecConnector:
                 supports_delete=prev_ent.supports_delete or bool(obj_meta.get("deletable")),
                 supports_upsert=bool(ext_id),
                 is_described=True,
+                writable=bool(
+                    d_payload.get("createable", obj_meta.get("createable", prev_ent.writable))
+                ),
             )
             catalog.entities[obj_name] = new_ent
             self._described_cache[obj_name] = new_ent.model_copy(deep=True)

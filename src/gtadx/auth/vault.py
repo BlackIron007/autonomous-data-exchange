@@ -45,6 +45,19 @@ def validate_header_name(header_name: str) -> str:
     return cleaned
 
 
+def validate_http_credential_value(value: str, field_label: str = "Credential") -> str:
+    """Validate that a raw HTTP token, API key, or secret contains only printable ASCII."""
+    cleaned = value.strip()
+    if not cleaned or any(
+        ch in ("\r", "\n") or ord(ch) < 32 or ord(ch) > 126 for ch in cleaned
+    ):
+        raise ValueError(
+            "Access token or credential contains invalid characters, line breaks, or terminal "
+            "borders. Copy only the raw token text and try again."
+        )
+    return cleaned
+
+
 class CredentialRecord(BaseModel):
     """Stored credential profile (never serialized into git-tracked manifests)."""
 

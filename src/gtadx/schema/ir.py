@@ -234,6 +234,7 @@ class EntitySchema(BaseModel):
     supports_delete: bool = True
     supports_upsert: bool = False
     is_described: bool = True
+    writable: bool = True
 
     def effective_key_fields(self) -> list[str]:
         """Return ordered primary/composite key fields."""

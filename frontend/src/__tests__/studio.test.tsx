@@ -11,7 +11,7 @@ import { Step4TransferReport } from "@/components/studio/Step4TransferReport";
 import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
-import { RunEvent, RunSummary } from "@/types/studio";
+import { EntitySchema, RunEvent, RunSummary } from "@/types/studio";
 import { MockStudioTransport } from "./mockStudioTransport";
 
 const BANNED_JARGON_TERMS = [
@@ -1568,8 +1568,9 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       expect(await screen.findByTestId("choose-data-card")).toBeInTheDocument();
       expect(probeSpy).not.toHaveBeenCalled();
 
-      // Clicking Change -> leaving manual Credentials blank -> clicking Connect MUST preserve oauthAuthProfile!
+      // Clicking Change -> toggling manual options -> leaving manual Credentials blank -> clicking Connect MUST preserve oauthAuthProfile!
       fireEvent.click(await screen.findByTestId("source-change-btn"));
+      fireEvent.click(await screen.findByTestId("source-manual-connect-toggle"));
       expect((screen.getByTestId("source-credential-input") as HTMLInputElement).value).toBe("");
       fireEvent.click(screen.getByTestId("source-connect-btn"));
       await waitFor(() =>
@@ -4449,5 +4450,413 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     });
     expect(cwPanel).toHaveTextContent("001VND000014");
     assertNoBannedJargonInPrimaryUI(container, "M7.7 Step 4 crosswalk and self-heal auto-completion");
+  });
+
+  it("M7.8: searchable destination combobox, noise-aware auto-matching, progressive OAuth card, and writable Step 2 column picker", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+    transport.oauthProviders = [
+      {
+        id: "salesforce",
+        label: "Salesforce",
+        supports_custom_domain: true,
+        tile_hints: ["salesforce"],
+        scopes: ["api", "refresh_token"],
+        default_protocol: "yaml_profile",
+        default_profile_template: "salesforce_bulk_v2",
+        install_url: "https://login.salesforce.com/packaging/installPackage.apexp?p0=04t999",
+      },
+    ];
+
+    // Mock a 150-table destination catalog where Lead sits past index 100 and ReadOnlyAudit has writable=false
+    const remoteCatalog = Array.from({ length: 120 }, (_, i) => ({
+      name: `Obj_${String(i + 1).padStart(3, "0")}__c`,
+      primary_key: "Id",
+      field_count: 5,
+      fk_count: 0,
+      side_effect_count: 0,
+      row_count: 10,
+      is_described: false,
+      writable: true,
+    }));
+    remoteCatalog.push(
+      {
+        name: "Lead",
+        primary_key: "Id",
+        field_count: 18,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: 50,
+        is_described: true,
+        writable: true,
+      },
+      {
+        name: "Vendor__c",
+        primary_key: "Id",
+        field_count: 10,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: 12,
+        is_described: true,
+        writable: true,
+      },
+      {
+        name: "ReadOnlyAudit",
+        primary_key: "Id",
+        field_count: 8,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: 99,
+        is_described: false,
+        writable: false,
+      }
+    );
+
+    const listEntitiesSpy = vi.spyOn(transport, "listEntities").mockImplementation(
+      async (connId, params = {}) => {
+        if (connId === "tgt_m78") {
+          const needle = (params.search ?? "").trim().toLowerCase();
+          const eligible = remoteCatalog.filter(
+            (e) =>
+              (!params.writableOnly || e.writable !== false) &&
+              (!needle || e.name.toLowerCase().includes(needle))
+          );
+          // Simulate initial fetch returning first 100 writable items so server search kicks in
+          const limit = params.search ? (params.limit ?? 50) : Math.min(100, params.limit ?? 100);
+          return {
+            conn_id: connId,
+            total: eligible.length,
+            limit,
+            offset: 0,
+            entities: eligible.slice(0, limit),
+          };
+        }
+        return MockStudioTransport.prototype.listEntities.call(transport, connId, params);
+      }
+    );
+
+    vi.spyOn(transport, "probeConnection").mockImplementation(async (req) => ({
+      status: "connected",
+      conn_id: req.conn_id || "tgt_m78",
+      detected_protocol: "yaml_profile",
+      endpoint_url: req.endpoint_url,
+      steps: [
+        { step: 1, name: "Network Reachability", status: "passed", detail: "Reachable" },
+        { step: 2, name: "Protocol Detection", status: "passed", detail: "Verified" },
+        { step: 3, name: "Auth & Discovery", status: "passed", detail: "Tables loaded" },
+      ],
+      entity_count: remoteCatalog.length,
+      total_rows: null,
+      entities: remoteCatalog.slice(0, 50),
+      summary: {
+        conn_id: req.conn_id || "tgt_m78",
+        protocol: "yaml_profile",
+        endpoint_url: req.endpoint_url,
+        profile_template: "salesforce_bulk_v2",
+        allow_private_network: false,
+      },
+    }));
+
+    // 1. Progressive disclosure: Salesforce tile hides manual inputs behind toggle and shows install link
+    const { container: cProg, unmount: unmountProg } = render(
+      <Step1Connect
+        transport={transport}
+        initialState={{
+          sourceConn: null,
+          targetConn: null,
+          sourceEntities: [],
+          targetEntities: [],
+          targetExportFormat: "xlsx",
+          selectedPairs: [],
+        }}
+        onCompleteStep1={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("source-tile-salesforce"));
+    expect(await screen.findByTestId("source-oauth-btn-salesforce")).toBeInTheDocument();
+    const installLink = screen.getByTestId("source-oauth-install-link");
+    expect(installLink).toHaveAttribute(
+      "href",
+      "https://login.salesforce.com/packaging/installPackage.apexp?p0=04t999"
+    );
+    expect(installLink).toHaveAttribute("target", "_blank");
+    expect(screen.queryByTestId("source-endpoint-input")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("source-manual-connect-toggle"));
+    expect(await screen.findByTestId("source-endpoint-input")).toBeInTheDocument();
+
+    // SAP tile has no OAuth provider configured -> manual form stays expanded by default
+    fireEvent.click(screen.getByTestId("source-tile-sap"));
+    expect(await screen.findByTestId("source-endpoint-input")).toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(cProg, "M7.8 Step 1 progressive OAuth card");
+    unmountProg();
+
+    // 2a. Verify noise-aware defaultTargetMatch auto-pairs unseen_b2b_leads_blind_test -> Lead & erp_vendors_export_v2 -> Vendor__c
+    const autoMatchSrc = [
+      {
+        name: "unseen_b2b_leads_blind_test",
+        primary_key: "id",
+        field_count: 6,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: 15,
+      },
+      {
+        name: "erp_vendors_export_v2",
+        primary_key: "id",
+        field_count: 5,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: 10,
+      },
+      {
+        name: "random_misc_sheet",
+        primary_key: "id",
+        field_count: 3,
+        fk_count: 0,
+        side_effect_count: 0,
+        row_count: 4,
+      },
+    ];
+    const { unmount: unmountAuto } = render(
+      <Step1Connect
+        transport={transport}
+        initialState={{
+          sourceConn: {
+            conn_id: "src_auto",
+            protocol: "file_upload",
+            endpoint_url: "upload://leads.xlsx",
+            allow_private_network: false,
+          },
+          targetConn: {
+            conn_id: "tgt_auto",
+            protocol: "yaml_profile",
+            endpoint_url: "https://acme.my.salesforce.com",
+            profile_template: "salesforce_bulk_v2",
+            allow_private_network: false,
+          },
+          sourceEntities: autoMatchSrc,
+          targetEntities: [
+            remoteCatalog.find((e) => e.name === "Lead")!,
+            remoteCatalog.find((e) => e.name === "Vendor__c")!,
+          ],
+          targetExportFormat: "xlsx",
+          selectedPairs: [],
+        }}
+        onCompleteStep1={vi.fn()}
+      />
+    );
+    expect(
+      (screen.getByTestId("target-entity-combobox-unseen_b2b_leads_blind_test") as HTMLInputElement).value
+    ).toBe("Lead");
+    expect(
+      (screen.getByTestId("target-entity-combobox-erp_vendors_export_v2") as HTMLInputElement).value
+    ).toBe("Vendor__c");
+    expect(
+      (screen.getByTestId("target-entity-combobox-random_misc_sheet") as HTMLInputElement).value
+    ).toBe("");
+    unmountAuto();
+
+    // 2b. Searchable server-backed Destination combobox beyond page 1
+    const srcEntities = autoMatchSrc;
+    // Put Lead and Vendor__c initially absent from initial 100 items on target side so search discovers Lead
+    const initialTargetSubset = remoteCatalog.slice(0, 100);
+    // Include Vendor__c in initial subset to verify noise-aware auto-match, keep Lead beyond page 1
+    initialTargetSubset.push(remoteCatalog.find((e) => e.name === "Vendor__c")!);
+
+    const { container: cCombo, unmount: unmountCombo } = render(
+      <Step1Connect
+        transport={transport}
+        initialState={{
+          sourceConn: {
+            conn_id: "src_m78",
+            protocol: "file_upload",
+            endpoint_url: "upload://leads.xlsx",
+            allow_private_network: false,
+          },
+          targetConn: {
+            conn_id: "tgt_m78",
+            protocol: "yaml_profile",
+            endpoint_url: "https://acme.my.salesforce.com",
+            profile_template: "salesforce_bulk_v2",
+            allow_private_network: false,
+          },
+          sourceEntities: srcEntities,
+          targetEntities: initialTargetSubset,
+          targetExportFormat: "xlsx",
+          selectedPairs: [],
+        }}
+        onCompleteStep1={vi.fn()}
+      />
+    );
+
+    // Connect target freshly so entitiesTotal = 122 > entities.length = 100 (manual target auto-expands on Change)
+    fireEvent.click(screen.getByTestId("target-change-btn"));
+    fireEvent.change(screen.getByTestId("target-endpoint-input"), {
+      target: { value: "https://acme.my.salesforce.com" },
+    });
+    fireEvent.click(screen.getByTestId("target-connect-btn"));
+    await waitFor(() =>
+      expect(listEntitiesSpy).toHaveBeenCalledWith(
+        "tgt_m78",
+        expect.objectContaining({ limit: 500, writableOnly: true })
+      )
+    );
+
+    // erp_vendors_export_v2 won't match initial Obj_001..Obj_100; random_misc_sheet stays blank
+    const randomCombo = screen.getByTestId(
+      "target-entity-combobox-random_misc_sheet"
+    ) as HTMLInputElement;
+    expect(randomCombo.value).toBe("");
+
+    // Search "Lead" via combobox on unseen_b2b_leads_blind_test -> queries writableOnly: true & picks Lead
+    const leadsCombo = screen.getByTestId(
+      "target-entity-combobox-unseen_b2b_leads_blind_test"
+    ) as HTMLInputElement;
+    fireEvent.focus(leadsCombo);
+    fireEvent.change(leadsCombo, { target: { value: "Lead" } });
+
+    const leadOption = await screen.findByTestId(
+      "target-entity-option-unseen_b2b_leads_blind_test-Lead"
+    );
+    expect(
+      screen.queryByTestId("target-entity-option-unseen_b2b_leads_blind_test-ReadOnlyAudit")
+    ).not.toBeInTheDocument();
+    fireEvent.click(leadOption);
+    expect(leadsCombo.value).toBe("Lead");
+    expect(listEntitiesSpy).toHaveBeenCalledWith(
+      "tgt_m78",
+      expect.objectContaining({ search: "Lead", writableOnly: true })
+    );
+    assertNoBannedJargonInPrimaryUI(cCombo, "M7.8 Step 1 destination combobox");
+    unmountCombo();
+
+    // 3. Step 2 Destination Column picker excludes non-writable & auto-number fields on live external target
+    transport.registerConnection = vi.fn();
+    (transport as unknown as { entitiesByConn: Map<string, EntitySchema[]> }).entitiesByConn.set(
+      "src_m78_s2",
+      [
+        {
+          name: "unseen_b2b_leads_blind_test",
+          primary_key: "row_id",
+          natural_keys: [],
+          fields: [
+            {
+              name: "Company",
+              field_type: "string",
+              nullable: false,
+              is_primary_key: false,
+              is_natural_key: false,
+              is_auto_number: false,
+              read_only: false,
+            },
+          ],
+          foreign_keys: [],
+          side_effects: [],
+        },
+      ]
+    );
+    (transport as unknown as { entitiesByConn: Map<string, EntitySchema[]> }).entitiesByConn.set(
+      "tgt_m78_s2",
+      [
+        {
+          name: "Lead",
+          primary_key: "Id",
+          natural_keys: [],
+          writable: true,
+          fields: [
+            {
+              name: "Id",
+              field_type: "string",
+              nullable: false,
+              is_primary_key: true,
+              is_natural_key: false,
+              is_auto_number: true,
+              read_only: true,
+              writable: false,
+            },
+            {
+              name: "CreatedDate",
+              field_type: "timestamp_utc",
+              nullable: false,
+              is_primary_key: false,
+              is_natural_key: false,
+              is_auto_number: false,
+              read_only: true,
+              writable: false,
+            },
+            {
+              name: "Company",
+              field_type: "string",
+              nullable: false,
+              is_primary_key: false,
+              is_natural_key: false,
+              is_auto_number: false,
+              read_only: false,
+              writable: true,
+            },
+            {
+              name: "Email",
+              field_type: "string",
+              nullable: true,
+              is_primary_key: false,
+              is_natural_key: false,
+              is_auto_number: false,
+              read_only: false,
+              writable: true,
+            },
+          ],
+          foreign_keys: [],
+          side_effects: [],
+        },
+      ]
+    );
+
+    const { container: cS2 } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m78_s2"
+        sourceConnId="src_m78_s2"
+        targetConnId="tgt_m78_s2"
+        sourceProtocol="file_upload"
+        targetProtocol="yaml_profile"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "unseen_b2b_leads_blind_test",
+              target_entity: "Lead",
+              field_mappings: [
+                {
+                  source_field: "Company",
+                  source_fields: ["Company"],
+                  target_field: "Company",
+                  mapping_kind: "direct",
+                  picklist_map: {},
+                },
+              ],
+              match_keys: [],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    const colSelect = (await screen.findByTestId("target-col-select-0")) as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(colSelect.options).map((o) => o.value)).toContain("Email")
+    );
+    const optionValues = Array.from(colSelect.options).map((o) => o.value);
+    expect(optionValues).toContain("Company");
+    expect(optionValues).toContain("Email");
+    expect(optionValues).not.toContain("Id");
+    expect(optionValues).not.toContain("CreatedDate");
+    assertNoBannedJargonInPrimaryUI(cS2, "M7.8 Step 2 writable target field picker");
   });
 });

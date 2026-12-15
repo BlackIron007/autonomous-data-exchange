@@ -26,6 +26,7 @@ import {
   EditableFieldMapping,
   EntitySchema,
   FieldMappingProposal,
+  FieldSchema,
   InScopeFkLink,
   MappingKind,
   MappingPreviewResponse,
@@ -296,11 +297,11 @@ export function Step2MatchFields({
   };
 
   const handleAddMappingRow = () => {
-    const srcDefault = sourceSchema?.fields[0]?.name ?? "";
+    const srcDefault = srcFieldNames[0] ?? sourceSchema?.fields[0]?.name ?? "";
     const usedTargets = new Set(activeMappings.map((m) => m.target_field));
     const tgtDefault =
-      targetSchema?.fields.find((f) => !f.read_only && !usedTargets.has(f.name))?.name ??
-      targetSchema?.fields.find((f) => !f.read_only)?.name ??
+      tgtFieldNames.find((n) => !usedTargets.has(n)) ??
+      tgtFieldNames[0] ??
       targetSchema?.fields[0]?.name ??
       "";
     pushEntityMappings([
@@ -711,10 +712,20 @@ export function Step2MatchFields({
     () => (sourceSchema?.fields ?? []).map((f) => f.name).filter((name) => name !== "__row_id"),
     [sourceSchema]
   );
-  const tgtFieldNames = useMemo(
-    () => (targetSchema?.fields ?? []).map((f) => f.name).filter((name) => name !== "__row_id"),
-    [targetSchema]
+  const isLiveExternalTarget = targetProtocol !== "file_export";
+  const isWritableTargetField = useCallback(
+    (f: FieldSchema) => {
+      if (!isLiveExternalTarget) return f.name !== "__row_id";
+      return f.name !== "__row_id" && f.writable !== false && !f.read_only && !f.is_auto_number;
+    },
+    [isLiveExternalTarget]
   );
+  const tgtFieldNames = useMemo(() => {
+    const fields = targetSchema?.fields ?? [];
+    const eligible = fields.filter(isWritableTargetField).map((f) => f.name);
+    if (eligible.length > 0) return eligible;
+    return fields.map((f) => f.name).filter((name) => name !== "__row_id");
+  }, [targetSchema, isWritableTargetField]);
 
   const isRowCustomized = useCallback((row: EditableFieldMapping) => {
     return Boolean(

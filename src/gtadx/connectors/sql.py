@@ -58,7 +58,11 @@ class SQLConnector:
         insp = inspect(self._engine)
         entities: dict[str, EntitySchema] = {}
 
-        for table_name in sorted(insp.get_table_names()):
+        view_names = set(insp.get_view_names())
+        all_relations = sorted(set(insp.get_table_names()) | view_names)
+
+        for table_name in all_relations:
+            is_view = table_name in view_names
             pk_info = insp.get_pk_constraint(table_name)
             pk_cols = pk_info.get("constrained_columns") or []
             primary_key = pk_cols[0] if pk_cols else "id"
@@ -147,6 +151,9 @@ class SQLConnector:
                 primary_key=primary_key,
                 fields=fields,
                 foreign_keys=fk_edges,
+                supports_patch=not is_view,
+                supports_delete=not is_view,
+                writable=not is_view,
             )
 
         side_effects = await self.inspect_side_effects()

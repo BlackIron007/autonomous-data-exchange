@@ -1379,6 +1379,26 @@ class ControlPlaneManager:
                     conn.close()
         return self._catalog_cache[conn_id]
 
+    @staticmethod
+    def _visible_field_count(ent: EntitySchema) -> int:
+        """Count user-facing columns excluding synthetic internal columns like __row_id."""
+        return sum(1 for f in ent.fields if not f.name.startswith("__"))
+
+    @classmethod
+    def _to_entity_list_item(
+        cls, ent: EntitySchema, *, row_count: int | None = None
+    ) -> EntityListItem:
+        return EntityListItem(
+            name=ent.name,
+            primary_key=ent.primary_key,
+            field_count=cls._visible_field_count(ent),
+            fk_count=len(ent.foreign_keys),
+            side_effect_count=len(ent.side_effects),
+            row_count=row_count,
+            is_described=ent.is_described,
+            writable=ent.writable,
+        )
+
     async def list_entities(
         self,
         conn_id: str,
@@ -1386,6 +1406,7 @@ class ControlPlaneManager:
         search: str = "",
         limit: int = 50,
         offset: int = 0,
+        writable_only: bool = False,
         session_id: str = "default",
     ) -> PaginatedEntitiesResponse:
         sid = self._assert_conn_access(conn_id, session_id)
@@ -1394,7 +1415,7 @@ class ControlPlaneManager:
         matching = [
             ent
             for name, ent in sorted(catalog.entities.items())
-            if not needle or needle in name.lower()
+            if (not needle or needle in name.lower()) and (not writable_only or ent.writable)
         ]
         sliced = matching[offset : offset + limit]
         row_counts = self._entity_row_counts(conn_id, [e.name for e in sliced])
@@ -1404,15 +1425,7 @@ class ControlPlaneManager:
             limit=limit,
             offset=offset,
             entities=[
-                EntityListItem(
-                    name=ent.name,
-                    primary_key=ent.primary_key,
-                    field_count=len(ent.fields),
-                    fk_count=len(ent.foreign_keys),
-                    side_effect_count=len(ent.side_effects),
-                    row_count=row_counts.get(ent.name),
-                    is_described=ent.is_described,
-                )
+                self._to_entity_list_item(ent, row_count=row_counts.get(ent.name))
                 for ent in sliced
             ],
         )
@@ -3759,14 +3772,7 @@ class ControlPlaneManager:
             catalog = await self.get_catalog(conn_id, session_id=sid)
             row_counts = self._entity_row_counts(conn_id, list(catalog.entities.keys()))
             entities = [
-                EntityListItem(
-                    name=ent.name,
-                    primary_key=ent.primary_key,
-                    field_count=len(ent.fields),
-                    fk_count=len(ent.foreign_keys),
-                    side_effect_count=len(ent.side_effects),
-                    row_count=row_counts.get(ent.name),
-                )
+                self._to_entity_list_item(ent, row_count=row_counts.get(ent.name))
                 for _, ent in sorted(catalog.entities.items())
             ]
             steps = [
@@ -3837,14 +3843,7 @@ class ControlPlaneManager:
             catalog = await self.get_catalog(conn_id, session_id=sid)
             row_counts = self._entity_row_counts(conn_id, list(catalog.entities.keys()))
             entities = [
-                EntityListItem(
-                    name=ent.name,
-                    primary_key=ent.primary_key,
-                    field_count=len(ent.fields),
-                    fk_count=len(ent.foreign_keys),
-                    side_effect_count=len(ent.side_effects),
-                    row_count=row_counts.get(ent.name),
-                )
+                self._to_entity_list_item(ent, row_count=row_counts.get(ent.name))
                 for _, ent in sorted(catalog.entities.items())
             ]
             known_counts = [c for c in row_counts.values() if c is not None]
@@ -4131,14 +4130,7 @@ class ControlPlaneManager:
             self._sync_mirroring_exports(conn_id, catalog)
 
         entities = [
-            EntityListItem(
-                name=ent.name,
-                primary_key=ent.primary_key,
-                field_count=len(ent.fields),
-                fk_count=len(ent.foreign_keys),
-                side_effect_count=len(ent.side_effects),
-                row_count=row_counts.get(ent.name),
-            )
+            self._to_entity_list_item(ent, row_count=row_counts.get(ent.name))
             for _, ent in sorted(catalog.entities.items())
         ]
         known_counts = [c for c in row_counts.values() if c is not None]
@@ -4879,6 +4871,34 @@ class ControlPlaneManager:
                                     name="Protocol Detection",
                                     status="failed",
                                     detail=redact_text(str(outcome)),
+                                ),
+                                ProbeStep(
+                                    step=3,
+                                    name="Auth & Discovery",
+                                    status="skipped",
+                                    detail="Skipped.",
+                                ),
+                            ],
+                        )
+                    if isinstance(outcome, UnicodeEncodeError):
+                        self._fail_probe(
+                            400,
+                            title="Invalid characters in credential",
+                            reason=(
+                                "Access token or credential contains invalid characters, line "
+                                "breaks, or terminal borders. Copy only the raw token text and "
+                                "try again."
+                            ),
+                            fix="Re-paste only the raw ASCII token or API key.",
+                            technical="Non-ASCII HTTP header encoding error",
+                            code="INVALID_CREDENTIAL_FORMAT",
+                            steps=[
+                                step1,
+                                ProbeStep(
+                                    step=2,
+                                    name="Protocol Detection",
+                                    status="failed",
+                                    detail="Invalid characters in credential header.",
                                 ),
                                 ProbeStep(
                                     step=3,
@@ -5660,15 +5680,7 @@ class ControlPlaneManager:
                 self._sync_mirroring_exports(conn_id, catalog)
 
             entities = [
-                EntityListItem(
-                    name=ent.name,
-                    primary_key=ent.primary_key,
-                    field_count=len(ent.fields),
-                    fk_count=len(ent.foreign_keys),
-                    side_effect_count=len(ent.side_effects),
-                    row_count=None,
-                    is_described=ent.is_described,
-                )
+                self._to_entity_list_item(ent)
                 for _, ent in sorted(catalog.entities.items())
             ]
             step3 = ProbeStep(

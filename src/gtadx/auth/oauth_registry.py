@@ -83,7 +83,21 @@ class OAuthPublicProvider(BaseModel):
     default_profile_template: str | None = None
     prompt: str | None = "login"
     api_base_url: str | None = None
+    install_url: str | None = None
     requires_discovery: bool = False
+
+
+def _validate_https_install_url(raw_url: Any) -> str | None:
+    """Validate optional 1-click connector install URLs strictly as HTTPS URLs."""
+    if raw_url is None:
+        return None
+    candidate = str(raw_url).strip()
+    if not candidate:
+        return None
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return None
+    return candidate
 
 
 class OAuthProviderConfig(BaseModel):
@@ -95,6 +109,7 @@ class OAuthProviderConfig(BaseModel):
     token_url: str = ""
     issuer_url: str | None = None
     api_base_url: str | None = None
+    install_url: str | None = None
     client_id: str
     client_secret: str | None = Field(default=None, repr=False)
     scopes: list[str] = Field(default_factory=list)
@@ -115,6 +130,7 @@ class OAuthProviderConfig(BaseModel):
             default_protocol=self.default_protocol,
             default_profile_template=self.default_profile_template,
             api_base_url=self.api_base_url,
+            install_url=_validate_https_install_url(self.install_url),
             requires_discovery=bool(
                 (not self.authorize_url or not self.token_url or "{instance}" in self.authorize_url)
                 and (self.issuer_url or self.supports_custom_domain)
@@ -425,6 +441,9 @@ class OAuthProviderRegistry:
                         str(entry.get("api_base_url") or tmpl.get("api_base_url") or "").strip()
                         or None
                     ),
+                    install_url=_validate_https_install_url(
+                        entry.get("install_url") or tmpl.get("install_url")
+                    ),
                     client_id=client_id,
                     client_secret=str(entry.get("client_secret") or "").strip() or None,
                     scopes=scope_list,
@@ -556,6 +575,12 @@ class OAuthProviderRegistry:
                     or ""
                 ).strip()
                 or None,
+                install_url=_validate_https_install_url(
+                    _get(
+                        "INSTALL_URL",
+                        existing.install_url if existing else tmpl.get("install_url"),
+                    )
+                ),
                 client_id=client_id,
                 client_secret=str(
                     _get("CLIENT_SECRET", existing.client_secret if existing else None) or ""

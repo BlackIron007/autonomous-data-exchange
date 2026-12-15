@@ -188,6 +188,7 @@ export interface OAuthProviderInfo {
   default_protocol?: string | null;
   default_profile_template?: string | null;
   api_base_url?: string | null;
+  install_url?: string | null;
   requires_discovery?: boolean;
 }
 
@@ -259,6 +260,7 @@ export interface EntityListItem {
   side_effect_count: number;
   row_count?: number | null;
   is_described?: boolean;
+  writable?: boolean;
 }
 
 export interface PaginatedEntitiesResponse {
@@ -280,6 +282,7 @@ export interface FieldSchema {
   sequence_name?: string | null;
   sequence_strategy?: string;
   read_only: boolean;
+  writable?: boolean;
   default?: string | number | boolean | null;
   semantic_hint?: string | null;
   picklist_values?: string[];
@@ -314,6 +317,7 @@ export interface EntitySchema {
   fields: FieldSchema[];
   foreign_keys: ForeignKeyEdge[];
   side_effects: SideEffectDescriptor[];
+  writable?: boolean;
 }
 
 export interface PicklistValueMapping {
@@ -815,7 +819,7 @@ export interface StudioTransport {
   probeConnection(input: ProbeConnectionRequest): Promise<ProbeConnectionResponse>;
   listEntities(
     connId: string,
-    params: { search?: string; limit?: number; offset?: number }
+    params: { search?: string; limit?: number; offset?: number; writableOnly?: boolean }
   ): Promise<PaginatedEntitiesResponse>;
   getEntityDetail(connId: string, entityName: string): Promise<EntitySchema>;
   compileMapping(input: {

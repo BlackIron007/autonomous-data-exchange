@@ -27,7 +27,7 @@ Ideal for sharing a live browser preview with stakeholders at zero infrastructur
    - `GTADX_PUBLIC_BASE_URL=https://<your-render-service>.onrender.com` *(recommended behind reverse proxies so 1-click OAuth callback redirect URIs match `https://`)*
    - `GTADX_ACCESS_PASSCODE=<strong-preview-passcode>` *(optional but strongly recommended for public preview URLs)*
    - `OPENROUTER_API_KEY=<optional-key>` *(if left unset, GT-ADX automatically uses zero-cost deterministic mapping & rule compilation)*
-   - *(Optional 1-Click OAuth)* Set `GTADX_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` (or `GTADX_OAUTH_PROVIDERS` JSON) alongside public templates in `src/gtadx/profiles/oauth_templates.yaml`; set the provider's Authorized Redirect URI to `https://<your-render-service>.onrender.com/auth/oauth/callback`.
+   - *(Optional 1-Click OAuth)* Set `GTADX_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` (or `GTADX_OAUTH_PROVIDERS` JSON) alongside public templates in `src/gtadx/profiles/oauth_templates.yaml`; set the provider's Authorized Redirect URI to `https://<your-render-service>.onrender.com/auth/oauth/callback`. Optionally set `GTADX_OAUTH_<ID>_INSTALL_URL` (strictly `https://`, e.g. `GTADX_OAUTH_SALESFORCE_INSTALL_URL`) to surface a one-click first-time app install link under the OAuth sign-in button.
 5. Health check path is `/health/ready`.
 
 ### B. Deploy Frontend on Vercel

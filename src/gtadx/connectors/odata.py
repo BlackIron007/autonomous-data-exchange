@@ -124,14 +124,32 @@ def parse_csdl_metadata(
                         ec_name = _localname(ec_child.tag)
                         if ec_name == "EntitySet":
                             nav_bindings: dict[str, str] = {}
+                            es_writable = not any(
+                                _localname(k).lower() in ("insertable", "creatable")
+                                and str(v).strip().lower() in ("false", "0")
+                                for k, v in ec_child.attrib.items()
+                            )
                             for sub in ec_child:
-                                if _localname(sub.tag) == "NavigationPropertyBinding":
+                                slname = _localname(sub.tag)
+                                if slname == "NavigationPropertyBinding":
                                     nav_bindings[sub.attrib["Path"]] = sub.attrib["Target"]
+                                elif (
+                                    slname == "Annotation"
+                                    and "InsertRestrictions" in sub.attrib.get("Term", "")
+                                ):
+                                    for elem_pv in sub.iter():
+                                        if (
+                                            _localname(elem_pv.tag) == "PropertyValue"
+                                            and elem_pv.attrib.get("Property") == "Insertable"
+                                            and elem_pv.attrib.get("Bool", "").lower() == "false"
+                                        ):
+                                            es_writable = False
                             entity_sets.append(
                                 {
                                     "name": ec_child.attrib["Name"],
                                     "entity_type": ec_child.attrib["EntityType"],
                                     "nav_bindings": nav_bindings,
+                                    "writable": es_writable,
                                 }
                             )
                         elif ec_name == "AssociationSet":
@@ -231,8 +249,9 @@ def parse_csdl_metadata(
             key_fields=key_fields,
             fields=fields,
             foreign_keys=fk_edges,
-            supports_patch=True,
-            supports_delete=True,
+            supports_patch=bool(es.get("writable", True)),
+            supports_delete=bool(es.get("writable", True)),
+            writable=bool(es.get("writable", True)),
         )
 
     return SchemaCatalog(system_name=system_name, protocol="odata", entities=entities)

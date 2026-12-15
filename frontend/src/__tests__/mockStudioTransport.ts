@@ -459,21 +459,24 @@ export class MockStudioTransport implements StudioTransport {
 
   async listEntities(
     connId: string,
-    params: { search?: string; limit?: number; offset?: number } = {}
+    params: { search?: string; limit?: number; offset?: number; writableOnly?: boolean } = {}
   ): Promise<PaginatedEntitiesResponse> {
     this.record("listEntities", connId, params);
     const needle = (params.search ?? "").trim().toLowerCase();
     const ents = (this.entitiesByConn.get(connId) ?? []).filter(
-      (e) => !needle || e.name.toLowerCase().includes(needle)
+      (e) =>
+        (!needle || e.name.toLowerCase().includes(needle)) &&
+        (!params.writableOnly || e.writable !== false)
     );
     const items: EntityListItem[] = ents.map((e) => ({
       name: e.name,
       primary_key: e.primary_key,
-      field_count: e.fields.length,
+      field_count: e.fields.filter((f) => !f.name.startsWith("__")).length,
       fk_count: e.foreign_keys.length,
       side_effect_count: e.side_effects.length,
       row_count: this.rowCountsByConnEntity.get(`${connId}:${e.name}`) ?? 6,
       is_described: e.fields.length > 0,
+      writable: e.writable !== false,
     }));
     const offset = params.offset ?? 0;
     const limit = params.limit ?? 50;

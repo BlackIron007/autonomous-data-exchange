@@ -108,6 +108,7 @@ interface SidePanelState {
   probing: boolean;
   probingMessage: string | null;
   expanded: boolean;
+  manualConnectOpen: boolean;
   steps: ProbeStep[];
   conn: ConnectionSummary | null;
   entities: EntityListItem[];
@@ -207,6 +208,7 @@ function makeInitialSide(
     probing: false,
     probingMessage: null,
     expanded: !existingConn,
+    manualConnectOpen: Boolean(existingConn && !existingConn.auth_profile),
     steps: existingConn
       ? [
           { step: 1, name: "Network Reachability", status: "passed", detail: "Reachable" },
@@ -298,6 +300,34 @@ function formatStepDisplay(
   return { label, pill };
 }
 
+const TABLE_NOISE_TOKENS = new Set([
+  "unseen",
+  "blind",
+  "test",
+  "sample",
+  "messy",
+  "demo",
+  "export",
+  "import",
+  "upload",
+  "data",
+  "file",
+  "sheet",
+  "copy",
+  "final",
+  "raw",
+  "cleaned",
+  "new",
+  "old",
+  "staging",
+  "temp",
+  "b2b",
+  "b2c",
+  "v1",
+  "v2",
+  "v3",
+]);
+
 function normalizeTableTokens(name: string): { norm: string; tokens: string[] } {
   const stripped = name
     .replace(/__(?:c|r|ka|kav|e|x|b|hd|mdt)$/i, "")
@@ -310,11 +340,13 @@ function normalizeTableTokens(name: string): { norm: string; tokens: string[] } 
     }
     return w;
   };
-  const tokens = stripped
+  const rawTokens = stripped
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean)
     .map(singularize);
+  const coreTokens = rawTokens.filter((tok) => !TABLE_NOISE_TOKENS.has(tok));
+  const tokens = coreTokens.length > 0 ? coreTokens : rawTokens;
   return { norm: tokens.join(""), tokens };
 }
 
@@ -362,6 +394,226 @@ function defaultTargetMatch(
     }
   }
   return bestScore >= 0.55 ? bestName : "";
+}
+
+interface DestinationTableComboboxProps {
+  sourceEntityName: string;
+  value: string;
+  disabled: boolean;
+  options: EntityListItem[];
+  totalOptions: number;
+  targetConnId?: string;
+  transport: StudioTransport;
+  isMirroredExport: boolean;
+  onChange: (targetName: string) => void;
+}
+
+function DestinationTableCombobox({
+  sourceEntityName,
+  value,
+  disabled,
+  options,
+  totalOptions,
+  targetConnId,
+  transport,
+  isMirroredExport,
+  onChange,
+}: DestinationTableComboboxProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [remoteResults, setRemoteResults] = useState<EntityListItem[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const debounceRef = useRef<number | null>(null);
+  const searchGenRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current);
+      }
+    };
+  }, []);
+
+  const triggerRemoteSearch = (nextQuery: string) => {
+    const trimmed = nextQuery.trim();
+    if (!trimmed) {
+      setRemoteResults(null);
+      setSearching(false);
+      return;
+    }
+    if (isMirroredExport || !targetConnId || totalOptions <= options.length) {
+      return;
+    }
+    const gen = ++searchGenRef.current;
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+    }
+    setSearching(true);
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      void transport
+        .listEntities(targetConnId, {
+          search: trimmed,
+          limit: 50,
+          offset: 0,
+          writableOnly: true,
+        })
+        .then((res) => {
+          if (searchGenRef.current !== gen) return;
+          setRemoteResults(res.entities);
+        })
+        .catch(() => {
+          if (searchGenRef.current !== gen) return;
+          setRemoteResults(null);
+        })
+        .finally(() => {
+          if (searchGenRef.current === gen) setSearching(false);
+        });
+    }, 200);
+  };
+
+  const needle = query.trim().toLowerCase();
+  const baseList =
+    options.length > 0
+      ? options
+      : isMirroredExport && value
+        ? [{ name: value, primary_key: "id", field_count: 0, fk_count: 0, side_effect_count: 0 }]
+        : [];
+  const mergedMap = new Map<string, EntityListItem>();
+  for (const item of baseList) {
+    if (!needle || item.name.toLowerCase().includes(needle)) {
+      mergedMap.set(item.name, item);
+    }
+  }
+  for (const item of remoteResults ?? []) {
+    if (!needle || item.name.toLowerCase().includes(needle)) {
+      if (!mergedMap.has(item.name)) {
+        mergedMap.set(item.name, item);
+      }
+    }
+  }
+  const filteredOptions = Array.from(mergedMap.values());
+
+  return (
+    <div className="relative min-w-[210px]">
+      <div className="relative flex items-center">
+        <input
+          type="text"
+          role="combobox"
+          aria-expanded={open}
+          aria-autocomplete="list"
+          aria-label={`Destination table for ${sourceEntityName}`}
+          data-testid={`target-entity-combobox-${sourceEntityName}`}
+          disabled={disabled}
+          value={open ? query : value}
+          placeholder="Select destination table..."
+          onFocus={() => {
+            if (disabled) return;
+            setOpen(true);
+            setQuery("");
+            setRemoteResults(null);
+          }}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setOpen(true);
+            setQuery(nextVal);
+            triggerRemoteSearch(nextVal);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setOpen(false);
+              setQuery("");
+            } else if (e.key === "Enter" && filteredOptions.length > 0) {
+              e.preventDefault();
+              const exact = filteredOptions.find(
+                (o) => o.name.toLowerCase() === needle
+              );
+              const chosen = exact ?? filteredOptions[0];
+              onChange(chosen.name);
+              setOpen(false);
+              setQuery("");
+              setRemoteResults(null);
+            }
+          }}
+          onBlur={() => {
+            setOpen(false);
+            setQuery("");
+          }}
+          className={`w-full border rounded-md pl-2.5 pr-7 py-1.5 text-xs bg-white disabled:opacity-50 ${
+            !disabled && !value
+              ? "border-gt-amber text-gt-slate"
+              : "border-gt-border text-gt-ink"
+          }`}
+        />
+        <ChevronDown
+          className="w-3.5 h-3.5 text-gt-slate pointer-events-none absolute right-2"
+          strokeWidth={1.75}
+        />
+      </div>
+
+      {open && !disabled && (
+        <div
+          role="listbox"
+          data-testid={`target-entity-listbox-${sourceEntityName}`}
+          className="absolute right-0 z-30 mt-1 w-full min-w-[230px] max-h-56 overflow-y-auto bg-white border border-gt-border rounded-md shadow-lg divide-y divide-gt-border/60 text-xs"
+        >
+          {value && !needle && (
+            <button
+              type="button"
+              role="option"
+              aria-selected={false}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                onChange("");
+                setOpen(false);
+                setQuery("");
+                setRemoteResults(null);
+              }}
+              className="w-full text-left px-3 py-1.5 text-gt-slate hover:bg-gt-canvas"
+            >
+              Clear selection
+            </button>
+          )}
+          {searching && (
+            <div className="px-3 py-1.5 text-[11px] text-gt-slate flex items-center gap-1.5">
+              <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
+              <span>Searching tables...</span>
+            </div>
+          )}
+          {filteredOptions.length === 0 && !searching ? (
+            <div className="px-3 py-2 text-gt-slate">No matching destination tables</div>
+          ) : (
+            filteredOptions.slice(0, 100).map((opt) => (
+              <button
+                key={opt.name}
+                type="button"
+                role="option"
+                aria-selected={opt.name === value}
+                data-testid={`target-entity-option-${sourceEntityName}-${opt.name}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  onChange(opt.name);
+                  setOpen(false);
+                  setQuery("");
+                  setRemoteResults(null);
+                }}
+                className={`w-full text-left px-3 py-1.5 hover:bg-purple-50 flex items-center justify-between gap-2 ${
+                  opt.name === value ? "bg-purple-50/80 font-semibold text-gt-purpleDark" : "text-gt-ink"
+                }`}
+              >
+                <span className="truncate">{opt.name}</span>
+                {opt.field_count > 0 && (
+                  <span className="text-[10px] text-gt-slate shrink-0">
+                    {opt.field_count} cols
+                  </span>
+                )}
+              </button>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function Step1Connect({
@@ -1033,10 +1285,18 @@ export function Step1Connect({
         register_on_success: true,
       });
 
+      const isExternalTarget = role === "target" && protocol !== "file_export";
       const listed = await transport
-        .listEntities(res.conn_id, { limit: 100, offset: 0 })
+        .listEntities(res.conn_id, {
+          limit: isExternalTarget ? 500 : 100,
+          offset: 0,
+          ...(isExternalTarget ? { writableOnly: true } : {}),
+        })
         .catch(() => null);
-      const entities = listed?.entities.length ? listed.entities : res.entities;
+      const fallbackEntities = isExternalTarget
+        ? res.entities.filter((e) => e.writable !== false)
+        : res.entities;
+      const entities = listed ? listed.entities : fallbackEntities;
       const totalRows =
         res.total_rows ??
         (entities.some((e) => typeof e.row_count === "number")
@@ -1205,9 +1465,16 @@ export function Step1Connect({
 
     if (outcome.status === "connected" && outcome.conn_id) {
       const resolvedProfile = outcome.auth_profile ?? outcome.profile_name;
+      const isExternalTarget = role === "target" && outcome.protocol !== "file_export";
       try {
         const [listed, allConns] = await Promise.all([
-          transport.listEntities(outcome.conn_id, { limit: 100, offset: 0 }).catch(() => null),
+          transport
+            .listEntities(outcome.conn_id, {
+              limit: isExternalTarget ? 500 : 100,
+              offset: 0,
+              ...(isExternalTarget ? { writableOnly: true } : {}),
+            })
+            .catch(() => null),
           transport.listConnections().catch(() => []),
         ]);
         const entities = listed?.entities ?? [];
@@ -1288,6 +1555,7 @@ export function Step1Connect({
     setSide((prev) => ({
       ...prev,
       probing: false,
+      manualConnectOpen: true,
       oauthPending: null,
       oauthAuthProfile: resolvedAuthOnlyProfile,
       endpointUrl: outcome.instance_url ?? prev.endpointUrl,
@@ -1848,7 +2116,14 @@ export function Step1Connect({
             </div>
             <button
               type="button"
-              onClick={() => setSide((prev) => ({ ...prev, expanded: true }))}
+              onClick={() =>
+                setSide((prev) => ({
+                  ...prev,
+                  expanded: true,
+                  manualConnectOpen:
+                    !prev.oauthAuthProfile || prev.needsAuthRetry || Boolean(prev.errorDetail),
+                }))
+              }
               data-testid={`${role}-change-btn`}
               className="px-2.5 py-1 rounded border border-gt-border text-xs font-medium text-gt-ink hover:border-gt-purple shrink-0"
             >
@@ -2003,6 +2278,7 @@ export function Step1Connect({
                     needsAuthRetry: false,
                     probing: false,
                     expanded: true,
+                    manualConnectOpen: false,
                     steps: [],
                     conn: null,
                     entities: [],
@@ -2420,59 +2696,104 @@ export function Step1Connect({
                   </button>
                 </div>
               </div>
-            ) : (
+            ) : (() => {
+              const tileProviders = oauthProviders.filter(
+                (p) => p.tile_hints.includes(side.tile) || p.tile_hints.length === 0
+              );
+              const isCloudOrApiTile =
+                side.tile === "salesforce" || side.tile === "sap" || side.tile === "api";
+              const hasOneClickOAuth = isCloudOrApiTile && tileProviders.length > 0;
+              const showManualForm =
+                !hasOneClickOAuth ||
+                side.manualConnectOpen ||
+                side.oauthCustomOpen ||
+                side.needsAuthRetry;
+              return (
               <>
-                {(side.tile === "salesforce" || side.tile === "sap" || side.tile === "api") && (
+                {isCloudOrApiTile && (
                   <div className="space-y-2 pb-2 border-b border-gt-border/70">
-                    {(() => {
-                      const tileProviders = oauthProviders.filter(
-                        (p) =>
-                          side.tile === "api" ||
-                          p.tile_hints.includes(side.tile) ||
-                          p.tile_hints.length === 0
-                      );
-                      return (
-                        <div className="flex flex-wrap items-center gap-2">
-                          {tileProviders.map((prov) => (
-                            <button
-                              key={prov.id}
-                              type="button"
-                              onClick={() => void handleStartOAuth(role, prov)}
-                              data-testid={`${role}-oauth-btn-${prov.id}`}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold transition-colors"
-                            >
-                              <LogIn className="w-3.5 h-3.5" strokeWidth={1.75} />
-                              <span>Sign in with {prov.label}</span>
-                            </button>
-                          ))}
-                          {oauthByoaEnabled && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSide((prev) => ({
-                                  ...prev,
-                                  oauthCustomOpen: !prev.oauthCustomOpen,
-                                }))
-                              }
-                              data-testid={`${role}-custom-oauth-toggle`}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-gt-border bg-white hover:bg-gt-canvas text-gt-ink text-xs font-medium"
-                            >
-                              <ShieldCheck className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
-                              <span>Custom OAuth App</span>
-                            </button>
-                          )}
-                          {side.oauthAuthProfile && (
-                            <span
-                              data-testid={`${role}-oauth-ready-badge`}
-                              className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded"
-                            >
-                              <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} />
-                              <span>Signed in with OAuth</span>
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })()}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {tileProviders.map((prov) => (
+                        <button
+                          key={prov.id}
+                          type="button"
+                          onClick={() => void handleStartOAuth(role, prov)}
+                          data-testid={`${role}-oauth-btn-${prov.id}`}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold transition-colors"
+                        >
+                          <LogIn className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          <span>Sign in with {prov.label}</span>
+                        </button>
+                      ))}
+                      {oauthByoaEnabled && showManualForm && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSide((prev) => ({
+                              ...prev,
+                              oauthCustomOpen: !prev.oauthCustomOpen,
+                            }))
+                          }
+                          data-testid={`${role}-custom-oauth-toggle`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-gt-border bg-white hover:bg-gt-canvas text-gt-ink text-xs font-medium"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 text-gt-purple" strokeWidth={1.5} />
+                          <span>Custom OAuth App</span>
+                        </button>
+                      )}
+                      {side.oauthAuthProfile && (
+                        <span
+                          data-testid={`${role}-oauth-ready-badge`}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded"
+                        >
+                          <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} />
+                          <span>Signed in with OAuth</span>
+                        </span>
+                      )}
+                    </div>
+
+                    {tileProviders.map((prov) =>
+                      prov.install_url ? (
+                        <p key={`${prov.id}-install`} className="text-[11px] text-gt-slate">
+                          First time connecting this org?{" "}
+                          <a
+                            href={prov.install_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-testid={`${role}-oauth-install-link`}
+                            className="text-gt-purple font-medium hover:underline inline-flex items-center gap-1"
+                          >
+                            <span>Install the connector app once</span>
+                            <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
+                          </a>
+                        </p>
+                      ) : null
+                    )}
+
+                    {hasOneClickOAuth && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSide((prev) => ({
+                            ...prev,
+                            manualConnectOpen: !prev.manualConnectOpen,
+                          }))
+                        }
+                        data-testid={`${role}-manual-connect-toggle`}
+                        className="text-[11px] font-medium text-gt-purple hover:underline inline-flex items-center gap-1"
+                      >
+                        {side.manualConnectOpen ? (
+                          <ChevronDown className="w-3 h-3" strokeWidth={1.75} />
+                        ) : (
+                          <ChevronRight className="w-3 h-3" strokeWidth={1.75} />
+                        )}
+                        <span>
+                          {side.manualConnectOpen
+                            ? "Hide manual token / custom app options"
+                            : "Or connect manually with a token / custom app"}
+                        </span>
+                      </button>
+                    )}
 
                     {side.oauthPending && (
                       <div
@@ -2656,6 +2977,8 @@ export function Step1Connect({
                   </div>
                 )}
 
+                {showManualForm && (
+                <>
                 <div>
                   <label className="block text-xs font-medium text-gt-slate mb-1">
                     {side.tile === "database"
@@ -2862,8 +3185,11 @@ export function Step1Connect({
                     <span>{side.probing ? "Checking..." : "Connect"}</span>
                   </button>
                 </div>
+                </>
+                )}
               </>
-            )}
+              );
+            })()}
           </div>
         )}
 
@@ -3184,10 +3510,6 @@ export function Step1Connect({
                 pairMap[ent.name] ||
                 defaultTargetMatch(ent.name, target.entities, target.tile === "file");
               const linkedParent = linkedParents[ent.name];
-              const targetOptionExists =
-                Boolean(matchedTarget) &&
-                (target.entities.length === 0 ||
-                  target.entities.some((te) => te.name === matchedTarget));
               return (
                 <div
                   key={ent.name}
@@ -3241,33 +3563,19 @@ export function Step1Connect({
                   <div className="flex items-center gap-2 text-xs">
                     <span className="text-gt-slate">Destination:</span>
                     <ArrowRight className="w-3.5 h-3.5 text-gt-teal" strokeWidth={1.5} />
-                    <select
+                    <DestinationTableCombobox
+                      sourceEntityName={ent.name}
                       value={matchedTarget}
                       disabled={!checked}
-                      onChange={(e) =>
-                        setPairMap((prev) => ({ ...prev, [ent.name]: e.target.value }))
+                      options={target.entities}
+                      totalOptions={target.entitiesTotal}
+                      targetConnId={target.conn?.conn_id}
+                      transport={transport}
+                      isMirroredExport={target.tile === "file"}
+                      onChange={(nextTarget) =>
+                        setPairMap((prev) => ({ ...prev, [ent.name]: nextTarget }))
                       }
-                      aria-label={`Destination table for ${ent.name}`}
-                      className={`border rounded-md px-2.5 py-1.5 text-xs bg-white disabled:opacity-50 ${
-                        checked && !matchedTarget
-                          ? "border-gt-amber text-gt-slate"
-                          : "border-gt-border text-gt-ink"
-                      }`}
-                    >
-                      {(!targetOptionExists || target.entities.length > 0) && (
-                        <option value="">Select destination table...</option>
-                      )}
-                      {(checked && target.entities.length > 0
-                        ? target.entities
-                        : matchedTarget
-                          ? [{ name: matchedTarget }]
-                          : []
-                      ).map((te) => (
-                        <option key={te.name} value={te.name}>
-                          {te.name}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
                 </div>
               );

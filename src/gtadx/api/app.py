@@ -712,6 +712,8 @@ def create_control_plane_app(
             return await mgr.probe_connection(req, session_id=session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.get("/connections/{conn_id}/export", dependencies=auth_dep)
     async def export_connection(
@@ -821,11 +823,17 @@ def create_control_plane_app(
         search: str = Query(default=""),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
+        writable_only: bool = Query(default=False),
         session_id: str = Depends(_get_session_id),
     ) -> PaginatedEntitiesResponse:
         try:
             return await mgr.list_entities(
-                conn_id, search=search, limit=limit, offset=offset, session_id=session_id
+                conn_id,
+                search=search,
+                limit=limit,
+                offset=offset,
+                writable_only=writable_only,
+                session_id=session_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

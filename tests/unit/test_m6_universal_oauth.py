@@ -1268,7 +1268,7 @@ def test_m6_1_oauth_callback_probes_sobjects_with_bearer_avoids_root_html_and_pr
         assert probed.status_code == 200
         probed_json = probed.json()
         assert probed_json["status"] == "connected"
-        assert probed_json["entity_count"] == 250
+        assert probed_json["entity_count"] == len(many_sobjects)
         conn_id = probed_json["conn_id"]
 
         # Confirm root HTML trap was NOT hit and 0 /describe calls happened during Step 1 connect

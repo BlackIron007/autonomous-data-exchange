@@ -411,7 +411,7 @@ export class LiveEngineTransport implements StudioTransport {
 
   listEntities(
     connId: string,
-    params: { search?: string; limit?: number; offset?: number }
+    params: { search?: string; limit?: number; offset?: number; writableOnly?: boolean }
   ): Promise<PaginatedEntitiesResponse> {
     const clampedLimit = Math.min(500, Math.max(1, params.limit ?? 50));
     const qs = new URLSearchParams({
@@ -419,6 +419,9 @@ export class LiveEngineTransport implements StudioTransport {
       limit: String(clampedLimit),
       offset: String(params.offset ?? 0),
     });
+    if (params.writableOnly) {
+      qs.set("writable_only", "true");
+    }
     return this.request<PaginatedEntitiesResponse>(
       `/connections/${encodeURIComponent(connId)}/entities?${qs.toString()}`
     );
