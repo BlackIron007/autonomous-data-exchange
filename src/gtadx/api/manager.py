@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
 import inspect
+import io
 import json
 import logging
 import re
@@ -55,6 +57,8 @@ from gtadx.api.models import (
     RemoveRuleResponse,
     RuleCompilePreviewRequest,
     RuleCompilePreviewResponse,
+    RunRecordCrosswalkItem,
+    RunRecordsResponse,
     SafetyPreviewResponse,
     SkippedEntityInfo,
     UpdateMappingRequest,
@@ -82,7 +86,7 @@ from gtadx.connectors.base import (
     WriteOperationResult,
     call_inspect_side_effects,
 )
-from gtadx.connectors.file_export import FileExportConnector
+from gtadx.connectors.file_export import FileExportConnector, sanitize_formula_cell
 from gtadx.connectors.file_upload import FileUploadConnector, FileUploadOptions
 from gtadx.connectors.graphql import GraphQLConnector
 from gtadx.connectors.http_resilience import UpstreamNetworkError
@@ -127,7 +131,7 @@ from gtadx.hygiene.normalize import (
     cleanse_table,
     standardize_table_for_mapping,
 )
-from gtadx.hygiene.readiness import max_allowed_numeric_magnitude
+from gtadx.hygiene.readiness import invalid_date_sql_predicate, max_allowed_numeric_magnitude
 from gtadx.hygiene.rule_compiler import (
     BusinessRuleCompiler,
     BusinessRuleEngine,
@@ -1934,6 +1938,85 @@ class ControlPlaneManager:
             "payload": artifact["payload"],
         }
 
+    def get_run_records(
+        self,
+        run_id: str,
+        *,
+        entity: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        session_id: str = "default",
+    ) -> RunRecordsResponse:
+        """Return paginated per-record source_pk -> target_id audit crosswalk for Step 4."""
+        self._assert_run_access(run_id, session_id)
+        if self.state.get_run_state(run_id) is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        cfg = self._run_configs.get(run_id)
+        ent_to_tgt: dict[str, str] = {}
+        if cfg and cfg.get("mapping") is not None:
+            ent_to_tgt = {
+                em.source_entity: em.target_entity for em in cfg["mapping"].entities
+            }
+        total, items = self.state.list_run_record_crosswalk(
+            run_id,
+            entity=entity,
+            status=status,
+            limit=limit,
+            offset=offset,
+            entity_to_target=ent_to_tgt,
+        )
+        return RunRecordsResponse(
+            run_id=run_id,
+            total=total,
+            items=[RunRecordCrosswalkItem(**row) for row in items],
+        )
+
+    def export_run_records_csv(
+        self,
+        run_id: str,
+        *,
+        entity: str | None = None,
+        status: str | None = None,
+        session_id: str = "default",
+    ) -> str:
+        """Export full run ID crosswalk as formula-safe CSV text."""
+        self._assert_run_access(run_id, session_id)
+        if self.state.get_run_state(run_id) is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        cfg = self._run_configs.get(run_id)
+        ent_to_tgt: dict[str, str] = {}
+        if cfg and cfg.get("mapping") is not None:
+            ent_to_tgt = {
+                em.source_entity: em.target_entity for em in cfg["mapping"].entities
+            }
+        _total, items = self.state.list_run_record_crosswalk(
+            run_id,
+            entity=entity,
+            status=status,
+            limit=None,
+            offset=0,
+            entity_to_target=ent_to_tgt,
+        )
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(
+            ["entity", "target_entity", "source_pk", "target_id", "status", "error", "updated_at"]
+        )
+        for item in items:
+            writer.writerow(
+                [
+                    sanitize_formula_cell(item["entity"]),
+                    sanitize_formula_cell(item["target_entity"]),
+                    sanitize_formula_cell(item["source_pk"]),
+                    sanitize_formula_cell(item["target_id"] or ""),
+                    sanitize_formula_cell(item["status"]),
+                    sanitize_formula_cell(item["error"] or ""),
+                    item["updated_at"],
+                ]
+            )
+        return buf.getvalue()
+
     def get_quarantine_records(self, run_id: str, *, session_id: str = "default") -> dict[str, Any]:
         self._assert_run_access(run_id, session_id)
         if self.state.get_run_state(run_id) is None:
@@ -3364,6 +3447,13 @@ class ControlPlaneManager:
                         f"CASE WHEN REGEXP_MATCHES({str_e}, {email_rx}) "
                         f"AND NOT CONTAINS({str_e}, '..') THEN {str_e} ELSE NULL END"
                     )
+                elif fix.issue_type == "INVALID_DATE" or (
+                    tgt_f is not None
+                    and tgt_f.field_type in {FieldType.DATE, FieldType.TIMESTAMP_UTC}
+                ):
+                    str_e = f"TRIM(CAST(({base_expr}) AS VARCHAR))"
+                    bad_pred = invalid_date_sql_predicate(base_expr, str_e)
+                    clear_sql = f"CASE WHEN NOT ({bad_pred}) THEN {base_expr} ELSE NULL END"
                 elif fix.issue_type == "INVALID_PICKLIST" and tgt_f and tgt_f.picklist_values:
                     allowed_sql = ", ".join(
                         "'" + pv.strip().lower().replace("'", "''") + "'"
@@ -3402,6 +3492,9 @@ class ControlPlaneManager:
                         "(TRY_CAST(CAST(({0}) AS VARCHAR) AS DOUBLE) IS NULL OR "
                         "ABS(TRY_CAST(CAST(({0}) AS VARCHAR) AS DOUBLE)) >= {1})"
                     ).format(base_expr, max_mag)
+                elif fix.issue_type == "INVALID_DATE":
+                    bad_pred = invalid_date_sql_predicate(base_expr, str_e)
+                    cond = f"({base_expr}) IS NOT NULL AND {str_e} != '' AND {bad_pred}"
                 else:
                     cond = f"({base_expr}) IS NOT NULL AND {str_e} != ''"
                 rule_id = f"readiness_skip_{em.target_entity}_{fix.field}_{fix.issue_type}"

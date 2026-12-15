@@ -469,6 +469,7 @@ class DataReadinessIssue(BaseModel):
         "INVALID_NUMERIC",
         "NUMERIC_OVERFLOW",
         "INVALID_EMAIL",
+        "INVALID_DATE",
         "INVALID_PICKLIST",
         "INVALID_REFERENCE_ID",
     ]
@@ -512,3 +513,23 @@ class SafetyPreviewResponse(BaseModel):
     requires_confirmation: bool = True
     plain_english_summary: list[str] = Field(default_factory=list)
     gate2_artifact_hash: str | None = None
+
+
+class RunRecordCrosswalkItem(BaseModel):
+    """Auditable per-record source-to-destination ID crosswalk entry."""
+
+    entity: str
+    target_entity: str
+    source_pk: str
+    target_id: str | None = None
+    status: str
+    error: str | None = None
+    updated_at: str
+
+
+class RunRecordsResponse(BaseModel):
+    """Paginated run crosswalk response for Step 4 audit verification."""
+
+    run_id: str
+    total: int
+    items: list[RunRecordCrosswalkItem] = Field(default_factory=list)

@@ -35,6 +35,7 @@ import {
   RollbackPreflight,
   RuleCompilePreviewResponse,
   RunEvent,
+  RunRecordsResponse,
   RunState,
   RunSummary,
   SelfHealPlan,
@@ -1207,6 +1208,38 @@ export class MockStudioTransport implements StudioTransport {
       warning_count: 1,
       error_count: 0,
       llm_tokens_at_runtime: 0,
+    };
+  }
+
+  async getRunRecords(
+    runId: string,
+    _params?: { entity?: string; status?: string; limit?: number; offset?: number }
+  ): Promise<RunRecordsResponse> {
+    this.record("getRunRecords", runId);
+    const rolledBack = this.runStates.get(runId) === "ROLLED_BACK";
+    return {
+      run_id: runId,
+      total: 2,
+      items: [
+        {
+          entity: "Departments",
+          target_entity: "Departments",
+          source_pk: "D01",
+          target_id: "dep-tgt-1",
+          status: rolledBack ? "ROLLED_BACK" : "SUCCEEDED",
+          error: null,
+          updated_at: "2026-12-15T00:00:00Z",
+        },
+        {
+          entity: "Employees",
+          target_entity: "Employees",
+          source_pk: "E01",
+          target_id: "emp-tgt-1",
+          status: rolledBack ? "ROLLED_BACK" : "SUCCEEDED",
+          error: null,
+          updated_at: "2026-12-15T00:00:00Z",
+        },
+      ],
     };
   }
 

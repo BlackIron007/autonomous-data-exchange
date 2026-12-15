@@ -33,6 +33,7 @@ export type RunEventType =
   | "SELF_HEAL_PROPOSED"
   | "PARITY_VERIFIED"
   | "ROLLBACK_COMPLETED"
+  | "RUN_COMPLETED"
   | "RUN_FAILED";
 
 export interface RunFailureDetail {
@@ -776,6 +777,22 @@ export interface AuditCertificatePayload {
   record_status_counts: Record<string, number>;
 }
 
+export interface RunRecordCrosswalkItem {
+  entity: string;
+  target_entity: string;
+  source_pk: string;
+  target_id: string | null;
+  status: string;
+  error: string | null;
+  updated_at: string;
+}
+
+export interface RunRecordsResponse {
+  run_id: string;
+  total: number;
+  items: RunRecordCrosswalkItem[];
+}
+
 export class StaleArtifactHashError extends Error {
   readonly expectedHash: string;
   readonly latestHash: string;
@@ -829,6 +846,14 @@ export interface StudioTransport {
     confirmSequenceGaps: boolean
   ): Promise<{ state: RunState; compensated_count: number }>;
   getRunEvents(runId: string, sinceSeq?: number): Promise<RunEvent[]>;
+  getRunRecords?(
+    runId: string,
+    params?: { entity?: string; status?: string; limit?: number; offset?: number }
+  ): Promise<RunRecordsResponse>;
+  downloadRunRecordsCsv?(
+    runId: string,
+    params?: { entity?: string; status?: string }
+  ): Promise<{ blob: Blob; filename: string }>;
   getCertificate(runId: string): Promise<{ json: AuditCertificatePayload; html: string }>;
   downloadCertificatePdf?(runId: string): Promise<{ blob: Blob; filename: string }>;
   analyzeForensics(connId: string, entityNames?: string[]): Promise<ForensicsResponse>;

@@ -2183,6 +2183,7 @@ class MigrationRunner:
             excluded_by_rule_counts=excluded_by_rule_counts,
             expected_numeric_sums=expected_numeric_sums,
             ledger=self.ledger,
+            state_store=self.state,
         )
 
         counts = self.state.count_record_statuses(active_run_id)
@@ -2197,28 +2198,11 @@ class MigrationRunner:
         else:
             final_state = RunState.FAILED
 
-        parity_error_detail: dict[str, str] | None = None
-        if final_state == RunState.FAILED:
-            mismatched = [
-                f"{er.target_entity} (expected {er.expected_target_rows}, "
-                f"found {er.actual_target_rows})"
-                for er in reconcile_report.entities
-                if not er.passed
-            ]
-            parity_error_detail = {
-                "code": "PARITY_CHECK_FAILED",
-                "title": "Destination verification did not match",
-                "plain_english_reason": (
-                    "Post-transfer verification found row-count differences on "
-                    + (", ".join(mismatched) if mismatched else "one or more tables")
-                    + "."
-                ),
-                "suggested_fix": (
-                    "Review your destination records or Step 2 field matches, "
-                    "then click Retry Transfer."
-                ),
-                "technical_detail": "; ".join(mismatched) or "reconcile_report.passed=False",
-            }
+        parity_error_detail: dict[str, str] | None = (
+            _build_parity_error_detail(reconcile_report)
+            if final_state == RunState.FAILED
+            else None
+        )
 
         self.state.upsert_run(
             run_id=active_run_id,
@@ -2235,7 +2219,13 @@ class MigrationRunner:
                 "state": final_state.value,
             },
         )
-        if parity_error_detail is not None:
+        if final_state == RunState.COMPLETED:
+            self._emit(
+                active_run_id,
+                RunEventType.RUN_COMPLETED,
+                {"state": RunState.COMPLETED.value},
+            )
+        elif parity_error_detail is not None:
             self._emit(active_run_id, RunEventType.RUN_FAILED, parity_error_detail)
 
         return MigrationResult(
@@ -2429,29 +2419,71 @@ class MigrationRunner:
             quarantined_or_blocked_counts=quarantined_or_blocked_counts,
             excluded_by_rule_counts=excluded_by_rule_counts,
             ledger=self.ledger,
+            state_store=self.state,
         )
 
         counts = self.state.count_record_statuses(run_id)
-        if (
-            counts.get(RecordStatus.QUARANTINED.value, 0) == 0
-            and counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0) == 0
-            and reconcile_report.passed
-        ):
-            run_info = self.state.get_run_info(run_id)
-            source_name = str(run_info["source_name"]) if run_info else target_catalog.system_name
-            target_name = str(run_info["target_name"]) if run_info else target_catalog.system_name
-            self.state.upsert_run(
-                run_id=run_id,
-                state=RunState.COMPLETED,
-                source_name=source_name,
-                target_name=target_name,
-            )
-            self._emit(
-                run_id,
-                RunEventType.PARITY_VERIFIED,
-                {"passed": reconcile_report.passed, "state": RunState.COMPLETED.value},
-            )
+        remaining_q = counts.get(RecordStatus.QUARANTINED.value, 0)
+        remaining_b = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
+        run_info = self.state.get_run_info(run_id)
+        source_name = str(run_info["source_name"]) if run_info else target_catalog.system_name
+        target_name = str(run_info["target_name"]) if run_info else target_catalog.system_name
+        if remaining_q == 0 and remaining_b == 0:
+            if reconcile_report.passed:
+                self.state.upsert_run(
+                    run_id=run_id,
+                    state=RunState.COMPLETED,
+                    source_name=source_name,
+                    target_name=target_name,
+                    clear_error_detail=True,
+                )
+                self._emit(
+                    run_id,
+                    RunEventType.PARITY_VERIFIED,
+                    {"passed": True, "state": RunState.COMPLETED.value},
+                )
+                self._emit(
+                    run_id,
+                    RunEventType.RUN_COMPLETED,
+                    {"state": RunState.COMPLETED.value},
+                )
+            else:
+                parity_err = _build_parity_error_detail(reconcile_report)
+                self.state.upsert_run(
+                    run_id=run_id,
+                    state=RunState.FAILED,
+                    source_name=source_name,
+                    target_name=target_name,
+                    error_detail=parity_err,
+                )
+                self._emit(
+                    run_id,
+                    RunEventType.PARITY_VERIFIED,
+                    {"passed": False, "state": RunState.FAILED.value},
+                )
+                self._emit(run_id, RunEventType.RUN_FAILED, parity_err)
         return summary
+
+
+def _build_parity_error_detail(reconcile_report: Any) -> dict[str, str]:
+    mismatched = [
+        f"{er.target_entity} (expected {er.expected_target_rows}, found {er.actual_target_rows})"
+        for er in getattr(reconcile_report, "entities", [])
+        if not er.passed
+    ]
+    return {
+        "code": "PARITY_CHECK_FAILED",
+        "title": "Destination verification did not match",
+        "plain_english_reason": (
+            "Post-transfer verification found row-count differences on "
+            + (", ".join(mismatched) if mismatched else "one or more tables")
+            + "."
+        ),
+        "suggested_fix": (
+            "Review your destination records or Step 2 field matches, then click Retry Transfer."
+        ),
+        "technical_detail": "; ".join(mismatched) or "reconcile_report.passed=False",
+    }
 
 
 def _coerce_fk_value(raw_val: str, schema: Any, field_name: str) -> Any:

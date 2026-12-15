@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator
+from datetime import date, datetime
 from typing import Any, Literal
 
 import pyarrow as pa
@@ -245,11 +247,27 @@ class SQLConnector:
         )
         metadata = MetaData()
         table = Table(entity, metadata, autoload_with=self._engine)
+        date_cols = {
+            c.name: c.type
+            for c in table.columns
+            if isinstance(c.type, (sa.Date, sa.DateTime))
+        }
         results: list[WriteOperationResult] = []
         rows = filtered.to_pylist()
         with self._engine.begin() as conn:
             for row in rows:
                 src_id = str(row.pop(source_id_field, row.get(id_field, "")))
+                for dc, col_t in date_cols.items():
+                    v = row.get(dc)
+                    if isinstance(v, str) and v.strip():
+                        s_v = v.strip()
+                        try:
+                            if isinstance(col_t, sa.DateTime):
+                                row[dc] = datetime.fromisoformat(s_v.replace("Z", "+00:00"))
+                            else:
+                                row[dc] = date.fromisoformat(s_v[:10])
+                        except ValueError:
+                            pass
                 try:
                     if mode == "insert":
                         res = conn.execute(table.insert().values(**row))
@@ -310,6 +328,50 @@ class SQLConnector:
                 )
             elif action == "delete":
                 conn.execute(table.delete().where(table.c[pk_col] == target_id))
+
+    async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
+        """Count verified destination rows for this run's target_ids via parameterized SQL IN."""
+        clean_ids = list(
+            dict.fromkeys(str(i).strip() for i in target_ids if i is not None and str(i).strip())
+        )
+        if not clean_ids:
+            return 0
+        catalog = self._catalog or await self.discover_schema()
+        ent_schema = catalog.entities.get(entity)
+
+        def _count_chunks() -> int:
+            metadata = MetaData()
+            table = Table(entity, metadata, autoload_with=self._engine)
+            pk_cols = [c.name for c in table.primary_key.columns]
+            pk_col = pk_cols[0] if pk_cols else (ent_schema.primary_key if ent_schema else "id")
+            if pk_col not in table.c:
+                return 0
+            pk_field = ent_schema.get_field(pk_col) if ent_schema is not None else None
+            is_int_pk = pk_field is not None and pk_field.field_type == FieldType.INT64
+            typed_ids: list[Any] = []
+            for raw_id in clean_ids:
+                if is_int_pk:
+                    try:
+                        typed_ids.append(int(raw_id))
+                        continue
+                    except ValueError:
+                        pass
+                typed_ids.append(raw_id)
+
+            total = 0
+            with self._engine.connect() as conn:
+                for start in range(0, len(typed_ids), 500):
+                    chunk = typed_ids[start : start + 500]
+                    stmt = (
+                        sa.select(sa.func.count())
+                        .select_from(table)
+                        .where(table.c[pk_col].in_(chunk))
+                    )
+                    cnt = conn.execute(stmt).scalar()
+                    total += int(cnt or 0)
+            return total
+
+        return await asyncio.to_thread(_count_chunks)
 
     def close(self) -> None:
         self._engine.dispose()

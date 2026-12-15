@@ -428,6 +428,30 @@ class OpenAPIConnector:
                     )
         return results
 
+    async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
+        """Verify how many of this run's target_ids exist on the OpenAPI collection."""
+        clean_ids = list(
+            dict.fromkeys(str(i).strip() for i in target_ids if i is not None and str(i).strip())
+        )
+        if not clean_ids:
+            return 0
+        catalog = self._catalog or await self.discover_schema()
+        ent_schema = catalog.entities.get(entity)
+        pk_name = ent_schema.primary_key if ent_schema is not None else "id"
+        wanted_set = set(clean_ids)
+        found_ids: set[str] = set()
+        async for batch in self.read_batches(entity, batch_size=2000):
+            if pk_name not in batch.column_names:
+                continue
+            for val in batch.column(pk_name).to_pylist():
+                if val is not None:
+                    s_val = str(val).strip()
+                    if s_val in wanted_set:
+                        found_ids.add(s_val)
+            if len(found_ids) >= len(wanted_set):
+                break
+        return len(found_ids)
+
     async def compensate(
         self,
         entity: str,

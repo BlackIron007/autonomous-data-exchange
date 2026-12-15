@@ -244,3 +244,22 @@ async def call_inspect_side_effects(
         if not se.entity or se.entity == "*" or se.entity.lower() in wanted
     ]
 
+
+async def call_verify_records_exist(
+    connector: Any,
+    entity: str,
+    target_ids: list[str],
+) -> int | None:
+    """Invoke connector.verify_records_exist (unwrapping proxies) if implemented."""
+    cur = connector
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "protocol", None) == "file_export":
+            return None
+        fn = getattr(type(cur), "verify_records_exist", None)
+        if fn is not None and callable(fn):
+            return int(await cur.verify_records_exist(entity, target_ids))
+        cur = getattr(cur, "_inner", None)
+    return None
+

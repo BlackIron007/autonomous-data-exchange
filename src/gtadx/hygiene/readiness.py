@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import date, datetime
 from typing import Any
 
+from gtadx.hygiene.normalize import normalize_flexible_date, normalize_timestamp_utc
 from gtadx.schema.ir import EntityMapping, EntitySchema, FieldSchema, FieldType
 
 _EMAIL_FIELD_NAMES = frozenset(
@@ -83,6 +85,67 @@ def _is_resolved_by_in_scope_parent(
     return any(rt in target_catalog_entities_in_scope for rt in fld.reference_to)
 
 
+def _is_effectively_required(
+    fld: FieldSchema,
+    entity_mapping: EntityMapping,
+    target_schema: EntitySchema,
+) -> bool:
+    """Return True when target column must be non-blank for this mapped payload."""
+    if not fld.writable or fld.read_only or fld.default is not None:
+        return False
+    if not fld.nullable:
+        return True
+    # Dual Business/Person API objects mark Name nullable solely for Person rows.
+    if fld.name.lower() == "name" and any(
+        tf.field_group == "person_extension" for tf in target_schema.fields
+    ):
+        has_person_name_mapping = any(
+            fm.target_field.lower() in {"firstname", "lastname"}
+            for fm in entity_mapping.field_mappings
+        )
+        return not has_person_name_mapping
+    return False
+
+
+def _is_valid_date_or_timestamp_cell(value: Any, *, allow_time: bool) -> bool:
+    if isinstance(value, (date, datetime)):
+        return True
+    trimmed = str(value).strip()
+    if not trimmed:
+        return True
+    norm_val, _changed = normalize_flexible_date(trimmed, as_timestamp=allow_time)
+    if isinstance(norm_val, (date, datetime)):
+        return True
+    cand = str(norm_val or "").strip()
+    if cand:
+        try:
+            date.fromisoformat(cand[:10])
+            return True
+        except ValueError:
+            pass
+    if allow_time:
+        iso_ts = normalize_timestamp_utc(trimmed)
+        if iso_ts:
+            try:
+                datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+                return True
+            except ValueError:
+                pass
+    return False
+
+
+def invalid_date_sql_predicate(expr_sql: str, str_expr: str) -> str:
+    """DuckDB SQL predicate matching non-blank values that fail date/timestamp parsing."""
+    cast_str = f"CAST(({expr_sql}) AS VARCHAR)"
+    return (
+        f"(TRY_CAST({cast_str} AS DATE) IS NULL "
+        f"AND TRY_CAST({cast_str} AS TIMESTAMP) IS NULL "
+        f"AND TRY_STRPTIME({str_expr}, '%d-%b-%Y') IS NULL "
+        f"AND TRY_STRPTIME({str_expr}, '%d/%m/%Y') IS NULL "
+        f"AND TRY_STRPTIME({str_expr}, '%m/%d/%Y') IS NULL)"
+    )
+
+
 class SchemaReadinessValidator:
     """Unified validator for Step 2 cell previews and Stage 2 full-dataset readiness checks."""
 
@@ -99,13 +162,7 @@ class SchemaReadinessValidator:
         warnings: list[dict[str, str]] = []
         is_blank = value is None or (isinstance(value, str) and value.strip() == "") or value == ""
 
-        if (
-            not fld.nullable
-            and fld.writable
-            and not fld.read_only
-            and fld.default is None
-            and is_blank
-        ):
+        if _is_effectively_required(fld, entity_mapping, target_schema) and is_blank:
             warnings.append(
                 {
                     "code": "REQUIRED_BLANK",
@@ -175,6 +232,20 @@ class SchemaReadinessValidator:
                 )
 
         if (
+            fld.field_type in {FieldType.DATE, FieldType.TIMESTAMP_UTC}
+            and not _is_valid_date_or_timestamp_cell(
+                value, allow_time=(fld.field_type == FieldType.TIMESTAMP_UTC)
+            )
+        ):
+            warnings.append(
+                {
+                    "code": "INVALID_DATE",
+                    "severity": "warning",
+                    "message": f"Value {value!r} is not a valid date",
+                }
+            )
+
+        if (
             fld.is_reference
             and not _is_resolved_by_in_scope_parent(
                 fld, entity_mapping, target_schema, target_entities_in_scope
@@ -233,10 +304,7 @@ class SchemaReadinessValidator:
             non_blank = f"(({expr_sql}) IS NOT NULL AND {str_expr} != '')"
 
             if (
-                not tgt_f.nullable
-                and tgt_f.writable
-                and not tgt_f.read_only
-                and tgt_f.default is None
+                _is_effectively_required(tgt_f, entity_mapping, target_schema)
                 and (tgt_f.name, "REQUIRED_BLANK") not in seen_checks
             ):
                 seen_checks.add((tgt_f.name, "REQUIRED_BLANK"))
@@ -359,6 +427,29 @@ class SchemaReadinessValidator:
                     )
 
             if (
+                tgt_f.field_type in {FieldType.DATE, FieldType.TIMESTAMP_UTC}
+                and not tgt_f.read_only
+                and tgt_f.writable
+                and (tgt_f.name, "INVALID_DATE") not in seen_checks
+            ):
+                seen_checks.add((tgt_f.name, "INVALID_DATE"))
+                bad_date_pred = invalid_date_sql_predicate(expr_sql, str_expr)
+                s_act = "clear_invalid" if tgt_f.nullable else "skip_rows"
+                s_lbl = "Clear invalid dates" if tgt_f.nullable else "Skip invalid rows"
+                checks.append(
+                    (
+                        tgt_f.name,
+                        "INVALID_DATE",
+                        "CAST(COALESCE(SUM(CASE WHEN "
+                        f"{non_blank} AND {bad_date_pred} "
+                        "THEN 1 ELSE 0 END), 0) AS BIGINT)",
+                        s_act,
+                        s_lbl,
+                        "",
+                    )
+                )
+
+            if (
                 tgt_f.is_reference
                 and not _is_resolved_by_in_scope_parent(
                     tgt_f, entity_mapping, target_schema, target_entities_in_scope
@@ -426,6 +517,9 @@ class SchemaReadinessValidator:
                 summary = (
                     f"{target_ent}.{fld_name}: {cnt} {verb} values outside allowed picklist choices"
                 )
+            elif issue_type == "INVALID_DATE":
+                verb = "row has" if cnt == 1 else "rows have"
+                summary = f"{target_ent}.{fld_name}: {cnt} {verb} unparseable dates"
             else:
                 verb = "row has" if cnt == 1 else "rows have"
                 summary = f"{target_ent}.{fld_name}: {cnt} {verb} invalid reference IDs"

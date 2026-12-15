@@ -667,6 +667,132 @@ class StateStore:
                 ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_succeeded_target_ids(self, run_id: str, source_entity: str) -> list[str]:
+        """Return deduplicated non-empty target IDs committed for SUCCEEDED rows."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT COALESCE(NULLIF(rs.target_id, ''), km.target_id) AS tid
+                FROM record_states rs
+                LEFT JOIN key_map km
+                  ON km.run_id = rs.run_id
+                 AND km.source_entity = rs.entity
+                 AND km.source_id = rs.source_id
+                WHERE rs.run_id = ? AND rs.entity = ? AND rs.status = ?
+                """,
+                (run_id, source_entity, RecordStatus.SUCCEEDED.value),
+            ).fetchall()
+        out: list[str] = []
+        seen: set[str] = set()
+        for r in rows:
+            tid = str(r["tid"] or "").strip()
+            if tid and tid not in seen:
+                seen.add(tid)
+                out.append(tid)
+        return out
+
+    def list_patched_cycle_fk_map(
+        self, run_id: str, target_entity: str
+    ) -> dict[str, dict[str, Any]]:
+        """Return latest applied Pass-2 cyclic FK patch fields keyed by source_id."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT source_id, patch_fields_json
+                FROM wal_entries
+                WHERE run_id = ?
+                  AND target_entity = ?
+                  AND action = ?
+                  AND status = 'APPLIED'
+                ORDER BY seq_no ASC
+                """,
+                (run_id, target_entity, WALAction.PATCH_CYCLE_FK.value),
+            ).fetchall()
+        merged: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            sid = str(r["source_id"])
+            raw = str(r["patch_fields_json"] or "{}")
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = {}
+            if isinstance(parsed, dict) and parsed:
+                merged.setdefault(sid, {}).update(parsed)
+        return merged
+
+    def list_run_record_crosswalk(
+        self,
+        run_id: str,
+        *,
+        entity: str | None = None,
+        status: str | None = None,
+        limit: int | None = 50,
+        offset: int = 0,
+        entity_to_target: dict[str, str] | None = None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Return (total, items) of per-record source_pk -> target_id audit crosswalk rows."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT rs.entity,
+                       rs.source_id,
+                       rs.status,
+                       COALESCE(NULLIF(rs.target_id, ''), km.target_id) AS resolved_target_id,
+                       COALESCE(NULLIF(km.target_entity, ''), '') AS mapped_target_entity,
+                       rs.error_message,
+                       rs.updated_at_utc
+                FROM record_states rs
+                LEFT JOIN key_map km
+                  ON km.run_id = rs.run_id
+                 AND km.source_entity = rs.entity
+                 AND km.source_id = rs.source_id
+                WHERE rs.run_id = ?
+                ORDER BY rs.entity ASC, rs.source_id ASC
+                """,
+                (run_id,),
+            ).fetchall()
+
+        tgt_lookup = entity_to_target or {}
+        ent_filter = entity.strip().lower() if entity and entity.strip() else None
+        stat_filter = status.strip().upper() if status and status.strip() else None
+
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            src_ent = str(r["entity"])
+            tgt_ent = str(r["mapped_target_entity"] or tgt_lookup.get(src_ent) or src_ent)
+            raw_status = str(r["status"])
+            display_status = (
+                "ROLLED_BACK"
+                if raw_status == RecordStatus.COMPENSATED.value
+                else raw_status
+            )
+            if ent_filter and src_ent.lower() != ent_filter and tgt_ent.lower() != ent_filter:
+                continue
+            if (
+                stat_filter
+                and display_status.upper() != stat_filter
+                and raw_status.upper() != stat_filter
+            ):
+                continue
+            filtered.append(
+                {
+                    "entity": src_ent,
+                    "target_entity": tgt_ent,
+                    "source_pk": str(r["source_id"]),
+                    "target_id": str(r["resolved_target_id"]) if r["resolved_target_id"] else None,
+                    "status": display_status,
+                    "error": str(r["error_message"]) if r["error_message"] else None,
+                    "updated_at": str(r["updated_at_utc"]),
+                }
+            )
+
+        total = len(filtered)
+        if limit is None:
+            return total, filtered[max(0, offset) :]
+        start = max(0, int(offset))
+        end = start + max(1, int(limit))
+        return total, filtered[start:end]
+
     def append_wal(
         self,
         *,

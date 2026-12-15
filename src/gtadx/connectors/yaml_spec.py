@@ -1090,6 +1090,99 @@ class YAMLSpecConnector:
         for i in range(0, len(merged_norm), batch_size):
             yield pa.Table.from_pylist(merged_norm[i : i + batch_size], schema=arrow_schema)
 
+    async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
+        """Verify how many of this run's target_ids exist in destination in bounded chunks."""
+        clean_ids = list(
+            dict.fromkeys(str(i).strip() for i in target_ids if i is not None and str(i).strip())
+        )
+        if not clean_ids:
+            return 0
+        catalog = self._catalog or await self.discover_schema()
+        ent_schema = catalog.entities.get(entity)
+        pk_name = ent_schema.primary_key if ent_schema is not None else "Id"
+        ent_spec = self._resolve_entity_spec(entity)
+        read_op = ent_spec.read
+        if read_op is None:
+            return len(clean_ids)
+
+        wanted_set = set(clean_ids)
+        found_ids: set[str] = set()
+        if read_op.query_param and read_op.query_template:
+            path = read_op.path.format(entity=entity)
+            max_url_chars = 5500
+            max_chunk_ids = 200
+            chunks: list[list[str]] = []
+            cur_chunk: list[str] = []
+
+            def _make_q(ids: list[str]) -> str:
+                assert read_op.query_template is not None
+                base = read_op.query_template.format(entity=entity, fields=pk_name)
+                escaped = ", ".join(
+                    "'" + cid.replace("\\", "\\\\").replace("'", "\\'") + "'"
+                    for cid in ids
+                )
+                cond = f"{pk_name} IN ({escaped})"
+                if " where " in base.lower():
+                    return f"{base} AND {cond}"
+                return f"{base} WHERE {cond}"
+
+            for cid in clean_ids:
+                cand = [*cur_chunk, cid]
+                q_enc = urllib.parse.quote(_make_q(cand), safe="")
+                url_len = len(path) + 1 + len(read_op.query_param) + 1 + len(q_enc)
+                if cur_chunk and (len(cand) > max_chunk_ids or url_len > max_url_chars):
+                    chunks.append(cur_chunk)
+                    cur_chunk = [cid]
+                else:
+                    cur_chunk = cand
+            if cur_chunk:
+                chunks.append(cur_chunk)
+
+            for chunk_ids in chunks:
+                cursor: str | None = None
+                next_url: str | None = None
+                while True:
+                    if next_url:
+                        resp = await self._request("GET", next_url)
+                    else:
+                        params: dict[str, str] = {read_op.query_param: _make_q(chunk_ids)}
+                        if cursor:
+                            params[read_op.cursor_param] = cursor
+                        resp = await self._request(read_op.method, path, params=params)
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    records = jmespath.search(read_op.items_jmespath, payload) or []
+                    for rec in records:
+                        if isinstance(rec, dict) and pk_name in rec and rec[pk_name] is not None:
+                            rid = str(rec[pk_name]).strip()
+                            if rid in wanted_set:
+                                found_ids.add(rid)
+                    next_url = (
+                        jmespath.search(read_op.next_url_jmespath, payload)
+                        if read_op.next_url_jmespath
+                        else None
+                    )
+                    if next_url:
+                        continue
+                    if not read_op.next_cursor_jmespath:
+                        break
+                    cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
+                    if not cursor:
+                        break
+            return len(found_ids)
+
+        async for batch in self.read_batches(entity, batch_size=2000, columns=[pk_name]):
+            if pk_name not in batch.column_names:
+                continue
+            for val in batch.column(pk_name).to_pylist():
+                if val is not None:
+                    s_val = str(val).strip()
+                    if s_val in wanted_set:
+                        found_ids.add(s_val)
+            if len(found_ids) >= len(wanted_set):
+                break
+        return len(found_ids)
+
     async def probe_soft_deleted(
         self, entity: str, key_field: str, key_values: list[str]
     ) -> dict[str, str]:

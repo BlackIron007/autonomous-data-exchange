@@ -14,6 +14,7 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  Search,
   Wrench,
   X,
 } from "lucide-react";
@@ -23,6 +24,7 @@ import {
   RollbackPreflight,
   RunEvent,
   RunProgress,
+  RunRecordsResponse,
   RunSummary,
   SelfHealPlan,
   StudioTransport,
@@ -135,6 +137,8 @@ function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }
         : "Accuracy check completed — review paused records";
     case "ROLLBACK_COMPLETED":
       return "Transfer undone and destination restored";
+    case "RUN_COMPLETED":
+      return "Transfer completed and verified";
     case "RUN_FAILED":
       return String(p.plain_english_reason ?? p.title ?? "Transfer stopped before completing");
     default:
@@ -198,6 +202,11 @@ export function Step4TransferReport({
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [showStoppedTech, setShowStoppedTech] = useState(false);
+  const [recordsData, setRecordsData] = useState<RunRecordsResponse | null>(null);
+  const [crosswalkOpen, setCrosswalkOpen] = useState(false);
+  const [crosswalkSearch, setCrosswalkSearch] = useState("");
+  const [crosswalkStatusFilter, setCrosswalkStatusFilter] = useState("all");
+  const [downloadingCrosswalk, setDownloadingCrosswalk] = useState(false);
   const fixingRef = useRef(false);
   const undoingRef = useRef(false);
   const openingUndoRef = useRef(false);
@@ -218,15 +227,19 @@ export function Step4TransferReport({
       if (!runId || detailsInFlightRef.current) return;
       detailsInFlightRef.current = true;
       try {
-        const [q, pre, cert, hygieneGate] = await Promise.all([
+        const [q, pre, cert, hygieneGate, recs] = await Promise.all([
           transport.getQuarantine(runId).catch(() => null),
           transport.getRollbackPreflight(runId).catch(() => null),
           transport.getCertificate(runId).catch(() => null),
           transport.getGateArtifact(runId, "hygiene_approval").catch(() => null),
+          transport.getRunRecords
+            ? transport.getRunRecords(runId, { limit: 200 }).catch(() => null)
+            : Promise.resolve(null),
         ]);
         setQuarantine(q);
         setRollbackPre(pre);
         setCertData(cert);
+        setRecordsData(recs);
 
         const reconMerged = (summarySnapshot?.reconciliation?.entities ?? []).reduce(
           (sum, e) => sum + (e.merged_duplicates_count ?? 0),
@@ -413,6 +426,42 @@ export function Step4TransferReport({
       type: "application/json",
     });
     triggerBlobDownload(blob, `${runId}-final-report.json`);
+  };
+
+  const handleDownloadCrosswalkCsv = async () => {
+    if (downloadingCrosswalk) return;
+    setDownloadingCrosswalk(true);
+    setActionError(null);
+    try {
+      if (typeof transport.downloadRunRecordsCsv === "function") {
+        const { blob, filename } = await transport.downloadRunRecordsCsv(runId);
+        triggerBlobDownload(blob, filename);
+      } else if (recordsData) {
+        const esc = (v: string | null) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+        const lines = [
+          "entity,target_entity,source_pk,target_id,status,error,updated_at",
+          ...recordsData.items.map((r) =>
+            [
+              esc(r.entity),
+              esc(r.target_entity),
+              esc(r.source_pk),
+              esc(r.target_id),
+              esc(r.status),
+              esc(r.error),
+              esc(r.updated_at),
+            ].join(",")
+          ),
+        ];
+        triggerBlobDownload(
+          new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" }),
+          `GT-ADX-Crosswalk-${runId}.csv`
+        );
+      }
+    } catch (err) {
+      reportActionError(err, "Could not download record mapping CSV.");
+    } finally {
+      setDownloadingCrosswalk(false);
+    }
   };
 
   const handleOpenUndoModal = async () => {
@@ -973,6 +1022,151 @@ export function Step4TransferReport({
         );
       })()}
 
+      {/* Transferred Records & Destination IDs (Collapsed by default) */}
+      <section
+        data-testid="crosswalk-panel"
+        className="bg-white border border-gt-border rounded-lg p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            data-testid="crosswalk-toggle-btn"
+            onClick={() => setCrosswalkOpen((v) => !v)}
+            className="flex items-center gap-2 text-left text-base font-semibold text-gt-ink hover:text-gt-purple"
+          >
+            {crosswalkOpen ? (
+              <ChevronDown className="w-4 h-4 shrink-0 text-gt-slate" strokeWidth={1.75} />
+            ) : (
+              <ChevronRight className="w-4 h-4 shrink-0 text-gt-slate" strokeWidth={1.75} />
+            )}
+            <span>
+              Transferred Records &amp; Destination IDs (
+              {(recordsData?.total ?? transferredCount + pausedCount).toLocaleString()})
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="download-crosswalk-btn"
+            disabled={downloadingCrosswalk || (!recordsData && !transport.downloadRunRecordsCsv)}
+            onClick={() => void handleDownloadCrosswalkCsv()}
+            className="px-3 py-1.5 rounded-md border border-gt-border bg-white text-xs font-medium text-gt-ink hover:bg-gt-canvas disabled:opacity-50 inline-flex items-center gap-1.5"
+          >
+            {downloadingCrosswalk ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
+            ) : (
+              <Download className="w-3.5 h-3.5" strokeWidth={1.5} />
+            )}
+            <span>Download Crosswalk (CSV)</span>
+          </button>
+        </div>
+
+        {crosswalkOpen && (() => {
+          const allItems = recordsData?.items ?? [];
+          const qNorm = crosswalkSearch.trim().toLowerCase();
+          const shownItems = allItems.filter((item) => {
+            if (crosswalkStatusFilter !== "all" && item.status !== crosswalkStatusFilter) {
+              return false;
+            }
+            if (!qNorm) return true;
+            return (
+              item.entity.toLowerCase().includes(qNorm) ||
+              item.target_entity.toLowerCase().includes(qNorm) ||
+              item.source_pk.toLowerCase().includes(qNorm) ||
+              (item.target_id ?? "").toLowerCase().includes(qNorm)
+            );
+          });
+          const formatCrosswalkStatus = (st: string) => {
+            if (st === "SUCCEEDED") return "Transferred";
+            if (st === "ROLLED_BACK" || st === "COMPENSATED") return "Undone";
+            if (st === "QUARANTINED" || st === "REJECTED") return "Paused";
+            if (st === "BLOCKED_ON_PARENT") return "Waiting on parent";
+            return st;
+          };
+          return (
+            <div data-testid="crosswalk-table-panel" className="space-y-3 pt-1">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search
+                    className="w-3.5 h-3.5 text-gt-slate absolute left-2.5 top-1/2 -translate-y-1/2"
+                    strokeWidth={1.5}
+                  />
+                  <input
+                    type="text"
+                    value={crosswalkSearch}
+                    onChange={(e) => setCrosswalkSearch(e.target.value)}
+                    placeholder="Search source ID, destination ID, or table..."
+                    data-testid="crosswalk-search-input"
+                    className="w-full pl-8 pr-3 py-1.5 rounded-md border border-gt-border text-xs text-gt-ink focus:outline-none focus:ring-1 focus:ring-gt-purple"
+                  />
+                </div>
+                <select
+                  aria-label="Filter records by status"
+                  value={crosswalkStatusFilter}
+                  onChange={(e) => setCrosswalkStatusFilter(e.target.value)}
+                  data-testid="crosswalk-status-select"
+                  className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white text-xs text-gt-ink focus:outline-none focus:ring-1 focus:ring-gt-purple"
+                >
+                  <option value="all">All statuses</option>
+                  <option value="SUCCEEDED">Transferred</option>
+                  <option value="QUARANTINED">Paused</option>
+                  <option value="BLOCKED_ON_PARENT">Waiting on parent</option>
+                  <option value="ROLLED_BACK">Undone</option>
+                </select>
+              </div>
+
+              {shownItems.length === 0 ? (
+                <div className="border border-gt-border rounded-md px-4 py-3 text-xs text-gt-slate">
+                  No matching record mappings available yet.
+                </div>
+              ) : (
+                <div className="border border-gt-border rounded-md max-h-[360px] overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-gt-canvas sticky top-0 border-b border-gt-border text-[11px] font-semibold text-gt-slate">
+                      <tr>
+                        <th className="px-3 py-2">Table</th>
+                        <th className="px-3 py-2">Source ID</th>
+                        <th className="px-3 py-2">Destination ID</th>
+                        <th className="px-3 py-2">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gt-border">
+                      {shownItems.map((row) => {
+                        const badgeClass =
+                          row.status === "SUCCEEDED"
+                            ? "bg-gt-teal/15 text-gt-teal"
+                            : row.status === "ROLLED_BACK" || row.status === "COMPENSATED"
+                              ? "bg-gt-coral/15 text-gt-coral"
+                              : "bg-gt-amber/15 text-gt-amber";
+                        return (
+                          <tr key={`${row.entity}:${row.source_pk}`} className="bg-white">
+                            <td className="px-3 py-2 text-gt-ink font-medium whitespace-nowrap">
+                              {row.entity}
+                              {row.target_entity !== row.entity ? ` -> ${row.target_entity}` : ""}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-gt-slate">{row.source_pk}</td>
+                            <td className="px-3 py-2 font-mono text-gt-ink">
+                              {row.target_id ?? "—"}
+                            </td>
+                            <td className="px-3 py-2 whitespace-nowrap">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold ${badgeClass}`}
+                              >
+                                {formatCrosswalkStatus(row.status)}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+      </section>
+
       {/* Transfer Timeline */}
       <section
         data-testid="transfer-timeline-card"
@@ -1001,9 +1195,7 @@ export function Step4TransferReport({
         </div>
 
         {(() => {
-          const isRunActivePause =
-            runSummary?.state === "QUARANTINE_REVIEW" ||
-            Boolean(runSummary?.state?.startsWith("AWAITING_"));
+          const isRunActivePause = Boolean(runSummary?.state?.startsWith("AWAITING_"));
           const displayEvents = coalesceTimelineEvents(events);
           if (displayEvents.length === 0) {
             return (

@@ -4300,4 +4300,154 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(screen.queryByTestId("paused-error-group-1")).not.toBeInTheDocument();
     assertNoBannedJargonInPrimaryUI(c4, "M7.6 Step 4 template error grouping");
   });
+
+  it("M7.7: Step 4 renders crosswalk ID panel, shows historical GATE_PAUSED as Teal, and transitions Accuracy Check to 100% Match after self-heal", async () => {
+    const m77Transport = new MockStudioTransport();
+    let healed = false;
+    vi.spyOn(m77Transport, "getQuarantine").mockImplementation(async () => ({
+      run_id: "run_m77_s4",
+      quarantined: healed
+        ? []
+        : [
+            {
+              entity: "ERP_Vendors",
+              source_id: "V-014",
+              status: "QUARANTINED",
+              error_category: "data_validation" as const,
+              error_message: "STRING_TOO_LONG:Name: data value too large",
+              human_summary: "Vendor name exceeds maximum length",
+              payload: { Name: "Very Long Vendor" },
+            },
+          ],
+      blocked_on_parent: [],
+    }));
+    vi.spyOn(m77Transport, "getRunSummary").mockImplementation(async () => ({
+      run_id: "run_m77_s4",
+      state: healed ? "COMPLETED" : "QUARANTINE_REVIEW",
+      record_counts: healed
+        ? { SUCCEEDED: 15, QUARANTINED: 0, BLOCKED_ON_PARENT: 0 }
+        : { SUCCEEDED: 14, QUARANTINED: 1, BLOCKED_ON_PARENT: 0 },
+      decisions: [],
+      reconciliation: {
+        passed: healed,
+        entities: [
+          {
+            source_entity: "ERP_Vendors",
+            target_entity: "Vendors",
+            source_total_rows: 15,
+            merged_duplicates_count: 0,
+            quarantined_or_blocked_count: healed ? 0 : 1,
+            expected_target_rows: healed ? 15 : 14,
+            actual_target_rows: healed ? 15 : 14,
+            orphaned_fk_count: 0,
+            passed: healed,
+          },
+        ],
+      },
+    }));
+    vi.spyOn(m77Transport, "applySelfHeal").mockImplementation(async () => {
+      healed = true;
+      return { repaired_succeeded: 1, still_quarantined: 0, unblocked_succeeded: 0 };
+    });
+    vi.spyOn(m77Transport, "getRunRecords").mockImplementation(async () => ({
+      run_id: "run_m77_s4",
+      total: 3,
+      items: [
+        {
+          entity: "ERP_Vendors",
+          target_entity: "Vendors",
+          source_pk: "V-001",
+          target_id: "001VND000001",
+          status: "SUCCEEDED",
+          error: null,
+          updated_at: "2026-12-15T00:00:00Z",
+        },
+        {
+          entity: "Purchase_Orders",
+          target_entity: "POs",
+          source_pk: "PO-101",
+          target_id: "a0PO00000101",
+          status: "SUCCEEDED",
+          error: null,
+          updated_at: "2026-12-15T00:00:00Z",
+        },
+        {
+          entity: "ERP_Vendors",
+          target_entity: "Vendors",
+          source_pk: "V-014",
+          target_id: healed ? "001VND000014" : null,
+          status: healed ? "SUCCEEDED" : "QUARANTINED",
+          error: healed ? null : "STRING_TOO_LONG",
+          updated_at: "2026-12-15T00:00:01Z",
+        },
+      ],
+    }));
+
+    const { container } = render(
+      <Step4TransferReport
+        transport={m77Transport}
+        runId="run_m77_s4"
+        targetConnId="tgt_m77"
+        targetProtocol="yaml_spec"
+        targetExportFormat="xlsx"
+        aiEnabled={true}
+        events={[
+          {
+            run_id: "run_m77_s4",
+            seq_no: 1,
+            event_type: "GATE_PAUSED",
+            payload: { gate: "execution_approval" },
+            timestamp_utc: "2026-12-15T00:00:00Z",
+          },
+          {
+            run_id: "run_m77_s4",
+            seq_no: 2,
+            event_type: "ROW_QUARANTINED",
+            payload: { entity: "ERP_Vendors", source_id: "V-014" },
+            timestamp_utc: "2026-12-15T00:00:01Z",
+          },
+        ]}
+        wsStatus="closed"
+        initialRunSummary={{
+          run_id: "run_m77_s4",
+          state: "QUARANTINE_REVIEW",
+          record_counts: { SUCCEEDED: 14, QUARANTINED: 1, BLOCKED_ON_PARENT: 0 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+
+    // 1. Historical GATE_PAUSED renders as Teal "Review checkpoint approved" while QUARANTINE_REVIEW
+    expect(await screen.findByText("Review checkpoint approved")).toBeInTheDocument();
+    expect(screen.queryByText(/Waiting for confirmation/i)).not.toBeInTheDocument();
+
+    // 2. Accuracy Check starts at Paused; Crosswalk panel starts collapsed with total count + CSV button
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Paused");
+    expect(screen.getByTestId("crosswalk-toggle-btn")).toHaveTextContent(
+      "Transferred Records & Destination IDs (3)"
+    );
+    expect(screen.getByTestId("download-crosswalk-btn")).toHaveTextContent(
+      "Download Crosswalk (CSV)"
+    );
+    expect(screen.queryByTestId("crosswalk-table-panel")).not.toBeInTheDocument();
+
+    // Expand Crosswalk table & verify mapped IDs and plain-English status badges
+    fireEvent.click(screen.getByTestId("crosswalk-toggle-btn"));
+    const cwPanel = await screen.findByTestId("crosswalk-table-panel");
+    expect(cwPanel).toHaveTextContent("001VND000001");
+    expect(cwPanel).toHaveTextContent("a0PO00000101");
+    expect(cwPanel).toHaveTextContent("Transferred");
+    expect(cwPanel).toHaveTextContent("Paused");
+
+    // 3. Apply self-heal -> automatically refreshes run summary so Accuracy Check flips to 100% Match!
+    fireEvent.click(screen.getByTestId("apply-fix-retry-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("100% Match");
+    });
+    expect(cwPanel).toHaveTextContent("001VND000014");
+    assertNoBannedJargonInPrimaryUI(container, "M7.7 Step 4 crosswalk and self-heal auto-completion");
+  });
 });

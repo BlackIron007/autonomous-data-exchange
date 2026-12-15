@@ -84,6 +84,7 @@ from gtadx.api.models import (
     RollbackRequest,
     RuleCompilePreviewRequest,
     RuleCompilePreviewResponse,
+    RunRecordsResponse,
     SafetyPreviewResponse,
     SFCliImportRequest,
     StaticAuthRequest,
@@ -1107,6 +1108,48 @@ def create_control_plane_app(
     ) -> dict[str, Any]:
         try:
             return mgr.get_gate_artifact(run_id, gate, session_id=session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/runs/{run_id}/records", dependencies=auth_dep)
+    async def get_run_records(
+        run_id: str,
+        entity: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        format: Literal["json", "csv"] = Query(default="json"),
+        session_id: str = Depends(_get_session_id),
+    ):
+        try:
+            if format == "csv":
+                csv_text = await asyncio.to_thread(
+                    mgr.export_run_records_csv,
+                    run_id,
+                    entity=entity,
+                    status=status,
+                    session_id=session_id,
+                )
+                safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_id).strip("_") or "run"
+                return Response(
+                    content=csv_text,
+                    media_type="text/csv; charset=utf-8",
+                    headers={
+                        "Content-Disposition": (
+                            f'attachment; filename="GT-ADX-Crosswalk-{safe_id}.csv"'
+                        )
+                    },
+                )
+            resp: RunRecordsResponse = await asyncio.to_thread(
+                mgr.get_run_records,
+                run_id,
+                entity=entity,
+                status=status,
+                limit=limit,
+                offset=offset,
+                session_id=session_id,
+            )
+            return resp
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

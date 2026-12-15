@@ -37,6 +37,7 @@ import {
   RollbackPreflight,
   RuleCompilePreviewResponse,
   RunEvent,
+  RunRecordsResponse,
   RunState,
   RunSummary,
   SelfHealPlan,
@@ -551,6 +552,45 @@ export class LiveEngineTransport implements StudioTransport {
     return this.request<RunEvent[]>(
       `/runs/${encodeURIComponent(runId)}/events?since_seq=${sinceSeq}`
     );
+  }
+
+  getRunRecords(
+    runId: string,
+    params?: { entity?: string; status?: string; limit?: number; offset?: number }
+  ) {
+    const qs = new URLSearchParams({ format: "json" });
+    if (params?.entity) qs.set("entity", params.entity);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.limit != null) qs.set("limit", String(params.limit));
+    if (params?.offset != null) qs.set("offset", String(params.offset));
+    return this.request<RunRecordsResponse>(
+      `/runs/${encodeURIComponent(runId)}/records?${qs.toString()}`
+    );
+  }
+
+  async downloadRunRecordsCsv(
+    runId: string,
+    params?: { entity?: string; status?: string }
+  ): Promise<{ blob: Blob; filename: string }> {
+    const qs = new URLSearchParams({ format: "csv" });
+    if (params?.entity) qs.set("entity", params.entity);
+    if (params?.status) qs.set("status", params.status);
+    const headers = this.authHeaders();
+    const resp = await fetch(
+      `${this.baseUrl}/runs/${encodeURIComponent(runId)}/records?${qs.toString()}`,
+      { headers }
+    );
+    if (!resp.ok) {
+      throw new ApiHttpError(
+        `Could not download record mapping CSV (${resp.statusText}).`,
+        resp.status
+      );
+    }
+    const disp = resp.headers.get("Content-Disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(disp);
+    const filename = match?.[1] ?? `GT-ADX-Crosswalk-${runId}.csv`;
+    const blob = await resp.blob();
+    return { blob, filename };
   }
 
   async getCertificate(

@@ -1847,7 +1847,7 @@ export function Step2MatchFields({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3">
                 <div className="text-xs text-gt-slate">
-                  Showing up to 10 sample rows.
+                  Showing first 10 sample rows — full-dataset checks run on Step 3
                 </div>
                 <div
                   role="tablist"
