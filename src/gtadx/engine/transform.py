@@ -409,6 +409,8 @@ class DuckDBTransformer:
         finally:
             con.close()
 
+        from gtadx.hygiene.readiness import SchemaReadinessValidator
+
         preview_rows: list[XRayPreviewRow] = []
         warning_count = 0
         error_count = 0
@@ -438,31 +440,26 @@ class DuckDBTransformer:
                 else:
                     tf_meta = tgt_field_meta.get(tf_name)
                     if tf_meta is not None:
-                        if not tf_meta.nullable and (val is None or val == ""):
+                        for issue in SchemaReadinessValidator.validate_cell_value(
+                            fld=tf_meta,
+                            value=val,
+                            entity_mapping=mapping,
+                            target_schema=target_schema,
+                        ):
+                            sev: Literal["warning", "error"] = (
+                                "error" if issue["severity"] == "error" else "warning"
+                            )
                             warns.append(
                                 XRayCellWarning(
                                     target_field=tf_name,
-                                    severity="error",
-                                    code="null_into_non_nullable",
-                                    message=f"{tf_name} is non-nullable on target",
+                                    severity=sev,
+                                    code=issue["code"],
+                                    message=issue["message"],
                                 )
                             )
-                            error_count += 1
-                        elif val is not None and tf_meta.field_type in {
-                            FieldType.INT64,
-                            FieldType.FLOAT64,
-                        }:
-                            try:
-                                float(val)
-                            except (ValueError, TypeError):
-                                warns.append(
-                                    XRayCellWarning(
-                                        target_field=tf_name,
-                                        severity="warning",
-                                        code="type_mismatch",
-                                        message=f"Value {val!r} is not {tf_meta.field_type.value}",
-                                    )
-                                )
+                            if sev == "error":
+                                error_count += 1
+                            else:
                                 warning_count += 1
 
                 if warns:

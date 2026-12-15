@@ -163,7 +163,13 @@ class FieldSchema(BaseModel):
     default: Any = None
     semantic_hint: str | None = None
     picklist_values: list[str] = Field(default_factory=list)
+    restricted_picklist: bool = False
+    is_reference: bool = False
+    reference_to: list[str] = Field(default_factory=list)
     max_length: int | None = None
+    precision: int | None = None
+    scale: int | None = None
+    field_group: str | None = None
     readable: bool = True
     compound: bool = False
 

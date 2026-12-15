@@ -17,7 +17,9 @@ import {
 import {
   BlastRadiusReport,
   BusinessRuleSpec,
+  DataReadinessIssue,
   MergeProposal,
+  ReadinessFixItem,
   RuleCompilePreviewResponse,
   RunSummary,
   StaleArtifactHashError,
@@ -140,6 +142,7 @@ export function Step3CleanReview({
   const [expandedDupFields, setExpandedDupFields] = useState<Record<string, boolean>>({});
   const [inspectedClusters, setInspectedClusters] = useState<Record<string, boolean>>({});
   const [mergeBusy, setMergeBusy] = useState(false);
+  const [quickFixingKey, setQuickFixingKey] = useState<string | null>(null);
   const [safety, setSafety] = useState<BlastRadiusReport | null>(null);
   const [showAllWarnings, setShowAllWarnings] = useState(false);
   const [activeRules, setActiveRules] = useState<BusinessRuleSpec[]>([]);
@@ -300,6 +303,43 @@ export function Step3CleanReview({
     }
   };
 
+  const handleQuickFixIssues = async (issuesToFix: DataReadinessIssue[], busyKey: string) => {
+    if (!runId || !transport.quickFixReadiness || issuesToFix.length === 0 || quickFixingKey) return;
+    setQuickFixingKey(busyKey);
+    try {
+      const payload: ReadinessFixItem[] = issuesToFix.map((issue) => ({
+        entity: issue.entity,
+        field: issue.field,
+        issue_type: issue.issue_type,
+        action: issue.suggested_action ?? "clear_invalid",
+        default_value: issue.suggested_action === "fill_default" ? "Unknown" : undefined,
+      }));
+      const updated = await transport.quickFixReadiness(runId, payload);
+      setSafety(updated);
+      const hygieneGate = await transport.getGateArtifact(runId, "hygiene_approval").catch(() => null);
+      if (hygieneGate?.payload?.proposals) {
+        setMerges(hygieneGate.payload.proposals as MergeProposal[]);
+      }
+      if (typeof hygieneGate?.payload?.auto_clean_summary === "string") {
+        setAutoCleanSummary(hygieneGate.payload.auto_clean_summary);
+      }
+      const remaining = updated.data_readiness_issues?.length ?? 0;
+      onToast?.(
+        remaining === 0
+          ? "All data readiness issues prepared for transfer"
+          : `Applied fix (${remaining} remaining)`,
+        remaining === 0 ? "success" : "info"
+      );
+    } catch (err) {
+      onToast?.(
+        err instanceof Error ? err.message : "Could not apply automatic fix.",
+        "error"
+      );
+    } finally {
+      setQuickFixingKey(null);
+    }
+  };
+
   const handleRemoveRule = async (ruleId: string) => {
     if (!runId) return;
     setRuleBusy(true);
@@ -420,12 +460,18 @@ export function Step3CleanReview({
     0
   );
 
+  const readinessCount = safety?.data_readiness_issues?.length ?? 0;
   const riskBadge =
-    (safety?.irreversible_risk_score ?? 0) >= 60
-      ? { label: "Needs review", cls: "bg-amber-50 border-gt-amber text-amber-900" }
-      : (safety?.irreversible_risk_score ?? 0) >= 30
-        ? { label: "Moderate impact", cls: "bg-purple-50 border-gt-purple/30 text-gt-purpleDark" }
-        : { label: "Safe to proceed", cls: "bg-teal-50 border-gt-teal/50 text-gt-teal" };
+    readinessCount > 0
+      ? {
+          label: `Needs review (${readinessCount} ${readinessCount === 1 ? "issue" : "issues"})`,
+          cls: "bg-amber-50 border-gt-amber text-amber-900",
+        }
+      : (safety?.irreversible_risk_score ?? 0) >= 60
+        ? { label: "Needs review", cls: "bg-amber-50 border-gt-amber text-amber-900" }
+        : (safety?.irreversible_risk_score ?? 0) >= 30
+          ? { label: "Moderate impact", cls: "bg-purple-50 border-gt-purple/30 text-gt-purpleDark" }
+          : { label: "Safe to proceed", cls: "bg-teal-50 border-gt-teal/50 text-gt-teal" };
 
   const dupEntities = Array.from(new Set(merges.map((m) => m.entity)));
   const activeDupFilter =
@@ -1089,7 +1135,9 @@ export function Step3CleanReview({
               </div>
             )}
 
-            {(safety.data_readiness_issues?.length ?? 0) > 0 && (
+            {(safety.data_readiness_issues?.length ?? 0) > 0 && (() => {
+              const readinessList = safety.data_readiness_issues ?? [];
+              return (
               <div
                 data-testid="data-readiness-warnings-card"
                 className="border border-gt-amber/70 bg-amber-50/70 rounded-md p-3.5 space-y-2.5"
@@ -1102,31 +1150,65 @@ export function Step3CleanReview({
                     />
                     <span>Data Readiness Warnings</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => (onFixInStep2 ?? onBack)()}
-                    data-testid="fix-in-step2-btn"
-                    className="px-3 py-1 rounded-md border border-gt-amber/60 bg-white text-xs font-semibold text-gt-ink hover:bg-amber-50 shrink-0"
-                  >
-                    Fix in Step 2
-                  </button>
-                </div>
-                <ul className="space-y-1 text-gt-ink">
-                  {(safety.data_readiness_issues ?? []).map((issue, idx) => (
-                    <li
-                      key={`${issue.entity}-${issue.field}-${issue.issue_type}-${idx}`}
-                      className="flex items-start gap-2"
+                  <div className="flex flex-wrap items-center gap-2">
+                    {transport.quickFixReadiness && (
+                      <button
+                        type="button"
+                        disabled={quickFixingKey !== null}
+                        onClick={() => void handleQuickFixIssues(readinessList, "all")}
+                        data-testid="auto-prepare-all-btn"
+                        className="px-3 py-1 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold shrink-0 disabled:opacity-50"
+                      >
+                        {quickFixingKey === "all"
+                          ? "Preparing..."
+                          : `Auto-Prepare All (${readinessList.length})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => (onFixInStep2 ?? onBack)()}
+                      data-testid="fix-in-step2-btn"
+                      className="px-3 py-1 rounded-md border border-gt-amber/60 bg-white text-xs font-semibold text-gt-ink hover:bg-amber-50 shrink-0"
                     >
-                      <span className="text-gt-amber font-bold">·</span>
-                      <span>{issue.summary}</span>
+                      Edit in Step 2
+                    </button>
+                  </div>
+                </div>
+                <ul className="space-y-1.5 text-gt-ink">
+                  {readinessList.map((issue, idx) => {
+                    const rowKey = `${issue.entity}-${issue.field}-${issue.issue_type}-${idx}`;
+                    return (
+                    <li
+                      key={rowKey}
+                      className="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span className="flex items-start gap-2">
+                        <span className="text-gt-amber font-bold">·</span>
+                        <span>{issue.summary}</span>
+                      </span>
+                      {transport.quickFixReadiness && (
+                        <button
+                          type="button"
+                          disabled={quickFixingKey !== null}
+                          onClick={() => void handleQuickFixIssues([issue], rowKey)}
+                          data-testid={`quick-fix-issue-${idx}`}
+                          className="px-2.5 py-0.5 rounded border border-gt-border bg-white text-[11px] font-medium text-gt-purple hover:bg-gt-canvas shrink-0 disabled:opacity-50"
+                        >
+                          {quickFixingKey === rowKey
+                            ? "Fixing..."
+                            : (issue.suggested_label ?? "Fix automatically")}
+                        </button>
+                      )}
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
                 <p className="text-[11px] text-gt-slate">
                   You can fix these in Step 2 now, or proceed and fix paused rows after transfer.
                 </p>
               </div>
-            )}
+              );
+            })()}
 
             {(() => {
               const filteredWarnings =

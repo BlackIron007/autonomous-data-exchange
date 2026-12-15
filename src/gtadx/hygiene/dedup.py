@@ -17,7 +17,11 @@ if TYPE_CHECKING:
     import duckdb
 
 from gtadx.engine.duckdb_config import open_duckdb
-from gtadx.hygiene.normalize import canonical_entity_match_key, canonical_match_key
+from gtadx.hygiene.normalize import (
+    canonical_entity_match_key,
+    canonical_match_key,
+    normalize_numeric_currency,
+)
 from gtadx.schema.ir import EntitySchema
 
 _DIGITS_TOKEN_RE = re.compile(r"\d+")
@@ -84,6 +88,9 @@ def _try_float(val: Any) -> float | None:
         return None
     if isinstance(val, (int, float)):
         return float(val) if math.isfinite(float(val)) else None
+    parsed, ok = normalize_numeric_currency(val)
+    if ok and isinstance(parsed, (int, float)) and math.isfinite(float(parsed)):
+        return float(parsed)
     text = str(val).strip().replace(",", "")
     if not text:
         return None
@@ -115,15 +122,23 @@ def _detect_veto_and_scope_cols(
     entity_schema: EntitySchema | None,
 ) -> tuple[list[str], list[str], list[str]]:
     fuzzy_set = set(fuzzy_fields)
+    pk_cols_lower = {primary_key.lower()}
     schema_fk_cols: set[str] = set()
     schema_ext_cols: set[str] = set()
     if entity_schema is not None:
+        if entity_schema.primary_key:
+            pk_cols_lower.add(entity_schema.primary_key.lower())
         for fk in entity_schema.foreign_keys:
             if fk.source_field and not _is_audit_col(fk.source_field):
                 schema_fk_cols.add(fk.source_field)
-        if entity_schema.external_id_field:
+        if (
+            entity_schema.external_id_field
+            and entity_schema.external_id_field.lower() not in pk_cols_lower
+        ):
             schema_ext_cols.add(entity_schema.external_id_field)
         for fld in entity_schema.fields:
+            if fld.is_primary_key and not fld.is_external_id:
+                pk_cols_lower.add(fld.name.lower())
             if fld.is_external_id:
                 schema_ext_cols.add(fld.name)
 
@@ -133,7 +148,12 @@ def _detect_veto_and_scope_cols(
     explicit_scope = set(exact_scope_fields or []) | schema_fk_cols
 
     for col in column_names:
-        if col.startswith("__") or col == primary_key or col in fuzzy_set or _is_audit_col(col):
+        if (
+            col.startswith("__")
+            or col.lower() in pk_cols_lower
+            or col in fuzzy_set
+            or _is_audit_col(col)
+        ):
             continue
         norm = _norm_col_key(col)
         compact = _compact_col_key(col)
@@ -199,6 +219,28 @@ def _token_similar(tok_a: str, tok_b: str) -> bool:
     return False
 
 
+_SUBSIDIARY_GEO_TOKENS: frozenset[str] = frozenset(
+    {
+        "india",
+        "usa",
+        "us",
+        "uk",
+        "emea",
+        "apac",
+        "latam",
+        "americas",
+        "europe",
+        "asia",
+        "singapore",
+        "australia",
+        "canada",
+        "germany",
+        "france",
+        "japan",
+    }
+)
+
+
 def _idf_token_dice(tokens_a: list[str], tokens_b: list[str], idf: dict[str, float]) -> float:
     set_a = set(tokens_a)
     set_b = set(tokens_b)
@@ -206,11 +248,19 @@ def _idf_token_dice(tokens_a: list[str], tokens_b: list[str], idf: dict[str, flo
         return 1.0
     if not set_a or not set_b:
         return 0.0
-    w_a = sum(idf.get(t, 1.0) for t in set_a)
-    w_b = sum(idf.get(t, 1.0) for t in set_b)
+    shared = set_a & set_b
+
+    def _w(tok: str) -> float:
+        base = idf.get(tok, 1.0)
+        if tok not in shared and tok in _SUBSIDIARY_GEO_TOKENS and shared:
+            return base * 0.35
+        return base
+
+    w_a = sum(_w(t) for t in set_a)
+    w_b = sum(_w(t) for t in set_b)
     if w_a + w_b == 0:
         return 0.0
-    w_shared = sum(idf.get(t, 1.0) for t in (set_a & set_b))
+    w_shared = sum(idf.get(t, 1.0) for t in shared)
     return (2.0 * w_shared) / (w_a + w_b)
 
 

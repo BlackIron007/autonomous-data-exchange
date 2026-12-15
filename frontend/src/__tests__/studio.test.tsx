@@ -4173,4 +4173,131 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(onFixInStep2).toHaveBeenCalledTimes(1);
     assertNoBannedJargonInPrimaryUI(container, "M7.5 Step 3 Data Readiness Warnings");
   });
+
+  it("M7.6: Step 3 shows Amber Needs review badge until Auto-Prepare All flips to Safe to proceed, and Step 4 collapses 14 templated date errors", async () => {
+    const transport = new MockStudioTransport();
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run_m76_s3",
+      gate: "hygiene_approval",
+      artifact_hash: "h2_m76",
+      approved: false,
+      payload: {
+        proposals: [],
+        excluded_cluster_ids: [],
+        auto_clean_summary: "No duplicates found.",
+      },
+    });
+    vi.spyOn(transport, "getSafetyPreview").mockResolvedValue({
+      affected_entities: ["Account"],
+      estimated_inserts: { Account: 17 },
+      sequence_findings: [],
+      side_effects: [],
+      parent_lock_order_applied: false,
+      irreversible_risk_score: 10,
+      warnings: [],
+      data_readiness_issues: [
+        {
+          entity: "Account",
+          field: "Name",
+          issue_type: "REQUIRED_BLANK",
+          affected_rows: 1,
+          summary: "Account.Name: 1 row is blank (required by destination)",
+          suggested_action: "fill_default",
+          suggested_label: "Fill blank with 'Unknown'",
+        },
+        {
+          entity: "Account",
+          field: "Name",
+          issue_type: "MAX_LENGTH",
+          affected_rows: 1,
+          summary: "Account.Name: 1 row exceeds 255 characters",
+          suggested_action: "truncate",
+          suggested_label: "Trim to 255 chars",
+        },
+      ],
+    });
+    const quickFixSpy = vi.spyOn(transport, "quickFixReadiness").mockResolvedValue({
+      affected_entities: ["Account"],
+      estimated_inserts: { Account: 17 },
+      sequence_findings: [],
+      side_effects: [],
+      parent_lock_order_applied: false,
+      irreversible_risk_score: 10,
+      warnings: [],
+      data_readiness_issues: [],
+    });
+
+    const { container } = render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run_m76_s3"
+        sourceConnId="src_m76"
+        entityNames={["Client_Accounts"]}
+        onBack={vi.fn()}
+        onFixInStep2={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+
+    const badge = await screen.findByTestId("safety-risk-badge");
+    expect(badge).toHaveTextContent("Needs review (2 issues)");
+    expect(badge).not.toHaveTextContent("Safe to proceed");
+    expect(screen.getByTestId("quick-fix-issue-0")).toHaveTextContent("Fill blank with 'Unknown'");
+    expect(screen.getByTestId("quick-fix-issue-1")).toHaveTextContent("Trim to 255 chars");
+
+    fireEvent.click(screen.getByTestId("auto-prepare-all-btn"));
+    await waitFor(() => expect(quickFixSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("safety-risk-badge")).toHaveTextContent("Safe to proceed")
+    );
+    expect(screen.queryByTestId("data-readiness-warnings-card")).not.toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(container, "M7.6 Step 3 Auto-Prepare");
+
+    // Step 4: 14 MALFORMED_ID errors with 14 different dates group into ONE summary card
+    const s4Transport = new MockStudioTransport();
+    const dates14 = Array.from({ length: 14 }, (_, i) => {
+      const day = String(i + 1).padStart(2, "0");
+      return {
+        entity: "Client_Accounts",
+        source_id: `CL-${i + 1}`,
+        status: "QUARANTINED",
+        error_category: "data_validation" as const,
+        error_message: `MALFORMED_ID:SDO_SCOM_OOA_Approver__pc: id value of incorrect type: ${day}-May-2021 [SDO_SCOM_OOA_Approver__pc]`,
+        human_summary: `Malformed ID ${day}-May-2021 on SDO_SCOM_OOA_Approver__pc`,
+        payload: { Organization: `Firm ${i}` },
+      };
+    });
+    vi.spyOn(s4Transport, "getQuarantine").mockResolvedValue({
+      run_id: "run_m76_s4",
+      quarantined: dates14,
+      blocked_on_parent: [],
+    });
+    const { container: c4 } = render(
+      <Step4TransferReport
+        transport={s4Transport}
+        runId="run_m76_s4"
+        targetConnId="tgt_m76"
+        targetProtocol="yaml_spec"
+        targetExportFormat="xlsx"
+        aiEnabled={true}
+        events={[]}
+        wsStatus="closed"
+        initialRunSummary={{
+          run_id: "run_m76_s4",
+          state: "QUARANTINE_REVIEW",
+          record_counts: { SUCCEEDED: 10, QUARANTINED: 14, BLOCKED_ON_PARENT: 0 },
+          decisions: [],
+          reconciliation: null,
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    const group0 = await screen.findByTestId("paused-error-group-0");
+    expect(group0).toHaveTextContent(
+      "14 records paused — Invalid reference value on SDO_SCOM_OOA_Approver__pc"
+    );
+    expect(screen.queryByTestId("paused-error-group-1")).not.toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(c4, "M7.6 Step 4 template error grouping");
+  });
 });

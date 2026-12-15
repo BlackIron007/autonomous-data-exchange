@@ -741,15 +741,34 @@ export function Step4TransferReport({
         >();
         for (const q of quarantine?.quarantined ?? []) {
           const cat = q.error_category ?? "data_validation";
-          const summary =
+          const rawErr = String(q.error_message ?? "");
+          const rawSummary =
             q.human_summary ?? "Destination validation rule paused this record.";
-          const sigKey = `${cat}::${summary}`;
+          let displaySummary = rawSummary;
+          if (/malformed_id/i.test(rawErr) || /malformed id/i.test(rawSummary)) {
+            const bracketMatch = rawErr.match(/\[([A-Za-z0-9_]+)\]/);
+            const fieldColMatch = rawErr.match(/of type reference[:\s]+([A-Za-z0-9_]+)/i);
+            const targetCol = bracketMatch?.[1] ?? fieldColMatch?.[1] ?? "";
+            displaySummary = targetCol
+              ? `Invalid reference value on ${targetCol}`
+              : "Invalid reference value";
+          }
+          const templateKey = displaySummary
+            .replace(/\b\d{1,2}[-/][A-Za-z]{3,9}[-/]\d{2,4}\b/g, "<DATE>")
+            .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+-Z]+)?\b/g, "<DATE>")
+            .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<EMAIL>")
+            .replace(/\b(?:00|01|a0)[A-Za-z0-9]{13,16}\b/g, "<ID>")
+            .replace(/'[^']*'/g, "'<VAL>'")
+            .replace(/\b\d+(?:\.\d+)?\b/g, "<NUM>")
+            .replace(/\s+/g, " ")
+            .trim();
+          const sigKey = `${cat}::${templateKey}`;
           let existing = groupsMap.get(sigKey);
           if (!existing) {
             existing = {
               key: sigKey,
               category: cat,
-              humanSummary: summary,
+              humanSummary: displaySummary,
               rawErrors: [],
               records: [],
             };

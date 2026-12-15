@@ -205,6 +205,19 @@ class OpenAPIConnector:
             seq_name = prop_def.get("x-sequence")
             read_only = bool(prop_def.get("readOnly", False)) or is_auto
             nullable = _is_nullable(prop_def, prop_name, required)
+            enum_vals = prop_def.get("enum")
+            picklist_vals = (
+                [str(v) for v in enum_vals if v is not None]
+                if isinstance(enum_vals, list)
+                else []
+            )
+            fk_meta = prop_def.get("x-foreign-key")
+            ref_targets = (
+                [str(fk_meta["target_entity"])]
+                if isinstance(fk_meta, dict) and fk_meta.get("target_entity")
+                else []
+            )
+            max_len = prop_def.get("maxLength")
             fields.append(
                 FieldSchema(
                     name=prop_name,
@@ -215,10 +228,14 @@ class OpenAPIConnector:
                     is_auto_number=is_auto,
                     sequence_name=seq_name,
                     read_only=read_only,
+                    picklist_values=picklist_vals,
+                    restricted_picklist=bool(picklist_vals),
+                    is_reference=bool(ref_targets),
+                    reference_to=ref_targets,
+                    max_length=int(max_len) if isinstance(max_len, int) and max_len > 0 else None,
                     semantic_hint=prop_def.get("x-semantic-hint"),
                 )
             )
-            fk_meta = prop_def.get("x-foreign-key")
             if isinstance(fk_meta, dict):
                 fk_edges.append(
                     ForeignKeyEdge(

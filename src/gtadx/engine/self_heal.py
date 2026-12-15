@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from difflib import SequenceMatcher
 from typing import Any, Literal
 
 import pyarrow as pa
@@ -161,10 +162,12 @@ def humanize_repair_summary(target_field: str, repair_sql: str, raw_rationale: s
         m = re.search(r"=\s*'([^']*)'.*?THEN\s*'([^']*)'", repair_sql, re.IGNORECASE)
         if m:
             return f"Map '{m.group(1)}' to '{m.group(2)}' on {field_label}"
-    if upper_sql.startswith("SUBSTR("):
+    if upper_sql.startswith("SUBSTR(") or upper_sql.startswith("LEFT("):
         return f"Shorten {field_label} to fit the destination character limit"
     if "REGEXP_REPLACE" in upper_sql and "[^0-9.-]" in repair_sql:
         return f"Remove currency symbols and formatting from {field_label}"
+    if upper_sql.startswith("CAST(NULL AS"):
+        return f"Clear invalid {field_label} values before retrying"
     if upper_sql.startswith("COALESCE("):
         return f"Fill missing required values on {field_label}"
     if "UPPER(" in upper_sql and "TRIM(" in upper_sql:
@@ -250,7 +253,218 @@ class SelfHealPlan(BaseModel):
 
     run_id: str
     proposals: list[SelfHealProposal] = Field(default_factory=list)
+    unrepairable_reasons: list[str] = Field(default_factory=list)
     artifact_hash: str = ""
+
+
+def _extract_field_hint(raw_err: str) -> str | None:
+    m_bracket = re.search(r"\[([A-Za-z0-9_]+)\]", raw_err)
+    if m_bracket:
+        return m_bracket.group(1)
+    m_colon = re.search(
+        r"(?:not null constraint failed:|missing required field:?)\s*([^\s\[]+)",
+        raw_err,
+        re.IGNORECASE,
+    )
+    if m_colon:
+        return m_colon.group(1).split(".")[-1].strip("\"'")
+    return None
+
+
+def _synthesize_deterministic_repair(
+    *,
+    tgt_schema: Any,
+    sig: str,
+    recs: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Synthesize guaranteed-valid DuckDB SQL fixes for standard deterministic errors."""
+    raw_err = str(recs[0].get("error_message") or sig)
+    low = f"{raw_err} {sig}".lower()
+    sample = dict(recs[0].get("payload") or {}) if recs else {}
+    hint_name = _extract_field_hint(raw_err) or _extract_field_hint(sig)
+    hint_field = None
+    if hint_name:
+        hint_field = tgt_schema.get_field(hint_name) or next(
+            (f for f in tgt_schema.fields if f.name.lower() == hint_name.lower()),
+            None,
+        )
+
+    # 1. STRING_TOO_LONG -> LEFT(CAST("col" AS VARCHAR), N)
+    if any(
+        tok in low
+        for tok in (
+            "string_too_long",
+            "max length",
+            "maximum length",
+            "too long",
+            "right_truncation",
+        )
+    ):
+        len_m = re.search(
+            r"(?:max(?:imum)?\s*length[=:\s]+|limit\s*(?:of\s*)?)(\d+)", raw_err, re.IGNORECASE
+        )
+        target_fld = hint_field
+        if target_fld is None:
+            cand_len = int(len_m.group(1)) if len_m else None
+            target_fld = next(
+                (
+                    f
+                    for f in tgt_schema.fields
+                    if f.name in sample
+                    and sample[f.name] is not None
+                    and (
+                        (f.max_length is not None and len(str(sample[f.name])) > f.max_length)
+                        or (cand_len is not None and len(str(sample[f.name])) > cand_len)
+                    )
+                ),
+                None,
+            )
+        if target_fld is not None:
+            limit_n = (
+                target_fld.max_length
+                if target_fld.max_length and target_fld.max_length > 0
+                else (int(len_m.group(1)) if len_m else 255)
+            )
+            q_col = target_fld.name.replace('"', '""')
+            return {
+                "target_field": target_fld.name,
+                "repair_sql": f'LEFT(CAST("{q_col}" AS VARCHAR), {int(limit_n)})',
+                "confidence": 0.96,
+                "rationale": f"Trim {target_fld.name} to {int(limit_n)} characters",
+            }
+
+    # 2. REQUIRED_FIELD_MISSING -> COALESCE(NULLIF(TRIM(...), ''), 'Unknown')
+    if any(
+        tok in low
+        for tok in (
+            "required_field_missing",
+            "required fields are missing",
+            "not null constraint",
+            "cannot be null",
+        )
+    ):
+        target_fld = hint_field
+        if target_fld is None:
+            target_fld = next(
+                (
+                    f
+                    for f in tgt_schema.fields
+                    if not f.nullable
+                    and f.writable
+                    and not f.read_only
+                    and (sample.get(f.name) is None or str(sample.get(f.name)).strip() == "")
+                ),
+                None,
+            )
+        if target_fld is not None and target_fld.field_type.value == "string":
+            q_col = target_fld.name.replace('"', '""')
+            return {
+                "target_field": target_fld.name,
+                "repair_sql": (
+                    f"COALESCE(NULLIF(TRIM(CAST(\"{q_col}\" AS VARCHAR)), ''), 'Unknown')"
+                ),
+                "confidence": 0.92,
+                "rationale": f"Fill missing required values on {target_fld.name} with 'Unknown'",
+            }
+
+    # 3. INVALID_EMAIL_ADDRESS -> CAST(NULL AS VARCHAR) when nullable
+    if any(tok in low for tok in ("invalid_email", "invalid email")):
+        target_fld = hint_field
+        if target_fld is None:
+            target_fld = next(
+                (
+                    f
+                    for f in tgt_schema.fields
+                    if f.name in sample
+                    and (f.semantic_hint == "email" or "email" in f.name.lower())
+                ),
+                None,
+            )
+        if target_fld is not None and target_fld.nullable:
+            return {
+                "target_field": target_fld.name,
+                "repair_sql": "CAST(NULL AS VARCHAR)",
+                "confidence": 0.92,
+                "rationale": f"Clear invalid email value on nullable field {target_fld.name}",
+            }
+
+    # 4. NUMBER_OUTSIDE_VALID_RANGE / xsd:double parse errors -> CAST(NULL AS DOUBLE) when nullable
+    if any(
+        tok in low
+        for tok in (
+            "number_outside_valid_range",
+            "xsd:double",
+            "invalid_number",
+            "invalid input syntax for type",
+            "could not convert",
+        )
+    ):
+        target_fld = hint_field
+        if target_fld is None:
+            target_fld = next(
+                (
+                    f
+                    for f in tgt_schema.fields
+                    if f.name in sample
+                    and f.field_type.value in {"int64", "float64"}
+                    and sample[f.name] is not None
+                ),
+                None,
+            )
+        if target_fld is not None and target_fld.nullable:
+            return {
+                "target_field": target_fld.name,
+                "repair_sql": "CAST(NULL AS DOUBLE)",
+                "confidence": 0.90,
+                "rationale": f"Clear invalid or overflowing numeric value on {target_fld.name}",
+            }
+
+    # 5. INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST -> best picklist option or NULL if nullable
+    if any(
+        tok in low for tok in ("restricted_picklist", "invalid_or_null_for_restricted_picklist")
+    ):
+        target_fld = hint_field
+        if target_fld is None:
+            target_fld = next(
+                (
+                    f
+                    for f in tgt_schema.fields
+                    if f.name in sample
+                    and (f.restricted_picklist or f.picklist_values)
+                    and sample[f.name] is not None
+                ),
+                None,
+            )
+        if target_fld is not None:
+            raw_val = str(sample.get(target_fld.name) or "").strip()
+            q_col = target_fld.name.replace('"', '""')
+            if raw_val and target_fld.picklist_values:
+                best = max(
+                    target_fld.picklist_values,
+                    key=lambda opt: SequenceMatcher(None, raw_val.lower(), opt.lower()).ratio(),
+                )
+                ratio = SequenceMatcher(None, raw_val.lower(), best.lower()).ratio()
+                if ratio >= 0.65:
+                    esc_src = raw_val.replace("'", "''")
+                    esc_dst = best.replace("'", "''")
+                    return {
+                        "target_field": target_fld.name,
+                        "repair_sql": (
+                            f"CASE WHEN TRIM(CAST(\"{q_col}\" AS VARCHAR)) = '{esc_src}' "
+                            f"THEN '{esc_dst}' ELSE NULL END"
+                        ),
+                        "confidence": round(ratio, 3),
+                        "rationale": f"Map {raw_val!r} to allowed picklist choice {best!r}",
+                    }
+            if target_fld.nullable:
+                return {
+                    "target_field": target_fld.name,
+                    "repair_sql": "CAST(NULL AS VARCHAR)",
+                    "confidence": 0.88,
+                    "rationale": f"Clear disallowed picklist value on {target_fld.name}",
+                }
+
+    return None
 
 
 class QuarantineSelfHealer:
@@ -286,6 +500,7 @@ class QuarantineSelfHealer:
             groups.setdefault((rec["entity"], sig), []).append(rec)
 
         proposals: list[SelfHealProposal] = []
+        unrepairable_reasons: list[str] = []
         repair_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
         for (src_entity, sig), recs in groups.items():
             emap = mapping.by_source(src_entity)
@@ -298,20 +513,39 @@ class QuarantineSelfHealer:
             if cache_key in repair_cache:
                 raw_fix = repair_cache[cache_key]
             else:
-                samples = [redact_dict(r["payload"]) for r in recs[:3]]
-                raw_fix = await self.compiler.propose_repair_rule(
-                    entity_schema=tgt_schema,
-                    error_signature=sig,
-                    redacted_samples=samples,
+                raw_fix = _synthesize_deterministic_repair(
+                    tgt_schema=tgt_schema, sig=sig, recs=recs
                 )
+                if raw_fix is None:
+                    samples = [redact_dict(r["payload"]) for r in recs[:3]]
+                    try:
+                        raw_fix = await self.compiler.propose_repair_rule(
+                            entity_schema=tgt_schema,
+                            error_signature=sig,
+                            redacted_samples=samples,
+                        )
+                    except Exception as exc:
+                        unrepairable_reasons.append(
+                            f"{emap.target_entity} ({sig}): {redact_text(str(exc))}"
+                        )
+                        repair_cache[cache_key] = None
+                        continue
                 repair_cache[cache_key] = raw_fix
             if raw_fix is None:
+                unrepairable_reasons.append(f"{emap.target_entity}: no automatic fix for {sig}")
                 continue
             target_field = str(raw_fix["target_field"])
             repair_sql = str(raw_fix["repair_sql"])
             if tgt_schema.get_field(target_field) is None:
+                unrepairable_reasons.append(
+                    f"{emap.target_entity}: unknown target field {target_field!r}"
+                )
                 continue
-            validate_safe_scalar_sql(repair_sql)
+            try:
+                validate_safe_scalar_sql(repair_sql)
+            except ValueError as exc:
+                unrepairable_reasons.append(f"{emap.target_entity}.{target_field}: {exc}")
+                continue
             proposals.append(
                 SelfHealProposal(
                     source_entity=src_entity,
@@ -331,7 +565,11 @@ class QuarantineSelfHealer:
                 )
             )
 
-        plan = SelfHealPlan(run_id=run_id, proposals=proposals)
+        plan = SelfHealPlan(
+            run_id=run_id,
+            proposals=proposals,
+            unrepairable_reasons=unrepairable_reasons,
+        )
         artifact_hash = compute_artifact_hash(plan)
         plan.artifact_hash = artifact_hash
         ledger.save_gate_artifact(

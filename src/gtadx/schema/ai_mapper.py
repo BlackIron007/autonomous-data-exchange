@@ -113,6 +113,66 @@ def is_writable_business_target_field(fld: FieldSchema) -> bool:
     return not (low in _NON_WRITABLE_AUDIT_LOWER or norm in _NON_WRITABLE_AUDIT_LOWER)
 
 
+_PERSON_ONLY_TARGET_NAMES: frozenset[str] = frozenset(
+    {"FirstName", "LastName", "Salutation", "MiddleName", "Suffix"}
+)
+_ORG_ENTITY_TOKENS: frozenset[str] = frozenset(
+    {
+        "organization",
+        "organisation",
+        "company",
+        "account",
+        "accounts",
+        "client",
+        "clients",
+        "vendor",
+        "vendors",
+        "firm",
+        "firms",
+        "enterprise",
+        "business",
+    }
+)
+_PERSON_SOURCE_TOKENS: frozenset[str] = frozenset(
+    {"firstname", "lastname", "givenname", "surname", "salutation", "fullname"}
+)
+_ID_SUFFIX_RE = re.compile(
+    r"(?:^|_)(?:id|pk|code|key|ref|uuid|guid|num|number|no)$", re.IGNORECASE
+)
+
+
+def _source_is_organization_entity(src_ent: EntitySchema | None) -> bool:
+    """Detect business/organization source tables without personal name columns."""
+    if src_ent is None:
+        return False
+    tokens: set[str] = set(_tokenize_field_name(src_ent.name))
+    compact_cols: set[str] = set()
+    for fld in src_ent.fields:
+        if fld.name == "__row_id":
+            continue
+        tokens.update(_tokenize_field_name(fld.name))
+        compact_cols.add(_normalize_col_key(fld.name))
+    has_person_cols = bool(compact_cols & _PERSON_SOURCE_TOKENS) or (
+        "first" in tokens and "last" in tokens
+    )
+    if has_person_cols:
+        return False
+    return bool(tokens & _ORG_ENTITY_TOKENS)
+
+
+def _target_has_writable_name(tgt_ent: EntitySchema | None) -> bool:
+    if tgt_ent is None:
+        return False
+    return any(
+        f.name.lower() == "name" and is_writable_business_target_field(f) for f in tgt_ent.fields
+    )
+
+
+def _is_id_or_code_field_name(name: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return bool(norm and _ID_SUFFIX_RE.search(norm))
+
+
 def _tokenize_field_name(name: str) -> set[str]:
     cleaned = re.sub(r"__(?:c|r|pc|pr)$", "", name, flags=re.IGNORECASE)
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", cleaned)
@@ -129,6 +189,21 @@ def select_prompt_target_fields(
 ) -> list[FieldSchema]:
     """Exclude non-writable/audit target fields and cap >60 targets to highest-value fields."""
     writable = [f for f in tgt_ent.fields if is_writable_business_target_field(f)]
+    if src_ent is not None:
+        if _source_is_organization_entity(src_ent) and _target_has_writable_name(tgt_ent):
+            writable = [
+                f
+                for f in writable
+                if f.field_group != "person_extension" and f.name not in _PERSON_ONLY_TARGET_NAMES
+            ]
+        has_src_fks = bool(src_ent.foreign_keys)
+        if not has_src_fks:
+            src_norm_names = {_normalize_col_key(f.name) for f in src_ent.fields}
+            writable = [
+                f
+                for f in writable
+                if not f.is_reference or _normalize_col_key(f.name) in src_norm_names
+            ]
     if not writable:
         writable = [f for f in tgt_ent.fields if f.name != "__row_id"]
     if len(writable) <= max_fields:
@@ -537,8 +612,12 @@ _SYNONYMS: dict[str, set[str]] = {
     "budget": {"revenue", "amount", "annualrevenue"},
     "client": {"account", "company", "customer"},
     "account": {"client", "company", "customer"},
-    "company": {"account", "client", "organization"},
-    "organization": {"company", "account"},
+    "company": {"account", "client", "organization", "name"},
+    "organization": {"company", "account", "name"},
+    "sector": {"industry"},
+    "industry": {"sector"},
+    "notes": {"description", "remarks", "comment"},
+    "remarks": {"description", "notes", "comment"},
     "first": {"given", "firstname"},
     "given": {"first", "firstname"},
     "last": {"surname", "family", "lastname"},
@@ -549,16 +628,106 @@ _SYNONYMS: dict[str, set[str]] = {
 }
 
 
+def is_compatible_target_field(
+    src_ent: EntitySchema,
+    src_field: FieldSchema,
+    tgt_field: FieldSchema,
+    *,
+    tgt_ent: EntitySchema | None = None,
+    allowed_fk_pairs: set[tuple[str, str]] | None = None,
+    paired_targets_by_source: dict[str, str] | None = None,
+    sample_values: list[Any] | None = None,
+) -> bool:
+    """Enforce hard type, lookup, restricted-picklist, and org/person compatibility checks."""
+    if not is_writable_business_target_field(tgt_field):
+        return False
+
+    # 1. Prevent business/person field mixing on dual entities that expose Name
+    if (
+        _source_is_organization_entity(src_ent)
+        and _target_has_writable_name(tgt_ent)
+        and (
+            tgt_field.field_group == "person_extension"
+            or tgt_field.name in _PERSON_ONLY_TARGET_NAMES
+        )
+    ):
+        return False
+
+    # 2. Reference/lookup fields require a valid FK pairing or exact schema FK alignment
+    if tgt_field.is_reference:
+        if allowed_fk_pairs and (src_field.name, tgt_field.name) in allowed_fk_pairs:
+            return True
+        src_fk = next(
+            (fk for fk in src_ent.foreign_keys if fk.source_field == src_field.name),
+            None,
+        )
+        if src_fk is not None:
+            parent_tgt = (paired_targets_by_source or {}).get(src_fk.target_entity)
+            if not tgt_field.reference_to or (parent_tgt and parent_tgt in tgt_field.reference_to):
+                return True
+        return bool(
+            _normalize_col_key(src_field.name) == _normalize_col_key(tgt_field.name)
+            and _is_id_or_code_field_name(src_field.name)
+        )
+
+    # 3. Restricted picklists never accept surrogate IDs/codes or incompatible scalar types
+    if tgt_field.restricted_picklist:
+        if src_field.is_primary_key or _is_id_or_code_field_name(src_field.name):
+            return False
+        if src_field.field_type in {
+            FieldType.DATE,
+            FieldType.TIMESTAMP_UTC,
+            FieldType.FLOAT64,
+            FieldType.INT64,
+        } and src_field.name.lower() != tgt_field.name.lower():
+            return False
+        s_tokens = set(_tokenize_name(src_field.name))
+        expanded_s = set(s_tokens)
+        for tok in s_tokens:
+            expanded_s |= _SYNONYMS.get(tok, set())
+        t_tokens = set(_tokenize_name(tgt_field.name))
+        target_cov = len(expanded_s & t_tokens) / max(1, len(t_tokens))
+        seq_ratio = SequenceMatcher(
+            None, _normalize_col_key(src_field.name), _normalize_col_key(tgt_field.name)
+        ).ratio()
+        has_hint = bool(
+            src_field.semantic_hint and src_field.semantic_hint == tgt_field.semantic_hint
+        )
+        has_value_overlap = False
+        if sample_values and tgt_field.picklist_values:
+            allowed_low = {v.strip().lower() for v in tgt_field.picklist_values if v.strip()}
+            has_value_overlap = any(
+                str(sv).strip().lower() in allowed_low
+                for sv in sample_values
+                if sv is not None and str(sv).strip() != ""
+            )
+        if target_cov < 0.4 and seq_ratio < 0.55 and not has_hint and not has_value_overlap:
+            return False
+
+    # 4. Never map surrogate ID/code columns to human/company Name targets
+    if (src_field.is_primary_key or _is_id_or_code_field_name(src_field.name)) and (
+        tgt_field.name.lower() in {"name", "firstname", "lastname", "fullname"}
+    ):
+        return False
+
+    # 5. Reject date/timestamp source mapped into numeric or boolean targets
+    return not (
+        src_field.field_type in {FieldType.DATE, FieldType.TIMESTAMP_UTC}
+        and tgt_field.field_type in {FieldType.INT64, FieldType.FLOAT64, FieldType.BOOLEAN}
+    )
+
+
 def _find_fk_preferred_matches(
     src_ent: EntitySchema,
     tgt_ent: EntitySchema,
     paired_targets_by_source: dict[str, str] | None,
     existing_items: list[dict[str, Any]],
     matched_targets: set[str],
-) -> None:
+) -> set[tuple[str, str]]:
     """Deterministically bind confirmed source FK columns to matching target FK columns."""
+    bound_pairs: set[tuple[str, str]] = set()
     if not src_ent.foreign_keys:
-        return
+        return bound_pairs
     used_sources = {str(m.get("source_field", "")) for m in existing_items}
     writable_by_name = {
         f.name: f
@@ -566,7 +735,7 @@ def _find_fk_preferred_matches(
         if is_writable_business_target_field(f) and f.name not in matched_targets
     }
     if not writable_by_name:
-        return
+        return bound_pairs
     writable_by_norm = {_normalize_col_key(k): k for k in writable_by_name}
 
     for fk in src_ent.foreign_keys:
@@ -608,6 +777,7 @@ def _find_fk_preferred_matches(
             matched_targets.add(chosen_tf)
             writable_by_name.pop(chosen_tf, None)
             writable_by_norm = {_normalize_col_key(k): k for k in writable_by_name}
+            bound_pairs.add((fk.source_field, chosen_tf))
             existing_items.append(
                 {
                     "source_field": fk.source_field,
@@ -617,6 +787,7 @@ def _find_fk_preferred_matches(
                     "rationale": f"Foreign-key relationship to parent {parent_tgt}",
                 }
             )
+    return bound_pairs
 
 
 def _deterministic_backfill_fields(
@@ -625,7 +796,10 @@ def _deterministic_backfill_fields(
     *,
     used_sources: set[str],
     used_targets: set[str],
-    min_score: float = 0.45,
+    min_score: float = 0.55,
+    allowed_fk_pairs: set[tuple[str, str]] | None = None,
+    paired_targets_by_source: dict[str, str] | None = None,
+    sample_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Backfill unmapped writable source->target fields deterministically via synonyms/lexicals."""
     out: list[dict[str, Any]] = []
@@ -639,6 +813,7 @@ def _deterministic_backfill_fields(
     for sf in src_ent.fields:
         if sf.name == "__row_id" or sf.is_primary_key or sf.name in used_sources:
             continue
+        col_samples = [r.get(sf.name) for r in (sample_rows or []) if sf.name in r]
         s_tokens = set(_tokenize_name(sf.name))
         expanded_s = set(s_tokens)
         for tok in s_tokens:
@@ -647,6 +822,16 @@ def _deterministic_backfill_fields(
         best_tf: FieldSchema | None = None
         for tf in avail_targets:
             if tf.name in used_targets:
+                continue
+            if not is_compatible_target_field(
+                src_ent,
+                sf,
+                tf,
+                tgt_ent=tgt_ent,
+                allowed_fk_pairs=allowed_fk_pairs,
+                paired_targets_by_source=paired_targets_by_source,
+                sample_values=col_samples,
+            ):
                 continue
             t_tokens = set(_tokenize_name(tf.name))
             target_cov = len(expanded_s & t_tokens) / max(1, len(t_tokens))
@@ -699,15 +884,25 @@ class DeterministicMetadataMapper:
             tgt_ent = target_catalog.entities[best_tgt]
             proposals: list[dict[str, Any]] = []
             used_targets: set[str] = set()
+            ent_samples = redacted_samples.get(src_name, [])
 
             for sf in src_ent.fields:
                 if sf.is_primary_key:
                     continue
+                col_samples = [r.get(sf.name) for r in ent_samples if sf.name in r]
                 s_tokens = set(_tokenize_name(sf.name))
                 best_score = 0.0
                 best_tf = None
                 for tf in tgt_ent.fields:
-                    if tf.read_only or tf.name in used_targets:
+                    if tf.name in used_targets:
+                        continue
+                    if not is_compatible_target_field(
+                        src_ent,
+                        sf,
+                        tf,
+                        tgt_ent=tgt_ent,
+                        sample_values=col_samples,
+                    ):
                         continue
                     t_tokens = set(_tokenize_name(tf.name))
                     expanded_s = set(s_tokens)
@@ -722,7 +917,7 @@ class DeterministicMetadataMapper:
                         best_score = score
                         best_tf = tf
 
-                if best_tf is not None and best_score >= 0.45:
+                if best_tf is not None and best_score >= 0.55:
                     used_targets.add(best_tf.name)
                     proposals.append(
                         {
@@ -1303,6 +1498,7 @@ class AIMetadataCompiler:
             redacted_samples[ent_name] = [redact_dict(r) for r in rows]
 
         prematched_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        allowed_fk_by_pair: dict[tuple[str, str], set[tuple[str, str]]] = {}
         short_circuit_entities: list[dict[str, Any]] = []
         llm_src_entities: dict[str, EntitySchema] = {}
         llm_tgt_entities: dict[str, EntitySchema] = {}
@@ -1325,13 +1521,14 @@ class AIMetadataCompiler:
                 matched_items, matched_targets, coverage = _compute_exact_normalized_matches(
                     src_ent, tgt_ent
                 )
-                _find_fk_preferred_matches(
+                fk_bound = _find_fk_preferred_matches(
                     src_ent,
                     tgt_ent,
                     paired_targets_by_source,
                     matched_items,
                     matched_targets,
                 )
+                allowed_fk_by_pair[(src_name, tgt_ent.name)] = fk_bound
                 prematched_by_pair[(src_name, tgt_ent.name)] = matched_items
                 if coverage >= 0.95 and len(matched_items) >= len(
                     [f for f in src_ent.fields if f.name != "__row_id" and not f.is_primary_key]
@@ -1621,6 +1818,32 @@ class AIMetadataCompiler:
                             tf_name,
                         )
                         continue
+                    src_field_obj = src_ent.get_field(sf_name) if sf_name else None
+                    if (
+                        src_field_obj is not None
+                        and tgt_field_obj is not None
+                        and not is_compatible_target_field(
+                            src_ent,
+                            src_field_obj,
+                            tgt_field_obj,
+                            tgt_ent=tgt_ent,
+                            allowed_fk_pairs=allowed_fk_by_pair.get((src_name, tgt_name)),
+                            paired_targets_by_source=paired_targets_by_source,
+                            sample_values=[
+                                r.get(sf_name)
+                                for r in redacted_samples.get(src_name, [])
+                                if sf_name in r
+                            ],
+                        )
+                    ):
+                        logger.warning(
+                            "Compatibility gate rejected mapping: %s.%s -> %s.%s",
+                            src_name,
+                            sf_name,
+                            tgt_name,
+                            tf_name,
+                        )
+                        continue
                     t_sql = f_item.get("transform_sql")
                     if t_sql:
                         try:
@@ -1693,6 +1916,9 @@ class AIMetadataCompiler:
                 tgt_ent,
                 used_sources=used_src,
                 used_targets=used_tgt,
+                allowed_fk_pairs=allowed_fk_by_pair.get((src_name, tgt_name)),
+                paired_targets_by_source=paired_targets_by_source,
+                sample_rows=redacted_samples.get(src_name, []),
             ):
                 conf = float(bf["confidence"])
                 needs_review = conf < self.confidence_threshold

@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -37,7 +37,6 @@ from gtadx.engine.state import RecordStatus, StateStore, WALAction
 from gtadx.engine.transform import (
     DuckDBTransformer,
     _mask_pii_fields,
-    build_field_expr_sql,
     pad_missing_source_fields,
 )
 from gtadx.hitl.gates import (
@@ -58,12 +57,13 @@ from gtadx.hygiene.normalize import (
     format_auto_clean_summary,
     standardize_table_for_mapping,
 )
+from gtadx.hygiene.readiness import SchemaReadinessValidator
 from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
-from gtadx.schema.ir import EntitySchema, FieldType, MappingSpec, SchemaCatalog
+from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog
 from gtadx.security.redactor import redact_text
 
 
@@ -90,6 +90,35 @@ def get_run_stage_db_path(run_id: str, settings: RuntimeSettings | None = None) 
     cfg = settings or RuntimeSettings.from_env()
     safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_id).strip("._") or "run"
     return cfg.temp_dir / f"run_{safe_id}_stage.duckdb"
+
+
+async def _gather_or_cancel_all(coros: Iterable[Any]) -> list[Any]:
+    """Run coroutines concurrently; cancel & await all siblings before propagating errors."""
+    tasks = [asyncio.create_task(c) for c in coros]
+    if not tasks:
+        return []
+    try:
+        while True:
+            pending_set = [t for t in tasks if not t.done()]
+            if not pending_set:
+                break
+            done, pending = await asyncio.wait(
+                pending_set, return_when=asyncio.FIRST_EXCEPTION
+            )
+            for t in done:
+                if not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None:
+                        for p in pending:
+                            p.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise exc
+        return [t.result() for t in tasks]
+    except asyncio.CancelledError:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def cleanup_run_stage_db(run_id: str, settings: RuntimeSettings | None = None) -> None:
@@ -393,169 +422,22 @@ def build_hygiene_gate_artifact(
     }
 
 
-_EMAIL_FIELD_NAMES = frozenset(
-    {"email", "work_email", "personal_email", "secondary_email", "e_mail"}
-)
-
-
 def profile_clean_table_readiness(
     con: Any,
     *,
     clean_table: str,
     entity_mapping: Any,
     target_schema: EntitySchema,
+    target_entities_in_scope: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run full-dataset DuckDB SQL data-readiness checks against target constraints."""
-    q_table = f'"{clean_table.replace(chr(34), chr(34) * 2)}"'
-    clean_cols = {str(r[1]) for r in con.execute(f"PRAGMA table_info({q_table})").fetchall()}
-    total_row = con.execute(f"SELECT COUNT(*) FROM {q_table}").fetchone()
-    if not total_row or int(total_row[0] or 0) == 0:
-        return []
-
-    tgt_fields_by_name = {f.name: f for f in target_schema.fields}
-    checks: list[tuple[str, str, str, str]] = []
-    seen_checks: set[tuple[str, str]] = set()
-    target_ent = str(entity_mapping.target_entity)
-
-    for fm in entity_mapping.field_mappings:
-        tgt_f = tgt_fields_by_name.get(fm.target_field)
-        if tgt_f is None:
-            continue
-        if fm.mapping_kind != "constant":
-            src_fields = fm.effective_source_fields()
-            if not src_fields or any(sf not in clean_cols for sf in src_fields):
-                continue
-        try:
-            expr_sql = build_field_expr_sql(fm)
-        except Exception:
-            continue
-
-        str_expr = f"TRIM(CAST(({expr_sql}) AS VARCHAR))"
-        is_blank = f"(({expr_sql}) IS NULL OR {str_expr} = '')"
-        non_blank = f"(({expr_sql}) IS NOT NULL AND {str_expr} != '')"
-
-        if (
-            not tgt_f.nullable
-            and tgt_f.writable
-            and not tgt_f.read_only
-            and tgt_f.default is None
-            and (tgt_f.name, "missing_required") not in seen_checks
-        ):
-            seen_checks.add((tgt_f.name, "missing_required"))
-            checks.append(
-                (
-                    tgt_f.name,
-                    "missing_required",
-                    f"CAST(COALESCE(SUM(CASE WHEN {is_blank} THEN 1 ELSE 0 END), 0) AS BIGINT)",
-                    "missing_required",
-                )
-            )
-
-        if (
-            tgt_f.max_length is not None
-            and tgt_f.max_length > 0
-            and tgt_f.field_type == FieldType.STRING
-            and (tgt_f.name, "max_length_exceeded") not in seen_checks
-        ):
-            seen_checks.add((tgt_f.name, "max_length_exceeded"))
-            max_len = int(tgt_f.max_length)
-            checks.append(
-                (
-                    tgt_f.name,
-                    "max_length_exceeded",
-                    "CAST(COALESCE(SUM(CASE WHEN "
-                    f"{non_blank} AND LENGTH(CAST(({expr_sql}) AS VARCHAR)) > {max_len} "
-                    "THEN 1 ELSE 0 END), 0) AS BIGINT)",
-                    f"len:{max_len}",
-                )
-            )
-
-        lower_name = tgt_f.name.lower()
-        is_email_field = tgt_f.semantic_hint == "email" or (
-            tgt_f.field_type == FieldType.STRING
-            and (
-                lower_name in _EMAIL_FIELD_NAMES
-                or lower_name.endswith("email")
-                or lower_name.endswith("email__c")
-            )
-        )
-        if (
-            tgt_f.field_type in (FieldType.INT64, FieldType.FLOAT64)
-            and (tgt_f.name, "invalid_format") not in seen_checks
-        ):
-            seen_checks.add((tgt_f.name, "invalid_format"))
-            checks.append(
-                (
-                    tgt_f.name,
-                    "invalid_format",
-                    "CAST(COALESCE(SUM(CASE WHEN "
-                    f"{non_blank} AND TRY_CAST(CAST(({expr_sql}) AS VARCHAR) AS DOUBLE) IS NULL "
-                    "THEN 1 ELSE 0 END), 0) AS BIGINT)",
-                    "numeric",
-                )
-            )
-        elif is_email_field and (tgt_f.name, "invalid_format") not in seen_checks:
-            seen_checks.add((tgt_f.name, "invalid_format"))
-            checks.append(
-                (
-                    tgt_f.name,
-                    "invalid_format",
-                    "CAST(COALESCE(SUM(CASE WHEN "
-                    f"{non_blank} AND ((NOT REGEXP_MATCHES({str_expr}, "
-                    f"'^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')) OR CONTAINS({str_expr}, '..')) "
-                    "THEN 1 ELSE 0 END), 0) AS BIGINT)",
-                    "email",
-                )
-            )
-
-    if not checks:
-        return []
-
-    counts: list[int] | None = None
-    try:
-        agg_sql = ", ".join(c[2] for c in checks)
-        row = con.execute(f"SELECT {agg_sql} FROM {q_table}").fetchone()
-        if row is not None:
-            counts = [int(v or 0) for v in row]
-    except Exception:
-        counts = None
-
-    if counts is None:
-        counts = []
-        for _, _, agg_expr, _ in checks:
-            try:
-                single_row = con.execute(f"SELECT {agg_expr} FROM {q_table}").fetchone()
-                counts.append(int((single_row[0] if single_row else 0) or 0))
-            except Exception:
-                counts.append(0)
-
-    issues: list[dict[str, Any]] = []
-    for (fld_name, issue_type, _, tag), cnt in zip(checks, counts, strict=True):
-        if cnt <= 0:
-            continue
-        if issue_type == "missing_required":
-            noun = "row is" if cnt == 1 else "rows are"
-            summary = f"{target_ent}.{fld_name}: {cnt} {noun} blank (required by destination)"
-        elif issue_type == "max_length_exceeded":
-            max_len_str = tag.split(":", 1)[1]
-            verb = "row exceeds" if cnt == 1 else "rows exceed"
-            summary = f"{target_ent}.{fld_name}: {cnt} {verb} {max_len_str} characters"
-        elif tag == "email":
-            verb = "row has" if cnt == 1 else "rows have"
-            summary = f"{target_ent}.{fld_name}: {cnt} {verb} invalid email addresses"
-        else:
-            verb = "row has" if cnt == 1 else "rows have"
-            summary = f"{target_ent}.{fld_name}: {cnt} {verb} unparseable numeric values"
-        issues.append(
-            {
-                "entity": target_ent,
-                "field": fld_name,
-                "issue_type": issue_type,
-                "affected_rows": cnt,
-                "summary": summary,
-            }
-        )
-    return issues
+    """Run full-dataset DuckDB SQL data-readiness checks via unified SchemaReadinessValidator."""
+    return SchemaReadinessValidator.profile_staged_table(
+        con,
+        clean_table=clean_table,
+        entity_mapping=entity_mapping,
+        target_schema=target_schema,
+        target_entities_in_scope=target_entities_in_scope,
+    )
 
 
 class MigrationRunner:
@@ -586,6 +468,7 @@ class MigrationRunner:
         self._hygiene_cache: dict[str, dict[str, Any]] = {}
         self._readiness_cache: dict[str, list[dict[str, Any]]] = {}
         self._dirty_veto_runs: set[str] = set()
+        self._readiness_dirty_runs: set[str] = set()
 
     def cleanup_stage(self, run_id: str) -> None:
         """Delete the per-run DuckDB staging database for a finished or evicted run."""
@@ -594,6 +477,7 @@ class MigrationRunner:
         self._hygiene_cache.pop(run_id, None)
         self._readiness_cache.pop(run_id, None)
         self._dirty_veto_runs.discard(run_id)
+        self._readiness_dirty_runs.discard(run_id)
         cleanup_run_stage_db(run_id)
 
     def close(self) -> None:
@@ -1181,11 +1065,9 @@ class MigrationRunner:
                         return idx, src_name, "", 0, msg
 
             if not skip_stage2_profiling:
-                extract_results = await asyncio.gather(
-                    *(
-                        _extract_entity_to_stage(idx_by_source[em.source_entity], em.source_entity)
-                        for em in mapping.entities
-                    )
+                extract_results = await _gather_or_cancel_all(
+                    _extract_entity_to_stage(idx_by_source[em.source_entity], em.source_entity)
+                    for em in mapping.entities
                 )
                 extracted_by_source: dict[str, tuple[int, str, int, str | None]] = {
                     s_name: (e_idx, r_tbl, r_cnt, warn_m)
@@ -1446,6 +1328,7 @@ class MigrationRunner:
 
                 def _compute_and_store_readiness() -> list[dict[str, Any]]:
                     found: list[dict[str, Any]] = []
+                    in_scope_targets = {em_item.target_entity for em_item in mapping.entities}
                     for r_em in mapping.entities:
                         r_idx = idx_by_source[r_em.source_entity]
                         r_clean_tbl = f"clean_{r_idx}"
@@ -1462,6 +1345,7 @@ class MigrationRunner:
                                 clean_table=r_clean_tbl,
                                 entity_mapping=r_em,
                                 target_schema=tgt_sch,
+                                target_entities_in_scope=in_scope_targets,
                             )
                         )
                     stage_con.execute(
@@ -1475,16 +1359,22 @@ class MigrationRunner:
                     readiness_issues = await asyncio.to_thread(_compute_and_store_readiness)
                 self._readiness_cache[active_run_id] = list(readiness_issues)
             else:
-                if active_run_id not in self._readiness_cache:
+                if (
+                    active_run_id not in self._readiness_cache
+                    or active_run_id in self._readiness_dirty_runs
+                ):
+                    force_reprofile = active_run_id in self._readiness_dirty_runs
 
                     def _load_or_compute_readiness() -> list[dict[str, Any]]:
-                        row = stage_con.execute(
-                            "SELECT issues_json FROM _stage_readiness WHERE run_id = ?",
-                            [active_run_id],
-                        ).fetchone()
-                        if row and row[0]:
-                            return list(json.loads(str(row[0])))
+                        if not force_reprofile:
+                            row = stage_con.execute(
+                                "SELECT issues_json FROM _stage_readiness WHERE run_id = ?",
+                                [active_run_id],
+                            ).fetchone()
+                            if row and row[0]:
+                                return list(json.loads(str(row[0])))
                         found: list[dict[str, Any]] = []
+                        in_scope_targets = {em_item.target_entity for em_item in mapping.entities}
                         for r_em in mapping.entities:
                             r_idx = idx_by_source[r_em.source_entity]
                             r_clean_tbl = f"clean_{r_idx}"
@@ -1501,6 +1391,7 @@ class MigrationRunner:
                                     clean_table=r_clean_tbl,
                                     entity_mapping=r_em,
                                     target_schema=tgt_sch,
+                                    target_entities_in_scope=in_scope_targets,
                                 )
                             )
                         stage_con.execute(
@@ -1514,6 +1405,7 @@ class MigrationRunner:
                         self._readiness_cache[active_run_id] = await asyncio.to_thread(
                             _load_or_compute_readiness
                         )
+                    self._readiness_dirty_runs.discard(active_run_id)
 
             self._dirty_veto_runs.discard(active_run_id)
             self._hygiene_cache[active_run_id] = {
@@ -1707,6 +1599,78 @@ class MigrationRunner:
             exec_progress_state = {"done": 0, "rows": 0}
             wave_sem = asyncio.Semaphore(4)
 
+            async def _enrich_parent_alt_fk_maps(
+                *,
+                child_src_schema: EntitySchema,
+                child_entity_map: Any,
+                tgt_fk_field: str,
+                parent_src_name: str,
+                lineage_map: dict[str, str],
+                target_map: dict[str, str],
+            ) -> None:
+                """Index non-PK promoted FK columns (e.g. Excel Client Ref -> __row_id)."""
+                parent_src_schema = source_catalog.entities.get(parent_src_name)
+                if parent_src_schema is None:
+                    return
+                mapped_src_cols = {
+                    sf
+                    for fm in child_entity_map.field_mappings
+                    if fm.target_field == tgt_fk_field
+                    for sf in fm.effective_source_fields()
+                }
+                src_fk = next(
+                    (
+                        sfk
+                        for sfk in child_src_schema.foreign_keys
+                        if sfk.target_entity == parent_src_name
+                        and (not mapped_src_cols or sfk.source_field in mapped_src_cols)
+                    ),
+                    None,
+                )
+                if src_fk is None:
+                    return
+                alt_col = src_fk.target_field
+                if not alt_col or alt_col == parent_src_schema.primary_key:
+                    return
+                p_idx = idx_by_source.get(parent_src_name)
+                if p_idx is None:
+                    return
+                src_tbl = (
+                    f"raw_{p_idx}"
+                    if f"raw_{p_idx}" in existing_tables
+                    else (f"clean_{p_idx}" if f"clean_{p_idx}" in existing_tables else None)
+                )
+                if src_tbl is None:
+                    return
+                pk_q = '"' + parent_src_schema.primary_key.replace('"', '""') + '"'
+                alt_q = '"' + alt_col.replace('"', '""') + '"'
+
+                def _fetch_pairs() -> list[tuple[Any, Any]]:
+                    cols = {
+                        str(r[1])
+                        for r in stage_con.execute(f'PRAGMA table_info("{src_tbl}")').fetchall()
+                    }
+                    if parent_src_schema.primary_key not in cols or alt_col not in cols:
+                        return []
+                    return stage_con.execute(
+                        f'SELECT CAST({pk_q} AS VARCHAR), CAST({alt_q} AS VARCHAR) '
+                        f'FROM "{src_tbl}" WHERE {alt_q} IS NOT NULL'
+                    ).fetchall()
+
+                async with duck_write_lock:
+                    pairs = await asyncio.to_thread(_fetch_pairs)
+                for raw_pk, raw_alt in pairs:
+                    if raw_pk is None or raw_alt is None:
+                        continue
+                    pk_s = str(raw_pk)
+                    alt_s = str(raw_alt)
+                    golden_pk = lineage_map.get(pk_s, pk_s)
+                    lineage_map.setdefault(alt_s, golden_pk)
+                    if golden_pk in target_map:
+                        target_map.setdefault(alt_s, target_map[golden_pk])
+                    elif pk_s in target_map:
+                        target_map.setdefault(alt_s, target_map[pk_s])
+
             async def _run_insert_phase(phase: WritePhase) -> None:
                 entity_map = mapping.by_target(phase.entity)
                 if entity_map is None:
@@ -1745,6 +1709,14 @@ class MigrationRunner:
                         parent_target_maps[psrc] = self.state.lookup_target_ids_map(
                             active_run_id, psrc
                         )
+                    await _enrich_parent_alt_fk_maps(
+                        child_src_schema=src_schema,
+                        child_entity_map=entity_map,
+                        tgt_fk_field=fk.source_field,
+                        parent_src_name=psrc,
+                        lineage_map=parent_lineage_maps[psrc],
+                        target_map=parent_target_maps[psrc],
+                    )
 
                 existing_statuses = self.state.get_record_statuses_map(active_run_id, src_name)
                 write_mode = (
@@ -1810,7 +1782,9 @@ class MigrationRunner:
                                     f"status={parent_status.value})"
                                 )
                                 break
-                            target_parent_id = parent_target_maps.get(psrc, {}).get(p_ref_str)
+                            target_parent_id = parent_target_maps.get(psrc, {}).get(
+                                p_ref_str
+                            ) or parent_target_maps.get(psrc, {}).get(resolved_parent_golden)
                             if target_parent_id is not None:
                                 row[fk.source_field] = _coerce_fk_value(
                                     target_parent_id, tgt_schema, fk.source_field
@@ -2070,6 +2044,8 @@ class MigrationRunner:
                 status_map = self.state.get_record_statuses_map(active_run_id, src_name)
                 self_keymap = self.state.lookup_target_ids_map(active_run_id, src_name)
                 ref_keymaps: dict[str, dict[str, str]] = {}
+                ref_lineages: dict[str, dict[str, str]] = {}
+                child_src_schema = source_catalog.entities[src_name]
                 for df in phase.deferred_fk_fields:
                     fk_edge = next(
                         (fk for fk in tgt_schema.foreign_keys if fk.source_field == df),
@@ -2077,9 +2053,25 @@ class MigrationRunner:
                     )
                     if fk_edge is not None:
                         rmap = mapping.by_target(fk_edge.target_entity)
-                        if rmap is not None and rmap.source_entity not in ref_keymaps:
-                            ref_keymaps[rmap.source_entity] = self.state.lookup_target_ids_map(
-                                active_run_id, rmap.source_entity
+                        if rmap is not None:
+                            if rmap.source_entity not in ref_keymaps:
+                                ref_keymaps[rmap.source_entity] = (
+                                    self.state.lookup_target_ids_map(
+                                        active_run_id, rmap.source_entity
+                                    )
+                                )
+                                ref_lineages[rmap.source_entity] = (
+                                    self.state.get_hygiene_lineage_map(
+                                        active_run_id, rmap.source_entity
+                                    )
+                                )
+                            await _enrich_parent_alt_fk_maps(
+                                child_src_schema=child_src_schema,
+                                child_entity_map=entity_map,
+                                tgt_fk_field=df,
+                                parent_src_name=rmap.source_entity,
+                                lineage_map=ref_lineages[rmap.source_entity],
+                                target_map=ref_keymaps[rmap.source_entity],
                             )
 
                 patch_rows: list[dict[str, Any]] = []
@@ -2173,9 +2165,10 @@ class MigrationRunner:
                 if len(wave) == 1:
                     await _guarded_wave_phase(wave[0])
                 else:
-                    await asyncio.gather(*(_guarded_wave_phase(p) for p in wave))
+                    await _gather_or_cancel_all(_guarded_wave_phase(p) for p in wave)
         finally:
-            stage_con.close()
+            async with duck_write_lock:
+                await asyncio.to_thread(stage_con.close)
 
         # --- Stage 5: Post-Migration Parity Reconciliation & Final State ---
         reconcile_report = await self.reconciler.reconcile(

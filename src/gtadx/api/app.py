@@ -77,6 +77,7 @@ from gtadx.api.models import (
     ProbeErrorDetail,
     PromoteFKRequest,
     PromoteFKResponse,
+    ReadinessQuickFixRequest,
     RegisterConnectionRequest,
     RemoveRuleResponse,
     ResumeRunRequest,
@@ -1143,6 +1144,23 @@ def create_control_plane_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post(
+        "/runs/{run_id}/readiness/quick-fix",
+        response_model=SafetyPreviewResponse,
+        dependencies=auth_dep,
+    )
+    async def quick_fix_readiness(
+        run_id: str,
+        req: ReadinessQuickFixRequest,
+        session_id: str = Depends(_get_session_id),
+    ) -> SafetyPreviewResponse:
+        try:
+            return await mgr.quick_fix_readiness(run_id, req, session_id=session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
     @app.get("/runs/{run_id}/events", dependencies=auth_dep)
     async def get_run_events(
         run_id: str,
@@ -1367,7 +1385,7 @@ def create_control_plane_app(
                     elif ev.seq_no > last_sent:
                         await websocket.send_json(ev.model_dump(mode="json"))
                         last_sent = ev.seq_no
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, asyncio.CancelledError):
             return
 
     return app

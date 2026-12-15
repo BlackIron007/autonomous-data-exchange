@@ -472,6 +472,16 @@ export class LiveEngineTransport implements StudioTransport {
     );
   }
 
+  quickFixReadiness(runId: string, fixes: import("@/types/studio").ReadinessFixItem[]) {
+    return this.request<BlastRadiusReport>(
+      `/runs/${encodeURIComponent(runId)}/readiness/quick-fix`,
+      {
+        method: "POST",
+        body: JSON.stringify({ fixes }),
+      }
+    );
+  }
+
   async approveGate(
     runId: string,
     input: { gate: GateName; approver: string; expected_artifact_hash?: string; notes?: string }

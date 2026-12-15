@@ -505,29 +505,31 @@ async def test_full_dataset_pre_transfer_data_readiness_beyond_sample_window(
             safety = (await client.get("/runs/run-r75/safety-preview", headers=hdrs)).json()
             issues = safety["data_readiness_issues"]
             by_key = {(i["field"], i["issue_type"]): i for i in issues}
-            assert ("LastName", "missing_required") in by_key
-            assert by_key[("LastName", "missing_required")]["affected_rows"] == 1
+            assert ("LastName", "REQUIRED_BLANK") in by_key
+            assert by_key[("LastName", "REQUIRED_BLANK")]["affected_rows"] == 1
+            assert by_key[("LastName", "REQUIRED_BLANK")]["suggested_action"] == "fill_default"
             assert (
                 "Contact.LastName: 1 row is blank"
-                in by_key[("LastName", "missing_required")]["summary"]
+                in by_key[("LastName", "REQUIRED_BLANK")]["summary"]
             )
 
-            assert ("AccountName", "max_length_exceeded") in by_key
-            assert by_key[("AccountName", "max_length_exceeded")]["affected_rows"] == 1
+            assert ("AccountName", "MAX_LENGTH") in by_key
+            assert by_key[("AccountName", "MAX_LENGTH")]["affected_rows"] == 1
+            assert by_key[("AccountName", "MAX_LENGTH")]["suggested_action"] == "truncate"
             assert (
                 "exceeds 255 characters"
-                in by_key[("AccountName", "max_length_exceeded")]["summary"]
+                in by_key[("AccountName", "MAX_LENGTH")]["summary"]
             )
 
-            assert ("Email", "invalid_format") in by_key
-            assert by_key[("Email", "invalid_format")]["affected_rows"] == 1
-            assert "invalid email addresses" in by_key[("Email", "invalid_format")]["summary"]
+            assert ("Email", "INVALID_EMAIL") in by_key
+            assert by_key[("Email", "INVALID_EMAIL")]["affected_rows"] == 1
+            assert "invalid email addresses" in by_key[("Email", "INVALID_EMAIL")]["summary"]
 
-            assert ("AnnualRevenue", "invalid_format") in by_key
-            assert by_key[("AnnualRevenue", "invalid_format")]["affected_rows"] == 1
+            assert ("AnnualRevenue", "INVALID_NUMERIC") in by_key
+            assert by_key[("AnnualRevenue", "INVALID_NUMERIC")]["affected_rows"] == 1
             assert (
                 "unparseable numeric values"
-                in by_key[("AnnualRevenue", "invalid_format")]["summary"]
+                in by_key[("AnnualRevenue", "INVALID_NUMERIC")]["summary"]
             )
     finally:
         mgr.close()

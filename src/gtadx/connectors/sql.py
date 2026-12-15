@@ -97,15 +97,30 @@ class SQLConnector:
                 elif is_auto:
                     seq_name = f"{table_name}_{col_name}_seq"
 
+                col_type_obj = col["type"]
+                raw_len = getattr(col_type_obj, "length", None)
+                raw_prec = getattr(col_type_obj, "precision", None)
+                raw_scale = getattr(col_type_obj, "scale", None)
                 fields.append(
                     FieldSchema(
                         name=col_name,
-                        field_type=_sa_type_to_field_type(col["type"]),
+                        field_type=_sa_type_to_field_type(col_type_obj),
                         nullable=nullable,
                         is_primary_key=is_pk,
                         is_auto_number=is_auto,
                         sequence_name=seq_name,
                         read_only=is_auto,
+                        max_length=(
+                            int(raw_len) if isinstance(raw_len, int) and raw_len > 0 else None
+                        ),
+                        precision=(
+                            int(raw_prec) if isinstance(raw_prec, int) and raw_prec > 0 else None
+                        ),
+                        scale=(
+                            int(raw_scale)
+                            if isinstance(raw_scale, int) and raw_scale >= 0
+                            else None
+                        ),
                         semantic_hint=_infer_semantic_hint(col_name),
                     )
                 )

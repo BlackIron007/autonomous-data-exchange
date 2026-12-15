@@ -119,7 +119,7 @@ def test_xray_10_row_preview_redacts_pii_caps_at_10_and_reports_cell_warnings() 
     assert xray.llm_tokens_at_runtime == 0
     assert xray.rows[0].source_row["ssn"] == "***6789"
     assert "Full_Name__c" in xray.rows[0].cell_warnings
-    assert xray.rows[0].cell_warnings["Full_Name__c"][0].code == "null_into_non_nullable"
+    assert xray.rows[0].cell_warnings["Full_Name__c"][0].code == "REQUIRED_BLANK"
     assert xray.rows[0].cell_warnings["Broken_Col__c"][0].code == "sql_eval_error"
 
 

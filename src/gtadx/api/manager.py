@@ -50,6 +50,7 @@ from gtadx.api.models import (
     ProbeStep,
     PromoteFKRequest,
     PromoteFKResponse,
+    ReadinessQuickFixRequest,
     RegisterConnectionRequest,
     RemoveRuleResponse,
     RuleCompilePreviewRequest,
@@ -115,13 +116,18 @@ from gtadx.engine.self_heal import (
     humanize_quarantine_error,
 )
 from gtadx.engine.state import RecordStatus, StateStore
-from gtadx.engine.transform import build_field_projection_sql, pad_missing_source_fields
-from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
+from gtadx.engine.transform import (
+    build_field_expr_sql,
+    build_field_projection_sql,
+    pad_missing_source_fields,
+)
+from gtadx.hitl.gates import GateDecisionType, GateName, RunState, compute_artifact_hash
 from gtadx.hygiene.dedup import MergeProposal
 from gtadx.hygiene.normalize import (
     cleanse_table,
     standardize_table_for_mapping,
 )
+from gtadx.hygiene.readiness import max_allowed_numeric_magnitude
 from gtadx.hygiene.rule_compiler import (
     BusinessRuleCompiler,
     BusinessRuleEngine,
@@ -136,6 +142,7 @@ from gtadx.schema.ai_mapper import (
     CompiledMappingProposal,
     FieldMappingProposal,
     resolve_dedup_config,
+    validate_safe_scalar_sql,
 )
 from gtadx.schema.ddl_export import generate_target_field_snippets
 from gtadx.schema.fk_forensics import ProposedForeignKeyEdge, RelationshipForensicsAnalyzer
@@ -1729,6 +1736,21 @@ class ControlPlaneManager:
             finally:
                 self._active_runs.discard(run_id)
 
+    async def _await_paused_background_teardown(self, run_id: str) -> None:
+        """Let an already-paused background task finish its finally cleanup before resume."""
+        bg_task = self._background_tasks.get(run_id)
+        if bg_task is None or bg_task.done():
+            return
+        info = self.state.get_run_info(run_id)
+        cur_state = str(info["state"]) if info else ""
+        if cur_state.startswith("AWAITING_") or cur_state in {
+            RunState.QUARANTINE_REVIEW.value,
+            RunState.COMPLETED.value,
+            RunState.FAILED.value,
+        }:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(asyncio.shield(bg_task), timeout=2.0)
+
     async def start_or_resume_run(
         self,
         *,
@@ -1744,6 +1766,7 @@ class ControlPlaneManager:
         existing_owner = self._run_session.get(run_id) or self.state.get_run_session_id(run_id)
         if existing_owner is not None and existing_owner != sid:
             raise KeyError(f"Unknown run_id={run_id!r}")
+        await self._await_paused_background_teardown(run_id)
         bg_task = self._background_tasks.get(run_id)
         if run_id in self._active_runs or (bg_task is not None and not bg_task.done()):
             raise RunConflictError(f"Run {run_id!r} is already executing")
@@ -1783,6 +1806,7 @@ class ControlPlaneManager:
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run configuration for run_id={run_id!r}")
+        await self._await_paused_background_teardown(run_id)
         existing_task = self._background_tasks.get(run_id)
         if (
             run_id in self._active_runs
@@ -2225,7 +2249,21 @@ class ControlPlaneManager:
         self._mappings[mapping_id] = req.mapping
         new_hash: str | None = None
         if req.run_id and req.run_id in self._run_configs:
+            prev_mapping: MappingSpec | None = self._run_configs[req.run_id].get("mapping")
+            if prev_mapping is not None:
+                prev_by_src = {e.source_entity: e for e in prev_mapping.entities}
+                for em in req.mapping.entities:
+                    prev_em = prev_by_src.get(em.source_entity)
+                    if prev_em is not None:
+                        if not em.business_rules and prev_em.business_rules:
+                            em.business_rules = list(prev_em.business_rules)
+                        if not em.excluded_cluster_ids and prev_em.excluded_cluster_ids:
+                            em.excluded_cluster_ids = list(prev_em.excluded_cluster_ids)
+                        if not em.included_cluster_ids and prev_em.included_cluster_ids:
+                            em.included_cluster_ids = list(prev_em.included_cluster_ids)
             self._run_configs[req.run_id]["mapping"] = req.mapping
+            self.runner._readiness_cache.pop(req.run_id, None)
+            self.runner._readiness_dirty_runs.add(req.run_id)
             new_hash = await self._rehash_gate1_for_run(req.run_id)
         return UpdateMappingResponse(
             mapping_id=mapping_id,
@@ -3096,8 +3134,9 @@ class ControlPlaneManager:
         side_effects = await call_inspect_side_effects(target, entities=target_entities)
 
         readiness_raw = self.runner._readiness_cache.get(run_id)
-        if readiness_raw is None:
+        if readiness_raw is None or run_id in self.runner._readiness_dirty_runs:
             stage_db_path = get_run_stage_db_path(run_id, self.settings)
+            force_reprofile = run_id in self.runner._readiness_dirty_runs
             if stage_db_path.exists():
 
                 def _load_or_compute_readiness() -> list[dict[str, Any]]:
@@ -3110,7 +3149,7 @@ class ControlPlaneManager:
                                 "WHERE table_schema = 'main'"
                             ).fetchall()
                         }
-                        if "_stage_readiness" in tbls:
+                        if not force_reprofile and "_stage_readiness" in tbls:
                             r_row = scon.execute(
                                 "SELECT issues_json FROM _stage_readiness WHERE run_id = ?",
                                 [run_id],
@@ -3118,6 +3157,7 @@ class ControlPlaneManager:
                             if r_row and r_row[0]:
                                 return list(json.loads(str(r_row[0])))
                         found: list[dict[str, Any]] = []
+                        in_scope_targets = {em_item.target_entity for em_item in mapping.entities}
                         for idx, r_em in enumerate(mapping.entities, start=1):
                             c_tbl = f"clean_{idx}"
                             tgt_sch = target_catalog.entities.get(r_em.target_entity)
@@ -3129,6 +3169,7 @@ class ControlPlaneManager:
                                     clean_table=c_tbl,
                                     entity_mapping=r_em,
                                     target_schema=tgt_sch,
+                                    target_entities_in_scope=in_scope_targets,
                                 )
                             )
                         return found
@@ -3137,6 +3178,7 @@ class ControlPlaneManager:
 
                 readiness_raw = await asyncio.to_thread(_load_or_compute_readiness)
                 self.runner._readiness_cache[run_id] = list(readiness_raw)
+                self.runner._readiness_dirty_runs.discard(run_id)
 
         estimated_row_counts: dict[str, int] = {}
         hygiene_art = self.runner.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
@@ -3222,11 +3264,342 @@ class ControlPlaneManager:
         return SafetyPreviewResponse(
             run_id=run_id,
             plain_english_summary=summary_items,
+            gate2_artifact_hash=hygiene_art["artifact_hash"] if hygiene_art else None,
             data_readiness_issues=[
                 DataReadinessIssue(**item) for item in (readiness_raw or [])
             ],
             **report.model_dump(),
         )
+
+    async def quick_fix_readiness(
+        self,
+        run_id: str,
+        req: ReadinessQuickFixRequest,
+        *,
+        session_id: str = "default",
+    ) -> SafetyPreviewResponse:
+        """Apply deterministic readiness fixes, refresh staged clean_{idx} & Gate 2/readiness."""
+        sid = self._assert_run_access(run_id, session_id)
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        mapping: MappingSpec = cfg["mapping"]
+        source_catalog = await self.get_catalog(cfg["source_conn_id"], session_id=sid)
+        target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
+
+        prior_g1_decision = self.runner.ledger.has_valid_approval(
+            run_id=run_id,
+            gate=GateName.SCHEMA_APPROVAL,
+            expected_hash=(
+                (self.runner.ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL) or {}).get(
+                    "artifact_hash", ""
+                )
+            ),
+        )
+
+        applied_numeric_clears: set[tuple[str, str]] = set()
+        rules_changed_sources: set[str] = set()
+
+        for fix in req.fixes:
+            em = next(
+                (
+                    e
+                    for e in mapping.entities
+                    if e.target_entity == fix.entity or e.source_entity == fix.entity
+                ),
+                None,
+            )
+            if em is None:
+                continue
+            tgt_schema = target_catalog.entities.get(em.target_entity)
+            tgt_f = tgt_schema.get_field(fix.field) if tgt_schema is not None else None
+            fm = next((m for m in em.field_mappings if m.target_field == fix.field), None)
+            if fm is None:
+                continue
+
+            if fix.action == "unmap_field":
+                em.field_mappings = [m for m in em.field_mappings if m.target_field != fix.field]
+                continue
+
+            if fix.action == "fill_default":
+                default_val = (
+                    fix.default_value
+                    if fix.default_value is not None and fix.default_value != ""
+                    else "Unknown"
+                )
+                fm.default_if_empty = default_val
+                continue
+
+            if fix.action == "truncate":
+                max_len = tgt_f.max_length if tgt_f and tgt_f.max_length else 255
+                inner_expr = build_field_expr_sql(fm.model_copy(update={"default_if_empty": None}))
+                trunc_sql = f"LEFT(CAST(({inner_expr}) AS VARCHAR), {int(max_len)})"
+                validate_safe_scalar_sql(trunc_sql)
+                fm.transform_sql = trunc_sql
+                continue
+
+            if fix.action == "clear_invalid":
+                base_expr = build_field_expr_sql(fm.model_copy(update={"default_if_empty": None}))
+                if fix.issue_type in {"INVALID_NUMERIC", "NUMERIC_OVERFLOW"} or (
+                    tgt_f is not None and tgt_f.field_type in {FieldType.INT64, FieldType.FLOAT64}
+                ):
+                    num_key = (em.source_entity, fix.field)
+                    if num_key in applied_numeric_clears:
+                        continue
+                    applied_numeric_clears.add(num_key)
+                    max_mag = (
+                        max_allowed_numeric_magnitude(tgt_f) if tgt_f is not None else 1e16
+                    )
+                    dbl_expr = f"TRY_CAST(CAST(({base_expr}) AS VARCHAR) AS DOUBLE)"
+                    clear_sql = (
+                        f"CASE WHEN {dbl_expr} IS NOT NULL "
+                        f"AND ISFINITE({dbl_expr}) "
+                        f"AND ABS({dbl_expr}) < {max_mag} "
+                        f"THEN {dbl_expr} ELSE NULL END"
+                    )
+                elif fix.issue_type == "INVALID_EMAIL":
+                    str_e = f"TRIM(CAST(({base_expr}) AS VARCHAR))"
+                    email_rx = "'^[^@\\\\s]+@[^@\\\\s]+\\\\.[^@\\\\s]+$'"
+                    clear_sql = (
+                        f"CASE WHEN REGEXP_MATCHES({str_e}, {email_rx}) "
+                        f"AND NOT CONTAINS({str_e}, '..') THEN {str_e} ELSE NULL END"
+                    )
+                elif fix.issue_type == "INVALID_PICKLIST" and tgt_f and tgt_f.picklist_values:
+                    allowed_sql = ", ".join(
+                        "'" + pv.strip().lower().replace("'", "''") + "'"
+                        for pv in tgt_f.picklist_values
+                        if pv.strip()
+                    )
+                    str_e = f"TRIM(CAST(({base_expr}) AS VARCHAR))"
+                    clear_sql = (
+                        f"CASE WHEN LOWER({str_e}) IN ({allowed_sql}) "
+                        f"THEN {str_e} ELSE NULL END"
+                    )
+                else:
+                    str_e = f"TRIM(CAST(({base_expr}) AS VARCHAR))"
+                    clear_sql = (
+                        f"CASE WHEN REGEXP_MATCHES({str_e}, "
+                        "'^(?:[A-Za-z0-9]{{15}}(?:[A-Za-z0-9]{{3}})?|"
+                        "[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-"
+                        "[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}|\\d+)$') "
+                        f"THEN {str_e} ELSE NULL END"
+                    ).format()
+                validate_safe_scalar_sql(clear_sql)
+                fm.transform_sql = clear_sql
+                continue
+
+            if fix.action == "skip_rows":
+                base_expr = build_field_expr_sql(fm)
+                str_e = f"TRIM(CAST(({base_expr}) AS VARCHAR))"
+                if fix.issue_type == "REQUIRED_BLANK":
+                    cond = f"({base_expr}) IS NULL OR {str_e} = ''"
+                elif fix.issue_type in {"INVALID_NUMERIC", "NUMERIC_OVERFLOW"}:
+                    max_mag = (
+                        max_allowed_numeric_magnitude(tgt_f) if tgt_f is not None else 1e16
+                    )
+                    cond = (
+                        f"({base_expr}) IS NOT NULL AND {str_e} != '' AND "
+                        "(TRY_CAST(CAST(({0}) AS VARCHAR) AS DOUBLE) IS NULL OR "
+                        "ABS(TRY_CAST(CAST(({0}) AS VARCHAR) AS DOUBLE)) >= {1})"
+                    ).format(base_expr, max_mag)
+                else:
+                    cond = f"({base_expr}) IS NOT NULL AND {str_e} != ''"
+                rule_id = f"readiness_skip_{em.target_entity}_{fix.field}_{fix.issue_type}"
+                rule_spec = BusinessRuleSpec(
+                    rule_id=rule_id,
+                    description=(
+                        f"Exclude rows with {fix.issue_type} on {em.target_entity}.{fix.field}"
+                    ),
+                    exclude_where_sql=cond,
+                )
+                em.business_rules = [
+                    r for r in em.business_rules if r.get("rule_id") != rule_id
+                ] + [rule_spec.model_dump(mode="json")]
+                rules_changed_sources.add(em.source_entity)
+
+        stage_db_path = get_run_stage_db_path(run_id, self.settings)
+        if stage_db_path.exists():
+
+            def _refresh_stage_and_readiness() -> tuple[list[dict[str, Any]], int]:
+                scon = open_duckdb(stage_db_path, settings=self.settings)
+                try:
+                    tbls = {
+                        str(r[0])
+                        for r in scon.execute(
+                            "SELECT table_name FROM information_schema.tables "
+                            "WHERE table_schema = 'main'"
+                        ).fetchall()
+                    }
+                    # Rebuild clean_{idx} from raw_{idx} if skip_rows added rules
+                    for idx, r_em in enumerate(mapping.entities, start=1):
+                        if r_em.source_entity not in rules_changed_sources:
+                            continue
+                        raw_tbl_name = f"raw_{idx}"
+                        clean_tbl_name = f"clean_{idx}"
+                        if raw_tbl_name not in tbls:
+                            continue
+                        src_sch = source_catalog.entities[r_em.source_entity]
+                        tgt_sch = target_catalog.entities.get(r_em.target_entity)
+                        raw_tbl = pad_missing_source_fields(
+                            scon.sql(f'SELECT * FROM "{raw_tbl_name}"').to_arrow_table(),
+                            src_sch,
+                        )
+                        excl_cnt = 0
+                        if tgt_sch is not None:
+                            raw_tbl, _ = standardize_table_for_mapping(
+                                raw_tbl,
+                                mapping=r_em,
+                                target_schema=tgt_sch,
+                                source_schema=src_sch,
+                            )
+                        if r_em.business_rules:
+                            r_specs = [
+                                BusinessRuleSpec.model_validate(r) for r in r_em.business_rules
+                            ]
+                            raw_tbl, excl_cnt = self.rule_engine.apply_rules(
+                                table=raw_tbl, rules=r_specs
+                            )
+                        fuzzy_fields, blocking, scope_fields = resolve_dedup_config(
+                            r_em, src_sch, list(raw_tbl.column_names)
+                        )
+                        hints = {
+                            f.name: f.semantic_hint
+                            for f in src_sch.fields
+                            if f.semantic_hint is not None
+                        }
+                        cleansed = cleanse_table(
+                            raw_tbl,
+                            semantic_hints=hints,
+                            match_columns=fuzzy_fields or None,
+                        )
+                        scon.register("_m76_qf_norm", cleansed)
+                        try:
+                            norm_tbl = f"_qf_norm_{idx}"
+                            scon.execute(
+                                f'CREATE OR REPLACE TABLE "{norm_tbl}" '
+                                "AS SELECT * FROM _m76_qf_norm"
+                            )
+                        finally:
+                            scon.unregister("_m76_qf_norm")
+                        dedup_out = self.runner.deduplicator.deduplicate_duckdb(
+                            con=scon,
+                            entity=r_em.source_entity,
+                            source_table=f"_qf_norm_{idx}",
+                            dest_table=clean_tbl_name,
+                            primary_key=src_sch.primary_key,
+                            fuzzy_fields=fuzzy_fields,
+                            blocking_field=blocking,
+                            threshold=r_em.fuzzy_threshold,
+                            excluded_cluster_ids=set(r_em.excluded_cluster_ids) or None,
+                            included_cluster_ids=set(r_em.included_cluster_ids) or None,
+                            exact_scope_fields=scope_fields or None,
+                            entity_schema=src_sch,
+                        )
+                        scon.execute(f'DROP TABLE IF EXISTS "_qf_norm_{idx}"')
+                        self.runner.state.record_hygiene_lineage(
+                            run_id=run_id,
+                            entity=r_em.source_entity,
+                            golden_to_merged=dedup_out.golden_to_merged,
+                        )
+                        if "_stage_meta" in tbls:
+                            merged_cnt = dedup_out.input_row_count - dedup_out.output_row_count
+                            props_ser = json.dumps(
+                                [p.model_dump(mode="json") for p in dedup_out.proposals],
+                                default=str,
+                            )
+                            scon.execute(
+                                """
+                                UPDATE _stage_meta SET
+                                    excluded_rows = ?,
+                                    merged_rows = ?,
+                                    clean_rows = ?,
+                                    proposals_json = ?
+                                WHERE source_entity = ?
+                                """,
+                                [
+                                    excl_cnt,
+                                    merged_cnt,
+                                    dedup_out.output_row_count,
+                                    props_ser,
+                                    r_em.source_entity,
+                                ],
+                            )
+                        tbls.add(clean_tbl_name)
+
+                    in_scope_targets = {em_item.target_entity for em_item in mapping.entities}
+                    found: list[dict[str, Any]] = []
+                    for idx, r_em in enumerate(mapping.entities, start=1):
+                        c_tbl = f"clean_{idx}"
+                        tgt_sch = target_catalog.entities.get(r_em.target_entity)
+                        if tgt_sch is None or c_tbl not in tbls:
+                            continue
+                        found.extend(
+                            profile_clean_table_readiness(
+                                scon,
+                                clean_table=c_tbl,
+                                entity_mapping=r_em,
+                                target_schema=tgt_sch,
+                                target_entities_in_scope=in_scope_targets,
+                            )
+                        )
+                    scon.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS _stage_readiness (
+                            run_id VARCHAR PRIMARY KEY,
+                            issues_json VARCHAR
+                        )
+                        """
+                    )
+                    scon.execute(
+                        "INSERT OR REPLACE INTO _stage_readiness (run_id, issues_json) "
+                        "VALUES (?, ?)",
+                        [run_id, json.dumps(found)],
+                    )
+                    return found, len(found)
+                finally:
+                    scon.close()
+
+            updated_issues, _ = await asyncio.to_thread(_refresh_stage_and_readiness)
+            self.runner._readiness_cache[run_id] = list(updated_issues)
+            self.runner._readiness_dirty_runs.discard(run_id)
+        else:
+            self.runner._readiness_cache.pop(run_id, None)
+            self.runner._readiness_dirty_runs.add(run_id)
+
+        # Keep Gate 1 synchronized (preserving existing prior approval so Stage 3 won't re-pause)
+        new_g1_hash = await self._rehash_gate1_for_run(run_id)
+        if prior_g1_decision is not None and new_g1_hash is not None:
+            self.runner.ledger.record_decision(
+                run_id=run_id,
+                gate=GateName.SCHEMA_APPROVAL,
+                decision=GateDecisionType.APPROVED,
+                approver=prior_g1_decision.approver,
+                artifact_hash=new_g1_hash,
+                notes="Auto-refreshed after Step 3 readiness quick-fix",
+            )
+
+        if rules_changed_sources:
+            await self._rehash_gate2_for_run(run_id)
+        elif run_id in self.runner._hygiene_cache:
+            cached = self.runner._hygiene_cache[run_id]
+            new_art = build_hygiene_gate_artifact(
+                raw_counts=cached["raw_counts"],
+                excluded_by_rule=cached["excluded_by_rule"],
+                merged_duplicates=cached["merged_duplicates"],
+                mapping=mapping,
+                auto_clean_counts=cached["auto_clean_counts"],
+                proposals=cached["proposals"],
+                entity_warnings=cached["entity_warnings"],
+            )
+            new_g2_hash = compute_artifact_hash(new_art)
+            self.runner.ledger.save_gate_artifact(
+                run_id=run_id,
+                gate=GateName.HYGIENE_APPROVAL,
+                artifact_hash=new_g2_hash,
+                artifact_payload=new_art,
+            )
+
+        return await self.get_safety_preview(run_id, session_id=sid)
 
     @staticmethod
     def _fail_probe(

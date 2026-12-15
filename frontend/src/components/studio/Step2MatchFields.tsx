@@ -1058,7 +1058,7 @@ export function Step2MatchFields({
                         : "bg-amber-100 text-amber-800 border border-amber-300"
                     }`}
                   >
-                    · {count} {count === 1 ? "issue" : "issues"}
+                    · {count} {count === 1 ? "issue" : "issues"} on {activeSourceName}
                   </span>
                 );
               })()}

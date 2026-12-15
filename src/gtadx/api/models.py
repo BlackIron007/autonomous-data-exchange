@@ -463,9 +463,37 @@ class DataReadinessIssue(BaseModel):
 
     entity: str
     field: str
-    issue_type: Literal["missing_required", "max_length_exceeded", "invalid_format"]
+    issue_type: Literal[
+        "REQUIRED_BLANK",
+        "MAX_LENGTH",
+        "INVALID_NUMERIC",
+        "NUMERIC_OVERFLOW",
+        "INVALID_EMAIL",
+        "INVALID_PICKLIST",
+        "INVALID_REFERENCE_ID",
+    ]
     affected_rows: int = Field(ge=0)
     summary: str
+    suggested_action: Literal[
+        "fill_default", "truncate", "clear_invalid", "skip_rows", "unmap_field"
+    ] = "clear_invalid"
+    suggested_label: str = "Fix automatically"
+
+
+class ReadinessFixItem(BaseModel):
+    """Single deterministic pre-transfer readiness fix instruction."""
+
+    entity: str
+    field: str
+    issue_type: str
+    action: Literal["fill_default", "truncate", "clear_invalid", "skip_rows", "unmap_field"]
+    default_value: str | None = None
+
+
+class ReadinessQuickFixRequest(BaseModel):
+    """Batch of deterministic readiness fixes applied before Stage 3 execution."""
+
+    fixes: list[ReadinessFixItem] = Field(default_factory=list)
 
 
 class SafetyPreviewResponse(BaseModel):
@@ -483,3 +511,4 @@ class SafetyPreviewResponse(BaseModel):
     data_readiness_issues: list[DataReadinessIssue] = Field(default_factory=list)
     requires_confirmation: bool = True
     plain_english_summary: list[str] = Field(default_factory=list)
+    gate2_artifact_hash: str | None = None

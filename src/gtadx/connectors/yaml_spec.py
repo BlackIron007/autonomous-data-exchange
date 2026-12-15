@@ -229,12 +229,16 @@ class YAMLSpecConnector:
         self._catalog: SchemaCatalog | None = None
         self._catalog_seeded: bool = False
         self._object_meta: dict[str, dict[str, Any]] = {}
+        self._described_cache: dict[str, EntitySchema] = {}
         self._supports_idempotency_key: bool = bool(spec.supports_idempotency_key)
 
     def seed_catalog(self, catalog: SchemaCatalog) -> None:
         """Pre-seed a hydrated SchemaCatalog (avoids re-running discovery/describe HTTP calls)."""
         self._catalog = catalog.model_copy(deep=True)
         self._catalog_seeded = True
+        for name, ent in self._catalog.entities.items():
+            if ent.is_described:
+                self._described_cache[name] = ent.model_copy(deep=True)
 
     def _resolve_entity_spec(self, entity: str) -> YAMLEntitySpec:
         """Resolve an entity's endpoint specs from explicit YAML entities or default_entity."""
@@ -445,6 +449,9 @@ class YAMLSpecConnector:
                 md=self.spec.metadata_discovery,
                 static_entities=entities,
             )
+        for name, cached_ent in self._described_cache.items():
+            if name in entities:
+                entities[name] = cached_ent.model_copy(deep=True)
         self._catalog = SchemaCatalog(
             system_name=self.spec.system_name,
             protocol="yaml_spec",
@@ -586,10 +593,10 @@ class YAMLSpecConnector:
         if md is None or not md.describe_path_template:
             updated: list[EntitySchema] = []
             for name in targets:
-                catalog.entities[name] = catalog.entities[name].model_copy(
-                    update={"is_described": True}
-                )
-                updated.append(catalog.entities[name])
+                described = catalog.entities[name].model_copy(update={"is_described": True})
+                catalog.entities[name] = described
+                self._described_cache[name] = described.model_copy(deep=True)
+                updated.append(described)
             return updated
 
         sem = asyncio.Semaphore(max(1, md.max_concurrent_describes))
@@ -624,6 +631,7 @@ class YAMLSpecConnector:
             if not d_payload:
                 fallback = prev_ent.model_copy(update={"is_described": True})
                 catalog.entities[obj_name] = fallback
+                self._described_cache[obj_name] = fallback.model_copy(deep=True)
                 hydrated_results.append(fallback)
                 continue
 
@@ -631,6 +639,7 @@ class YAMLSpecConnector:
             if not isinstance(parsed_fields, list) or not parsed_fields:
                 fallback = prev_ent.model_copy(update={"is_described": True})
                 catalog.entities[obj_name] = fallback
+                self._described_cache[obj_name] = fallback.model_copy(deep=True)
                 hydrated_results.append(fallback)
                 continue
 
@@ -638,6 +647,11 @@ class YAMLSpecConnector:
             built_fks: list[ForeignKeyEdge] = []
             pk_name = prev_ent.primary_key or "Id"
             ext_id: str | None = None
+            has_standard_name = any(
+                isinstance(fi, dict)
+                and str(fi.get(md.field_name_field) or "").strip() == "Name"
+                for fi in parsed_fields
+            )
             for f_item in parsed_fields:
                 if not isinstance(f_item, dict):
                     continue
@@ -678,7 +692,30 @@ class YAMLSpecConnector:
                     if isinstance(raw_picklist, list)
                     else []
                 )
+                ref_targets_raw = f_item.get("referenceTo")
+                ref_to_list = (
+                    [str(rt or "").strip() for rt in ref_targets_raw if str(rt or "").strip()]
+                    if isinstance(ref_targets_raw, list)
+                    else []
+                )
+                is_reference = low_raw == "reference" or bool(ref_to_list)
+                restricted_picklist = bool(f_item.get("restrictedPicklist", False))
                 max_len = f_item.get("length")
+                raw_prec = (
+                    f_item.get("precision")
+                    if f_item.get("precision") is not None
+                    else f_item.get("digits")
+                )
+                raw_scale = f_item.get("scale")
+                field_group = (
+                    "person_extension"
+                    if has_standard_name
+                    and (
+                        fname.endswith("__pc")
+                        or (fname.startswith("Person") and fname != "Person")
+                    )
+                    else None
+                )
                 built_fields.append(
                     FieldSchema(
                         name=fname,
@@ -692,9 +729,21 @@ class YAMLSpecConnector:
                         read_only=(not createable) or is_pk or is_auto or is_calculated,
                         semantic_hint=_infer_semantic_hint(fname, low_raw),
                         picklist_values=picklist_vals,
+                        restricted_picklist=restricted_picklist,
+                        is_reference=is_reference,
+                        reference_to=ref_to_list,
                         max_length=(
                             int(max_len) if isinstance(max_len, int) and max_len > 0 else None
                         ),
+                        precision=(
+                            int(raw_prec) if isinstance(raw_prec, int) and raw_prec > 0 else None
+                        ),
+                        scale=(
+                            int(raw_scale)
+                            if isinstance(raw_scale, int) and raw_scale >= 0
+                            else None
+                        ),
+                        field_group=field_group,
                         readable=is_readable,
                         compound=is_compound,
                     )
@@ -728,6 +777,7 @@ class YAMLSpecConnector:
                 is_described=True,
             )
             catalog.entities[obj_name] = new_ent
+            self._described_cache[obj_name] = new_ent.model_copy(deep=True)
             hydrated_results.append(new_ent)
 
         return hydrated_results

@@ -790,6 +790,15 @@ export class MockStudioTransport implements StudioTransport {
     };
   }
 
+  async quickFixReadiness(
+    runId: string,
+    _fixes: Array<{ entity: string; field: string; issue_type: string; action: string }>
+  ): Promise<BlastRadiusReport> {
+    this.record("quickFixReadiness", runId, _fixes);
+    const preview = await this.getSafetyPreview(runId);
+    return { ...preview, data_readiness_issues: [] };
+  }
+
   async approveGate(
     runId: string,
     input: { gate: GateName; approver: string; expected_artifact_hash?: string; notes?: string }

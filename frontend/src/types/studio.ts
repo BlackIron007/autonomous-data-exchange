@@ -281,6 +281,11 @@ export interface FieldSchema {
   read_only: boolean;
   default?: string | number | boolean | null;
   semantic_hint?: string | null;
+  picklist_values?: string[];
+  restricted_picklist?: boolean;
+  is_reference?: boolean;
+  reference_to?: string[];
+  max_length?: number | null;
 }
 
 export interface ForeignKeyEdge {
@@ -630,12 +635,29 @@ export interface SequenceFinding {
   recommended_action: string;
 }
 
+export type ReadinessIssueAction =
+  | "fill_default"
+  | "truncate"
+  | "clear_invalid"
+  | "skip_rows"
+  | "unmap_field";
+
 export interface DataReadinessIssue {
   entity: string;
   field: string;
-  issue_type: "missing_required" | "max_length_exceeded" | "invalid_format";
+  issue_type: string;
   affected_rows: number;
   summary: string;
+  suggested_action?: ReadinessIssueAction;
+  suggested_label?: string;
+}
+
+export interface ReadinessFixItem {
+  entity: string;
+  field: string;
+  issue_type: string;
+  action: ReadinessIssueAction;
+  default_value?: string | null;
 }
 
 export interface BlastRadiusReport {
@@ -647,6 +669,7 @@ export interface BlastRadiusReport {
   irreversible_risk_score: number;
   warnings: string[];
   data_readiness_issues?: DataReadinessIssue[];
+  gate2_artifact_hash?: string | null;
 }
 
 export interface QuarantinedRecord {
@@ -682,6 +705,7 @@ export interface SelfHealProposal {
 export interface SelfHealPlan {
   run_id: string;
   proposals: SelfHealProposal[];
+  unrepairable_reasons?: string[];
   artifact_hash: string;
 }
 
@@ -788,6 +812,7 @@ export interface StudioTransport {
   getRunSummary(runId: string): Promise<RunSummary>;
   getGateArtifact(runId: string, gate: GateName): Promise<GateArtifactSnapshot>;
   getSafetyPreview(runId: string): Promise<BlastRadiusReport>;
+  quickFixReadiness?(runId: string, fixes: ReadinessFixItem[]): Promise<BlastRadiusReport>;
   approveGate(
     runId: string,
     input: { gate: GateName; approver: string; expected_artifact_hash?: string; notes?: string }
