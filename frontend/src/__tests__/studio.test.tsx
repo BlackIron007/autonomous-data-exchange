@@ -3749,11 +3749,13 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
 
     fireEvent.click(screen.getByTestId("tab-preview-data"));
     const warnBanner = await screen.findByTestId("preview-warning-banner");
-    expect(warnBanner).toHaveTextContent("1 destination warning found in sample rows");
+    expect(warnBanner).toHaveTextContent(
+      "1 data issue found in sample rows (LastName) — fix row issues in 1 click on Step 3 (Clean & Review), or adjust the column match / blank fallback in Match Fields → Customize."
+    );
     expect(previewSpy).toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("fix-in-match-fields-btn"));
-    expect(await screen.findByTestId("column-filter-issues")).toBeInTheDocument();
+    expect(await screen.findByTestId("column-filter-warnings")).toBeInTheDocument();
     expect(screen.getByTestId("customize-btn-1")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("customize-btn-1"));
@@ -4167,7 +4169,7 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(card).toHaveTextContent("Contact.LastName: 1 row is blank (required by destination)");
     expect(card).toHaveTextContent("Account.Name: 1 row exceeds 255 characters");
     expect(card).toHaveTextContent(
-      "You can fix these in Step 2 now, or proceed and fix paused rows after transfer."
+      "Fix row-level values in 1 click with Auto-Prepare All, adjust column matches or blank fallbacks in Step 2, or proceed and fix paused rows after transfer."
     );
 
     fireEvent.click(screen.getByTestId("fix-in-step2-btn"));
@@ -4858,5 +4860,151 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(optionValues).not.toContain("Id");
     expect(optionValues).not.toContain("CreatedDate");
     assertNoBannedJargonInPrimaryUI(cS2, "M7.8 Step 2 writable target field picker");
+  });
+
+  it("M7.9: DestinationTableCombobox portals menu into document.body and Fix in Match Fields isolates only warning columns", async () => {
+    window.sessionStorage.clear();
+    const transport = new MockStudioTransport();
+
+    // 1. 1-row Step 1 table -> DestinationTableCombobox listbox portals directly to document.body (outside scroll overflow)
+    const { container: cPortal, unmount: unmountPortal } = render(
+      <Step1Connect
+        transport={transport}
+        initialState={{
+          sourceConn: {
+            conn_id: "src_m79",
+            protocol: "file_upload",
+            endpoint_url: "upload://one_sheet.csv",
+            allow_private_network: false,
+          },
+          targetConn: {
+            conn_id: "tgt_m79",
+            protocol: "yaml_profile",
+            endpoint_url: "https://acme.my.salesforce.com",
+            profile_template: "salesforce_bulk_v2",
+            allow_private_network: false,
+          },
+          sourceEntities: [
+            {
+              name: "contacts_upload",
+              primary_key: "id",
+              field_count: 4,
+              fk_count: 0,
+              side_effect_count: 0,
+              row_count: 10,
+            },
+          ],
+          targetEntities: [
+            {
+              name: "Contact",
+              primary_key: "Id",
+              field_count: 12,
+              fk_count: 0,
+              side_effect_count: 0,
+              row_count: 0,
+              writable: true,
+            },
+            {
+              name: "Lead",
+              primary_key: "Id",
+              field_count: 14,
+              fk_count: 0,
+              side_effect_count: 0,
+              row_count: 0,
+              writable: true,
+            },
+          ],
+          targetExportFormat: "xlsx",
+          selectedPairs: [],
+        }}
+        onCompleteStep1={vi.fn()}
+      />
+    );
+
+    const combo = await screen.findByTestId("target-entity-combobox-contacts_upload");
+    fireEvent.focus(combo);
+    const listbox = await screen.findByTestId("target-entity-listbox-contacts_upload");
+    // Must be portaled directly inside document.body, NOT inside the Step1Connect container!
+    expect(listbox.parentElement).toBe(document.body);
+    expect(cPortal.contains(listbox)).toBe(false);
+    expect(listbox.style.position).toBe("fixed");
+    expect(screen.getByTestId("target-entity-option-contacts_upload-Lead")).toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(cPortal, "M7.9 Step 1 portal combobox");
+    unmountPortal();
+
+    // 2. Step 2 Preview warning banner names Email and Fix in Match Fields shows ONLY Email (hiding non-warning Needs review rows)
+    vi.spyOn(transport, "previewMapping").mockResolvedValue({
+      rows: [
+        {
+          row_index: 1,
+          source_row: { FullName: "Aarav", Mail: "bad@@email" },
+          target_row: { FirstName: "Aarav", Email: "bad@@email" },
+          cell_warnings: {
+            Email: [
+              {
+                target_field: "Email",
+                severity: "warning",
+                code: "INVALID_EMAIL",
+                message: "Email format looks invalid",
+              },
+            ],
+          },
+        },
+      ],
+      warning_count: 1,
+      error_count: 0,
+      llm_tokens_at_runtime: 0,
+    });
+
+    const { container: cS2 } = render(
+      <Step2MatchFields
+        transport={transport}
+        runId="run_m79_s2"
+        sourceConnId="src_m79_s2"
+        targetConnId="tgt_m79_s2"
+        initialMappingSpec={{
+          entities: [
+            {
+              source_entity: "contacts_upload",
+              target_entity: "Contact",
+              field_mappings: [
+                {
+                  source_field: "FullName",
+                  target_field: "FirstName",
+                  mapping_kind: "direct",
+                  needs_review: true,
+                },
+                {
+                  source_field: "Mail",
+                  target_field: "Email",
+                  mapping_kind: "direct",
+                  needs_review: false,
+                },
+              ],
+              match_keys: [],
+              fuzzy_match_fields: [],
+              numeric_reconcile_fields: [],
+            },
+          ],
+        }}
+        proposalsByEntity={{}}
+        initialPlan={null}
+        onBack={vi.fn()}
+        onCompleteStep2={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("tab-preview-data"));
+    const banner = await screen.findByTestId("preview-warning-banner");
+    expect(banner).toHaveTextContent(
+      "1 data issue found in sample rows (Email) — fix row issues in 1 click on Step 3 (Clean & Review), or adjust the column match / blank fallback in Match Fields → Customize."
+    );
+
+    fireEvent.click(screen.getByTestId("fix-in-match-fields-btn"));
+    expect(await screen.findByTestId("column-filter-warnings")).toBeInTheDocument();
+    // Only row 1 (Email) is shown; row 0 (FirstName Needs review without warning) is filtered out!
+    expect(screen.queryByTestId("mapping-row-0")).not.toBeInTheDocument();
+    expect(screen.getByTestId("mapping-row-1")).toBeInTheDocument();
+    assertNoBannedJargonInPrimaryUI(cS2, "M7.9 Step 2 Fix in Match Fields warning filter");
   });
 });

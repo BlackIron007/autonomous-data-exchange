@@ -17,6 +17,8 @@ from gtadx.connectors.odata import parse_csdl_metadata
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLSpecConnector
 from gtadx.profiles.loader import load_yaml_profile_spec
+from gtadx.schema.ai_mapper import AIMetadataCompiler, is_compatible_target_field
+from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, SchemaCatalog
 
 
 def _public_dns(host: str, port: int, **kwargs: Any) -> list[Any]:
@@ -273,3 +275,140 @@ def test_m78_oauth_install_url_https_only_exposed_on_providers(tmp_path: Path) -
         )
         assert by_id["hubspot"]["install_url"] is None
         assert by_id["google"]["install_url"] is None
+
+
+@pytest.mark.asyncio
+async def test_m79_id_code_badge_sku_rejected_from_honorific_salutation_targets() -> None:
+    """ID/code/badge/SKU source columns never auto-map onto Salutation/Honorific targets."""
+    src_fields = [
+        FieldSchema(
+            name="emp_no", field_type=FieldType.STRING, nullable=False, is_primary_key=True
+        ),
+        FieldSchema(name="client_id", field_type=FieldType.STRING, nullable=True),
+        FieldSchema(name="vendor_code", field_type=FieldType.STRING, nullable=True),
+        FieldSchema(name="dept_ref", field_type=FieldType.STRING, nullable=True),
+        FieldSchema(name="badge_no", field_type=FieldType.STRING, nullable=True),
+        FieldSchema(name="visitor_badge", field_type=FieldType.STRING, nullable=True),
+        FieldSchema(name="sku", field_type=FieldType.STRING, nullable=True),
+        FieldSchema(name="first_name", field_type=FieldType.STRING, nullable=True),
+        FieldSchema(name="last_name", field_type=FieldType.STRING, nullable=False),
+    ]
+    tgt_fields = [
+        FieldSchema(
+            name="Id",
+            field_type=FieldType.STRING,
+            nullable=False,
+            is_primary_key=True,
+            read_only=True,
+            writable=False,
+        ),
+        FieldSchema(
+            name="Salutation",
+            field_type=FieldType.STRING,
+            nullable=True,
+            restricted_picklist=False,
+            writable=True,
+        ),
+        FieldSchema(
+            name="Honorific",
+            field_type=FieldType.STRING,
+            nullable=True,
+            writable=True,
+        ),
+        FieldSchema(
+            name="Name_Prefix",
+            field_type=FieldType.STRING,
+            nullable=True,
+            writable=True,
+        ),
+        FieldSchema(name="FirstName", field_type=FieldType.STRING, nullable=True, writable=True),
+        FieldSchema(name="LastName", field_type=FieldType.STRING, nullable=False, writable=True),
+    ]
+    src_ent = EntitySchema(name="Leads_Staging", primary_key="emp_no", fields=src_fields)
+    tgt_ent = EntitySchema(name="Lead", primary_key="Id", fields=tgt_fields)
+    src_catalog = SchemaCatalog(
+        system_name="csv", protocol="file_upload", entities={"Leads_Staging": src_ent}
+    )
+    tgt_catalog = SchemaCatalog(
+        system_name="crm", protocol="yaml_profile", entities={"Lead": tgt_ent}
+    )
+
+    honorific_targets = [
+        tgt_ent.get_field("Salutation"),
+        tgt_ent.get_field("Honorific"),
+        tgt_ent.get_field("Name_Prefix"),
+    ]
+    id_badge_sources = (
+        "emp_no",
+        "client_id",
+        "vendor_code",
+        "dept_ref",
+        "badge_no",
+        "visitor_badge",
+        "sku",
+    )
+    for s_name in id_badge_sources:
+        s_fld = src_ent.get_field(s_name)
+        assert s_fld is not None
+        for h_fld in honorific_targets:
+            assert h_fld is not None
+            assert (
+                is_compatible_target_field(src_ent, s_fld, h_fld, tgt_ent=tgt_ent) is False
+            ), f"{s_name} should be blocked from {h_fld.name}"
+
+    class _BadHonorificLLM:
+        async def propose_mappings(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "entities": [
+                    {
+                        "source_entity": "Leads_Staging",
+                        "target_entity": "Lead",
+                        "fields": [
+                            {
+                                "source_fields": ["badge_no"],
+                                "target_field": "Salutation",
+                                "mapping_kind": "direct",
+                                "confidence": 0.9,
+                                "rationale": "Bad guess",
+                            },
+                            {
+                                "source_fields": ["emp_no"],
+                                "target_field": "Honorific",
+                                "mapping_kind": "direct",
+                                "confidence": 0.88,
+                                "rationale": "Bad guess",
+                            },
+                            {
+                                "source_fields": ["first_name"],
+                                "target_field": "FirstName",
+                                "mapping_kind": "direct",
+                                "confidence": 0.99,
+                                "rationale": "Exact match",
+                            },
+                            {
+                                "source_fields": ["last_name"],
+                                "target_field": "LastName",
+                                "mapping_kind": "direct",
+                                "confidence": 0.99,
+                                "rationale": "Exact match",
+                            },
+                        ],
+                    }
+                ]
+            }
+
+    compiler = AIMetadataCompiler(_BadHonorificLLM())  # type: ignore[arg-type]
+    compiled = await compiler.compile_mapping(
+        source_catalog=src_catalog,
+        target_catalog=tgt_catalog,
+        paired_targets_by_source={"Leads_Staging": "Lead"},
+    )
+    mapped_targets = {
+        fm.target_field: fm.source_field
+        for fm in compiled.mapping_spec.entities[0].field_mappings
+    }
+    assert "Salutation" not in mapped_targets
+    assert "Honorific" not in mapped_targets
+    assert "Name_Prefix" not in mapped_targets
+    assert mapped_targets["FirstName"] == "first_name"
+    assert mapped_targets["LastName"] == "last_name"

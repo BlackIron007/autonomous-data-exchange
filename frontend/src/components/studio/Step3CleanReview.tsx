@@ -1168,9 +1168,10 @@ export function Step3CleanReview({
                       type="button"
                       onClick={() => (onFixInStep2 ?? onBack)()}
                       data-testid="fix-in-step2-btn"
+                      title="Open Step 2 (Match Fields) to change column matches or blank fallbacks"
                       className="px-3 py-1 rounded-md border border-gt-amber/60 bg-white text-xs font-semibold text-gt-ink hover:bg-amber-50 shrink-0"
                     >
-                      Edit in Step 2
+                      Adjust column matches (Step 2)
                     </button>
                   </div>
                 </div>
@@ -1204,7 +1205,7 @@ export function Step3CleanReview({
                   })}
                 </ul>
                 <p className="text-[11px] text-gt-slate">
-                  You can fix these in Step 2 now, or proceed and fix paused rows after transfer.
+                  Fix row-level values in 1 click with Auto-Prepare All, adjust column matches or blank fallbacks in Step 2, or proceed and fix paused rows after transfer.
                 </p>
               </div>
               );

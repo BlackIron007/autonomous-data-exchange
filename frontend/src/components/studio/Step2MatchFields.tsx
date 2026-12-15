@@ -62,7 +62,7 @@ interface Step2MatchFieldsProps {
 }
 
 type Step2Tab = "match" | "preview" | "relationships";
-type ColumnFilterMode = "all" | "customized" | "issues";
+type ColumnFilterMode = "all" | "customized" | "issues" | "warnings";
 type PreviewViewMode = "formatted" | "source" | "compare";
 
 const COLUMN_PAGE_SIZE = 25;
@@ -736,7 +736,7 @@ export function Step2MatchFields({
     );
   }, []);
 
-  const { previewWarningCount, previewWarnFields } = useMemo(() => {
+  const { previewWarningCount, previewWarnFields, previewWarnFieldList } = useMemo(() => {
     const warnFields = new Set<string>();
     let totalWarns = 0;
     for (const r of previewData?.rows ?? []) {
@@ -747,8 +747,18 @@ export function Step2MatchFields({
         }
       }
     }
-    return { previewWarningCount: totalWarns, previewWarnFields: warnFields };
+    return {
+      previewWarningCount: totalWarns,
+      previewWarnFields: warnFields,
+      previewWarnFieldList: Array.from(warnFields),
+    };
   }, [previewData]);
+
+  const isRowDataWarning = useCallback(
+    (row: EditableFieldMapping) =>
+      Boolean(row.target_field && previewWarnFields.has(row.target_field)),
+    [previewWarnFields]
+  );
 
   const isRowIssue = useCallback(
     (row: EditableFieldMapping) =>
@@ -768,6 +778,10 @@ export function Step2MatchFields({
     () => activeMappings.filter((r) => isRowIssue(r)).length,
     [activeMappings, isRowIssue]
   );
+  const dataWarnColCount = useMemo(
+    () => activeMappings.filter((r) => isRowDataWarning(r)).length,
+    [activeMappings, isRowDataWarning]
+  );
 
   const filteredMappingEntries = useMemo(() => {
     const needle = columnSearch.trim().toLowerCase();
@@ -775,6 +789,7 @@ export function Step2MatchFields({
     activeMappings.forEach((row, idx) => {
       if (columnFilter === "customized" && !isRowCustomized(row)) return;
       if (columnFilter === "issues" && !isRowIssue(row)) return;
+      if (columnFilter === "warnings" && !isRowDataWarning(row)) return;
       if (needle) {
         const srcText = (
           row.source_fields && row.source_fields.length > 0
@@ -1335,6 +1350,23 @@ export function Step2MatchFields({
                   >
                     Issues ({issueColCount})
                   </button>
+                  {(dataWarnColCount > 0 || columnFilter === "warnings") && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setColumnFilter("warnings");
+                        setColumnPage(0);
+                      }}
+                      data-testid="column-filter-warnings"
+                      className={`px-2.5 py-1 rounded font-medium ${
+                        columnFilter === "warnings"
+                          ? "bg-gt-amber text-gt-ink"
+                          : "text-amber-800 hover:bg-amber-50"
+                      }`}
+                    >
+                      Data warnings ({dataWarnColCount})
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1427,7 +1459,11 @@ export function Step2MatchFields({
                   <div
                     key={`${idx}-${row.target_field}`}
                     data-testid={`mapping-row-${idx}`}
-                    className="px-4 py-3 bg-white space-y-3"
+                    className={`px-4 py-3 space-y-3 ${
+                      isRowDataWarning(row)
+                        ? "bg-amber-50/40 border-l-2 border-l-gt-amber"
+                        : "bg-white"
+                    }`}
                   >
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
                       {/* Source column / summary */}
@@ -1942,7 +1978,11 @@ export function Step2MatchFields({
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-gt-amber shrink-0" strokeWidth={1.75} />
                   <span>
-                    {previewWarningCount} destination warning{previewWarningCount === 1 ? "" : "s"} found in sample rows — set a fallback value in Match Fields {"→"} Customize, or filter them out in Step 3.
+                    {previewWarningCount} data issue{previewWarningCount === 1 ? "" : "s"} found in sample rows
+                    {previewWarnFieldList.length > 0
+                      ? ` (${previewWarnFieldList.join(", ")})`
+                      : ""}{" "}
+                    — fix row issues in 1 click on Step 3 (Clean &amp; Review), or adjust the column match / blank fallback in Match Fields {"→"} Customize.
                   </span>
                 </div>
                 <button
@@ -1950,7 +1990,9 @@ export function Step2MatchFields({
                   data-testid="fix-in-match-fields-btn"
                   onClick={() => {
                     setActiveTab("match");
-                    setColumnFilter(issueColCount > 0 ? "issues" : "all");
+                    setColumnSearch("");
+                    setColumnPage(0);
+                    setColumnFilter(dataWarnColCount > 0 ? "warnings" : "all");
                   }}
                   className="px-3 py-1.5 rounded-md border border-gt-amber/60 bg-white text-xs font-semibold text-gt-ink hover:bg-amber-50 shrink-0"
                 >

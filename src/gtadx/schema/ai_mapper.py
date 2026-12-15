@@ -168,9 +168,33 @@ def _target_has_writable_name(tgt_ent: EntitySchema | None) -> bool:
     )
 
 
+_HONORIFIC_TARGET_KEYS = {"salutation", "honorific", "nameprefix", "honorifictitle"}
+
+
 def _is_id_or_code_field_name(name: str) -> bool:
     norm = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
     return bool(norm and _ID_SUFFIX_RE.search(norm))
+
+
+def _is_identifier_or_badge_source(src_field: FieldSchema) -> bool:
+    """Detect ID, code, ref, SKU, or badge source columns."""
+    if src_field.is_primary_key or _is_id_or_code_field_name(src_field.name):
+        return True
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", src_field.name).lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", spaced) if t]
+    return any(tok == "sku" or tok.startswith("badge") for tok in tokens)
+
+
+def _is_honorific_target_field(name: str) -> bool:
+    """Detect personal honorific/salutation/name-prefix target fields."""
+    norm = _normalize_col_key(name)
+    tokens = _tokenize_field_name(name)
+    return (
+        norm in _HONORIFIC_TARGET_KEYS
+        or "salutation" in tokens
+        or "honorific" in tokens
+        or {"name", "prefix"}.issubset(tokens)
+    )
 
 
 def _tokenize_field_name(name: str) -> set[str]:
@@ -708,6 +732,10 @@ def is_compatible_target_field(
     if (src_field.is_primary_key or _is_id_or_code_field_name(src_field.name)) and (
         tgt_field.name.lower() in {"name", "firstname", "lastname", "fullname"}
     ):
+        return False
+
+    # 4b. Never auto-map ID/code/badge/SKU columns to personal honorific/salutation fields
+    if _is_identifier_or_badge_source(src_field) and _is_honorific_target_field(tgt_field.name):
         return False
 
     # 5. Reject date/timestamp source mapped into numeric or boolean targets

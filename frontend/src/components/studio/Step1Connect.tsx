@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   ArrowRight,
@@ -423,8 +424,57 @@ function DestinationTableCombobox({
   const [query, setQuery] = useState("");
   const [remoteResults, setRemoteResults] = useState<EntityListItem[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [coords, setCoords] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    flipUp: boolean;
+  } | null>(null);
   const debounceRef = useRef<number | null>(null);
   const searchGenRef = useRef(0);
+  const triggerRef = useRef<HTMLDivElement | null>(null);
+  const listboxRef = useRef<HTMLDivElement | null>(null);
+
+  const updatePosition = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el || typeof window === "undefined") return;
+    const rect = el.getBoundingClientRect();
+    const menuWidth = Math.max(230, rect.width || 230);
+    const viewportH = window.innerHeight || 800;
+    const viewportW = window.innerWidth || 1280;
+    const spaceBelow = viewportH - rect.bottom;
+    const flipUp = spaceBelow < 240 && rect.top > 240;
+    const rawLeft = rect.right > 0 ? rect.right - menuWidth : rect.left;
+    const clampedLeft = Math.max(8, Math.min(rawLeft, viewportW - menuWidth - 8));
+    setCoords({
+      top: flipUp ? rect.top - 4 : rect.bottom + 4,
+      left: clampedLeft,
+      width: menuWidth,
+      flipUp,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    updatePosition();
+    const onResize = () => updatePosition();
+    const onOutsideMouseDown = (ev: MouseEvent) => {
+      const targetNode = ev.target as Node | null;
+      if (!targetNode) return;
+      if (triggerRef.current?.contains(targetNode)) return;
+      if (listboxRef.current?.contains(targetNode)) return;
+      setOpen(false);
+      setQuery("");
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onResize, true);
+    document.addEventListener("mousedown", onOutsideMouseDown);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onResize, true);
+      document.removeEventListener("mousedown", onOutsideMouseDown);
+    };
+  }, [open, updatePosition]);
 
   useEffect(() => {
     return () => {
@@ -494,8 +544,89 @@ function DestinationTableCombobox({
   }
   const filteredOptions = Array.from(mergedMap.values());
 
+  const menuContent =
+    open && !disabled ? (
+      <div
+        ref={listboxRef}
+        role="listbox"
+        data-testid={`target-entity-listbox-${sourceEntityName}`}
+        style={
+          coords
+            ? coords.flipUp
+              ? {
+                  position: "fixed",
+                  bottom: Math.max(8, (typeof window !== "undefined" ? window.innerHeight : 800) - coords.top),
+                  left: coords.left,
+                  width: coords.width,
+                }
+              : {
+                  position: "fixed",
+                  top: coords.top,
+                  left: coords.left,
+                  width: coords.width,
+                }
+            : { position: "fixed", top: 0, left: 0, minWidth: 230 }
+        }
+        className="fixed z-50 max-h-64 overflow-y-auto bg-white border border-gt-border rounded-md shadow-lg divide-y divide-gt-border/60 text-xs"
+      >
+        {value && !needle && (
+          <button
+            type="button"
+            role="option"
+            aria-selected={false}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onChange("");
+              setOpen(false);
+              setQuery("");
+              setRemoteResults(null);
+            }}
+            className="w-full text-left px-3 py-1.5 text-gt-slate hover:bg-gt-canvas"
+          >
+            Clear selection
+          </button>
+        )}
+        {searching && (
+          <div className="px-3 py-1.5 text-[11px] text-gt-slate flex items-center gap-1.5">
+            <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
+            <span>Searching tables...</span>
+          </div>
+        )}
+        {filteredOptions.length === 0 && !searching ? (
+          <div className="px-3 py-2 text-gt-slate">No matching destination tables</div>
+        ) : (
+          filteredOptions.slice(0, 100).map((opt) => (
+            <button
+              key={opt.name}
+              type="button"
+              role="option"
+              aria-selected={opt.name === value}
+              data-testid={`target-entity-option-${sourceEntityName}-${opt.name}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                onChange(opt.name);
+                setOpen(false);
+                setQuery("");
+                setRemoteResults(null);
+              }}
+              className={`w-full text-left px-3 py-1.5 hover:bg-purple-50 flex items-center justify-between gap-2 ${
+                opt.name === value ? "bg-purple-50/80 font-semibold text-gt-purpleDark" : "text-gt-ink"
+              }`}
+            >
+              <span className="truncate">{opt.name}</span>
+              {opt.field_count > 0 && (
+                <span className="text-[10px] text-gt-slate shrink-0">
+                  {opt.field_count} cols
+                </span>
+              )}
+            </button>
+          ))
+        )}
+      </div>
+    ) : null;
+
   return (
-    <div className="relative min-w-[210px]">
+    <div ref={triggerRef} className="relative min-w-[210px]">
       <div className="relative flex items-center">
         <input
           type="text"
@@ -509,12 +640,14 @@ function DestinationTableCombobox({
           placeholder="Select destination table..."
           onFocus={() => {
             if (disabled) return;
+            updatePosition();
             setOpen(true);
             setQuery("");
             setRemoteResults(null);
           }}
           onChange={(e) => {
             const nextVal = e.target.value;
+            updatePosition();
             setOpen(true);
             setQuery(nextVal);
             triggerRemoteSearch(nextVal);
@@ -551,67 +684,7 @@ function DestinationTableCombobox({
         />
       </div>
 
-      {open && !disabled && (
-        <div
-          role="listbox"
-          data-testid={`target-entity-listbox-${sourceEntityName}`}
-          className="absolute right-0 z-30 mt-1 w-full min-w-[230px] max-h-56 overflow-y-auto bg-white border border-gt-border rounded-md shadow-lg divide-y divide-gt-border/60 text-xs"
-        >
-          {value && !needle && (
-            <button
-              type="button"
-              role="option"
-              aria-selected={false}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                onChange("");
-                setOpen(false);
-                setQuery("");
-                setRemoteResults(null);
-              }}
-              className="w-full text-left px-3 py-1.5 text-gt-slate hover:bg-gt-canvas"
-            >
-              Clear selection
-            </button>
-          )}
-          {searching && (
-            <div className="px-3 py-1.5 text-[11px] text-gt-slate flex items-center gap-1.5">
-              <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
-              <span>Searching tables...</span>
-            </div>
-          )}
-          {filteredOptions.length === 0 && !searching ? (
-            <div className="px-3 py-2 text-gt-slate">No matching destination tables</div>
-          ) : (
-            filteredOptions.slice(0, 100).map((opt) => (
-              <button
-                key={opt.name}
-                type="button"
-                role="option"
-                aria-selected={opt.name === value}
-                data-testid={`target-entity-option-${sourceEntityName}-${opt.name}`}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  onChange(opt.name);
-                  setOpen(false);
-                  setQuery("");
-                  setRemoteResults(null);
-                }}
-                className={`w-full text-left px-3 py-1.5 hover:bg-purple-50 flex items-center justify-between gap-2 ${
-                  opt.name === value ? "bg-purple-50/80 font-semibold text-gt-purpleDark" : "text-gt-ink"
-                }`}
-              >
-                <span className="truncate">{opt.name}</span>
-                {opt.field_count > 0 && (
-                  <span className="text-[10px] text-gt-slate shrink-0">
-                    {opt.field_count} cols
-                  </span>
-                )}
-              </button>
-            ))
-          )}
-        </div>
-      )}
+      {menuContent && (typeof document !== "undefined" ? createPortal(menuContent, document.body) : menuContent)}
     </div>
   );
 }
