@@ -1342,15 +1342,27 @@ def create_control_plane_app(
     async def rollback_run(
         run_id: str,
         req: RollbackRequest,
+        background: bool = Query(default=False),
         session_id: str = Depends(_get_session_id),
-    ) -> dict[str, Any]:
+    ) -> Any:
         try:
+            is_bg = bool(req.background or background)
+            if is_bg:
+                payload = await mgr.start_rollback_background(
+                    run_id,
+                    confirm_sequence_gaps=req.confirm_sequence_gaps,
+                    session_id=session_id,
+                )
+                status_code = 202 if payload.get("status") == "ROLLING_BACK" else 200
+                return JSONResponse(status_code=status_code, content=payload)
             res = await mgr.rollback_run(
                 run_id,
                 confirm_sequence_gaps=req.confirm_sequence_gaps,
                 session_id=session_id,
             )
             return res.model_dump(mode="json")
+        except RunConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

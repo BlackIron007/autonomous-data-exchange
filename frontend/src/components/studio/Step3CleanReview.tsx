@@ -118,6 +118,40 @@ function renderDiffPills(
   );
 }
 
+function sanitizeRuleError(
+  err: unknown,
+  fallback: string
+): { summary: string; technical: string | null } {
+  const raw = err instanceof Error ? err.message.trim() : "";
+  if (!raw) return { summary: fallback, technical: null };
+  const hasSqlDetails =
+    /\b(BinderException|ParserException|ConversionException|CatalogException|Invalid DuckDB|COALESCE|TRY_CAST|VARCHAR|DOUBLE|BOOLEAN|SELECT|WHERE|FROM|LINE\s+\d+|Cannot mix values)\b/i.test(
+      raw
+    );
+  if (hasSqlDetails) {
+    if (/not found|unknown field|referenced column/i.test(raw)) {
+      return {
+        summary:
+          "That rule referenced a column that could not be matched on this table. Try using the exact column name from your spreadsheet or database.",
+        technical: raw,
+      };
+    }
+    if (/cannot mix values|conversion|type/i.test(raw)) {
+      return {
+        summary:
+          "That rule could not compare the selected column values cleanly. Try rephrasing the condition in plain English.",
+        technical: raw,
+      };
+    }
+    return {
+      summary:
+        "Could not compile that cleanup rule for this table. Try rephrasing it more simply (for example, \"Remove rows where Status is Completed\").",
+      technical: raw,
+    };
+  }
+  return splitErrorMessage(err, fallback);
+}
+
 export function Step3CleanReview({
   transport,
   runId,
@@ -153,7 +187,10 @@ export function Step3CleanReview({
   const [rulePreview, setRulePreview] = useState<RuleCompilePreviewResponse | null>(null);
   const [ruleBusy, setRuleBusy] = useState(false);
   const [ruleStatus, setRuleStatus] = useState<string | null>(null);
-  const [ruleError, setRuleError] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<{
+    summary: string;
+    technical: string | null;
+  } | null>(null);
 
   // Approve & start transfer
   const [starting, setStarting] = useState(false);
@@ -230,9 +267,7 @@ export function Step3CleanReview({
       setRulePreview(res);
     } catch (err) {
       setRulePreview(null);
-      setRuleError(
-        err instanceof Error ? err.message : "Could not preview that cleanup rule."
-      );
+      setRuleError(sanitizeRuleError(err, "Could not preview that cleanup rule."));
     } finally {
       setRuleBusy(false);
     }
@@ -266,7 +301,7 @@ export function Step3CleanReview({
         setAutoCleanSummary(hygieneGate.payload.auto_clean_summary);
       }
     } catch (err) {
-      setRuleError(err instanceof Error ? err.message : "Could not apply rule.");
+      setRuleError(sanitizeRuleError(err, "Could not apply rule."));
     } finally {
       setRuleBusy(false);
     }
@@ -297,7 +332,7 @@ export function Step3CleanReview({
       );
     } catch (err) {
       setExcludedClusterIds(excludedClusterIds);
-      setRuleError(err instanceof Error ? err.message : "Could not update duplicate selection.");
+      setRuleError(sanitizeRuleError(err, "Could not update duplicate selection."));
     } finally {
       setMergeBusy(false);
     }
@@ -353,7 +388,7 @@ export function Step3CleanReview({
       const updatedSafety = await transport.getSafetyPreview(runId).catch(() => null);
       if (updatedSafety) setSafety(updatedSafety);
     } catch (err) {
-      setRuleError(err instanceof Error ? err.message : "Could not remove rule.");
+      setRuleError(sanitizeRuleError(err, "Could not remove rule."));
     } finally {
       setRuleBusy(false);
     }
@@ -383,7 +418,7 @@ export function Step3CleanReview({
       );
     } catch (err) {
       setExcludedClusterIds(prevExcluded);
-      setRuleError(err instanceof Error ? err.message : "Could not update duplicate selection.");
+      setRuleError(sanitizeRuleError(err, "Could not update duplicate selection."));
     } finally {
       setMergeBusy(false);
     }
@@ -928,9 +963,27 @@ export function Step3CleanReview({
         </div>
 
         {ruleError && (
-          <div className="border border-gt-coral/60 bg-red-50/60 rounded-md p-3 text-xs text-gt-ink flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-gt-coral shrink-0" strokeWidth={1.75} />
-            <span>{ruleError}</span>
+          <div
+            data-testid="rule-error-banner"
+            className="border border-gt-coral/60 bg-red-50/60 rounded-md p-3 text-xs text-gt-ink space-y-1.5"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-gt-coral shrink-0 mt-0.5" strokeWidth={1.75} />
+              <span>{ruleError.summary}</span>
+            </div>
+            {ruleError.technical && (
+              <details className="pl-6 text-[11px] text-gt-slate">
+                <summary className="cursor-pointer font-medium hover:text-gt-ink">
+                  Show technical details
+                </summary>
+                <pre
+                  data-testid="rule-error-tech-detail"
+                  className="mt-1.5 p-2 rounded bg-white border border-gt-border font-mono text-[11px] whitespace-pre-wrap break-all"
+                >
+                  {ruleError.technical}
+                </pre>
+              </details>
+            )}
           </div>
         )}
 

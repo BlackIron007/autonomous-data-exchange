@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import date, datetime
 from typing import Any, Literal
 
@@ -12,7 +12,11 @@ import pyarrow as pa
 import sqlalchemy as sa
 from sqlalchemy import MetaData, Table, create_engine, inspect, text
 
-from gtadx.connectors.base import WriteOperationResult, filter_writable_batch_columns
+from gtadx.connectors.base import (
+    CompensateBatchResult,
+    WriteOperationResult,
+    filter_writable_batch_columns,
+)
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -314,27 +318,131 @@ class SQLConnector:
                     )
         return results
 
+    async def compensate_batch(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_ids: list[str],
+        patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
+        on_chunk_done: Callable[[list[str], dict[str, str]], None] | None = None,
+    ) -> CompensateBatchResult:
+        """Delete or unpatch SQL rows in parameterized IN chunks (<= 500 IDs/chunk)."""
+        clean_ids = list(dict.fromkeys(str(i) for i in target_ids if str(i)))
+        if not clean_ids:
+            return CompensateBatchResult()
+
+        metadata = MetaData()
+        table = Table(entity, metadata, autoload_with=self._engine)
+        pk_cols = [c.name for c in table.primary_key.columns]
+        pk_col = pk_cols[0] if pk_cols else "id"
+        is_int_pk = isinstance(
+            table.c[pk_col].type, (sa.Integer, sa.BigInteger, sa.SmallInteger)
+        )
+
+        def _coerce_id(raw: str) -> tuple[bool, Any]:
+            if is_int_pk:
+                try:
+                    return True, int(raw)
+                except ValueError:
+                    return False, raw
+            return True, raw
+
+        succeeded_ids: list[str] = []
+        failed_errors: dict[str, str] = {}
+        chunk_size = 500
+
+        if action == "delete":
+            for start in range(0, len(clean_ids), chunk_size):
+                raw_chunk = clean_ids[start : start + chunk_size]
+                typed_chunk: list[Any] = []
+                for rid in raw_chunk:
+                    valid, val = _coerce_id(rid)
+                    if valid:
+                        typed_chunk.append(val)
+                chunk_ok: list[str] = []
+                chunk_err: dict[str, str] = {}
+                try:
+                    if typed_chunk:
+                        with self._engine.begin() as conn:
+                            conn.execute(table.delete().where(table.c[pk_col].in_(typed_chunk)))
+                    # 0 rows deleted is idempotent success (already absent in destination)
+                    chunk_ok = list(raw_chunk)
+                except Exception as exc:
+                    err_txt = str(exc)
+                    chunk_err = {rid: err_txt for rid in raw_chunk}
+                succeeded_ids.extend(chunk_ok)
+                failed_errors.update(chunk_err)
+                if on_chunk_done is not None:
+                    on_chunk_done(chunk_ok, chunk_err)
+        elif action == "patch_null":
+            grouped: dict[tuple[str, ...], list[str]] = {}
+            for rid in clean_ids:
+                pf = (patch_fields_by_id or {}).get(rid) or {}
+                if not pf:
+                    succeeded_ids.append(rid)
+                    continue
+                grouped.setdefault(tuple(sorted(pf.keys())), []).append(rid)
+            for cols_key, group_ids in grouped.items():
+                null_updates = dict.fromkeys(cols_key, None)
+                for start in range(0, len(group_ids), chunk_size):
+                    raw_chunk = group_ids[start : start + chunk_size]
+                    typed_chunk = []
+                    for rid in raw_chunk:
+                        valid, val = _coerce_id(rid)
+                        if valid:
+                            typed_chunk.append(val)
+                    chunk_ok = []
+                    chunk_err = {}
+                    try:
+                        if typed_chunk:
+                            with self._engine.begin() as conn:
+                                conn.execute(
+                                    table.update()
+                                    .where(table.c[pk_col].in_(typed_chunk))
+                                    .values(**null_updates)
+                                )
+                        chunk_ok = list(raw_chunk)
+                    except Exception as exc:
+                        err_txt = str(exc)
+                        chunk_err = {rid: err_txt for rid in raw_chunk}
+                    succeeded_ids.extend(chunk_ok)
+                    failed_errors.update(chunk_err)
+                    if on_chunk_done is not None:
+                        on_chunk_done(chunk_ok, chunk_err)
+
+        return CompensateBatchResult(succeeded_ids=succeeded_ids, failed_errors=failed_errors)
+
     async def compensate(
         self,
         entity: str,
         *,
         action: Literal["delete", "patch_null"],
-        target_id: str,
+        target_id: str | None = None,
+        target_ids: list[str] | None = None,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
-        """Delete inserted SQL row or null out cyclic FK columns."""
-        metadata = MetaData()
-        table = Table(entity, metadata, autoload_with=self._engine)
-        pk_cols = [c.name for c in table.primary_key.columns]
-        pk_col = pk_cols[0] if pk_cols else "id"
-        with self._engine.begin() as conn:
-            if action == "patch_null" and patch_fields:
-                null_updates = dict.fromkeys(patch_fields, None)
-                conn.execute(
-                    table.update().where(table.c[pk_col] == target_id).values(**null_updates)
-                )
-            elif action == "delete":
-                conn.execute(table.delete().where(table.c[pk_col] == target_id))
+    ) -> CompensateBatchResult | None:
+        """Delete inserted SQL row(s) or null out cyclic FK columns idempotently."""
+        if target_ids is not None:
+            return await self.compensate_batch(
+                entity,
+                action=action,
+                target_ids=target_ids,
+                patch_fields_by_id=(
+                    {str(tid): patch_fields for tid in target_ids} if patch_fields else None
+                ),
+            )
+        if target_id is None:
+            return None
+        res = await self.compensate_batch(
+            entity,
+            action=action,
+            target_ids=[target_id],
+            patch_fields_by_id=({target_id: patch_fields} if patch_fields else None),
+        )
+        if res.failed_errors:
+            raise RuntimeError(next(iter(res.failed_errors.values())))
+        return None
 
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
         """Count verified destination rows for this run's target_ids via parameterized SQL IN."""

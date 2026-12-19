@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import secrets
@@ -17,8 +18,11 @@ from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     BatchAtomicFailureError,
     BatchRetryableError,
+    CompensateBatchResult,
     WriteOperationResult,
     filter_writable_batch_columns,
+    is_idempotent_absent_response,
+    is_idempotent_delete_error_code,
 )
 from gtadx.connectors.http_resilience import (
     is_idempotency_unsupported_response,
@@ -904,35 +908,130 @@ class ODataConnector:
         extra_headers["Content-Type"] = content_type
         return await self._request("POST", "/$batch", content=raw_bytes, headers=extra_headers)
 
-    async def compensate(
+    async def _compensate_one(
         self,
         entity: str,
+        key_fields: list[str],
         *,
         action: Literal["delete", "patch_null"],
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
-        catalog = self._catalog or await self.discover_schema()
-        key_fields = catalog.entities[entity].effective_key_fields()
         key_path = _format_odata_key_segment(target_id, key_fields)
-        extra_headers: dict[str, str] = {}
-        csrf = await self._ensure_csrf_token()
-        if csrf:
-            extra_headers["x-csrf-token"] = csrf
-
+        hdrs = dict(extra_headers or {})
         if action == "patch_null" and patch_fields:
             resp = await self._request(
                 "PATCH",
                 f"/{entity}({key_path})",
                 json=dict.fromkeys(patch_fields, None),
-                headers=extra_headers,
+                headers=hdrs,
             )
-            if resp.status_code not in {200, 204, 404}:
+            if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
         elif action == "delete":
-            resp = await self._request("DELETE", f"/{entity}({key_path})", headers=extra_headers)
-            if resp.status_code not in {200, 204, 404}:
+            resp = await self._request("DELETE", f"/{entity}({key_path})", headers=hdrs)
+            if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
+
+    async def compensate_batch(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_ids: list[str],
+        patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
+        on_chunk_done: Callable[[list[str], dict[str, str]], None] | None = None,
+        concurrency: int = 8,
+    ) -> CompensateBatchResult:
+        """Delete/unpatch OData records with bounded concurrency and idempotent 404 handling."""
+        clean_ids = list(dict.fromkeys(str(i) for i in target_ids if str(i)))
+        if not clean_ids:
+            return CompensateBatchResult()
+
+        catalog = self._catalog or await self.discover_schema()
+        key_fields = catalog.entities[entity].effective_key_fields()
+        extra_headers: dict[str, str] = {}
+        csrf = await self._ensure_csrf_token()
+        if csrf:
+            extra_headers["x-csrf-token"] = csrf
+
+        sem = asyncio.Semaphore(max(1, concurrency))
+        succeeded_ids: list[str] = []
+        failed_errors: dict[str, str] = {}
+
+        async def _one(tid: str) -> tuple[str, str | None]:
+            async with sem:
+                try:
+                    await self._compensate_one(
+                        entity,
+                        key_fields,
+                        action=action,
+                        target_id=tid,
+                        patch_fields=(
+                            patch_fields_by_id.get(tid) if patch_fields_by_id else None
+                        ),
+                        extra_headers=extra_headers,
+                    )
+                    return tid, None
+                except Exception as exc:
+                    err_txt = str(exc)
+                    if is_idempotent_delete_error_code(err_txt):
+                        return tid, None
+                    return tid, err_txt
+
+        for start in range(0, len(clean_ids), 100):
+            slice_ids = clean_ids[start : start + 100]
+            outcomes = await asyncio.gather(*(_one(tid) for tid in slice_ids))
+            chunk_ok: list[str] = []
+            chunk_err: dict[str, str] = {}
+            for tid, err in outcomes:
+                if err is None:
+                    chunk_ok.append(tid)
+                    succeeded_ids.append(tid)
+                else:
+                    chunk_err[tid] = err
+                    failed_errors[tid] = err
+            if on_chunk_done is not None:
+                on_chunk_done(chunk_ok, chunk_err)
+
+        return CompensateBatchResult(succeeded_ids=succeeded_ids, failed_errors=failed_errors)
+
+    async def compensate(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_id: str | None = None,
+        target_ids: list[str] | None = None,
+        patch_fields: dict[str, Any] | None = None,
+    ) -> CompensateBatchResult | None:
+        if target_ids is not None:
+            return await self.compensate_batch(
+                entity,
+                action=action,
+                target_ids=target_ids,
+                patch_fields_by_id=(
+                    {str(tid): patch_fields for tid in target_ids} if patch_fields else None
+                ),
+            )
+        if target_id is None:
+            return None
+        catalog = self._catalog or await self.discover_schema()
+        key_fields = catalog.entities[entity].effective_key_fields()
+        extra_headers: dict[str, str] = {}
+        csrf = await self._ensure_csrf_token()
+        if csrf:
+            extra_headers["x-csrf-token"] = csrf
+        await self._compensate_one(
+            entity,
+            key_fields,
+            action=action,
+            target_id=target_id,
+            patch_fields=patch_fields,
+            extra_headers=extra_headers,
+        )
+        return None
 
     async def aclose(self) -> None:
         await self._client.aclose()

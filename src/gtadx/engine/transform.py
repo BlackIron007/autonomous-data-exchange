@@ -9,6 +9,7 @@ import pyarrow as pa
 from pydantic import BaseModel, Field
 
 from gtadx.engine.duckdb_config import open_duckdb
+from gtadx.engine.sql_probe import validate_expression_against_schema
 from gtadx.hygiene.normalize import standardize_table_for_mapping
 from gtadx.schema.ai_mapper import validate_safe_scalar_sql
 from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, FieldType, SequenceStrategy
@@ -200,6 +201,17 @@ def build_field_projection_sql(fm: FieldMapping) -> str:
     """Compile a FieldMapping to a `SELECT` column projection SQL string."""
     target_ident = _quote_ident(fm.target_field)
     return f"{build_field_expr_sql(fm)} AS {target_ident}"
+
+
+def validate_field_mapping_sql(fm: FieldMapping, source_entity: EntitySchema) -> None:
+    """Validate FieldMapping transform_sql and default_if_empty against source_entity in DuckDB."""
+    if fm.transform_sql is not None and fm.transform_sql.strip():
+        validate_expression_against_schema(
+            fm.transform_sql, source_entity, expect_boolean=False
+        )
+    if fm.transform_sql or (fm.default_if_empty is not None and fm.default_if_empty != ""):
+        expr_sql = build_field_expr_sql(fm)
+        validate_expression_against_schema(expr_sql, source_entity, expect_boolean=False)
 
 
 def _mask_email_literal(text: str) -> str:

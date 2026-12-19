@@ -24,9 +24,12 @@ from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     BatchRetryableError,
     BulkJobFailedError,
+    CompensateBatchResult,
     CredentialExpiredError,
     WriteOperationResult,
     filter_writable_batch_columns,
+    is_idempotent_absent_response,
+    is_idempotent_delete_error_code,
 )
 from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
@@ -118,6 +121,16 @@ class MetadataDiscoverySpec(BaseModel):
     priority_entities: list[str] = Field(default_factory=list)
 
 
+class BatchDeleteSpec(BaseModel):
+    """Declarative batch delete endpoint (e.g. Salesforce Composite sObjects DELETE)."""
+
+    method: Literal["DELETE", "POST"] = "DELETE"
+    path: str
+    ids_param: str = "ids"
+    chunk_size: int = 200
+    extra_params: dict[str, str] = Field(default_factory=dict)
+
+
 class YAMLEntitySpec(BaseModel):
     """Declarative schema & endpoint definition for a single entity."""
 
@@ -132,6 +145,7 @@ class YAMLEntitySpec(BaseModel):
     patch: EndpointOpSpec | None = None
     upsert: EndpointOpSpec | None = None
     delete: EndpointOpSpec | None = None
+    batch_delete: BatchDeleteSpec | None = None
     async_bulk_job: AsyncBulkJobSpec | None = None
     soft_delete_probe: EndpointOpSpec | None = None
 
@@ -273,6 +287,10 @@ class YAMLSpecConnector:
             patch=(static_spec.patch if static_spec else None) or (tmpl.patch if tmpl else None),
             upsert=(static_spec.upsert if static_spec else None) or (tmpl.upsert if tmpl else None),
             delete=(static_spec.delete if static_spec else None) or (tmpl.delete if tmpl else None),
+            batch_delete=(
+                (static_spec.batch_delete if static_spec else None)
+                or (tmpl.batch_delete if tmpl else None)
+            ),
             async_bulk_job=(
                 (static_spec.async_bulk_job if static_spec else None)
                 or (tmpl.async_bulk_job if tmpl else None)
@@ -1775,15 +1793,15 @@ class YAMLSpecConnector:
         normalized = buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
         return normalized.encode("utf-8")
 
-    async def compensate(
+    async def _compensate_single(
         self,
         entity: str,
+        ent_spec: YAMLEntitySpec,
         *,
         action: Literal["delete", "patch_null"],
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
     ) -> None:
-        ent_spec = self._resolve_entity_spec(entity)
         if action == "patch_null" and ent_spec.patch and patch_fields:
             path = ent_spec.patch.path.format(entity=entity, id=target_id)
             resp = await send_with_idempotency_fallback(
@@ -1796,7 +1814,7 @@ class YAMLSpecConnector:
                     json=dict.fromkeys(patch_fields, None),
                 ),
             )
-            if resp.status_code not in {200, 204, 404}:
+            if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
         elif action == "delete" and ent_spec.delete:
             path = ent_spec.delete.path.format(entity=entity, id=target_id)
@@ -1809,12 +1827,202 @@ class YAMLSpecConnector:
                     headers=hdrs or None,
                 ),
             )
-            if resp.status_code not in {200, 204, 404}:
+            if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
+
+    async def compensate_batch(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_ids: list[str],
+        patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
+        on_chunk_done: Callable[[list[str], dict[str, str]], None] | None = None,
+        concurrency: int = 8,
+    ) -> CompensateBatchResult:
+        """Delete/unpatch records in declarative batches (200/call) or bounded concurrency."""
+        clean_ids = list(dict.fromkeys(str(i) for i in target_ids if str(i)))
+        if not clean_ids:
+            return CompensateBatchResult()
+
+        ent_spec = self._resolve_entity_spec(entity)
+        succeeded_ids: list[str] = []
+        failed_errors: dict[str, str] = {}
+
+        async def _single_fallback(chunk_ids: list[str]) -> tuple[list[str], dict[str, str]]:
+            sem = asyncio.Semaphore(max(1, concurrency))
+
+            async def _one(tid: str) -> tuple[str, str | None]:
+                async with sem:
+                    try:
+                        await self._compensate_single(
+                            entity,
+                            ent_spec,
+                            action=action,
+                            target_id=tid,
+                            patch_fields=(
+                                patch_fields_by_id.get(tid) if patch_fields_by_id else None
+                            ),
+                        )
+                        return tid, None
+                    except Exception as exc:
+                        err_txt = str(exc)
+                        if is_idempotent_delete_error_code(err_txt):
+                            return tid, None
+                        return tid, err_txt
+
+            outcomes = await asyncio.gather(*(_one(tid) for tid in chunk_ids))
+            c_ok: list[str] = []
+            c_err: dict[str, str] = {}
+            for tid, err in outcomes:
+                if err is None:
+                    c_ok.append(tid)
+                else:
+                    c_err[tid] = err
+            return c_ok, c_err
+
+        if action == "delete" and ent_spec.batch_delete is not None:
+            bd = ent_spec.batch_delete
+            chunk_sz = max(1, min(200, bd.chunk_size))
+            base_path = bd.path.format(entity=entity)
+            for start in range(0, len(clean_ids), chunk_sz):
+                chunk = clean_ids[start : start + chunk_sz]
+                ids_csv = ",".join(urllib.parse.quote(tid, safe="") for tid in chunk)
+                qs_parts = [f"{bd.ids_param}={ids_csv}"]
+                for pk, pv in bd.extra_params.items():
+                    qs_parts.append(
+                        f"{urllib.parse.quote(str(pk), safe='')}="
+                        f"{urllib.parse.quote(str(pv), safe='')}"
+                    )
+                req_url = f"{base_path}?{'&'.join(qs_parts)}"
+                resp = await send_with_idempotency_fallback(
+                    self,
+                    idempotency_key=None,
+                    send_fn=lambda hdrs, url=req_url: self._request(
+                        bd.method,
+                        url,
+                        headers=hdrs or None,
+                    ),
+                )
+                if resp.status_code in {405, 501}:
+                    chunk_ok, chunk_err = await _single_fallback(chunk)
+                elif resp.status_code in {404, 410}:
+                    chunk_ok, chunk_err = list(chunk), {}
+                elif resp.status_code in {200, 204}:
+                    chunk_ok, chunk_err = _parse_batch_delete_response(resp, chunk)
+                elif is_idempotent_absent_response(resp.status_code, resp.text):
+                    chunk_ok, chunk_err = list(chunk), {}
+                else:
+                    err_msg = f"HTTP {resp.status_code}: {resp.text}"
+                    chunk_ok, chunk_err = [], {tid: err_msg for tid in chunk}
+
+                succeeded_ids.extend(chunk_ok)
+                failed_errors.update(chunk_err)
+                if on_chunk_done is not None:
+                    on_chunk_done(chunk_ok, chunk_err)
+            return CompensateBatchResult(succeeded_ids=succeeded_ids, failed_errors=failed_errors)
+
+        step = 200
+        for start in range(0, len(clean_ids), step):
+            chunk = clean_ids[start : start + step]
+            chunk_ok, chunk_err = await _single_fallback(chunk)
+            succeeded_ids.extend(chunk_ok)
+            failed_errors.update(chunk_err)
+            if on_chunk_done is not None:
+                on_chunk_done(chunk_ok, chunk_err)
+        return CompensateBatchResult(succeeded_ids=succeeded_ids, failed_errors=failed_errors)
+
+    async def compensate(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_id: str | None = None,
+        target_ids: list[str] | None = None,
+        patch_fields: dict[str, Any] | None = None,
+    ) -> CompensateBatchResult | None:
+        if target_ids is not None:
+            return await self.compensate_batch(
+                entity,
+                action=action,
+                target_ids=target_ids,
+                patch_fields_by_id=(
+                    {str(tid): patch_fields for tid in target_ids} if patch_fields else None
+                ),
+            )
+        if target_id is None:
+            return None
+        ent_spec = self._resolve_entity_spec(entity)
+        await self._compensate_single(
+            entity,
+            ent_spec,
+            action=action,
+            target_id=target_id,
+            patch_fields=patch_fields,
+        )
+        return None
 
     async def aclose(self) -> None:
         await self._client.aclose()
         await self._token_client.aclose()
+
+
+def _parse_batch_delete_response(
+    resp: httpx.Response, chunk: list[str]
+) -> tuple[list[str], dict[str, str]]:
+    """Parse per-ID batch delete results (e.g. Composite sObjects allOrNone=false)."""
+    if resp.status_code == 204 or not resp.content:
+        return list(chunk), {}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return list(chunk), {}
+    if not isinstance(payload, list):
+        return list(chunk), {}
+
+    chunk_ok: list[str] = []
+    chunk_err: dict[str, str] = {}
+    seen: set[str] = set()
+    for idx, item in enumerate(payload):
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        tid = str(raw_id) if raw_id is not None and str(raw_id) else (
+            chunk[idx] if idx < len(chunk) else ""
+        )
+        if not tid:
+            continue
+        seen.add(tid)
+        if item.get("success") is True:
+            chunk_ok.append(tid)
+            continue
+        errs = item.get("errors") or []
+        if isinstance(errs, list) and errs:
+            all_idempotent = True
+            for e in errs:
+                if isinstance(e, dict):
+                    code = str(e.get("statusCode") or e.get("code") or "")
+                    msg = str(e.get("message") or "")
+                    if not is_idempotent_delete_error_code(code, msg):
+                        all_idempotent = False
+                        break
+                else:
+                    if not is_idempotent_delete_error_code(str(e)):
+                        all_idempotent = False
+                        break
+            if all_idempotent:
+                chunk_ok.append(tid)
+            else:
+                chunk_err[tid] = json.dumps(errs, default=str)
+        elif is_idempotent_delete_error_code(str(item)):
+            chunk_ok.append(tid)
+        else:
+            chunk_err[tid] = json.dumps(item, default=str)
+
+    for tid in chunk:
+        if tid not in seen:
+            chunk_err[tid] = "Missing batch delete result for record ID"
+    return chunk_ok, chunk_err
 
 
 def _is_html_response(resp: httpx.Response) -> bool:

@@ -905,6 +905,21 @@ class StateStore:
             )
             self.conn.commit()
 
+    def mark_wal_compensated_bulk(self, entry_ids: list[int]) -> None:
+        """Mark a chunk of WAL entries COMPENSATED atomically so retries skip them."""
+        clean_ids = list(dict.fromkeys(int(eid) for eid in entry_ids))
+        if not clean_ids:
+            return
+        with self._lock:
+            for start in range(0, len(clean_ids), 500):
+                chunk = clean_ids[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                self.conn.execute(
+                    f"UPDATE wal_entries SET status = 'COMPENSATED' WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            self.conn.commit()
+
     def checkpoint_wal(self) -> None:
         """Flush WAL frames safely back into the main SQLite database file."""
         with self._lock:

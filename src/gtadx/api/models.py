@@ -320,6 +320,7 @@ class ApplySelfHealRequest(BaseModel):
 
 class RollbackRequest(BaseModel):
     confirm_sequence_gaps: bool = False
+    background: bool = False
 
 
 class CreateVirtualEntityRequest(BaseModel):

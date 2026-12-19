@@ -54,6 +54,13 @@ default_entity:
   delete:
     method: DELETE
     path: /services/data/${api_version}/sobjects/{entity}/{id}
+  batch_delete:
+    method: DELETE
+    path: /services/data/${api_version}/composite/sobjects
+    ids_param: ids
+    chunk_size: 200
+    extra_params:
+      allOrNone: "false"
 composite_graph:
   path: /services/data/${api_version}/composite/graph
   max_subrequests: 500
@@ -97,6 +104,13 @@ entities:
     delete:
       method: DELETE
       path: /services/data/${api_version}/sobjects/Account/{id}
+    batch_delete:
+      method: DELETE
+      path: /services/data/${api_version}/composite/sobjects
+      ids_param: ids
+      chunk_size: 200
+      extra_params:
+        allOrNone: "false"
   Contact:
     primary_key: id
     fields:
@@ -134,3 +148,10 @@ entities:
     delete:
       method: DELETE
       path: /services/data/${api_version}/sobjects/Contact/{id}
+    batch_delete:
+      method: DELETE
+      path: /services/data/${api_version}/composite/sobjects
+      ids_param: ids
+      chunk_size: 200
+      extra_params:
+        allOrNone: "false"

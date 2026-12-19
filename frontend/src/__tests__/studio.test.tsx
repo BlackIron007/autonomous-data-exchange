@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ReactNode } from "react";
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ErrorBoundary } from "@/components/studio/ErrorBoundary";
 import { Step1Connect } from "@/components/studio/Step1Connect";
@@ -5006,5 +5006,144 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(screen.queryByTestId("mapping-row-0")).not.toBeInTheDocument();
     expect(screen.getByTestId("mapping-row-1")).toBeInTheDocument();
     assertNoBannedJargonInPrimaryUI(cS2, "M7.9 Step 2 Fix in Match Fields warning filter");
+  });
+
+  it("M8.0: Step 3 hides raw DuckDB SQL errors inside Show technical details", async () => {
+    const transport = new MockStudioTransport();
+    vi.spyOn(transport, "compilePreviewRule").mockRejectedValue(
+      new Error(
+        'Invalid DuckDB predicate against schema Care_Action: BinderException: Cannot mix values of type VARCHAR and BOOLEAN in COALESCE("Action Status", FALSE)'
+      )
+    );
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run-m8-s3",
+      gate: "hygiene_approval",
+      artifact_hash: "h-s3",
+      approved: false,
+      payload: { proposals: [], excluded_cluster_ids: [] },
+    });
+    vi.spyOn(transport, "getSafetyPreview").mockResolvedValue({
+      affected_entities: ["Care_Action"],
+      estimated_inserts: { Care_Action: 4 },
+      sequence_findings: [],
+      side_effects: [],
+      parent_lock_order_applied: true,
+      irreversible_risk_score: 10,
+      warnings: [],
+      data_readiness_issues: [],
+    });
+    vi.spyOn(transport, "listRunRules").mockResolvedValue([]);
+
+    render(
+      <Step3CleanReview
+        transport={transport}
+        runId="run-m8-s3"
+        sourceConnId="src_m8"
+        entityNames={["Care_Action"]}
+        aiEnabled={true}
+        onBack={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+
+    const input = await screen.findByTestId("rule-input");
+    fireEvent.change(input, { target: { value: "Remove care actions that are completed" } });
+    fireEvent.click(screen.getByTestId("rule-preview-btn"));
+
+    const banner = await screen.findByTestId("rule-error-banner");
+    expect(banner).toHaveTextContent("could not compare the selected column values cleanly");
+    const techPre = screen.getByTestId("rule-error-tech-detail");
+    expect(techPre).not.toBeVisible();
+    fireEvent.click(within(banner).getByText("Show technical details"));
+    expect(techPre).toHaveTextContent("BinderException");
+    expect(techPre).toHaveTextContent("COALESCE");
+  });
+
+  it("M8.0: Step 4 Undo uses background=true and closes modal to surface rollback errors visibly", async () => {
+    const transport = new MockStudioTransport();
+    const rollbackSpy = vi
+      .spyOn(transport, "rollbackRun")
+      .mockRejectedValue(
+        new Error("Reversed 200 of 500 records — click Retry Undo to finish. HTTP 502 upstream timeout")
+      );
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue({
+      run_id: "run-m8-s4",
+      state: "COMPLETED",
+      record_counts: { SUCCEEDED: 500 },
+      decisions: [],
+      reconciliation: { passed: true, entities: [] },
+    });
+    vi.spyOn(transport, "getRollbackPreflight").mockResolvedValue({
+      run_id: "run-m8-s4",
+      applied_wal_count: 500,
+      sequence_gap_warnings: [],
+      requires_sequence_confirmation: false,
+    });
+    vi.spyOn(transport, "getQuarantine").mockResolvedValue({
+      run_id: "run-m8-s4",
+      quarantined: [],
+      blocked_on_parent: [],
+    });
+    vi.spyOn(transport, "getCertificate").mockResolvedValue({
+      json: {
+        run_id: "run-m8-s4",
+        run_state: "COMPLETED",
+        generated_at_utc: "2026-12-19T10:00:00Z",
+        source_label: "src",
+        target_label: "tgt",
+        certificate_hash: "abc",
+        verification_seal: "abc",
+        entities: [],
+        decisions: [],
+        wal_applied_total: 500,
+        wal_compensated_total: 0,
+      } as never,
+      html: "<p>ok</p>",
+    });
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "run-m8-s4",
+      gate: "hygiene_approval",
+      artifact_hash: "h-m8",
+      approved: true,
+      payload: {},
+    });
+
+    render(
+      <Step4TransferReport
+        transport={transport}
+        runId="run-m8-s4"
+        targetConnId="tgt_m8"
+        targetProtocol="yaml_profile"
+        targetExportFormat="xlsx"
+        events={[]}
+        wsStatus="connected"
+        initialRunSummary={{
+          run_id: "run-m8-s4",
+          state: "COMPLETED",
+          record_counts: { SUCCEEDED: 500 },
+          decisions: [],
+          reconciliation: { passed: true, entities: [] },
+        }}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+
+    const undoBtn = await screen.findByTestId("undo-transfer-btn");
+    await waitFor(() => expect(undoBtn).not.toBeDisabled());
+    fireEvent.click(undoBtn);
+    expect(await screen.findByTestId("undo-transfer-modal")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("confirm-undo-btn"));
+
+    await waitFor(() => {
+      expect(rollbackSpy).toHaveBeenCalledWith("run-m8-s4", true, { background: true });
+      // Modal MUST close immediately so error is never trapped behind an overlay
+      expect(screen.queryByTestId("undo-transfer-modal")).not.toBeInTheDocument();
+      expect(screen.getByTestId("rollback-error-banner")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("rollback-error-banner")).toHaveTextContent(
+      "Reversed 200 of 500 records — click Retry Undo to finish"
+    );
+    expect(screen.getByTestId("retry-undo-btn")).toBeInTheDocument();
   });
 });

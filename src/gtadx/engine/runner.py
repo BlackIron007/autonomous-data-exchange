@@ -24,6 +24,7 @@ from gtadx.connectors.base import (
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
+    call_compensate_batch,
     call_inspect_side_effects,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
@@ -38,6 +39,7 @@ from gtadx.engine.transform import (
     DuckDBTransformer,
     _mask_pii_fields,
     pad_missing_source_fields,
+    validate_field_mapping_sql,
 )
 from gtadx.hitl.gates import (
     GateDecisionType,
@@ -82,7 +84,23 @@ class MigrationResult(BaseModel):
     blocked_count: int = 0
     succeeded_count: int = 0
     compensated_count: int = 0
+    total_wal_count: int = 0
+    failed_count: int = 0
+    error_message: str | None = None
     sequence_gap_warnings: list[str] = Field(default_factory=list)
+
+
+def _preflight_validate_mappings(source_catalog: SchemaCatalog, mapping: MappingSpec) -> None:
+    """Bind-validate every transform_sql and default_if_empty before profiling or writes."""
+    for em in mapping.entities:
+        src_ent = source_catalog.entities.get(em.source_entity)
+        if src_ent is None:
+            continue
+        for fm in em.field_mappings:
+            if (fm.transform_sql and fm.transform_sql.strip()) or (
+                fm.default_if_empty is not None and fm.default_if_empty != ""
+            ):
+                validate_field_mapping_sql(fm, src_ent)
 
 
 def get_run_stage_db_path(run_id: str, settings: RuntimeSettings | None = None) -> Path:
@@ -761,6 +779,8 @@ class MigrationRunner:
 
         if plan.blocking_warnings:
             raise ValueError("; ".join(plan.blocking_warnings))
+
+        _preflight_validate_mappings(source_catalog, mapping)
 
         # --- Stage 2: PROFILING (Single-Pass Disk-Staged DuckDB) -> Gate 2 ---
         cfg = RuntimeSettings.from_env()
@@ -1494,6 +1514,7 @@ class MigrationRunner:
                 return paused
 
             # --- Stage 4: EXECUTING (Parallel DAG Waves + Clean-Staged Streaming) ---
+            _preflight_validate_mappings(source_catalog, mapping)
             self.state.upsert_run(
                 run_id=active_run_id,
                 state=RunState.EXECUTING,
@@ -1898,6 +1919,7 @@ class MigrationRunner:
                         self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
                         self.state.set_record_states_bulk(rs_entries)
                         self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
+                        self.state.checkpoint_wal()
                         for qe in q_events:
                             self._emit(active_run_id, RunEventType.ROW_QUARANTINED, qe)
                         self._emit(
@@ -2020,6 +2042,7 @@ class MigrationRunner:
                         self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
                         self.state.set_record_states_bulk(rs_entries)
                         self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
+                        self.state.checkpoint_wal()
                 async with exec_done_lock:
                     exec_progress_state["done"] += 1
                     self._emit(
@@ -2142,6 +2165,7 @@ class MigrationRunner:
                             )
                             patched_count += 1
                     self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
+                    self.state.checkpoint_wal()
                 if patched_count > 0:
                     self._emit(
                         active_run_id,
@@ -2251,72 +2275,261 @@ class MigrationRunner:
         mapping: MappingSpec,
         confirm_sequence_gaps: bool = True,
     ) -> MigrationResult:
-        """Execute reverse-dependency WAL compensation and emit sequence-gap warnings."""
+        """Execute fast reverse-wave, idempotent, chunk-checkpointed WAL compensation."""
         blast_artifact = self.ledger.get_gate_artifact(run_id, GateName.EXECUTION_APPROVAL)
         seq_warnings: list[str] = []
         if blast_artifact is not None:
             blast_report = BlastRadiusReport.model_validate(blast_artifact["payload"])
             seq_warnings = SequenceGuard.rollback_sequence_warnings(blast_report.sequence_findings)
 
+        prev_state = self.state.get_run_state(run_id) or RunState.COMPLETED
         if seq_warnings and not confirm_sequence_gaps:
             return MigrationResult(
                 run_id=run_id,
-                state=self.state.get_run_state(run_id) or RunState.COMPLETED,
+                state=prev_state,
                 sequence_gap_warnings=seq_warnings,
             )
 
         run_info = self.state.get_run_info(run_id)
         src_name_label = str(run_info["source_name"]) if run_info else "source"
         tgt_name_label = str(run_info["target_name"]) if run_info else "target"
+        restore_state = (
+            prev_state if prev_state != RunState.ROLLING_BACK else RunState.COMPLETED
+        )
         self.state.upsert_run(
             run_id=run_id,
             state=RunState.ROLLING_BACK,
             source_name=src_name_label,
             target_name=tgt_name_label,
+            clear_error_detail=True,
         )
+
         entries = self.state.get_applied_wal_reverse(run_id)
-        compensated = 0
+        total_pending = len(entries)
+        if total_pending == 0:
+            self.state.upsert_run(
+                run_id=run_id,
+                state=RunState.ROLLED_BACK,
+                source_name=src_name_label,
+                target_name=tgt_name_label,
+                clear_error_detail=True,
+            )
+            self._emit(
+                run_id,
+                RunEventType.ROLLBACK_COMPLETED,
+                {"compensated_count": 0, "total_count": 0},
+            )
+            return MigrationResult(
+                run_id=run_id,
+                state=RunState.ROLLED_BACK,
+                compensated_count=0,
+                total_wal_count=0,
+                sequence_gap_warnings=seq_warnings,
+            )
+
+        # Resolve reverse dependency wave order (children before parents)
+        rollback_order: list[str] = []
+        schema_artifact = self.ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)
+        if schema_artifact is not None:
+            plan_payload = schema_artifact["payload"].get("plan") or {}
+            rollback_order = [str(e) for e in plan_payload.get("rollback_order", []) if e]
+
+        patch_by_entity: dict[str, list[Any]] = {}
+        insert_by_entity: dict[str, list[Any]] = {}
+        entity_fallback_order: list[str] = []
         for entry in entries:
             if entry.action == WALAction.PATCH_CYCLE_FK:
-                await target.compensate(
-                    entry.target_entity,
-                    action="patch_null",
-                    target_id=entry.target_id,
-                    patch_fields=entry.patch_fields,
-                )
+                patch_by_entity.setdefault(entry.target_entity, []).append(entry)
             else:
-                await target.compensate(
-                    entry.target_entity,
-                    action="delete",
-                    target_id=entry.target_id,
+                insert_by_entity.setdefault(entry.target_entity, []).append(entry)
+                if entry.target_entity not in entity_fallback_order:
+                    entity_fallback_order.append(entry.target_entity)
+
+        ordered_delete_entities: list[str] = [
+            e for e in rollback_order if e in insert_by_entity
+        ]
+        for e in entity_fallback_order:
+            if e not in ordered_delete_entities:
+                ordered_delete_entities.append(e)
+
+        ordered_patch_entities = list(patch_by_entity.keys())
+        total_tables = max(1, len(ordered_patch_entities) + len(ordered_delete_entities))
+        compensated = 0
+        failed_errors: dict[str, str] = {}
+        completed_tables = 0
+
+        def _emit_rollback_progress(current_entity: str) -> None:
+            self._emit(
+                run_id,
+                RunEventType.PROGRESS_UPDATED,
+                {
+                    "phase": "rolling_back",
+                    "completed_tables": completed_tables,
+                    "total_tables": total_tables,
+                    "current_entity": current_entity,
+                    "rows_processed": compensated,
+                    "total_rows": total_pending,
+                },
+            )
+
+        try:
+            # Wave 0: clear circular FK pointers BEFORE deleting any parent/child rows
+            for ent in ordered_patch_entities:
+                ent_entries = patch_by_entity[ent]
+                wal_by_tid: dict[str, list[Any]] = {}
+                patch_fields_by_id: dict[str, dict[str, Any]] = {}
+                for e in ent_entries:
+                    wal_by_tid.setdefault(e.target_id, []).append(e)
+                    patch_fields_by_id.setdefault(e.target_id, {}).update(e.patch_fields)
+
+                def _on_patch_chunk(
+                    ok_ids: list[str],
+                    err_map: dict[str, str],
+                    _wal_map: dict[str, list[Any]] = wal_by_tid,
+                    _ent: str = ent,
+                ) -> None:
+                    nonlocal compensated
+                    ok_wal_ids: list[int] = []
+                    for tid in ok_ids:
+                        for we in _wal_map.get(tid, []):
+                            ok_wal_ids.append(we.id)
+                    if ok_wal_ids:
+                        self.state.mark_wal_compensated_bulk(ok_wal_ids)
+                        compensated += len(ok_wal_ids)
+                    failed_errors.update(err_map)
+                    _emit_rollback_progress(_ent)
+
+                await call_compensate_batch(
+                    target,
+                    ent,
+                    action="patch_null",
+                    target_ids=list(wal_by_tid.keys()),
+                    patch_fields_by_id=patch_fields_by_id,
+                    on_chunk_done=_on_patch_chunk,
                 )
-                entity_map = mapping.by_target(entry.target_entity)
-                if entity_map is not None:
-                    self.state.set_record_state(
-                        run_id=run_id,
-                        entity=entity_map.source_entity,
-                        source_id=entry.source_id,
-                        status=RecordStatus.COMPENSATED,
-                        target_id=entry.target_id,
-                    )
-            self.state.mark_wal_compensated(entry.id)
-            compensated += 1
+                completed_tables += 1
+                _emit_rollback_progress(ent)
+
+            # Wave 1..N: delete inserted rows strictly in reverse dependency wave order
+            for ent in ordered_delete_entities:
+                ent_entries = insert_by_entity[ent]
+                wal_by_tid = {}
+                for e in ent_entries:
+                    wal_by_tid.setdefault(e.target_id, []).append(e)
+                entity_map = mapping.by_target(ent)
+
+                def _on_delete_chunk(
+                    ok_ids: list[str],
+                    err_map: dict[str, str],
+                    _wal_map: dict[str, list[Any]] = wal_by_tid,
+                    _emap: Any = entity_map,
+                    _ent: str = ent,
+                ) -> None:
+                    nonlocal compensated
+                    ok_wal_ids: list[int] = []
+                    rs_updates: list[dict[str, Any]] = []
+                    for tid in ok_ids:
+                        for we in _wal_map.get(tid, []):
+                            ok_wal_ids.append(we.id)
+                            if _emap is not None:
+                                rs_updates.append(
+                                    {
+                                        "run_id": run_id,
+                                        "entity": _emap.source_entity,
+                                        "source_id": we.source_id,
+                                        "status": RecordStatus.COMPENSATED,
+                                        "target_id": we.target_id,
+                                    }
+                                )
+                    if ok_wal_ids:
+                        self.state.mark_wal_compensated_bulk(ok_wal_ids)
+                        if rs_updates:
+                            self.state.set_record_states_bulk(rs_updates)
+                        compensated += len(ok_wal_ids)
+                    failed_errors.update(err_map)
+                    _emit_rollback_progress(_ent)
+
+                await call_compensate_batch(
+                    target,
+                    ent,
+                    action="delete",
+                    target_ids=list(wal_by_tid.keys()),
+                    on_chunk_done=_on_delete_chunk,
+                )
+                completed_tables += 1
+                _emit_rollback_progress(ent)
+        except Exception as exc:
+            msg = (
+                f"Reversed {compensated} of {total_pending} records — "
+                "click Retry Undo to finish."
+            )
+            detail = {
+                "code": "ROLLBACK_PARTIAL",
+                "title": "Undo paused before finishing",
+                "plain_english_reason": msg,
+                "suggested_fix": "Click Retry Undo to resume from the last checkpoint.",
+                "technical_detail": redact_text(str(exc)),
+            }
+            self.state.upsert_run(
+                run_id=run_id,
+                state=restore_state,
+                source_name=src_name_label,
+                target_name=tgt_name_label,
+                error_detail=detail,
+            )
+            self.state.checkpoint_wal()
+            raise
+
+        self.state.checkpoint_wal()
+        remaining = self.state.get_applied_wal_reverse(run_id)
+        if remaining or failed_errors:
+            sample_err = next(iter(failed_errors.values()), "Some records could not be removed")
+            msg = (
+                f"Reversed {compensated} of {total_pending} records — "
+                "click Retry Undo to finish."
+            )
+            detail = {
+                "code": "ROLLBACK_PARTIAL",
+                "title": "Undo paused before finishing",
+                "plain_english_reason": msg,
+                "suggested_fix": "Click Retry Undo to resume removing the remaining records.",
+                "technical_detail": redact_text(sample_err),
+            }
+            self.state.upsert_run(
+                run_id=run_id,
+                state=restore_state,
+                source_name=src_name_label,
+                target_name=tgt_name_label,
+                error_detail=detail,
+            )
+            return MigrationResult(
+                run_id=run_id,
+                state=restore_state,
+                compensated_count=compensated,
+                total_wal_count=total_pending,
+                failed_count=len(remaining),
+                error_message=msg,
+                sequence_gap_warnings=seq_warnings,
+            )
 
         self.state.upsert_run(
             run_id=run_id,
             state=RunState.ROLLED_BACK,
             source_name=src_name_label,
             target_name=tgt_name_label,
+            clear_error_detail=True,
         )
         self._emit(
             run_id,
             RunEventType.ROLLBACK_COMPLETED,
-            {"compensated_count": compensated},
+            {"compensated_count": compensated, "total_count": total_pending},
         )
         return MigrationResult(
             run_id=run_id,
             state=RunState.ROLLED_BACK,
             compensated_count=compensated,
+            total_wal_count=total_pending,
+            failed_count=0,
             sequence_gap_warnings=seq_warnings,
         )
 

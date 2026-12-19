@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from gtadx.connectors.base import READ_ONLY_SYSTEM_AUDIT_FIELDS
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec
+from gtadx.engine.sql_probe import validate_expression_against_schema
 from gtadx.schema.ir import (
     EntityMapping,
     EntitySchema,
@@ -1873,22 +1874,29 @@ class AIMetadataCompiler:
                         )
                         continue
                     t_sql = f_item.get("transform_sql")
-                    if t_sql:
+                    if t_sql is not None and str(t_sql).strip():
                         try:
-                            validate_safe_scalar_sql(str(t_sql))
+                            validate_expression_against_schema(
+                                str(t_sql), src_ent, expect_boolean=False
+                            )
                         except ValueError as exc:
                             logger.warning(
-                                "Cleared unsafe LLM transform_sql on %s.%s -> %s.%s: %s",
+                                "Cleared invalid/unbound LLM transform_sql on "
+                                "%s.%s -> %s.%s: %s",
                                 src_name,
                                 sf_name,
                                 tgt_name,
                                 tf_name,
                                 exc,
                             )
-                            if mapping_kind in {"direct", "picklist"} and sf_name in src_fields:
-                                t_sql = None
-                            else:
-                                continue
+                            t_sql = None
+                            if mapping_kind == "sql_expr":
+                                if sf_name in src_fields:
+                                    mapping_kind = "direct"
+                                else:
+                                    continue
+                    else:
+                        t_sql = None
 
                     conf = float(f_item["confidence"])
                     needs_review = conf < self.confidence_threshold

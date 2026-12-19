@@ -440,9 +440,9 @@ class UniversalLLMClient:
             "organization/company columns onto person_extension (*__pc) or FirstName/LastName "
             "fields when Name exists. "
             "If a source column has no compatible target column, leave it unmapped. "
-            "transform_sql MUST be null for direct 1-to-1 column copies. NEVER output "
-            "SELECT ... FROM ... SQL statements. Only provide a DuckDB scalar expression "
-            "(e.g. TRIM(col)) if transformation is truly required. "
+            "transform_sql MUST be null for direct copies; if needed, quote exact source "
+            "column names from source_fields (e.g. TRIM(\"Route\")), NEVER generic "
+            "placeholders like col. NEVER output SELECT ... FROM ... SQL statements. "
             "Output strict JSON: "
             "{'entities': [{'source_entity': str, 'target_entity': str, 'fields': "
             "[{'source_field': str, 'target_field': str, 'confidence': float, "
@@ -584,23 +584,27 @@ class UniversalLLMClient:
 
         allowed_cols = self._compact_columns_spec(entity_schema)
         system_prompt = (
-            "You are GT-ADX Business Rule Compiler. Convert rule_text into safe DuckDB scalar SQL "
-            "using ONLY exact column names present in allowed_columns (zero customer rows sent).\n"
+            "You are GT-ADX Business Rule Compiler. Convert rule_text into a structured filter "
+            "or update specification using ONLY exact column names from allowed_columns "
+            "(zero customer rows sent).\n"
             "STRICT RULES:\n"
-            "1. Output ONLY one valid JSON object matching this exact schema: "
-            '{"exclude_where_sql": string|null, "column_updates": {<col_name>: <scalar_sql>}, '
-            '"rationale": string}.\n'
-            "2. In SQL expressions, always double-quote exact column names from allowed_columns "
-            '(e.g. "Status" = \'Archived\'). For column_updates JSON dictionary keys, always use '
-            "the UNQUOTED exact column name (e.g. {\"Country\": \"'Germany'\"}). Note that GT-ADX "
-            "auto-cleans currencies into numeric values and country names into 2-letter ISO codes "
-            "(e.g. 'DE', 'IN') before evaluating rules. When doing numeric comparisons on a column "
-            "typed 'string' in schema metadata, always use TRY_CAST(\"Col\" AS DOUBLE) "
-            "(or TRY_CAST(REGEXP_REPLACE(CAST(\"Col\" AS VARCHAR), "
-            "'[^0-9.-]', '', 'g') AS DOUBLE)).\n"
-            "3. NEVER overwrite a column marked is_primary_key=true inside column_updates.\n"
-            "4. NEVER emit SELECT, FROM, JOIN, DML, DDL, semicolons, comments, or file/system "
-            "functions. Preserve NULLs safely inside exclude_where_sql using COALESCE(..., FALSE)."
+            "1. Output ONLY one valid JSON object matching this preferred structured schema:\n"
+            '{"action": "exclude" | "update", "logic": "AND" | "OR", '
+            '"conditions": [{"column": "<exact col>", '
+            '"op": "eq"|"neq"|"in"|"not_in"|"contains"|"starts_with"|"gt"|"gte"|"lt"|"lte"|'
+            '"is_blank"|"not_blank", "value": <string|number|boolean|array|null>}], '
+            '"column_updates": {<unquoted col>: <literal value or scalar SQL>}, '
+            '"rationale": "<brief plain-English explanation>"}.\n'
+            "2. ALWAYS prefer structured `conditions` instead of raw SQL! GT-ADX compiles "
+            "case-insensitive string matching, safe TRY_CAST numeric/date comparisons, and "
+            "NULL handling deterministically. Do NOT wrap operands in COALESCE(..., FALSE).\n"
+            "3. Only provide optional `where_sql` (double-quoting exact column names) as a "
+            "fallback when structured `conditions` cannot express the rule.\n"
+            "4. For `column_updates`, use UNQUOTED exact column names as keys and NEVER "
+            "overwrite a column marked is_primary_key=true. Note that GT-ADX auto-cleans "
+            "currencies into numbers and country names into 2-letter ISO codes (e.g. 'DE', 'IN').\n"
+            "5. NEVER emit SELECT, FROM, JOIN, DML, DDL, semicolons, comments, or file/system "
+            "functions."
         )
         payload: dict[str, Any] = {
             "entity": entity_schema.name,

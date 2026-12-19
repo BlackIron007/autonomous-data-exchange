@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import pyarrow as pa
@@ -243,6 +244,117 @@ async def call_inspect_side_effects(
         for se in res
         if not se.entity or se.entity == "*" or se.entity.lower() in wanted
     ]
+
+
+class CompensateBatchResult(BaseModel):
+    """Per-chunk outcome of batch/concurrent compensating rollback operations."""
+
+    succeeded_ids: list[str] = Field(default_factory=list)
+    failed_errors: dict[str, str] = Field(default_factory=dict)
+
+
+_IDEMPOTENT_DELETE_TOKENS: tuple[str, ...] = (
+    "entity_is_deleted",
+    "entity is deleted",
+    "not_found",
+    "resource_not_found",
+    "does not exist",
+    "no such record",
+    "already deleted",
+)
+
+
+def is_idempotent_delete_error_code(code: str | None, message: str | None = None) -> bool:
+    """Return True when a per-record delete/patch error means the row is already absent."""
+    combined = f"{code or ''} {message or ''}".strip().lower()
+    if not combined:
+        return False
+    return any(tok in combined for tok in _IDEMPOTENT_DELETE_TOKENS) or "404" in combined
+
+
+def is_idempotent_absent_response(status_code: int | None, body_text: str | None = None) -> bool:
+    """Return True when an HTTP response indicates the record is already deleted/absent."""
+    if status_code in {200, 204, 404, 410}:
+        return True
+    if status_code in {400, 422} and body_text:
+        return is_idempotent_delete_error_code(body_text)
+    return False
+
+
+async def call_compensate_batch(
+    connector: Any,
+    entity: str,
+    *,
+    action: Literal["delete", "patch_null"],
+    target_ids: list[str],
+    patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
+    on_chunk_done: Callable[[list[str], dict[str, str]], None] | None = None,
+    concurrency: int = 8,
+    chunk_size: int = 200,
+) -> CompensateBatchResult:
+    """Invoke connector.compensate_batch (unwrapping proxies) or bounded concurrent fallback."""
+    clean_ids = list(dict.fromkeys(str(i) for i in target_ids if str(i)))
+    if not clean_ids:
+        return CompensateBatchResult()
+
+    cur = connector
+    seen: set[int] = set()
+    batch_fn = None
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        fn = getattr(type(cur), "compensate_batch", None)
+        if fn is not None and callable(fn):
+            batch_fn = cur.compensate_batch
+            break
+        cur = getattr(cur, "_inner", None)
+
+    if batch_fn is not None:
+        return await batch_fn(
+            entity,
+            action=action,
+            target_ids=clean_ids,
+            patch_fields_by_id=patch_fields_by_id,
+            on_chunk_done=on_chunk_done,
+        )
+
+    sem = asyncio.Semaphore(max(1, concurrency))
+    all_succeeded: list[str] = []
+    all_failed: dict[str, str] = {}
+
+    async def _run_one(tid: str) -> tuple[str, str | None]:
+        async with sem:
+            try:
+                pfields = patch_fields_by_id.get(tid) if patch_fields_by_id else None
+                await connector.compensate(
+                    entity,
+                    action=action,
+                    target_id=tid,
+                    patch_fields=pfields,
+                )
+                return tid, None
+            except Exception as exc:
+                err_txt = str(exc)
+                if is_idempotent_delete_error_code(err_txt):
+                    return tid, None
+                return tid, err_txt
+
+    step = max(1, chunk_size)
+    for start in range(0, len(clean_ids), step):
+        slice_ids = clean_ids[start : start + step]
+        outcomes = await asyncio.gather(*(_run_one(tid) for tid in slice_ids))
+        chunk_ok: list[str] = []
+        chunk_err: dict[str, str] = {}
+        for tid, err in outcomes:
+            if err is None:
+                chunk_ok.append(tid)
+                all_succeeded.append(tid)
+            else:
+                chunk_err[tid] = err
+                all_failed[tid] = err
+        if on_chunk_done is not None:
+            on_chunk_done(chunk_ok, chunk_err)
+
+    return CompensateBatchResult(succeeded_ids=all_succeeded, failed_errors=all_failed)
 
 
 async def call_verify_records_exist(

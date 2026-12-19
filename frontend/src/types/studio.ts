@@ -52,11 +52,12 @@ export interface InScopeFkLink {
 }
 
 export interface RunProgress {
-  phase: "profiling" | "transferring";
+  phase: "profiling" | "transferring" | "rolling_back";
   completed_tables: number;
   total_tables: number;
   current_entity?: string;
   rows_processed?: number;
+  total_rows?: number;
 }
 
 export type ConnectorProtocol =
@@ -744,6 +745,7 @@ export interface RunSummary {
   live_progress?: RunProgress | null;
   error?: string | null;
   failure_detail?: RunFailureDetail | null;
+  rollback_error?: RunFailureDetail | null;
   record_counts: Record<string, number>;
   decisions: Array<{
     gate: GateName;
@@ -847,8 +849,17 @@ export interface StudioTransport {
   getRollbackPreflight(runId: string): Promise<RollbackPreflight>;
   rollbackRun(
     runId: string,
-    confirmSequenceGaps: boolean
-  ): Promise<{ state: RunState; compensated_count: number }>;
+    confirmSequenceGaps: boolean,
+    options?: { background?: boolean }
+  ): Promise<{
+    state: RunState;
+    compensated_count?: number;
+    total_wal_count?: number;
+    failed_count?: number;
+    error_message?: string | null;
+    status?: string;
+    sequence_gap_warnings?: string[];
+  }>;
   getRunEvents(runId: string, sinceSeq?: number): Promise<RunEvent[]>;
   getRunRecords?(
     runId: string,

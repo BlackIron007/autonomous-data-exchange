@@ -80,10 +80,12 @@ from gtadx.auth.vault import (
 from gtadx.config import RuntimeSettings
 from gtadx.connectors import probe as _probe_mod
 from gtadx.connectors.base import (
+    CompensateBatchResult,
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
     WriteOperationResult,
+    call_compensate_batch,
     call_inspect_side_effects,
 )
 from gtadx.connectors.file_export import FileExportConnector, sanitize_formula_cell
@@ -119,11 +121,13 @@ from gtadx.engine.self_heal import (
     classify_quarantine_error,
     humanize_quarantine_error,
 )
+from gtadx.engine.sql_probe import humanize_sql_validation_error
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import (
     build_field_expr_sql,
     build_field_projection_sql,
     pad_missing_source_fields,
+    validate_field_mapping_sql,
 )
 from gtadx.hitl.gates import GateDecisionType, GateName, RunState, compute_artifact_hash
 from gtadx.hygiene.dedup import MergeProposal
@@ -335,11 +339,33 @@ class _SQLiteAutoincrementProxy:
         entity: str,
         *,
         action: Literal["delete", "patch_null"],
-        target_id: str,
+        target_id: str | None = None,
+        target_ids: list[str] | None = None,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
-        await self._inner.compensate(
-            entity, action=action, target_id=target_id, patch_fields=patch_fields
+    ) -> CompensateBatchResult | None:
+        return await self._inner.compensate(
+            entity,
+            action=action,
+            target_id=target_id,
+            target_ids=target_ids,
+            patch_fields=patch_fields,
+        )
+
+    async def compensate_batch(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_ids: list[str],
+        patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
+        on_chunk_done: Any = None,
+    ) -> CompensateBatchResult:
+        return await self._inner.compensate_batch(
+            entity,
+            action=action,
+            target_ids=target_ids,
+            patch_fields_by_id=patch_fields_by_id,
+            on_chunk_done=on_chunk_done,
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -468,11 +494,34 @@ class _OverlayConnectorProxy:
         entity: str,
         *,
         action: Literal["delete", "patch_null"],
-        target_id: str,
+        target_id: str | None = None,
+        target_ids: list[str] | None = None,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
-        await self._inner.compensate(
-            entity, action=action, target_id=target_id, patch_fields=patch_fields
+    ) -> CompensateBatchResult | None:
+        return await self._inner.compensate(
+            entity,
+            action=action,
+            target_id=target_id,
+            target_ids=target_ids,
+            patch_fields=patch_fields,
+        )
+
+    async def compensate_batch(
+        self,
+        entity: str,
+        *,
+        action: Literal["delete", "patch_null"],
+        target_ids: list[str],
+        patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
+        on_chunk_done: Any = None,
+    ) -> CompensateBatchResult:
+        return await call_compensate_batch(
+            self._inner,
+            entity,
+            action=action,
+            target_ids=target_ids,
+            patch_fields_by_id=patch_fields_by_id,
+            on_chunk_done=on_chunk_done,
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -591,6 +640,7 @@ class ControlPlaneManager:
         self._custom_fields: dict[str, dict[str, list[FieldSchema]]] = {}
         self._custom_fks: dict[str, dict[str, list[ForeignKeyEdge]]] = {}
         self._mappings: dict[str, MappingSpec] = {}
+        self._mapping_sources: dict[str, tuple[str, str]] = {}
         self._catalog_cache: dict[str, SchemaCatalog] = {}
         self._pooled_connectors: dict[str, ProtocolConnector] = {}
         self._preview_sample_cache: dict[tuple[str, str, str], tuple[pa.Table, frozenset[str]]] = {}
@@ -1695,6 +1745,7 @@ class ControlPlaneManager:
         spec = MappingSpec(entities=entities_spec)
         if req.mapping_id:
             self._mappings[req.mapping_id] = spec
+            self._mapping_sources[req.mapping_id] = (sid, req.source_conn_id)
 
         return CompileBatchResponse(
             mapping_spec=spec,
@@ -2084,8 +2135,18 @@ class ControlPlaneManager:
                 last_error = str(ev.payload["error"])
             if latest_progress is not None and last_error is not None:
                 break
+        raw_err_detail = self.state.get_run_failure_detail(run_id)
+        rollback_error = (
+            raw_err_detail
+            if (
+                raw_err_detail
+                and raw_err_detail.get("code") == "ROLLBACK_PARTIAL"
+                and state != RunState.ROLLED_BACK
+            )
+            else None
+        )
         failure_detail = (
-            self.state.get_run_failure_detail(run_id) if state == RunState.FAILED else None
+            raw_err_detail if state == RunState.FAILED else None
         )
         if state == RunState.FAILED and failure_detail is None and last_error is not None:
             failure_detail = {
@@ -2118,6 +2179,8 @@ class ControlPlaneManager:
             summary["error"] = last_error
         if failure_detail is not None:
             summary["failure_detail"] = failure_detail
+        if rollback_error is not None:
+            summary["rollback_error"] = rollback_error
         return summary
 
     def list_run_events(
@@ -2176,6 +2239,115 @@ class ControlPlaneManager:
                 mapping=cfg["mapping"],
                 confirm_sequence_gaps=confirm_sequence_gaps,
             )
+
+    async def start_rollback_background(
+        self,
+        run_id: str,
+        *,
+        confirm_sequence_gaps: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Launch rollback in a tracked asyncio.Task and return HTTP 202 payload immediately."""
+        sid = self._assert_run_access(run_id, session_id)
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+
+        pre = self.get_rollback_preflight(run_id, session_id=sid)
+        if pre["requires_sequence_confirmation"] and not confirm_sequence_gaps:
+            return {
+                "run_id": run_id,
+                "state": (self.state.get_run_state(run_id) or RunState.COMPLETED).value,
+                "status": "CONFIRMATION_REQUIRED",
+                "sequence_gap_warnings": pre["sequence_gap_warnings"],
+            }
+
+        await self._await_paused_background_teardown(run_id)
+        existing_task = self._background_tasks.get(run_id)
+        if (
+            run_id in self._active_runs
+            or self._lock_for_run(run_id).locked()
+            or (existing_task is not None and not existing_task.done())
+        ):
+            raise RunConflictError(f"Run {run_id!r} is already executing")
+
+        prev_state = self.state.get_run_state(run_id) or RunState.COMPLETED
+        restore_state = (
+            prev_state if prev_state != RunState.ROLLING_BACK else RunState.COMPLETED
+        )
+        run_info = self.state.get_run_info(run_id)
+        src_label = str(run_info["source_name"]) if run_info else cfg["source_conn_id"]
+        tgt_label = str(run_info["target_name"]) if run_info else cfg["target_conn_id"]
+
+        self._run_errors.pop(run_id, None)
+        self._run_progress.pop(run_id, None)
+        self.runner._live_progress.pop(run_id, None)
+        self.state.upsert_run(
+            run_id=run_id,
+            state=RunState.ROLLING_BACK,
+            source_name=src_label,
+            target_name=tgt_label,
+            session_id=sid,
+            clear_error_detail=True,
+        )
+        self._active_runs.add(run_id)
+
+        async def _bg_rollback() -> None:
+            lock = self._lock_for_run(run_id)
+            async with lock:
+                try:
+                    target = self.build_connector(cfg["target_conn_id"])
+                    with use_ssrf_resolver(self._resolver):
+                        res = await self.runner.rollback(
+                            run_id=run_id,
+                            target=target,
+                            mapping=cfg["mapping"],
+                            confirm_sequence_gaps=confirm_sequence_gaps,
+                        )
+                    if res.error_message:
+                        self._run_errors[run_id] = res.error_message
+                except asyncio.CancelledError:
+                    self.state.upsert_run(
+                        run_id=run_id,
+                        state=restore_state,
+                        source_name=src_label,
+                        target_name=tgt_label,
+                        session_id=sid,
+                    )
+                    raise
+                except Exception as exc:
+                    self._run_errors[run_id] = redact_text(str(exc))
+                    logging.getLogger(__name__).exception(
+                        "Background rollback %s failed", run_id
+                    )
+                    with contextlib.suppress(Exception):
+                        cur_detail = self.state.get_run_failure_detail(run_id)
+                        if cur_detail is None or cur_detail.get("code") != "ROLLBACK_PARTIAL":
+                            cur_detail = {
+                                "code": "ROLLBACK_PARTIAL",
+                                "title": "Undo could not finish",
+                                "plain_english_reason": (
+                                    "Could not finish removing all transferred records. "
+                                    "Click Retry Undo to resume."
+                                ),
+                                "suggested_fix": "Click Retry Undo to finish.",
+                                "technical_detail": redact_text(str(exc)),
+                            }
+                        self.state.upsert_run(
+                            run_id=run_id,
+                            state=restore_state,
+                            source_name=src_label,
+                            target_name=tgt_label,
+                            session_id=sid,
+                            error_detail=cur_detail,
+                        )
+                finally:
+                    self._active_runs.discard(run_id)
+                    self._background_tasks.pop(run_id, None)
+
+        task = asyncio.create_task(_bg_rollback())
+        self._background_tasks[run_id] = task
+        return {"run_id": run_id, "state": "ROLLING_BACK", "status": "ROLLING_BACK"}
 
     def generate_certificate(
         self, run_id: str, *, session_id: str = "default"
@@ -2328,6 +2500,47 @@ class ControlPlaneManager:
             invalidated_run_ids=invalidated,
         )
 
+    async def _resolve_source_entity_for_mapping(
+        self,
+        *,
+        mapping_id: str,
+        run_id: str | None,
+        source_entity_name: str,
+        session_id: str,
+    ) -> EntitySchema | None:
+        src_conn_id: str | None = None
+        if run_id and run_id in self._run_configs:
+            src_conn_id = str(self._run_configs[run_id]["source_conn_id"])
+        elif mapping_id in self._mapping_sources:
+            owner, cid = self._mapping_sources[mapping_id]
+            if owner == session_id and cid in self._connections:
+                src_conn_id = cid
+
+        if src_conn_id:
+            try:
+                return await self.get_entity_detail(
+                    src_conn_id, source_entity_name, session_id=session_id
+                )
+            except KeyError:
+                pass
+
+        # Fallback: locate a session-owned connection catalog containing source_entity_name
+        candidates: list[tuple[int, str]] = []
+        for cid, cat in self._catalog_cache.items():
+            if self._conn_session.get(cid, "default") != session_id:
+                continue
+            if source_entity_name in cat.entities:
+                req = self._connections.get(cid)
+                rank = 0 if (req is not None and req.role == "source") else 1
+                candidates.append((rank, cid))
+        if candidates:
+            candidates.sort()
+            best_cid = candidates[0][1]
+            ent = self._catalog_cache[best_cid].entities.get(source_entity_name)
+            if ent is not None and ent.is_described:
+                return ent
+        return None
+
     async def update_mapping(
         self, mapping_id: str, req: UpdateMappingRequest, *, session_id: str = "default"
     ) -> UpdateMappingResponse:
@@ -2335,12 +2548,28 @@ class ControlPlaneManager:
         if req.run_id:
             self._assert_run_access(req.run_id, sid)
         for em in req.mapping.entities:
+            src_ent = await self._resolve_source_entity_for_mapping(
+                mapping_id=mapping_id,
+                run_id=req.run_id,
+                source_entity_name=em.source_entity,
+                session_id=sid,
+            )
             seen_targets: set[str] = set()
             for fm in em.field_mappings:
                 if fm.target_field in seen_targets:
                     raise ValueError(f"Duplicate target field mapping: {fm.target_field!r}")
                 seen_targets.add(fm.target_field)
-                build_field_projection_sql(fm)
+                try:
+                    build_field_projection_sql(fm)
+                    if src_ent is not None and (
+                        (fm.transform_sql and fm.transform_sql.strip())
+                        or (fm.default_if_empty is not None and fm.default_if_empty != "")
+                    ):
+                        validate_field_mapping_sql(fm, src_ent)
+                except ValueError as exc:
+                    raise ValueError(
+                        humanize_sql_validation_error(exc, target_field=fm.target_field)
+                    ) from exc
 
         self._mappings[mapping_id] = req.mapping
         new_hash: str | None = None

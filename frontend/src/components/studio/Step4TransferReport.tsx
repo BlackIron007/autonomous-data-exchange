@@ -198,6 +198,10 @@ export function Step4TransferReport({
   const [ackSeqGap, setAckSeqGap] = useState(false);
   const [undoing, setUndoing] = useState(false);
   const [showUndoTech, setShowUndoTech] = useState(false);
+  const [rollbackError, setRollbackError] = useState<{
+    summary: string;
+    technical: string | null;
+  } | null>(null);
   const [downloadingFile, setDownloadingFile] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -314,9 +318,24 @@ export function Step4TransferReport({
   const isTransferRunning =
     runSummary?.state === "RUNNING" ||
     runSummary?.state === "EXECUTING" ||
+    runSummary?.state === "ROLLING_BACK" ||
     runSummary?.state === "DISCOVERING" ||
     runSummary?.state === "PROFILING" ||
     runSummary?.state === "SIMULATING";
+
+  useEffect(() => {
+    const rbErr = runSummary?.rollback_error;
+    if (rbErr && runSummary?.state !== "ROLLED_BACK" && runSummary?.state !== "ROLLING_BACK") {
+      setRollbackError({
+        summary:
+          rbErr.plain_english_reason ??
+          "Undo paused before finishing — click Retry Undo to finish.",
+        technical: rbErr.technical_detail ?? null,
+      });
+    } else if (runSummary?.state === "ROLLED_BACK") {
+      setRollbackError(null);
+    }
+  }, [runSummary?.rollback_error, runSummary?.state]);
 
   useEffect(() => {
     if (!runId || !isTransferRunning) return;
@@ -486,15 +505,51 @@ export function Step4TransferReport({
     undoingRef.current = true;
     setUndoing(true);
     setActionError(null);
+    setRollbackError(null);
     try {
-      const res = await transport.rollbackRun(runId, ackSeqGap);
+      const res = await transport.rollbackRun(runId, ackSeqGap, { background: true });
       setUndoModalOpen(false);
+      if (res.status === "ROLLING_BACK" || res.state === "ROLLING_BACK") {
+        setRunSummary((prev) =>
+          prev
+            ? { ...prev, state: "ROLLING_BACK", rollback_error: null }
+            : {
+                run_id: runId,
+                state: "ROLLING_BACK",
+                record_counts: {},
+                decisions: [],
+                reconciliation: { passed: true, entities: [] },
+              }
+        );
+        onToast?.("Undoing transfer in the background...", "info");
+        return;
+      }
+      if ((res.failed_count ?? 0) > 0 || res.error_message) {
+        const rev = res.compensated_count ?? 0;
+        const tot = res.total_wal_count ?? (rollbackPre?.applied_wal_count ?? rev);
+        const msg =
+          res.error_message ??
+          `Reversed ${rev} of ${tot} records — click Retry Undo to finish.`;
+        setRollbackError({ summary: msg, technical: null });
+        onToast?.(msg, "error");
+        await refreshAll();
+        return;
+      }
+      const count = res.compensated_count ?? 0;
+      setRollbackError(null);
       setFixMessage(
-        `Transfer undone (${res.compensated_count} destination change${res.compensated_count === 1 ? "" : "s"} reversed).`
+        `Transfer undone (${count} destination change${count === 1 ? "" : "s"} reversed).`
       );
       await refreshAll();
     } catch (err) {
+      setUndoModalOpen(false);
+      const split = splitErrorMessage(err, "Could not undo transfer.");
+      setRollbackError(split);
       reportActionError(err, "Could not undo transfer.");
+      void transport
+        .getRollbackPreflight(runId)
+        .then((pre) => setRollbackPre(pre))
+        .catch(() => null);
     } finally {
       undoingRef.current = false;
       setUndoing(false);
@@ -510,15 +565,17 @@ export function Step4TransferReport({
   const accuracyLabel =
     runSummary?.state === "ROLLED_BACK"
       ? "Undone"
-      : runSummary?.state === "FAILED"
-        ? "Review Required"
-        : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
-          ? "Paused"
-          : runSummary?.state === "COMPLETED"
-            ? runSummary?.reconciliation?.passed === false
-              ? "Review Required"
-              : "100% Match"
-            : "Pending";
+      : runSummary?.state === "ROLLING_BACK"
+        ? "Undoing..."
+        : runSummary?.state === "FAILED"
+          ? "Review Required"
+          : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
+            ? "Paused"
+            : runSummary?.state === "COMPLETED"
+              ? runSummary?.reconciliation?.passed === false
+                ? "Review Required"
+                : "100% Match"
+              : "Pending";
 
   const hasPausedRecords =
     (quarantine?.quarantined.length ?? 0) > 0 ||
@@ -644,15 +701,19 @@ export function Step4TransferReport({
                   ? "0% — Transfer undone"
                   : isFailed
                     ? `${pct}% transferred before stopping`
-                    : isTransferRunning
-                      ? liveProg
-                        ? `Transferring table ${liveProg.completed_tables} of ${liveProg.total_tables}${
-                            liveProg.current_entity ? ` (${liveProg.current_entity})` : ""
-                          }`
-                        : "Transferring records..."
-                      : isZeroRowDone
-                        ? "0 rows needed transfer (excluded by filters)"
-                        : `${pct}% transferred cleanly`}
+                    : runSummary?.state === "ROLLING_BACK"
+                      ? liveProg?.phase === "rolling_back" && (liveProg.total_rows ?? 0) > 0
+                        ? `Undoing transfer (${liveProg.rows_processed ?? 0} of ${liveProg.total_rows} records)...`
+                        : "Undoing transfer..."
+                      : isTransferRunning
+                        ? liveProg
+                          ? `Transferring table ${liveProg.completed_tables} of ${liveProg.total_tables}${
+                              liveProg.current_entity ? ` (${liveProg.current_entity})` : ""
+                            }`
+                          : "Transferring records..."
+                        : isZeroRowDone
+                          ? "0 rows needed transfer (excluded by filters)"
+                          : `${pct}% transferred cleanly`}
               </span>
             </div>
           );
@@ -765,6 +826,46 @@ export function Step4TransferReport({
           </div>
         );
       })()}
+
+      {rollbackError && (
+        <div
+          role="alert"
+          data-testid="rollback-error-banner"
+          className="border border-gt-coral bg-red-50/80 rounded-md p-4 text-xs text-gt-ink space-y-2"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-gt-coral shrink-0 mt-0.5" strokeWidth={1.75} />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-gt-ink">Undo did not finish</div>
+                <div>{rollbackError.summary}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={undoing || (rollbackPre?.applied_wal_count ?? 1) === 0}
+              onClick={() => void handleOpenUndoModal()}
+              data-testid="retry-undo-btn"
+              className="px-3 py-1.5 rounded-md border border-gt-coral bg-white text-gt-coral hover:bg-red-50 text-xs font-semibold shrink-0 disabled:opacity-40"
+            >
+              Retry Undo
+            </button>
+          </div>
+          {rollbackError.technical && (
+            <details className="pl-6 text-[11px] text-gt-slate">
+              <summary className="cursor-pointer font-medium hover:text-gt-ink">
+                Show technical details
+              </summary>
+              <pre
+                data-testid="rollback-error-tech-detail"
+                className="mt-1.5 p-2 rounded bg-white border border-gt-border font-mono text-[11px] whitespace-pre-wrap break-all"
+              >
+                {rollbackError.technical}
+              </pre>
+            </details>
+          )}
+        </div>
+      )}
 
       {fixMessage && (
         <div
@@ -1360,7 +1461,7 @@ export function Step4TransferReport({
                 className="px-4 py-2 rounded-md border border-gt-coral text-gt-coral hover:bg-red-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
-                <span>Undo Transfer</span>
+                <span>{rollbackError ? "Retry Undo" : "Undo Transfer"}</span>
               </button>
             </div>
           )}

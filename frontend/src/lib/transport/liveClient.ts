@@ -541,12 +541,27 @@ export class LiveEngineTransport implements StudioTransport {
     );
   }
 
-  rollbackRun(runId: string, confirmSequenceGaps: boolean) {
-    return this.request<{ state: RunState; compensated_count: number }>(
+  rollbackRun(
+    runId: string,
+    confirmSequenceGaps: boolean,
+    options?: { background?: boolean }
+  ) {
+    return this.request<{
+      state: RunState;
+      compensated_count?: number;
+      total_wal_count?: number;
+      failed_count?: number;
+      error_message?: string | null;
+      status?: string;
+      sequence_gap_warnings?: string[];
+    }>(
       `/runs/${encodeURIComponent(runId)}/rollback`,
       {
         method: "POST",
-        body: JSON.stringify({ confirm_sequence_gaps: confirmSequenceGaps }),
+        body: JSON.stringify({
+          confirm_sequence_gaps: confirmSequenceGaps,
+          background: Boolean(options?.background),
+        }),
       }
     );
   }
