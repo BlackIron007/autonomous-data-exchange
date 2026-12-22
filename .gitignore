@@ -55,6 +55,7 @@ coverage/
 next-env.d.ts
 
 # --- OS & Editors ---
+/.agent/
 .DS_Store
 Thumbs.db
 desktop.ini

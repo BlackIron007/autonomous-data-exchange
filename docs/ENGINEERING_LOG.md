@@ -1,0 +1,62 @@
+# GT-ADX engineering log
+
+## 2026-12-22 | M8.0 baseline
+
+Revision `6b62b38` • [FRD v3.9](FRD.md) • [Architecture](ARCHITECTURE.md) • [Deployment](DEPLOYMENT.md)
+
+The current operating boundary is one backend process with local state. A dedicated deployment per customer is the recommended starting point for a managed pilot. Shared hosting requires explicit tenant identity, enforceable resource limits and tested recovery.
+
+### Current production capabilities through M8.0
+
+This inventory describes implemented paths. Production throughput, recovery times and compatibility with individual customer systems remain unverified by this baseline.
+
+| Workflow | Implemented behavior |
+| --- | --- |
+| Connect | Studio probes endpoints and discovers schemas. The API constructs SQL, OpenAPI 3, OData, GraphQL and declarative YAML connectors. File ingestion and export have separate drivers. MCP sessions can use injected connectors. |
+| Authorize connections | The broker supports credential profiles, API keys, OAuth authorization code with PKCE, client credentials and token refresh. Outbound endpoint checks restrict private networks by default. |
+| Match and approve | Canonical schemas, field mappings, relationship inspection, side-effect and sequence checks inform approval gates. M8.0 binds mapping expressions against empty DuckDB tables at validation time and rechecks mappings before profiling and writes. |
+| Clean and review | Disk staging supports deduplication, survivor review and rule impact previews. M8.0 compiles structured conditions deterministically and checks that predicates return a Boolean. Schema checks cannot guarantee valid conversions for every input value. |
+| Transfer | Dependency ordering, key remapping, batched writes, quarantine and dependent-row blocking support controlled replay. Background resume returns HTTP 202 on request. Studio displays live progress over WebSockets. |
+| Verify and reverse | Reconciliation, approval history, PDF certificates and file exports support handover. M8.0 tracks rollback progress by chunk and resumes outstanding compensation work. Undo depends on target support for deletion and clearing references. External side effects can require manual remediation. |
+
+### Current tech stack and deployment topology
+
+| Layer | Components and operating constraints |
+| --- | --- |
+| Browser | Next.js 15 App Router, React 19 and TypeScript. The four-step Studio uses REST and ticketed WebSockets. Configure the public API origin and explicit CORS origins together. |
+| Control plane | Python 3.12+, FastAPI, Uvicorn and asynchronous tasks. Run one worker and one replica. Session ownership, connector instances, active tasks and event delivery depend on process memory. Readiness endpoint is `/health/ready`. |
+| Execution and storage | DuckDB stages data and spills to local disk. Arrow batches feed the execution engine. SQLite in WAL mode stores run and approval state. State database durability depends on the configured volume. No external queue or warehouse is required. |
+| Deployment | Docker Compose supports local or VM operation. The preview splits Vercel and Render. Customer infrastructure can run the two container images behind controlled ingress. Private network access requires explicit configuration and restricted egress. |
+
+### Top 10 architectural bottlenecks and production risks
+
+Ranked by potential customer impact. Paths below are relative to `src/gtadx/` unless indicated. Counts are physical lines at the baseline revision.
+
+| Rank | Evidence and failure mode | Recommended control |
+| --- | --- | --- |
+| 1 | `api/app.py::_get_session_id` accepts a caller-supplied session header and falls back to `default`. Clients omitting it share a namespace. The optional shared passcode cannot identify an operator or organization. | Bind ownership to authenticated tenant and user identities. Require explicit permissions for approval, download and rollback. Test cross-tenant access on REST and WebSockets. |
+| 2 | `connectors/mcp.py::compensate` returns silently without a matching tool. `connectors/graphql.py::compensate` checks HTTP status but can miss mutation errors in a successful HTTP response. Rollback can appear complete while records remain. | Check undo capability before writes, parse application errors and verify target state before recording success. |
+| 3 | `connectors/http_resilience.py` supports fallback when an endpoint rejects idempotency headers. A lost acknowledgement after a remote commit leaves replay vulnerable to duplicate writes on targets without deduplication. | Track uncertain outcomes separately. Reconcile by stable external key before retrying. Test disconnects immediately after commit. |
+| 4 | `api/manager.py` holds live resources in memory. A restart can leave SQLite history intact while losing the connector, upload or background task required to continue. | Define recoverable checkpoints and required reuploads. Exercise termination during extraction, writes and rollback. |
+| 5 | The private-network override broadens reachable destinations for the deployment. In a shared runtime, customer-selected endpoints could reach internal services beyond the intended integration. | Keep default SSRF checks enabled. Isolate private deployments and enforce destination allowlists at the network boundary. |
+| 6 | `config.py` exposes session limits, but concurrent DuckDB staging, spill and export compete for the same disk. A single large run can exhaust capacity for other sessions. | Reserve disk before admission, bound concurrent work and test disk exhaustion during cleanup and export. |
+| 7 | Local staging files, exports and SQLite history have different lifetimes. A hard stop can bypass normal shutdown cleanup. | Define retention per artifact, audit startup cleanup and verify deletion after forced termination and expiry. |
+| 8 | `api/manager.py` (5,968 lines) combines ownership, connection construction, probing and run coordination. Changes to registration can bypass assumptions in eviction or access checks. | Add lifecycle contract tests, then separate the ownership registry, connector factory and task supervision. |
+| 9 | `engine/runner.py` (2,709 lines) coordinates staging, writes and reversal. `connectors/yaml_spec.py` (2,324 lines) adds protocol-specific batch behavior. Partial outcomes can diverge between driver and engine. | Define common per-row outcome and checkpoint contracts. Exercise mixed success, expired credentials and interrupted compensation across drivers. |
+| 10 | Studio's `Step1Connect.tsx` (3,778 lines) and `Step2MatchFields.tsx` (2,541 lines) concentrate asynchronous requests and selection state. Late responses can invalidate edits after a connection switch. | Test out-of-order responses and rapid switching. Extract request lifecycle and selection state into independently tested hooks. |
+
+### Current test baseline
+
+Local Windows checkout, 2026-12-22. Both suites ran against the unchanged application.
+
+| Suite | Command | Passed | Failed | Skipped | Duration | Exit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Backend, 195 collected | `uv run pytest` at repository root | 195 | 0 | 0 | 202.17 s | 0 |
+| Studio, 2 Vitest files | `pnpm test` in `frontend/` | 40 | 0 | 0 | 21.64 s | 0 |
+
+### Open decisions and suggested roadmap to commercial service readiness
+
+1. **Before a customer pilot** decide who hosts each instance, who can approve cutover and which protocols qualify for writes. Dedicated instances add deployment overhead but contain private connectivity and resource contention. Require isolation tests and a published read, write, retry and undo matrix per supported target.
+2. **Before paid cutovers** agree on retention, maximum data loss, recovery time and manual remediation ownership. Demonstrate restore, interrupted rollback and duplicate prevention against representative target sandboxes. Document escalation and reconciliation procedures.
+3. **Before offering service levels** set workload limits and availability objectives from measured concurrency, disk usage and recovery drills. Instrument queue time, stage duration, uncertain writes and rollback failures without recording row contents. Assign alert owners.
+4. **Before shared hosting** decide whether demand justifies shared infrastructure. Require tenant-bound authorization, quotas and audit trails. Introduce durable task ownership and shared artifact storage before adding replicas. Session affinity alone cannot recover a failed worker.
