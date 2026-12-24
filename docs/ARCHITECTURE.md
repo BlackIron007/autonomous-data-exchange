@@ -57,13 +57,21 @@ Application source code under `src/gtadx/` and `frontend/src/` contains **zero c
 | `GTADX_SESSION_TTL_SECONDS` | `1800` | `1800` | Idle session eviction & temp cleanup window |
 | `GTADX_CORS_ORIGINS` | `localhost:3000` | Configured frontend URL(s) | Explicit browser origin allow-list |
 | `GTADX_ACCESS_PASSCODE` | Unset (open locally) | Optional shared secret | Constant-time (`hmac.compare_digest`) gate + IP rate limit |
-| `GTADX_VAULT_MASTER_KEY` | Ephemeral per-process key | Ephemeral unless configured | AES-256-GCM envelope key |
+| `GTADX_VAULT_MASTER_KEY` | Unset | Required for persistent credentials | Original key for the v1 AES-256-GCM vault |
 | `GTADX_API_TOKEN` | Unset | Optional bearer token | Machine-to-machine API authorization |
 | `GTADX_PUBLIC_BASE_URL` | Auto-resolved from request | External backend HTTPS URL | Canonical OAuth callback `redirect_uri` base |
 | `GTADX_OAUTH_*` / `GTADX_OAUTH_PROVIDERS` | Unset (BYOA still enabled) | Configured OAuth 2.0 client IDs | Config-driven 1-click OAuth providers merged with `oauth_templates.yaml` |
 | `GTADX_STAGE_CONCURRENCY` | `8` | `8` | Bounded concurrent source reads during Stage 2 disk staging |
 
 Because uploaded file staging, active export artifacts, and live event streams are held in process memory and temporary storage, deployments run a **single Uvicorn worker (`--workers 1`)**.
+
+### Credential startup
+
+`ControlPlaneManager` uses an injected vault first and retains the OS keyring for string state arguments such as `:memory:`. For a state database supplied as a `Path`, `open_local_vault` checks the sibling `vault.enc` before SQLite opens. The broker and secret resolver share the selected vault.
+
+With a configured key, startup reads and authenticates the v1 envelope without writing it. A missing or blank key with an existing file, a read failure, or an invalid envelope stops startup. Check permissions and restore the original `GTADX_VAULT_MASTER_KEY`. Keep the file intact during recovery and use a trusted backup for damaged data. A newly generated key cannot recover earlier credentials.
+
+When both file and key are absent, a manager-local `MemoryVault` holds credentials until the manager is discarded. Configure a stable key before entering credentials that must survive a restart.
 
 ## 3. Pluggable Extension Seams
 

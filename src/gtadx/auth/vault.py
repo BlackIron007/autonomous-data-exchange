@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Protocol
 
 import keyring
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -164,6 +165,26 @@ class SecretVault(Protocol):
         """List stored profile names."""
 
 
+class MemoryVault:
+    """Manager-local credentials for a fresh installation without a master key."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, CredentialRecord] = {}
+
+    def get(self, profile_name: str) -> CredentialRecord | None:
+        record = self._records.get(profile_name)
+        return record.model_copy(deep=True) if record is not None else None
+
+    def set(self, record: CredentialRecord) -> None:
+        self._records[record.profile_name] = record.model_copy(deep=True)
+
+    def delete(self, profile_name: str) -> None:
+        self._records.pop(profile_name, None)
+
+    def list_profiles(self) -> list[str]:
+        return sorted(self._records)
+
+
 class KeyringVault:
     """OS Keyring-backed SecretVault for local developer environments."""
 
@@ -209,7 +230,7 @@ class EncryptedEnvelopeVault:
     """AES-256-GCM + PBKDF2-SHA256 encrypted file vault for headless/server deployments."""
 
     def __init__(self, vault_path: Path, master_key: str) -> None:
-        if not master_key:
+        if not master_key or not master_key.strip():
             raise ValueError("EncryptedEnvelopeVault requires a non-empty master_key")
         self.vault_path = vault_path
         self._master_key = master_key.encode("utf-8")
@@ -225,12 +246,23 @@ class EncryptedEnvelopeVault:
         return kdf.derive(master_key)
 
     def _load_all(self) -> dict[str, dict[str, object]]:
-        if not self.vault_path.exists():
+        try:
+            raw = self.vault_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if self.vault_path.is_symlink():
+                raise
             return {}
-        envelope = json.loads(self.vault_path.read_text(encoding="utf-8"))
-        salt = base64.b64decode(envelope["salt"])
-        nonce = base64.b64decode(envelope["nonce"])
-        ciphertext = base64.b64decode(envelope["ciphertext"])
+        envelope = json.loads(raw)
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("version") != 1
+            or envelope.get("kdf") != "pbkdf2-sha256"
+            or envelope.get("cipher") != "aes-256-gcm"
+        ):
+            raise ValueError("Unsupported vault envelope")
+        salt = base64.b64decode(envelope["salt"], validate=True)
+        nonce = base64.b64decode(envelope["nonce"], validate=True)
+        ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
         key = self._derive_key(self._master_key, salt)
         plaintext = AESGCM(key).decrypt(nonce, ciphertext, b"gtadx-vault-v1")
         return dict(json.loads(plaintext.decode("utf-8")))
@@ -272,3 +304,26 @@ class EncryptedEnvelopeVault:
 
     def list_profiles(self) -> list[str]:
         return sorted(self._load_all().keys())
+
+
+def open_local_vault(path: Path, master_key: str) -> SecretVault:
+    """Authenticate existing credentials before opening any control-plane state."""
+    try:
+        if not master_key or not master_key.strip():
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return MemoryVault()
+            raise RuntimeError(
+                "Existing vault.enc requires the original GTADX_VAULT_MASTER_KEY. "
+                "Configure it and restart. The file was left unchanged."
+            )
+        vault = EncryptedEnvelopeVault(path, master_key)
+        vault.list_profiles()
+        return vault
+    except (OSError, InvalidTag, ValueError, KeyError, TypeError, RecursionError):
+        raise RuntimeError(
+            "Cannot open vault.enc. Check file permissions and the original "
+            "GTADX_VAULT_MASTER_KEY. If damaged, recover from a trusted backup. "
+            "The file was left unchanged."
+        ) from None

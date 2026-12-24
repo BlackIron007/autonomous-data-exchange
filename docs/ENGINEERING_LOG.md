@@ -1,8 +1,20 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 1 | Vault credential preservation
+
+`src/gtadx/api/manager.py` selects the vault before opening SQLite. In `src/gtadx/auth/vault.py`, `open_local_vault` checks the existing v1 envelope without writing to it. Missing, blank or incorrect keys, damaged envelopes and read failures stop startup with redacted recovery guidance. Fresh keyless installations use a manager-local `MemoryVault`. Injected vaults and OS keyring selection retain priority over file initialization.
+
+`tests/unit/test_vault_startup.py` initially reproduced ten failures with one compatibility case passing. The final focused run passed all twelve startup cases, including a simulated permission failure, plus three broker tests. Separate Python processes confirmed keyless isolation, byte preservation after failed starts and reopening with the original key.
+
+`docs/ARCHITECTURE.md` describes selection and recovery. `docs/FRD.md` v3.10 adds FR-01.6. The archived `docs/frd_history/FRD_v3.9.md` matches the previous Git blob.
+
+Verification passed on Windows. `uv run pytest` passed 207 tests in 272.15 seconds. `uv run ruff check src tests`, frontend typecheck, 40 Vitest tests, production build and `git diff --check` passed. Vitest reported non-failing jsdom navigation warnings.
+
+Recovery still depends on the original key and an intact file or backup. Files previously encrypted with a discarded random key cannot be recovered by this change. M8.1 remains in progress.
+
 ## 2026-12-22 | M8.0 baseline
 
-Revision `6b62b38` • [FRD v3.9](FRD.md) • [Architecture](ARCHITECTURE.md) • [Deployment](DEPLOYMENT.md)
+Revision `6b62b38` • [FRD v3.9](frd_history/FRD_v3.9.md) • [Architecture](ARCHITECTURE.md) • [Deployment](DEPLOYMENT.md)
 
 The current operating boundary is one backend process with local state. A dedicated deployment per customer is the recommended starting point for a managed pilot. Shared hosting requires explicit tenant identity, enforceable resource limits and tested recovery.
 

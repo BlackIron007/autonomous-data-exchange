@@ -72,10 +72,10 @@ from gtadx.auth.oauth_registry import (
     resolve_provider_endpoints,
 )
 from gtadx.auth.vault import (
-    EncryptedEnvelopeVault,
     KeyringVault,
     SecretReferenceResolver,
     SecretVault,
+    open_local_vault,
 )
 from gtadx.config import RuntimeSettings
 from gtadx.connectors import probe as _probe_mod
@@ -575,6 +575,12 @@ class ControlPlaneManager:
         oauth_registry: OAuthProviderRegistry | None = None,
     ) -> None:
         self.settings = settings or RuntimeSettings.from_env()
+        if vault is None:
+            vault = (
+                open_local_vault(state_db_path.parent / "vault.enc", self.settings.vault_master_key)
+                if isinstance(state_db_path, Path)
+                else KeyringVault()
+            )
         self.state = StateStore(state_db_path)
         self.event_bus = EventBus()
         self.cert_gen = AuditCertificateGenerator()
@@ -582,30 +588,12 @@ class ControlPlaneManager:
         self._resolver = resolver
         self.oauth_registry = oauth_registry or OAuthProviderRegistry.from_env()
 
-        resolved_vault: SecretVault
-        if vault is not None:
-            resolved_vault = vault
-        elif isinstance(state_db_path, Path):
-            vault_path = state_db_path.parent / "vault.enc"
-            master_key = self.settings.vault_master_key
-            if not master_key:
-                # Ephemeral per-process encryption key when GTADX_VAULT_MASTER_KEY is unset.
-                master_key = secrets.token_urlsafe(32)
-                if vault_path.exists():
-                    vault_path.unlink(missing_ok=True)
-            resolved_vault = EncryptedEnvelopeVault(
-                vault_path,
-                master_key=master_key,
-            )
-        else:
-            resolved_vault = KeyringVault()
-
         self.broker = ConnectionBroker(
-            resolved_vault,
+            vault,
             session_db_path=state_db_path,
             allow_private_network=self.settings.allow_private_network,
         )
-        self.secret_resolver = SecretReferenceResolver(resolved_vault)
+        self.secret_resolver = SecretReferenceResolver(vault)
         self.llm_config = LLMConfig.from_env()
         default_llm = UniversalLLMClient(
             config=self.llm_config,
