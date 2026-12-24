@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 3A | Durable migration write intent
+
+At `22a6001` the first ten cases in `tests/unit/test_write_intent.py` failed. Two destination rows survived timeout, cancellation and abrupt worker exit while Undo preflight found no blocker. A connector TypeError produced two writes and a gateway timeout produced five. A later transport test observed three POST attempts after a lost response.
+
+Under `src/gtadx/engine/`, `runner.py` commits standard migration eligibility through `state.py` before dispatch. The logical key includes the run, both entities, operation and canonical source ID. A second transaction publishes outcomes, compensation entries, claim revocations, aliases and record states. Unsettled inputs survive failed publication. The runner and `api/manager.py` share a snapshot of both ledgers before Undo. Resume and `engine/self_heal.py` check pending dispatches before further writes.
+
+`engine/bulk_resilience.py` checks keyword compatibility before calling and guards ambiguous responses in standard migration. Under `connectors/`, `http_resilience.py` stops reissuing writes after a dropped response. `base.py`, `openapi.py`, `yaml_spec.py` and `profiles/salesforce_bulk_v2.yaml` distinguish explicit whole-dispatch rejection from missing evidence. `tests/unit/test_self_heal.py` checks an old plan. `test_m7_3_zero_dead_states.py` retains background retry with a zero processed count and checks refusal without that evidence. `docs/ARCHITECTURE.md` and `docs/FRD.md` v3.15 document the boundary. The v3.14 archive matches the original Git blob.
+
+Windows verification passed with 285 backend tests in 313.25 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks. Vitest reported non-failing jsdom navigation warnings. An in-memory SQLite trace counted two commits for 12,000 successful writes and 12,001 mappings. One additional outstanding input blocked compensation of all 12,000. The query planner used the partial dispatch index.
+
+A crash before I/O can require conservative review of the entire batch. Recovery depends on the original ledger and truthful adapter evidence. There is no automatic resolution or backfill. Broader retry behavior remains for 3B. Graph, separate patch and repair dispatch integration remains for 3C. M8.1 remains in progress.
+
 ## 2026-12-24 | M8.1 Slice 2B | Creation claims and partial retries
 
 At `f252da3`, the first focused run of `tests/unit/test_bulk_acknowledgements.py` had 12 failures and 12 passes. Independent creators published the same destination ID and malformed retry prefixes advanced the batch. Further red tests exposed stale mappings on upgrade and a duplicate source split across the retry boundary.

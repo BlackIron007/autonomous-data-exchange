@@ -120,7 +120,13 @@ class BatchRetryableError(RuntimeError):
         return prefix
 
 
-class BulkJobFailedError(RuntimeError):
+class WriteDispatchError(RuntimeError):
+    """An exception alone proves nothing. Adapters can attest to exact unapplied inputs."""
+
+    confirmed_rejected_ids: tuple[str, ...] = ()
+
+
+class BulkJobFailedError(WriteDispatchError):
     """Raised when an upstream async bulk job terminates in a Failed/Aborted state."""
 
     def __init__(
@@ -151,7 +157,7 @@ class BatchAtomicFailureError(RuntimeError):
         super().__init__(message)
 
 
-class CredentialExpiredError(RuntimeError):
+class CredentialExpiredError(WriteDispatchError):
     """Raised when HTTP 401 persists because credentials cannot refresh or refresh failed."""
 
     def __init__(

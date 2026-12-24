@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import random
 import time
@@ -24,6 +25,10 @@ from gtadx.connectors.base import (
 )
 
 SleepFn = Callable[[float], Awaitable[None]]
+
+
+def _ambiguous_response(code: int | None) -> bool:
+    return code is not None and (code == 408 or code >= 500)
 
 
 class BulkRetryPolicy(BaseModel):
@@ -196,6 +201,7 @@ class BulkDispatcher:
         id_field: str = "id",
         source_id_field: str = "__source_id",
         external_id_field: str | None = None,
+        guard_ambiguous_writes: bool = False,
     ) -> list[WriteOperationResult]:
         """Write batch with Recycle Bin guard, External-ID routing, Retry-After, and bisection."""
         if batch.num_rows == 0:
@@ -252,6 +258,7 @@ class BulkDispatcher:
                         u_tbl = pa.Table.from_pylist(upsert_rows)
                         results.extend(
                             await self._execute_with_retry_and_bisect(
+                                guard_ambiguous_writes=guard_ambiguous_writes,
                                 run_id=run_id,
                                 connector=connector,
                                 entity=entity,
@@ -266,6 +273,7 @@ class BulkDispatcher:
                         u_tbl = pa.Table.from_pylist(upsert_rows)
                         results.extend(
                             await self._execute_with_retry_and_bisect(
+                                guard_ambiguous_writes=guard_ambiguous_writes,
                                 run_id=run_id,
                                 connector=connector,
                                 entity=entity,
@@ -281,6 +289,7 @@ class BulkDispatcher:
 
         results.extend(
             await self._execute_with_retry_and_bisect(
+                guard_ambiguous_writes=guard_ambiguous_writes,
                 run_id=run_id,
                 connector=connector,
                 entity=entity,
@@ -306,7 +315,7 @@ class BulkDispatcher:
         external_id_field: str | None = None,
         resume_offset: int = 0,
     ) -> list[WriteOperationResult]:
-        resume = {"resume_offset": resume_offset} if resume_offset else {}
+        resume: dict[str, Any] = {"resume_offset": resume_offset} if resume_offset else {}
         if mode == "upsert":
             upsert_fn = getattr(connector, "upsert_batch", None)
             if callable(upsert_fn):
@@ -323,26 +332,23 @@ class BulkDispatcher:
 
         # Pass idempotency_key when connector accepts it; keep M1 connectors compatible.
         write_fn = connector.write_batch
+        # Check compatibility before I/O. A TypeError inside a connector may follow a commit.
         try:
-            return await write_fn(
-                entity,
-                batch,
-                mode=mode,
-                id_field=id_field,
-                source_id_field=source_id_field,
-                idempotency_key=idempotency_key,  # type: ignore[call-arg]
-                **resume,
-            )
-        except TypeError as exc:
-            if "idempotency_key" not in str(exc):
-                raise
-            return await write_fn(
-                entity,
-                batch,
-                mode=mode,
-                id_field=id_field,
-                source_id_field=source_id_field,
-            )
+            parameters = inspect.signature(write_fn).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "idempotency_key" in parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+        ):
+            resume["idempotency_key"] = idempotency_key
+        return await write_fn(
+            entity,
+            batch,
+            mode=mode,
+            id_field=id_field,
+            source_id_field=source_id_field,
+            **resume,
+        )
 
     async def _execute_with_retry_and_bisect(
         self,
@@ -355,6 +361,7 @@ class BulkDispatcher:
         id_field: str,
         source_id_field: str,
         external_id_field: str | None = None,
+        guard_ambiguous_writes: bool = False,
     ) -> list[WriteOperationResult]:
         idem_key = mint_idempotency_key(run_id=run_id, entity=entity, mode=mode, batch=batch)
         self.minted_keys.append(idem_key)
@@ -375,6 +382,13 @@ class BulkDispatcher:
                     resume_offset=resume_offset,
                 )
                 res = check_write_results(batch, res, source_id_field)
+                if guard_ambiguous_writes:
+                    res = [
+                        uncertain_write(r.source_id)
+                        if r.status == "REJECTED" and _ambiguous_response(r.status_code)
+                        else r
+                        for r in res
+                    ]
                 # Handle per-item retryable responses if an entire slice came back retryable.
                 if res and all(r.status == "REJECTED" and r.retryable for r in res):
                     retry_hdr = next((r.retry_after for r in res if r.retry_after), None)
@@ -402,6 +416,9 @@ class BulkDispatcher:
                     resume_offset += exc.completed_requests
                     if not batch.num_rows:
                         return completed
+                # A gateway error or timeout does not establish rejection of the suffix.
+                if guard_ambiguous_writes and _ambiguous_response(exc.status_code):
+                    return completed + check_write_results(batch, [], source_id_field)
                 if attempt >= self.policy.max_retries:
                     return completed + [
                         WriteOperationResult(
@@ -422,9 +439,12 @@ class BulkDispatcher:
                 self.observed_delays.append(delay)
                 await self._sleep(delay)
             except BatchAtomicFailureError as exc:
+                if guard_ambiguous_writes and _ambiguous_response(exc.status_code):
+                    return completed + check_write_results(batch, [], source_id_field)
                 if self.policy.bisect_on_atomic_failure and batch.num_rows > 1:
                     mid = batch.num_rows // 2
                     left = await self._execute_with_retry_and_bisect(
+                        guard_ambiguous_writes=guard_ambiguous_writes,
                         run_id=run_id,
                         connector=connector,
                         entity=entity,
@@ -435,6 +455,7 @@ class BulkDispatcher:
                         external_id_field=external_id_field,
                     )
                     right = await self._execute_with_retry_and_bisect(
+                        guard_ambiguous_writes=guard_ambiguous_writes,
                         run_id=run_id,
                         connector=connector,
                         entity=entity,

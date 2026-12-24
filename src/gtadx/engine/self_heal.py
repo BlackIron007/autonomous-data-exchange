@@ -596,6 +596,8 @@ class QuarantineSelfHealer:
         auto_approve: bool = False,
     ) -> dict[str, int]:
         """Apply approved DuckDB scalar repair rules and replay once (max 1 attempt/row)."""
+        if state_store.dispatching_count(run_id):
+            raise PermissionError("Unsettled writes require review against destination history.")
         artifact = ledger.get_gate_artifact(run_id, GateName.QUARANTINE_RESOLUTION)
         if artifact is None:
             raise KeyError(f"No pending self-heal artifact for run={run_id!r}")

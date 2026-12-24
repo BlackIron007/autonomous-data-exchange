@@ -81,6 +81,9 @@ async def request_with_transient_retry(
             )
         except _ALWAYS_RETRYABLE_ERRORS as exc:
             last_exc = exc
+            if isinstance(exc, httpx.RemoteProtocolError) and not can_retry_read_timeout:
+                # The peer may have committed before closing the connection.
+                break
         except httpx.ReadTimeout as exc:
             if not can_retry_read_timeout:
                 raise UpstreamNetworkError(

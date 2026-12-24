@@ -89,6 +89,7 @@ class AsyncBulkJobSpec(BaseModel):
     close_body: dict[str, Any] = Field(default_factory=lambda: {"state": "UploadComplete"})
     poll_path_template: str
     status_jmespath: str = "state"
+    processed_count_jmespath: str | None = None
     complete_statuses: list[str] = Field(default_factory=lambda: ["JobComplete", "COMPLETED"])
     failed_statuses: list[str] = Field(default_factory=lambda: ["Failed", "Aborted", "FAILED"])
     succeeded_results_path_template: str
@@ -211,6 +212,8 @@ class YAMLConnectorSpec(BaseModel):
             if ent.async_bulk_job is not None:
                 jmespath.compile(ent.async_bulk_job.job_id_jmespath)
                 jmespath.compile(ent.async_bulk_job.status_jmespath)
+                if ent.async_bulk_job.processed_count_jmespath:
+                    jmespath.compile(ent.async_bulk_job.processed_count_jmespath)
 
 
 YAMLProfileSpec = YAMLConnectorSpec
@@ -1747,13 +1750,18 @@ class YAMLSpecConnector:
                         result_error_field=job_spec.result_error_field,
                         field_types=field_types,
                     )
-                raise BulkJobFailedError(
+                failure = BulkJobFailedError(
                     job_id=job_id,
                     state=final_status,
                     error_message=upstream_msg
                     or f"Async bulk job failed with state {final_status!r}",
                     entity=entity,
                 )
+                if job_spec.processed_count_jmespath:
+                    count = jmespath.search(job_spec.processed_count_jmespath, poll_json)
+                    if type(count) is int and count == 0:
+                        failure.confirmed_rejected_ids = tuple(source_ids)
+                raise failure
             await self._sleep(min(5.0, job_spec.poll_interval_seconds * (1.5**attempt)))
         else:
             raise TimeoutError(f"Async bulk job {job_id!r} timed out (last state={final_status!r})")

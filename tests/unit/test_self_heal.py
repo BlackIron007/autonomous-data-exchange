@@ -9,7 +9,7 @@ import pytest
 
 from gtadx.connectors.base import WriteOperationResult, uncertain_write
 from gtadx.engine.self_heal import QuarantineSelfHealer, normalize_error_signature
-from gtadx.engine.state import RecordStatus, StateStore
+from gtadx.engine.state import RecordStatus, StateStore, WriteIntent
 from gtadx.hitl.gates import GateName, RunState
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.schema.ir import (
@@ -79,8 +79,8 @@ def test_normalize_error_signature_scrubs_pii_and_ids() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unresolved", [False, True])
-async def test_self_healer_proposes_validates_and_replays_once(unresolved: bool) -> None:
+@pytest.mark.parametrize("unresolved", [False, True, "dispatching"])
+async def test_self_healer_proposes_validates_and_replays_once(unresolved: bool | str) -> None:
     store = StateStore(":memory:")
     ledger = HITLLedger(store.conn)
     target_catalog = SchemaCatalog(
@@ -162,6 +162,17 @@ async def test_self_healer_proposes_validates_and_replays_once(unresolved: bool)
         )
 
     # Approve Gate 4 & apply
+    if unresolved == "dispatching":
+        store.begin_write(WriteIntent("r-heal", "src_depts", "departments", "migration", ("d2",)))
+        with pytest.raises(PermissionError, match="destination history"):
+            await healer.apply_repairs(
+                run_id="r-heal", target=target, target_catalog=target_catalog, mapping=mapping,
+                state_store=store, ledger=ledger, auto_approve=True,
+            )
+        assert not target.written_rows
+        assert store.lookup_target_ids_map("r-heal", "src_depts") == {}
+        store.close()
+        return
     if unresolved:
         store.append_write_results("r-heal", "departments", [uncertain_write("d2")])
     summary = await healer.apply_repairs(

@@ -97,6 +97,21 @@ Readers open a snapshot without taking the writer lock. Separate updates to the 
 
 ### Write evidence and automatic Undo
 
+Standard migration inserts and upserts use one SQLite `write_intents` row per canonical input. The primary key combines run ID, source entity, destination entity, logical operation (`migration`) and source ID. Order, batch boundaries, retries and the connector's choice of route do not change this key. Aliases share the canonical write. The table stores only the key and status. Other operations can use distinct scopes.
+
+| Boundary | Durable evidence |
+| --- | --- |
+| Before dispatch | `StateStore.begin_write` commits the entire eligible batch as `DISPATCHING` with SQLite WAL and full synchronous writes. Only an absent or `REJECTED` key can enter this state. A conflict or failed commit prevents the call. |
+| During dispatch | No SQLite transaction spans network I/O. `DISPATCHING` means the destination may have changed. A crash before the first call, during a lookup or between subrequests can conservatively hold the entire batch for review. |
+| After a response | `settle_write` verifies coverage and commits claims, conflict revocations, compensation entries, alias mappings, record states and intent outcomes together. A failed publication leaves the prior evidence intact. Progress events and checkpoints follow the commit. |
+| After an exception | Only explicit confirmation covering every submitted ID can mark the batch `REJECTED`. Otherwise interruption, cancellation and lost responses leave `DISPATCHING` in place. No timeout or age threshold clears it. |
+
+`SUCCEEDED` records acknowledgement. The compensation log remains authoritative for creation evidence and later disputes. A returned `REJECTED` row has no compensation entry and can enter normal repair. `UNCERTAIN` records an unresolved acknowledgement with a matching log entry. A verified prefix can settle independently of an ambiguous suffix when dispatch returns checked results. If the dispatcher raises before returning results the full batch stays under review.
+
+The standard dispatcher treats timeout and server error responses as ambiguous. It checks connector keyword support before calling and preserves confirmed rate-limit and atomic rejection handling. HTTP writes do not retry a dropped response on the strength of an idempotency header. A first OpenAPI insert refused with HTTP 401 can attest that later rows were never sent. The optional YAML `processed_count_jmespath` must identify a trusted processed count on a terminal failed job. Only integer zero with no returned rows can confirm an empty job. A failed job label, error message or missing result file alone cannot authorize replay.
+
+Resume checks outstanding intents alongside unresolved log entries. An outstanding dispatch prevents applying even an earlier repair plan. The API and runner read both ledgers from one SQLite snapshot before Undo. A pending dispatch blocks every mutation even with zero compensation entries. Confirmed rejection and genuine empty runs can still have an empty Undo.
+
 The acknowledgement status answers whether a result can be attributed to a canonical input. The effect answers whether the target record was created. A unique success with an unknown effect can supply a foreign key but cannot authorize Undo. A confirmed rejection has no applied write. An `UNCERTAIN` result supplies no destination ID and creates a durable `UNRESOLVED` action in the existing SQLite log.
 
 YAML jobs index normalized external keys or echoed input fields across both result streams. Each match must be unique on both sides. Empty streams and contradictory results cannot establish a mapping. A surplus success with no unresolved input makes the batch unsafe. The optional boolean `results_in_input_order` defaults to false. Enable it only when the service guarantees original order. Positions can resolve absent or identical echoes for a complete success-only or failure-only insert stream when all available signatures agree. Separate streams cannot reconstruct their interleaving. Duplicate external keys remain ambiguous even with this option.
@@ -117,11 +132,13 @@ The ledger checks creation claims in indexed batches scoped to run, destination 
 | File export | A staged append creates a row. Compensation addresses the exact internal target key and refuses duplicate matches. |
 | GraphQL, MCP and older plugins | Generic success and ID responses provide no reliable creation evidence. These writes default to unknown. |
 
-`StateStore.append_write_results` records ordinary writes, graph clusters, repairs and released dependents in the existing SQLite `wal_entries.action` text column. No schema change or historical rewrite is required. Old `INSERT` entries describe intent and remain unverified. Unknown actions fail closed. Older binaries cannot interpret the new action values. Keep the upgraded reader with the ledger.
+The standard settlement and `StateStore.append_write_results` share the same claim checks and SQLite `wal_entries.action` values. Old `INSERT` entries remain unverified. Unknown actions fail closed. The additive intent table and indexes need no historical rewrite. Older readers cannot check pending intents. Keep the upgraded reader with the ledger.
 
 The API and runner use the same preflight over pending entries. Each cycle patch needs a preceding creation for that run, entity, source and destination ID. Any unsafe entry blocks all patches and deletes. An attempted Undo persists `ROLLBACK_BLOCKED` with counts and recovery guidance. The report suppresses retry controls. For eligible runs the runner checkpoints confirmed chunks, stops at incomplete prerequisites and resumes outstanding work in dependency order. Repair and Undo share the manager's run lock.
 
 Recovery still requires the correct destination and connector. The ledger cannot detect later key reuse, restore prior field values or make a remote commit and a local checkpoint atomic. Review external side effects and uncertain acknowledgements using the destination's audit history or backups.
+
+Slice 3A assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Graph writes, separate relationship patches, repairs and dependent replay still lack their own pre-dispatch intent. Adapter-specific retries, inaccurate rejection reports and interrupted subrequests remain risks. Wider retry policy, additional execution paths and a manual resolution interface are separate work.
 
 ## 4. Security, Multi-Session Isolation & Zero-Data-Retention Posture
 

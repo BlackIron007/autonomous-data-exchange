@@ -12,6 +12,7 @@ import pyarrow as pa
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     CompensateBatchResult,
+    CredentialExpiredError,
     WriteEffect,
     WriteOperationResult,
     filter_writable_batch_columns,
@@ -389,13 +390,24 @@ class OpenAPIConnector:
             src_id = str(row.pop(source_id_field, ""))
             if mode == "insert":
                 row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
-                resp = await send_with_idempotency_fallback(
-                    self,
-                    idempotency_key=row_idem,
-                    send_fn=lambda hdrs, body=row: self._request(
-                        "POST", path, json=body, headers=hdrs or None
-                    ),
-                )
+                try:
+                    resp = await send_with_idempotency_fallback(
+                        self,
+                        idempotency_key=row_idem,
+                        send_fn=lambda hdrs, body=row: self._request(
+                            "POST", path, json=body, headers=hdrs or None
+                        ),
+                    )
+                except CredentialExpiredError as exc:
+                    if (
+                        idx == 0
+                        and exc.status_code == 401
+                        and source_id_field in filtered.column_names
+                    ):
+                        # First POST refused, later rows have not been submitted.
+                        ids = filtered.column(source_id_field).to_pylist()
+                        exc.confirmed_rejected_ids = tuple(map(str, ids))
+                    raise
                 if resp.status_code in {200, 201}:
                     data = resp.json() if resp.content else {}
                     minted = data.get(id_field)
@@ -413,6 +425,7 @@ class OpenAPIConnector:
                         WriteOperationResult(
                             source_id=src_id,
                             status="REJECTED",
+                            status_code=resp.status_code,
                             error=f"HTTP {resp.status_code}: {resp.text}",
                         )
                     )
@@ -435,6 +448,7 @@ class OpenAPIConnector:
                             source_id=src_id,
                             target_id=target_id,
                             status="REJECTED",
+                            status_code=resp.status_code,
                             error=f"HTTP {resp.status_code}: {resp.text}",
                         )
                     )

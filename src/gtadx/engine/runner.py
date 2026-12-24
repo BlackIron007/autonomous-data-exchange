@@ -24,6 +24,7 @@ from gtadx.connectors.base import (
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
+    WriteDispatchError,
     call_compensate_batch,
     call_inspect_side_effects,
     check_write_results,
@@ -35,7 +36,7 @@ from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
-from gtadx.engine.state import RecordStatus, StateStore, WALAction, rollback_blocker
+from gtadx.engine.state import RecordStatus, StateStore, WALAction, WriteIntent
 from gtadx.engine.transform import (
     DuckDBTransformer,
     _mask_pii_fields,
@@ -671,6 +672,10 @@ class MigrationRunner:
                 source_label = str(run_info.get("source_name") or source_label)
                 target_label = str(run_info.get("target_name") or target_label)
             detail = build_run_failure_detail(exc)
+            if self.state.dispatching_count(active_run_id):
+                detail["suggested_fix"] = (
+                    "Review unsettled writes against destination history before continuing."
+                )
             self.state.upsert_run(
                 run_id=active_run_id,
                 state=RunState.FAILED,
@@ -698,6 +703,10 @@ class MigrationRunner:
                 source_label = str(run_info.get("source_name") or source_label)
                 target_label = str(run_info.get("target_name") or target_label)
             detail = build_run_failure_detail(exc)
+            if self.state.dispatching_count(active_run_id):
+                detail["suggested_fix"] = (
+                    "Review unsettled writes against destination history before continuing."
+                )
             self.state.upsert_run(
                 run_id=active_run_id,
                 state=RunState.FAILED,
@@ -1846,69 +1855,47 @@ class MigrationRunner:
 
                     if sendable_rows:
                         send_table = pa.Table.from_pylist(sendable_rows)
-                        results = await self.dispatcher.dispatch_batch(
+                        intent = WriteIntent(
                             run_id=active_run_id,
-                            connector=target,
-                            entity=phase.entity,
-                            batch=send_table,
-                            mode=write_mode,
-                            id_field=tgt_schema.primary_key,
-                            external_id_field=tgt_schema.external_id_field,
+                            source_entity=src_name,
+                            target_entity=phase.entity,
+                            operation="migration",
+                            source_ids=tuple(str(r["__source_id"]) for r in sendable_rows),
                         )
+                        self.state.begin_write(intent)
+                        try:
+                            results = await self.dispatcher.dispatch_batch(
+                                run_id=active_run_id,
+                                connector=target,
+                                entity=phase.entity,
+                                batch=send_table,
+                                mode=write_mode,
+                                guard_ambiguous_writes=True,
+                                id_field=tgt_schema.primary_key,
+                                external_id_field=tgt_schema.external_id_field,
+                            )
+                        except WriteDispatchError as exc:
+                            if exc.confirmed_rejected_ids == intent.source_ids:
+                                self.state.reject_write(intent)
+                            raise
                         row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
-                        km_entries: list[tuple[str, list[str], str, str, str]] = []
-                        rs_entries: list[dict[str, Any]] = []
-                        results = self.state.append_write_results(
-                            active_run_id, phase.entity, results
+                        results = self.state.settle_write(
+                            intent,
+                            results,
+                            payloads=row_lookup,
+                            aliases=g_to_m,
+                            compact_fields=num_fields if len(rows) > 5_000 else None,
                         )
                         q_events: list[dict[str, Any]] = []
                         chunk_succeeded = 0
-
                         for res in results:
-                            merged_ids = g_to_m.get(res.source_id, [res.source_id])
-                            r_payload = row_lookup.get(res.source_id)
                             if res.status == "SUCCEEDED" and res.target_id is not None:
-                                km_entries.append(
-                                    (
-                                        src_name,
-                                        merged_ids,
-                                        res.source_id,
-                                        phase.entity,
-                                        res.target_id,
-                                    )
-                                )
-                                compact_payload = (
-                                    {fld: r_payload.get(fld) for fld in num_fields}
-                                    if (len(rows) > 5_000 and num_fields and r_payload)
-                                    else ({} if len(rows) > 5_000 else r_payload)
-                                )
-                                rs_entries.append(
-                                    {
-                                        "run_id": active_run_id,
-                                        "entity": src_name,
-                                        "source_id": res.source_id,
-                                        "status": RecordStatus.SUCCEEDED,
-                                        "target_id": res.target_id,
-                                        "payload": compact_payload,
-                                    }
-                                )
                                 chunk_succeeded += 1
-                                if r_payload is not None:
-                                    for nf in num_fields:
-                                        v = r_payload.get(nf)
-                                        if v is not None:
-                                            expected_numeric_sums[src_name][nf] += float(v)
+                                for nf in num_fields:
+                                    v = row_lookup[res.source_id].get(nf)
+                                    if v is not None:
+                                        expected_numeric_sums[src_name][nf] += float(v)
                             else:
-                                rs_entries.append(
-                                    {
-                                        "run_id": active_run_id,
-                                        "entity": src_name,
-                                        "source_id": res.source_id,
-                                        "status": RecordStatus.QUARANTINED,
-                                        "error_message": res.error,
-                                        "payload": r_payload,
-                                    }
-                                )
                                 quarantined_or_blocked_counts[src_name] += 1
                                 q_events.append(
                                     {
@@ -1918,8 +1905,6 @@ class MigrationRunner:
                                     }
                                 )
 
-                        self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
-                        self.state.set_record_states_bulk(rs_entries)
                         self.state.checkpoint_wal()
                         for qe in q_events:
                             self._emit(active_run_id, RunEventType.ROW_QUARANTINED, qe)
@@ -2284,7 +2269,7 @@ class MigrationRunner:
             run_id=run_id,
             state=state,
             total_wal_count=pending,
-            failed_count=pending,
+            failed_count=pending + self.state.dispatching_count(run_id),
             error_message=detail["plain_english_reason"],
             sequence_gap_warnings=warnings,
         )
@@ -2305,9 +2290,8 @@ class MigrationRunner:
             seq_warnings = SequenceGuard.rollback_sequence_warnings(blast_report.sequence_findings)
 
         prev_state = self.state.get_run_state(run_id) or RunState.COMPLETED
-        entries = self.state.get_applied_wal_reverse(run_id)
+        entries, blocker = self.state.rollback_preflight(run_id)
         total_pending = len(entries)
-        blocker = rollback_blocker(entries)
         if blocker:
             return self.record_blocked_rollback(run_id, blocker, total_pending, seq_warnings)
         if seq_warnings and not confirm_sequence_gaps:

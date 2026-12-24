@@ -338,9 +338,13 @@ async def test_yaml_spec_bulk_hardening_insert_filter_row_errors_and_job_error()
         assert "Field name not found : BadCol__c" in exc_info.value.error_message
 
 
-def test_background_run_failure_persists_detail_emits_event_and_retries(tmp_path: Any) -> None:
+@pytest.mark.parametrize("confirmed_empty", [True, False])
+def test_background_run_failure_persists_detail_emits_event_and_retries(
+    tmp_path: Any, confirmed_empty: bool,
+) -> None:
     """Failed background run persists failure_detail, emits RUN_FAILED, and recovers on retry."""
     fail_flag = {"should_fail": True}
+    jobs = []
 
     def tgt_handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -357,6 +361,7 @@ def test_background_run_failure_persists_detail_emits_event_and_retries(tmp_path
                 },
             )
         if request.method == "POST" and path.endswith("/jobs/ingest"):
+            jobs.append(request.method)
             return httpx.Response(200, json={"id": "job-fail-1"})
         if request.method == "PUT" and "/batches" in path:
             return httpx.Response(201)
@@ -371,6 +376,7 @@ def test_background_run_failure_persists_detail_emits_event_and_retries(tmp_path
                     json={
                         "id": "job-fail-1",
                         "state": "Failed",
+                        **({"numberRecordsProcessed": 0} if confirmed_empty else {}),
                         "errorMessage": "InvalidBatch : Unable to find field TestBad__c",
                     },
                 )
@@ -486,6 +492,12 @@ def test_background_run_failure_persists_detail_emits_event_and_retries(tmp_path
         # Flip upstream mock to succeed and click Retry Transfer (POST /resume background=True)
         fail_flag["should_fail"] = False
         retry_res = client.post(f"/runs/{run_id}/resume", json={"background": True})
+        if not confirmed_empty:
+            assert retry_res.status_code == 409
+            assert store.unresolved_writes(run_id) == {("Account", "A1")}
+            assert client.get(f"/runs/{run_id}").json()["state"] == "FAILED"
+            assert jobs == ["POST"]
+            return
         assert retry_res.status_code in (200, 202)
         final_summary: dict[str, Any] = {}
         for _ in range(200):
@@ -494,6 +506,7 @@ def test_background_run_failure_persists_detail_emits_event_and_retries(tmp_path
                 break
             time.sleep(0.05)
         assert final_summary["state"] == "COMPLETED"
+        assert jobs == ["POST", "POST"]
         assert final_summary.get("failure_detail") is None
         assert store.get_run_failure_detail(run_id) is None
 

@@ -122,7 +122,7 @@ from gtadx.engine.self_heal import (
     humanize_quarantine_error,
 )
 from gtadx.engine.sql_probe import humanize_sql_validation_error
-from gtadx.engine.state import RecordStatus, StateStore, rollback_blocker
+from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import (
     build_field_expr_sql,
     build_field_projection_sql,
@@ -1826,6 +1826,8 @@ class ControlPlaneManager:
         bg_task = self._background_tasks.get(run_id)
         if run_id in self._active_runs or (bg_task is not None and not bg_task.done()):
             raise RunConflictError(f"Run {run_id!r} is already executing")
+        if self.state.unresolved_writes(run_id):
+            raise RunConflictError("Review unresolved writes against destination history.")
         self._run_errors.pop(run_id, None)
         self._run_progress.pop(run_id, None)
         self.runner._live_progress.pop(run_id, None)
@@ -1859,6 +1861,8 @@ class ControlPlaneManager:
     ) -> dict[str, Any]:
         """Launch run resume in a tracked asyncio.Task and return HTTP 202 payload immediately."""
         sid = self._assert_run_access(run_id, session_id)
+        if self.state.unresolved_writes(run_id):
+            raise RunConflictError("Review unresolved writes against destination history.")
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run configuration for run_id={run_id!r}")
@@ -2099,11 +2103,11 @@ class ControlPlaneManager:
         if blast_artifact is not None:
             report = BlastRadiusReport.model_validate(blast_artifact["payload"])
             seq_warnings = SequenceGuard.rollback_sequence_warnings(report.sequence_findings)
-        wal_entries = self.state.get_applied_wal_reverse(run_id)
+        wal_entries, blocker = self.state.rollback_preflight(run_id)
         return {
             "run_id": run_id,
             "applied_wal_count": len(wal_entries),
-            "rollback_error": rollback_blocker(wal_entries),
+            "rollback_error": blocker,
             "sequence_gap_warnings": seq_warnings,
             "requires_sequence_confirmation": len(seq_warnings) > 0,
         }

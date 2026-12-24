@@ -80,6 +80,7 @@ default_entity:
       state: UploadComplete
     poll_path_template: /services/data/${api_version}/jobs/ingest/{job_id}
     status_jmespath: state
+    processed_count_jmespath: numberRecordsProcessed
     succeeded_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/successfulResults
     failed_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/failedResults
     result_format: csv
@@ -149,6 +150,7 @@ entities:
         state: UploadComplete
       poll_path_template: /services/data/${api_version}/jobs/ingest/{job_id}
       status_jmespath: state
+      processed_count_jmespath: numberRecordsProcessed
       succeeded_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/successfulResults
       failed_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/failedResults
       result_format: csv

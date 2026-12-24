@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from itertools import batched, groupby
@@ -16,6 +18,21 @@ from pydantic import BaseModel
 from gtadx.connectors.base import WriteEffect, WriteOperationResult, uncertain_write
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState
+
+
+@dataclass(frozen=True)
+class WriteIntent:
+    """Each canonical ID plus the scope identifies one logical write across batches."""
+
+    run_id: str
+    source_entity: str
+    target_entity: str
+    operation: str
+    source_ids: tuple[str, ...]
+
+    @property
+    def scope(self) -> tuple[str, str, str, str]:
+        return self.run_id, self.source_entity, self.target_entity, self.operation
 
 
 class RecordStatus(StrEnum):
@@ -70,14 +87,15 @@ class WALEntry(BaseModel):
     status: str
 
 
-def rollback_blocker(entries: list[WALEntry]) -> dict[str, str] | None:
+def rollback_blocker(entries: list[WALEntry], dispatching: int = 0) -> dict[str, str] | None:
     """Validate the entire pending set, including ownership of every cycle patch."""
     creations = {
         (e.target_entity, e.target_id, e.source_id): e.seq_no
         for e in entries
         if e.action == WALAction.CREATED and e.target_entity.strip() and e.target_id.strip()
     }
-    updated = unknown = legacy = unsafe_patches = unresolved = 0
+    updated = unknown = legacy = unsafe_patches = 0
+    unresolved = dispatching
     seen_creations: set[tuple[str, str]] = set()
     for entry in entries:
         created_at = creations.get((entry.target_entity, entry.target_id, entry.source_id))
@@ -130,6 +148,7 @@ class StateStore:
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA synchronous=FULL;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
             self._init_schema()
 
@@ -184,6 +203,20 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS idx_run_events_run_seq
                     ON run_events (run_id, seq_no);
 
+                CREATE TABLE IF NOT EXISTS write_intents (
+                    run_id TEXT NOT NULL,
+                    source_entity TEXT NOT NULL,
+                    target_entity TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('DISPATCHING','SUCCEEDED','REJECTED','UNCERTAIN')
+                    ),
+                    PRIMARY KEY (run_id, source_entity, target_entity, operation, source_id)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS idx_dispatching ON write_intents(run_id)
+                    WHERE status='DISPATCHING';
+
                 CREATE TABLE IF NOT EXISTS wal_entries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL,
@@ -197,6 +230,8 @@ class StateStore:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_wal_sequence ON wal_entries(run_id, seq_no);
+                CREATE INDEX IF NOT EXISTS idx_unresolved ON wal_entries(run_id)
+                    WHERE action='UNRESOLVED' AND status='APPLIED';
                 CREATE INDEX IF NOT EXISTS idx_mapping_destination
                     ON key_map(run_id, target_entity, target_id);
 
@@ -499,6 +534,15 @@ class StateStore:
         entries: list[tuple[str, list[str], str, str, str]],
     ) -> None:
         """Persist batches of mapped keys (source_entity, source_ids, golden, target, target_id)."""
+        with self._lock, self.conn:
+            self._put_key_mappings_bulk(run_id=run_id, entries=entries)
+
+    def _put_key_mappings_bulk(
+        self,
+        *,
+        run_id: str,
+        entries: list[tuple[str, list[str], str, str, str]],
+    ) -> None:
         if not entries:
             return
         rows_to_write: list[tuple[str, str, str, str, str, int, str]] = []
@@ -510,21 +554,19 @@ class StateStore:
                 rows_to_write.append(
                     (run_id, src_ent, s_str, tgt_ent, t_str, 1 if s_str == g_str else 0, g_str)
                 )
-        with self._lock:
-            self.conn.executemany(
-                """
-                INSERT INTO key_map
-                    (run_id, source_entity, source_id, target_entity, target_id,
-                     is_canonical, merged_into_source_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id, source_entity, source_id) DO UPDATE SET
-                    target_id = excluded.target_id,
-                    is_canonical = excluded.is_canonical,
-                    merged_into_source_id = excluded.merged_into_source_id
-                """,
-                rows_to_write,
-            )
-            self.conn.commit()
+        self.conn.executemany(
+            """
+            INSERT INTO key_map
+                (run_id, source_entity, source_id, target_entity, target_id,
+                 is_canonical, merged_into_source_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, source_entity, source_id) DO UPDATE SET
+                target_id = excluded.target_id,
+                is_canonical = excluded.is_canonical,
+                merged_into_source_id = excluded.merged_into_source_id
+            """,
+            rows_to_write,
+        )
 
     def lookup_target_ids_map(self, run_id: str, source_entity: str) -> dict[str, str]:
         with self._lock:
@@ -600,6 +642,10 @@ class StateStore:
 
     def set_record_states_bulk(self, entries: list[dict[str, Any]]) -> None:
         """Persist batches of record states in a single SQLite transaction."""
+        with self._lock, self.conn:
+            self._set_record_states_bulk(entries)
+
+    def _set_record_states_bulk(self, entries: list[dict[str, Any]]) -> None:
         if not entries:
             return
         now = datetime.now(UTC).isoformat()
@@ -625,24 +671,22 @@ class StateStore:
                     heal_attempt,
                 )
             )
-        with self._lock:
-            self.conn.executemany(
-                """
-                INSERT INTO record_states
-                    (run_id, entity, source_id, status, target_id, error_message,
-                     payload_json, heal_attempt, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), COALESCE(?, 0), ?)
-                ON CONFLICT(run_id, entity, source_id) DO UPDATE SET
-                    status = excluded.status,
-                    target_id = COALESCE(excluded.target_id, record_states.target_id),
-                    error_message = excluded.error_message,
-                    payload_json = COALESCE(?, record_states.payload_json),
-                    heal_attempt = COALESCE(?, record_states.heal_attempt),
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                params_list,
-            )
-            self.conn.commit()
+        self.conn.executemany(
+            """
+            INSERT INTO record_states
+                (run_id, entity, source_id, status, target_id, error_message,
+                 payload_json, heal_attempt, updated_at_utc)
+            VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), COALESCE(?, 0), ?)
+            ON CONFLICT(run_id, entity, source_id) DO UPDATE SET
+                status = excluded.status,
+                target_id = COALESCE(excluded.target_id, record_states.target_id),
+                error_message = excluded.error_message,
+                payload_json = COALESCE(?, record_states.payload_json),
+                heal_attempt = COALESCE(?, record_states.heal_attempt),
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            params_list,
+        )
 
     def get_record_statuses_map(self, run_id: str, entity: str) -> dict[str, RecordStatus]:
         with self._lock:
@@ -891,15 +935,101 @@ class StateStore:
         end = start + max(1, int(limit))
         return total, filtered[start:end]
 
+    def begin_write(self, intent: WriteIntent) -> None:
+        """Commit eligibility before I/O. Only a confirmed rejection can be reopened."""
+        with self._lock, self.conn:
+            cursor = self.conn.executemany(
+                """INSERT INTO write_intents
+                   (run_id, source_entity, target_entity, operation, source_id, status)
+                   VALUES (?, ?, ?, ?, ?, 'DISPATCHING')
+                   ON CONFLICT DO UPDATE SET status='DISPATCHING' WHERE status='REJECTED'""",
+                ((*intent.scope, sid) for sid in intent.source_ids),
+            )
+            if cursor.rowcount != len(intent.source_ids):
+                raise RuntimeError("Existing write evidence prevents dispatch. Review history.")
+
+    def settle_write(
+        self,
+        intent: WriteIntent,
+        results: list[WriteOperationResult],
+        *,
+        payloads: dict[str, dict[str, Any]],
+        aliases: dict[str, list[str]],
+        compact_fields: list[str] | None = None,
+    ) -> list[WriteOperationResult]:
+        """Publish checked claims, mappings, record states and outcomes in one commit."""
+        if len(results) != len(intent.source_ids) or {r.source_id for r in results} != set(
+            intent.source_ids
+        ):
+            raise ValueError("Incomplete write settlement")
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            checked = self._append_write_results(intent.run_id, intent.target_entity, results)
+            mappings = []
+            records = []
+            for result in checked:
+                sid = result.source_id
+                payload = payloads[sid]
+                record: dict[str, Any] = {
+                    "run_id": intent.run_id, "entity": intent.source_entity, "source_id": sid,
+                }
+                if result.status == "SUCCEEDED" and result.target_id is not None:
+                    mappings.append((
+                        intent.source_entity, aliases.get(sid, [sid]), sid,
+                        intent.target_entity, result.target_id,
+                    ))
+                    record.update(status=RecordStatus.SUCCEEDED, target_id=result.target_id)
+                    if compact_fields is not None:
+                        payload = {field: payload.get(field) for field in compact_fields}
+                else:
+                    record.update(status=RecordStatus.QUARANTINED, error_message=result.error)
+                records.append({**record, "payload": payload})
+            self._put_key_mappings_bulk(run_id=intent.run_id, entries=mappings)
+            self._set_record_states_bulk(records)
+            self._finish_write(intent, ((r.status, r.source_id) for r in checked))
+        return checked
+
+    def reject_write(self, intent: WriteIntent) -> None:
+        """A confirmed whole-dispatch refusal can resume without row-level repair."""
+        with self._lock, self.conn:
+            self._finish_write(intent, (("REJECTED", sid) for sid in intent.source_ids))
+
+    def _finish_write(self, intent: WriteIntent, outcomes: Iterable[tuple[str, str]]) -> None:
+        cursor = self.conn.executemany(
+            """UPDATE write_intents SET status=?
+               WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
+                 AND source_id=? AND status='DISPATCHING'""",
+            ((status, *intent.scope, sid) for status, sid in outcomes),
+        )
+        if cursor.rowcount != len(intent.source_ids):
+            raise RuntimeError("Write intent no longer eligible for settlement")
+
+    def dispatching_count(self, run_id: str) -> int:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT COUNT(*) FROM write_intents WHERE run_id=? AND status='DISPATCHING'",
+                (run_id,),
+            ).fetchone()[0]
+
+    def rollback_preflight(self, run_id: str) -> tuple[list[WALEntry], dict[str, str] | None]:
+        """Read both ledgers from one snapshot, including runs with no compensation log."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN")
+            entries = self.get_applied_wal_reverse(run_id)
+            return entries, rollback_blocker(entries, self.dispatching_count(run_id))
+
     def unresolved_writes(self, run_id: str) -> set[tuple[str, str]]:
         """Return target entity and canonical source ID pairs requiring manual review."""
         with self._lock:
             return {
                 (row["target_entity"], row["source_id"])
                 for row in self.conn.execute(
-                    "SELECT target_entity, source_id FROM wal_entries "
-                    "WHERE run_id = ? AND action = ? AND status = 'APPLIED'",
-                    (run_id, WALAction.UNRESOLVED.value),
+                    """SELECT target_entity, source_id FROM wal_entries
+                       WHERE run_id=? AND action='UNRESOLVED' AND status='APPLIED'
+                       UNION ALL
+                       SELECT target_entity, source_id FROM write_intents
+                       WHERE run_id=? AND status='DISPATCHING'""",
+                    (run_id, run_id),
                 )
             }
 
@@ -907,6 +1037,12 @@ class StateStore:
         self, run_id: str, entity: str, results: list[WriteOperationResult]
     ) -> list[WriteOperationResult]:
         """Commit claims and revoke disputed mappings before releasing any results."""
+        with self._lock, self.conn:
+            return self._append_write_results(run_id, entity, results)
+
+    def _append_write_results(
+        self, run_id: str, entity: str, results: list[WriteOperationResult]
+    ) -> list[WriteOperationResult]:
         entries = [
             (WALAction.from_write(r), entity, r.target_id or "", r.source_id, None)
             for r in results
@@ -914,28 +1050,27 @@ class StateStore:
         ]
         ids = {tid for _, _, tid, _, _ in entries if tid}
         disputed: set[str] = set()
-        with self._lock, self.conn:
-            self._insert_wal_bulk(run_id=run_id, entries=entries)
-            for chunk in batched(ids, 900):
-                marks = ",".join("(?)" for _ in chunk)
-                rows = self.conn.execute(
-                    f"""WITH submitted(id) AS (VALUES {marks})
-                        SELECT id FROM submitted WHERE EXISTS (
-                            SELECT 1 FROM wal_entries
-                            WHERE run_id=? AND target_entity=? AND target_id=submitted.id
-                              AND action='UNRESOLVED' AND status='APPLIED'
-                        ) OR EXISTS (
-                            SELECT 1 FROM wal_entries
-                            WHERE run_id=? AND target_entity=? AND target_id=submitted.id
-                              AND action='CREATED' AND status='APPLIED'
-                            GROUP BY target_id HAVING MIN(source_id)<>MAX(source_id)
-                        )""",
-                    (*chunk, run_id, entity, run_id, entity),
-                )
-                conflicts = tuple(row[0] for row in rows)
-                if conflicts:
-                    self._revoke_claims(run_id, entity, conflicts)
-                    disputed.update(conflicts)
+        self._insert_wal_bulk(run_id=run_id, entries=entries)
+        for chunk in batched(ids, 900):
+            marks = ",".join("(?)" for _ in chunk)
+            rows = self.conn.execute(
+                f"""WITH submitted(id) AS (VALUES {marks})
+                    SELECT id FROM submitted WHERE EXISTS (
+                        SELECT 1 FROM wal_entries
+                        WHERE run_id=? AND target_entity=? AND target_id=submitted.id
+                          AND action='UNRESOLVED' AND status='APPLIED'
+                    ) OR EXISTS (
+                        SELECT 1 FROM wal_entries
+                        WHERE run_id=? AND target_entity=? AND target_id=submitted.id
+                          AND action='CREATED' AND status='APPLIED'
+                        GROUP BY target_id HAVING MIN(source_id)<>MAX(source_id)
+                    )""",
+                (*chunk, run_id, entity, run_id, entity),
+            )
+            conflicts = tuple(row[0] for row in rows)
+            if conflicts:
+                self._revoke_claims(run_id, entity, conflicts)
+                disputed.update(conflicts)
         return [
             uncertain_write(r.source_id)
             if r.status == "SUCCEEDED" and r.target_id in disputed else r
