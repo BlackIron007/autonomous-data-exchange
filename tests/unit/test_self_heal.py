@@ -7,7 +7,7 @@ from typing import Any, Literal
 import pyarrow as pa
 import pytest
 
-from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.base import WriteOperationResult, uncertain_write
 from gtadx.engine.self_heal import QuarantineSelfHealer, normalize_error_signature
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.hitl.gates import GateName, RunState
@@ -79,7 +79,8 @@ def test_normalize_error_signature_scrubs_pii_and_ids() -> None:
 
 
 @pytest.mark.asyncio
-async def test_self_healer_proposes_validates_and_replays_once() -> None:
+@pytest.mark.parametrize("unresolved", [False, True])
+async def test_self_healer_proposes_validates_and_replays_once(unresolved: bool) -> None:
     store = StateStore(":memory:")
     ledger = HITLLedger(store.conn)
     target_catalog = SchemaCatalog(
@@ -161,6 +162,8 @@ async def test_self_healer_proposes_validates_and_replays_once() -> None:
         )
 
     # Approve Gate 4 & apply
+    if unresolved:
+        store.append_write_results("r-heal", "departments", [uncertain_write("d2")])
     summary = await healer.apply_repairs(
         run_id="r-heal",
         target=target,
@@ -170,6 +173,14 @@ async def test_self_healer_proposes_validates_and_replays_once() -> None:
         ledger=ledger,
         auto_approve=True,
     )
+    if unresolved:
+        assert len(target.written_rows) == 1
+        assert summary["still_quarantined"] == 1
+        assert store.get_record_status("r-heal", "src_depts", "d2") == RecordStatus.QUARANTINED
+        assert store.lookup_target_id("r-heal", "src_depts", "d2") is None
+        assert store.get_record_status("r-heal", "src_depts", "d1") == RecordStatus.SUCCEEDED
+        store.close()
+        return
     assert summary == {"repaired_succeeded": 2, "still_quarantined": 0}
     assert store.get_record_status("r-heal", "src_depts", "d1") == RecordStatus.SUCCEEDED
     assert store.lookup_target_id("r-heal", "src_depts", "d2") == "tgt-d2"

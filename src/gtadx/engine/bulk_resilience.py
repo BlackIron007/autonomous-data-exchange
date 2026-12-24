@@ -19,6 +19,7 @@ from gtadx.connectors.base import (
     BatchRetryableError,
     ProtocolConnector,
     WriteOperationResult,
+    check_write_results,
 )
 
 SleepFn = Callable[[float], Awaitable[None]]
@@ -372,6 +373,7 @@ class BulkDispatcher:
                     external_id_field=external_id_field,
                     resume_offset=resume_offset,
                 )
+                res = check_write_results(batch, res, source_id_field)
                 # Handle per-item retryable responses if an entire slice came back retryable.
                 if res and all(r.status == "REJECTED" and r.retryable for r in res):
                     retry_hdr = next((r.retry_after for r in res if r.retry_after), None)

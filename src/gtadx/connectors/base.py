@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -34,13 +35,40 @@ class WriteOperationResult(BaseModel):
 
     source_id: str
     target_id: str | None = None
-    status: Literal["SUCCEEDED", "REJECTED"]
+    status: Literal["SUCCEEDED", "REJECTED", "UNCERTAIN"]
     effect: WriteEffect = WriteEffect.UNKNOWN
     error: str | None = None
     retryable: bool = False
     status_code: int | None = None
     retry_after: str | None = None
     created_payload: dict[str, Any] = Field(default_factory=dict)
+
+
+def uncertain_write(source_id: str) -> WriteOperationResult:
+    """No reliable acknowledgement for this input. Do not replay or publish an ID."""
+    return WriteOperationResult(
+        source_id=source_id,
+        status="UNCERTAIN",
+        error="Write outcome unresolved. Check destination history before any further writes.",
+    )
+
+
+def check_write_results(
+    batch: pa.Table, results: list[WriteOperationResult], source_id_field: str = "__source_id"
+) -> list[WriteOperationResult]:
+    """Require one result per submitted canonical source ID, independent of response order."""
+    if source_id_field not in batch.column_names:
+        return results
+    ids = [str(v) for v in batch.column(source_id_field).to_pylist()]
+    submitted = Counter(ids)
+    returned = Counter(r.source_id for r in results)
+    if any(sid not in submitted for sid in returned):
+        return [uncertain_write(sid) for sid in ids]
+    by_id = {r.source_id: r for r in results}
+    return [
+        by_id[sid] if submitted[sid] == returned[sid] == 1 else uncertain_write(sid)
+        for sid in ids
+    ]
 
 
 class BatchRetryableError(RuntimeError):

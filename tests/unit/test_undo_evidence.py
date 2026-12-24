@@ -439,6 +439,7 @@ entities:
         )
         assert uploads == ["a", "b"] and keys[0] != keys[1] == keys[2]
         assert results[0].effect == "CREATED" and results[0].target_id == "1"
+        assert results[1].status == "UNCERTAIN"
         assert results[1].effect == "UNKNOWN" and results[1].target_id is None
         store = StateStore()
         store.append_write_results("jobs", "items", results)

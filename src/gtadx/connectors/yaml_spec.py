@@ -9,7 +9,7 @@ import json
 import math
 import re
 import urllib.parse
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -32,6 +32,7 @@ from gtadx.connectors.base import (
     http_create_effect,
     is_idempotent_absent_response,
     is_idempotent_delete_error_code,
+    uncertain_write,
 )
 from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
@@ -95,6 +96,7 @@ class AsyncBulkJobSpec(BaseModel):
     result_format: Literal["csv", "json"] = "csv"
     result_id_field: str = "sf__Id"
     result_created_field: str | None = None
+    results_in_input_order: bool = Field(default=False, strict=True)
     result_error_field: str = "sf__Error"
     poll_interval_seconds: float = 0.2
     max_poll_attempts: int = 20
@@ -1741,6 +1743,7 @@ class YAMLSpecConnector:
                         external_id_field=ext_field if can_upsert else None,
                         result_id_field=job_spec.result_id_field,
                         result_created_field=job_spec.result_created_field,
+                        results_in_input_order=job_spec.results_in_input_order,
                         result_error_field=job_spec.result_error_field,
                         field_types=field_types,
                     )
@@ -1772,6 +1775,7 @@ class YAMLSpecConnector:
             external_id_field=ext_field if can_upsert else None,
             result_id_field=job_spec.result_id_field,
             result_created_field=job_spec.result_created_field,
+            results_in_input_order=job_spec.results_in_input_order,
             result_error_field=job_spec.result_error_field,
             field_types=field_types,
         )
@@ -2210,17 +2214,32 @@ def _correlate_bulk_results(
     result_id_field: str,
     result_error_field: str,
     result_created_field: str | None = None,
+    results_in_input_order: bool = False,
     field_types: dict[str, FieldType] | None = None,
 ) -> list[WriteOperationResult]:
     """Correlate async bulk job succeeded/failed results cleanly back to source_ids."""
     ftypes = field_types or {}
 
-    def success(row: dict[str, Any], sid: str = "") -> WriteOperationResult:
+    rows = succ_rows + fail_rows
+    if not rows:
+        return [uncertain_write(sid) for sid in source_ids]
+
+    def result(sid: str, index: int) -> WriteOperationResult:
+        row = rows[index]
+        if index >= len(succ_rows):
+            return WriteOperationResult(
+                source_id=sid,
+                status="REJECTED",
+                status_code=422,
+                error=str(row.get(result_error_field) or "Bulk row failed"),
+            )
         tid = row.get(result_id_field)
+        if type(tid) not in (int, str) or not str(tid).strip() or row.get(result_error_field):
+            return uncertain_write(sid)
         flag = row.get(result_created_field) if result_created_field else None
         return WriteOperationResult(
             source_id=sid,
-            target_id=str(tid) if tid is not None else None,
+            target_id=str(tid),
             effect=_reported_effect(flag, tid),
             status="SUCCEEDED",
             status_code=200,
@@ -2228,122 +2247,58 @@ def _correlate_bulk_results(
         )
 
     if external_id_field:
-        def ext_key(row: dict[str, Any]) -> str:
-            return _norm_corr_cell(row.get(external_id_field), ftypes.get(external_id_field))
-
-        submitted = Counter(map(ext_key, clean_rows))
-        returned = Counter(map(ext_key, succ_rows + fail_rows))
-        unmatched_success = any(ext_key(row) not in submitted for row in succ_rows)
-        by_ext: dict[str, WriteOperationResult] = {}
-        for r in succ_rows:
-            ext_val = ext_key(r)
-            result = success(r)
-            unique_match = ext_val and submitted[ext_val] == returned[ext_val] == 1
-            if unmatched_success or not unique_match:
-                result.effect = WriteEffect.UNKNOWN
-            by_ext[ext_val] = result
-        for r in fail_rows:
-            ext_val = ext_key(r)
-            if ext_val in by_ext and by_ext[ext_val].status == "SUCCEEDED":
-                continue
-            by_ext[ext_val] = WriteOperationResult(
-                source_id="",
-                status="REJECTED",
-                status_code=422,
-                error=str(r.get(result_error_field, "Bulk row failed")),
-            )
-        out: list[WriteOperationResult] = []
-        for sid, crow in zip(source_ids, clean_rows, strict=True):
-            ext_val = ext_key(crow)
-            matched = by_ext.get(ext_val)
-            if matched is not None:
-                out.append(matched.model_copy(update={"source_id": sid}))
-            else:
-                out.append(
-                    WriteOperationResult(
-                        source_id=sid,
-                        # Keep an uncorrelated acknowledgement in the WAL without
-                        # publishing a guessed destination ID to dependent rows.
-                        status="SUCCEEDED" if unmatched_success else "REJECTED",
-                        error="Missing correlated external-key result row",
-                    )
-                )
-        return out
-
-    # Fast exact path when every row succeeded or every row failed
-    if len(succ_rows) == len(source_ids) and not fail_rows:
-        return [
-            success(r, sid)
-            for sid, r in zip(source_ids, succ_rows, strict=True)
-        ]
-    if len(fail_rows) == len(source_ids) and not succ_rows:
-        return [
-            WriteOperationResult(
-                source_id=sid,
-                status="REJECTED",
-                status_code=422,
-                error=str(r.get(result_error_field, "Bulk row failed")),
-            )
-            for sid, r in zip(source_ids, fail_rows, strict=True)
-        ]
-
-    # Mixed insert results without external ID: FIFO queue per normalized echoed column tuple
-    submitted_cols = list(clean_rows[0].keys()) if clean_rows else []
-    all_echo_rows = [*succ_rows, *fail_rows]
-    if all_echo_rows and submitted_cols:
-        echoed_keys = set().union(*(r.keys() for r in all_echo_rows))
-        corr_cols = [c for c in submitted_cols if c in echoed_keys] or submitted_cols
+        columns = [external_id_field]
     else:
-        corr_cols = submitted_cols
+        # Only compare submitted fields echoed by the service. Result metadata
+        # cannot identify an input. Missing cells must not match empty values.
+        echoed = {key for row in rows for key in row}
+        echoed.difference_update({result_id_field, result_error_field, result_created_field})
+        columns = [key for key in clean_rows[0] if key in echoed] if clean_rows else []
 
-    buckets: dict[tuple[str, ...], deque[WriteOperationResult]] = {}
-    ordered_results: list[WriteOperationResult] = []
-    for r in succ_rows:
-        sig = tuple(_norm_corr_cell(r.get(k), ftypes.get(k)) for k in corr_cols)
-        op_res = success(r)
-        buckets.setdefault(sig, deque()).append(op_res)
-        ordered_results.append(op_res)
-    for r in fail_rows:
-        sig = tuple(_norm_corr_cell(r.get(k), ftypes.get(k)) for k in corr_cols)
-        op_res = WriteOperationResult(
-            source_id="",
-            status="REJECTED",
-            status_code=422,
-            error=str(r.get(result_error_field, "Bulk row failed")),
+    def signature(row: dict[str, Any]) -> tuple[str, ...] | None:
+        if not columns or any(key not in row for key in columns):
+            return None
+        values = tuple(
+            _norm_corr_cell(row[k], ftypes[k])
+            if ftypes.get(k) in {FieldType.BOOLEAN, FieldType.DATE, FieldType.FLOAT64}
+            else _format_csv_cell(row[k], field_type=ftypes.get(k))
+            for k in columns
         )
-        buckets.setdefault(sig, deque()).append(op_res)
-        ordered_results.append(op_res)
+        # An explicitly echoed blank is meaningful for a validation failure.
+        # A blank external key cannot establish identity.
+        return None if external_id_field and not values[0].strip() else values
 
-    consumed_ids: set[int] = set()
-    correlated: list[WriteOperationResult | None] = [None] * len(source_ids)
-    unmatched_positions: list[int] = []
-
-    for idx, (sid, crow) in enumerate(zip(source_ids, clean_rows, strict=True)):
-        sig = tuple(_norm_corr_cell(crow.get(k), ftypes.get(k)) for k in corr_cols)
-        queue = buckets.get(sig)
-        if queue:
-            matched_op = queue.popleft()
-            consumed_ids.add(id(matched_op))
-            correlated[idx] = matched_op.model_copy(update={"source_id": sid})
-        else:
-            unmatched_positions.append(idx)
-
-    if unmatched_positions:
-        leftover_ops = [op for op in ordered_results if id(op) not in consumed_ids]
-        for pos_idx, op in zip(unmatched_positions, leftover_ops, strict=False):
-            correlated[pos_idx] = op.model_copy(update={"source_id": source_ids[pos_idx]})
-
-    return [
-        item
-        if item is not None
-        else WriteOperationResult(
-            source_id=source_ids[i],
-            status="REJECTED",
-            status_code=422,
-            error="Unmatched bulk result row",
+    inputs = [signature(row) for row in clean_rows]
+    outputs = [signature(row) for row in rows]
+    # Split streams lose their interleaving. A declared order can resolve
+    # identical insert echoes only when every available signature agrees.
+    if (
+        results_in_input_order is True
+        and not external_id_field
+        and len(rows) == len(source_ids)
+        and not (succ_rows and fail_rows)
+        and (not columns or inputs == outputs)
+    ):
+        return [result(sid, i) for i, sid in enumerate(source_ids)]
+    submitted = Counter(inputs)
+    returned = Counter(outputs)
+    positions = {key: i for i, key in enumerate(outputs)}
+    correlated = [
+        result(sid, positions[key])
+        if (
+            key is not None
+            and submitted[key] == returned[key] == 1
+            and (positions[key] >= len(succ_rows) or any(value.strip() for value in key))
         )
-        for i, item in enumerate(correlated)
+        else uncertain_write(sid)
+        for sid, key in zip(source_ids, inputs, strict=True)
     ]
+    # A surplus success cannot disappear just because every input also matched.
+    if any(k not in submitted for k in outputs[:len(succ_rows)]) and not any(
+        r.status == "UNCERTAIN" for r in correlated
+    ):
+        return [uncertain_write(sid) for sid in source_ids]
+    return correlated
 
 
 def _infer_semantic_hint(fname: str, raw_ftype: str) -> str | None:

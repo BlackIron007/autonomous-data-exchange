@@ -492,7 +492,11 @@ class QuarantineSelfHealer:
             r for r in state_store.list_quarantined_records(run_id) if int(r["heal_attempt"]) < 1
         ]
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        unresolved = state_store.unresolved_writes(run_id)
         for rec in quarantined:
+            mapped = mapping.by_source(rec["entity"])
+            if mapped and (mapped.target_entity, rec["source_id"]) in unresolved:
+                continue
             raw_err = rec.get("error_message")
             if classify_quarantine_error(raw_err) == "system_protocol":
                 continue
@@ -622,12 +626,14 @@ class QuarantineSelfHealer:
             for r in state_store.list_quarantined_records(run_id)
         }
         repaired_ok = 0
-        still_quarantined = 0
 
         for prop in plan.proposals:
             tgt_schema = target_catalog.entities[prop.target_entity]
+            unresolved = state_store.unresolved_writes(run_id)
             rows_to_fix: list[dict[str, Any]] = []
             for sid in prop.affected_source_ids:
+                if (prop.target_entity, sid) in unresolved:
+                    continue
                 rec = q_rows.get((prop.source_entity, sid))
                 if rec is None or int(rec["heal_attempt"]) >= 1:
                     continue
@@ -689,7 +695,6 @@ class QuarantineSelfHealer:
                         payload=repaired_lookup.get(res.source_id),
                         heal_attempt=1,
                     )
-                    still_quarantined += 1
 
         unblocked_ok = 0
         all_states = state_store.list_record_states(run_id)
@@ -838,7 +843,6 @@ class QuarantineSelfHealer:
                                     payload=replayed_row,
                                     heal_attempt=1,
                                 )
-                                still_quarantined += 1
 
                 elif phase.mode == "patch":
                     tgt_ent = phase.entity
@@ -905,7 +909,9 @@ class QuarantineSelfHealer:
                         )
                         patch_lookup = {str(r["__source_id"]): r for r in patch_rows}
                         for res in patch_results:
-                            if res.status == "SUCCEEDED" and res.target_id is None:
+                            if res.status == "UNCERTAIN" or (
+                                res.status == "SUCCEEDED" and res.target_id is None
+                            ):
                                 state_store.append_write_results(run_id, tgt_ent, [res])
                             if res.status == "SUCCEEDED" and res.target_id is not None:
                                 patched_cols = {
@@ -941,7 +947,9 @@ class QuarantineSelfHealer:
 
         summary: dict[str, int] = {
             "repaired_succeeded": repaired_ok,
-            "still_quarantined": still_quarantined,
+            "still_quarantined": state_store.count_record_statuses(run_id).get(
+                RecordStatus.QUARANTINED.value, 0
+            ),
         }
         if unblocked_ok > 0:
             summary["unblocked_succeeded"] = unblocked_ok

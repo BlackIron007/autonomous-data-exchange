@@ -512,6 +512,10 @@ async def test_m77_non_empty_bulk_api_self_heal_auto_completes_and_updates_pdf(
     spec = load_yaml_profile_spec("salesforce_bulk_v2", base_url="https://erp.example.com")
     assert spec.default_entity is not None and spec.default_entity.async_bulk_job is not None
     spec.default_entity.async_bulk_job.poll_interval_seconds = 0.0
+    # This mock emits one result per input in order. Several purchase orders
+    # intentionally have identical projected vendor and date fields.
+    assert not spec.default_entity.async_bulk_job.results_in_input_order
+    spec.default_entity.async_bulk_job.results_in_input_order = True
     spec.auth_profile = "m77_crm_prof"
 
     mgr = ControlPlaneManager(

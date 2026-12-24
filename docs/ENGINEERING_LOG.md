@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 2A | Bulk acknowledgements and record mappings
+
+At `59e37e6`, `tests/unit/test_bulk_acknowledgements.py` produced ten failures and one pass. Reversed successes swapped destination IDs. Missing and duplicate results broke destination survival or dependent key assertions. The new cases exercise actual SQLite parent and child rows, connector calls, restart, resume, rejection and valid Undo.
+
+Under `src/gtadx/`, `connectors/base.py` separates uncertain acknowledgements from confirmed rejection. `connectors/yaml_spec.py` checks unique signatures and requires an explicit ordering guarantee for positional correlation. `engine/bulk_resilience.py` and `engine/runner.py` check source coverage. `engine/state.py` persists unresolved writes and `engine/self_heal.py` excludes them from replay. `docs/ARCHITECTURE.md` and `docs/FRD.md` v3.13 describe the contract. The v3.12 archive matches the previous Git blob.
+
+`test_self_heal.py` checks that a prior plan cannot replay unresolved writes. `test_undo_evidence.py` also checks the acknowledgement status from a multi-job retry through a mock transport. The first full run identified identical projected orders in `test_m7_7_non_empty_reconcile_and_audit.py`. Its mock now declares its guaranteed order. The production profile retains the safe default. Explicitly echoed blanks can identify unique validation failures.
+
+Final Windows verification passed with 253 backend tests in 326.97 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks.
+
+Incomplete history from older runs cannot be repaired automatically. Incorrect ordering declarations and unreliable destination echoes remain integration risks. A remote commit and local logging still cannot be atomic. M8.1 remains in progress.
+
 ## 2026-12-24 | M8.1 Slice 2 | Verified creation evidence for Undo
 
 On the `7eb9b91` baseline the first isolated regression selection had 11 failures and 3 passes. SQLite lost both the existing and new rows after a mixed write and restart. Ambiguous repairs and dependent replay each triggered four deletes. A legacy log triggered an unowned cycle patch. The report also offered a retry for a permanent block. Later tests caught SQLite conflict replacement and replay of an acknowledged YAML upsert.

@@ -35,6 +35,7 @@ class WALAction(StrEnum):
     CREATED = "CREATED"
     UPDATED = "UPDATED"
     UNKNOWN = "UNKNOWN"
+    UNRESOLVED = "UNRESOLVED"
     PATCH_CYCLE_FK = "PATCH_CYCLE_FK"
 
     @classmethod
@@ -43,6 +44,8 @@ class WALAction(StrEnum):
 
     @classmethod
     def from_write(cls, result: WriteOperationResult) -> WALAction:
+        if result.status == "UNCERTAIN":
+            return cls.UNRESOLVED
         effect = getattr(result, "effect", WriteEffect.UNKNOWN)
         if result.status == "SUCCEEDED" and (result.target_id or "").strip():
             if effect == WriteEffect.CREATED:
@@ -73,7 +76,7 @@ def rollback_blocker(entries: list[WALEntry]) -> dict[str, str] | None:
         for e in entries
         if e.action == WALAction.CREATED and e.target_entity.strip() and e.target_id.strip()
     }
-    updated = unknown = legacy = unsafe_patches = 0
+    updated = unknown = legacy = unsafe_patches = unresolved = 0
     for entry in entries:
         created_at = creations.get((entry.target_entity, entry.target_id, entry.source_id))
         if entry.action == WALAction.CREATED and created_at is not None:
@@ -85,9 +88,11 @@ def rollback_blocker(entries: list[WALEntry]) -> dict[str, str] | None:
             updated += 1
         elif entry.action == WALAction.INSERT:
             legacy += 1
+        elif entry.action == WALAction.UNRESOLVED:
+            unresolved += 1
         else:
             unknown += 1
-    if not (updated or unknown or legacy or unsafe_patches):
+    if not (updated or unknown or legacy or unsafe_patches or unresolved):
         return None
     fix = (
         "Review destination IDs and relationships against a backup or audit history "
@@ -103,7 +108,7 @@ def rollback_blocker(entries: list[WALEntry]) -> dict[str, str] | None:
         "suggested_fix": fix,
         "technical_detail": (
             f"Updated: {updated}, unknown: {unknown}, legacy inserts: {legacy}, "
-            f"unverified relationship patches: {unsafe_patches}."
+            f"unverified relationship patches: {unsafe_patches}, unresolved writes: {unresolved}."
         ),
     }
 
@@ -853,6 +858,18 @@ class StateStore:
         end = start + max(1, int(limit))
         return total, filtered[start:end]
 
+    def unresolved_writes(self, run_id: str) -> set[tuple[str, str]]:
+        """Return target entity and canonical source ID pairs requiring manual review."""
+        with self._lock:
+            return {
+                (row["target_entity"], row["source_id"])
+                for row in self.conn.execute(
+                    "SELECT target_entity, source_id FROM wal_entries "
+                    "WHERE run_id = ? AND action = ? AND status = 'APPLIED'",
+                    (run_id, WALAction.UNRESOLVED.value),
+                )
+            }
+
     def append_write_results(
         self, run_id: str, entity: str, results: list[WriteOperationResult]
     ) -> None:
@@ -862,7 +879,7 @@ class StateStore:
             entries=[
                 (WALAction.from_write(r), entity, r.target_id or "", r.source_id, None)
                 for r in results
-                if r.status == "SUCCEEDED"
+                if r.status in {"SUCCEEDED", "UNCERTAIN"}
             ],
         )
 

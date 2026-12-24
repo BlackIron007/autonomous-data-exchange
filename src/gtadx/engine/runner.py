@@ -26,6 +26,7 @@ from gtadx.connectors.base import (
     ProtocolConnector,
     call_compensate_batch,
     call_inspect_side_effects,
+    check_write_results,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
@@ -643,6 +644,16 @@ class MigrationRunner:
     ) -> MigrationResult:
         """Execute or resume a migration pipeline through all HITL gates and parity checks."""
         active_run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
+        if self.state.unresolved_writes(active_run_id):
+            counts = self.state.count_record_statuses(active_run_id)
+            return MigrationResult(
+                run_id=active_run_id,
+                state=RunState.QUARANTINE_REVIEW,
+                quarantined_count=counts.get(RecordStatus.QUARANTINED.value, 0),
+                blocked_count=counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0),
+                succeeded_count=counts.get(RecordStatus.SUCCEEDED.value, 0),
+                error_message="Unresolved writes require review against destination history.",
+            )
         source_label = "source"
         target_label = "target"
         try:
@@ -1974,7 +1985,8 @@ class MigrationRunner:
                         target_catalog=target_catalog,
                         mapping=mapping,
                     )
-                    for tgt_ent, res_list in cluster_res.items():
+                    for tgt_ent, submitted in cluster_batches.items():
+                        res_list = check_write_results(submitted, cluster_res.get(tgt_ent, []))
                         emap = mapping.by_target(tgt_ent)
                         if emap is None:
                             continue
@@ -2130,6 +2142,8 @@ class MigrationRunner:
                     patch_lookup = {str(r["__source_id"]): r for r in chunk_patch}
                     wal_entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]] = []
                     for res in patch_results:
+                        if res.status == "UNCERTAIN":
+                            self.state.append_write_results(active_run_id, phase.entity, [res])
                         if res.status == "SUCCEEDED":
                             patched_cols = {
                                 k: v
@@ -2197,7 +2211,7 @@ class MigrationRunner:
         blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
         succeeded_cnt = counts.get(RecordStatus.SUCCEEDED.value, 0)
 
-        if quarantined_cnt > 0 or blocked_cnt > 0:
+        if quarantined_cnt > 0 or blocked_cnt > 0 or self.state.unresolved_writes(active_run_id):
             final_state = RunState.QUARANTINE_REVIEW
         elif reconcile_report.passed:
             final_state = RunState.COMPLETED
@@ -2660,7 +2674,7 @@ class MigrationRunner:
         run_info = self.state.get_run_info(run_id)
         source_name = str(run_info["source_name"]) if run_info else target_catalog.system_name
         target_name = str(run_info["target_name"]) if run_info else target_catalog.system_name
-        if remaining_q == 0 and remaining_b == 0:
+        if remaining_q == 0 and remaining_b == 0 and not self.state.unresolved_writes(run_id):
             if reconcile_report.passed:
                 self.state.upsert_run(
                     run_id=run_id,

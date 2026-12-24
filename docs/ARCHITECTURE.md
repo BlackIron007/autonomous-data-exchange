@@ -97,6 +97,12 @@ Readers open a snapshot without taking the writer lock. Separate updates to the 
 
 ### Write evidence and automatic Undo
 
+The acknowledgement status answers whether a result can be attributed to a canonical input. The effect answers whether the target record was created. A unique success with an unknown effect can supply a foreign key but cannot authorize Undo. A confirmed rejection has no applied write. An `UNCERTAIN` result supplies no destination ID and creates a durable `UNRESOLVED` action in the existing SQLite log.
+
+YAML jobs index normalized external keys or echoed input fields across both result streams. Each match must be unique on both sides. Empty streams and contradictory results cannot establish a mapping. A surplus success with no unresolved input makes the batch unsafe. The optional boolean `results_in_input_order` defaults to false. Enable it only when the service guarantees original order. Positions can resolve absent or identical echoes for a complete success-only or failure-only insert stream when all available signatures agree. Separate streams cannot reconstruct their interleaving. Duplicate external keys remain ambiguous even with this option.
+
+Dispatch and graph execution check returned source IDs against submitted canonical IDs before expanding merge lineage. Unresolved inputs remain in review and cannot release children. The runner checks the persisted log before resume, completion and Undo. Repair excludes unresolved inputs even when replaying a previously approved plan. Operators must reconcile these writes against destination history. Upgrading cannot reconstruct missing acknowledgements from earlier runs.
+
 `WriteOperationResult.effect` defaults to `UNKNOWN`. Adapters report `CREATED` only for a confirmed creation with an exact target key. They can report `UPDATED` for existing rows. A lookup may select a route but cannot authorize deletion. Sequential connectors can attach completed prefix results and a request count to a transient error. The dispatcher retains those outcomes, slices the outstanding rows and passes the request offset so row and job idempotency keys remain stable.
 
 | Destination | Evidence and limits |
