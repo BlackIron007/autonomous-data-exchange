@@ -1,5 +1,19 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 1A | Encrypted vault mutations
+
+At `b6c2fc7`, the first 12 cases in `tests/unit/test_vault_mutations.py` failed. A second run confirmed that a 128-byte partial write changed the live file and that competing additions and delete/update pairs lost changes in both threads and spawned processes.
+
+`src/gtadx/auth/vault.py` now requires integer version 1 and holds the lock across each read, modification and save. `src/gtadx/auth/_vault_file.py` coordinates writers through a stable sibling lock with a five-second contention limit. The OS releases the lock after a crash. Writers flush and sync a private encrypted sibling before atomic replacement. Linux also syncs the directory and reports an uncertain durable outcome if that step fails. Windows uses a protected access list at creation. `pyproject.toml` and `uv.lock` declare the already locked Windows-only `pywin32` dependency directly for access control.
+
+`.env.example` corrects the keyless startup description. `docs/ARCHITECTURE.md` records filesystem limits. `docs/FRD.md` v3.11 adds FR-01.7 and `docs/frd_history/FRD_v3.10.md` matches the previous Git blob.
+
+On Windows, all 16 mutation tests and 15 startup and broker tests passed. Three focused rounds of the four concurrent cases preserved both writers' changes. An isolated compatibility check opened a vault from `b6c2fc7`, exited a writer immediately before replacement, verified identical original bytes, then wrote successfully and reopened using the old reader. The final Windows access list remained protected.
+
+A four-process check completed 12 additions and four deletions with exactly 12 expected profiles on reopen. Full verification passed with 223 backend tests in 228.47 seconds, Ruff, frontend typecheck, 40 Vitest tests, production build and `git diff --check`. Vitest emitted non-failing jsdom navigation and React act warnings.
+
+Windows does not sync the directory entry here. A killed writer can leave a private encrypted temporary file. Local filesystem locking and atomic replacement must work for every writer. Linux and Docker execution and actual power-loss behavior remain unverified. M8.1 remains in progress.
+
 ## 2026-12-24 | M8.1 Slice 1 | Vault credential preservation
 
 `src/gtadx/api/manager.py` selects the vault before opening SQLite. In `src/gtadx/auth/vault.py`, `open_local_vault` checks the existing v1 envelope without writing to it. Missing, blank or incorrect keys, damaged envelopes and read failures stop startup with redacted recovery guidance. Fresh keyless installations use a manager-local `MemoryVault`. Injected vaults and OS keyring selection retain priority over file initialization.

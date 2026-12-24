@@ -73,6 +73,20 @@ With a configured key, startup reads and authenticates the v1 envelope without w
 
 When both file and key are absent, a manager-local `MemoryVault` holds credentials until the manager is discarded. Configure a stable key before entering credentials that must survive a restart.
 
+### Encrypted vault writes
+
+`EncryptedEnvelopeVault` accepts only integer version 1 and retains the existing v1 encryption format. Each `set` or `delete` opens the stable sibling `vault.enc.lock` before reading. The writer holds a Windows byte-range lock or Linux `flock` through publication and directory sync. Contention has a five-second acquisition timeout. Closing the handle or process termination releases the lock. Leave the empty lock file in place. Removing it can split writers across two locks.
+
+`auth/_vault_file.py` creates a random sibling exclusively, writes only the encrypted envelope, flushes, calls `fsync`, closes the file and publishes with `os.replace`. Linux requests mode `0600`. Windows uses `pywin32` to create a protected access list for the process user. Before replacement, errors leave the old bytes intact and trigger best-effort cleanup of the writer's own temporary file. A crash can leave an encrypted temporary file. Check for active writers before removing any abandoned files.
+
+| Filesystem boundary | Operational consequence |
+| --- | --- |
+| Linux | The writer syncs the containing directory after replacement. If this fails, the new vault is visible but crash durability is uncertain. Reopen and verify before retrying. Newly created ancestor directories are outside this sync. |
+| Windows | The writer syncs file contents before replacement. There is no directory sync here, so a power loss can lose the rename. Handles denying delete sharing can block replacement. Use a filesystem that enforces access lists. |
+| Local storage and containers | Use a trusted, private directory on a filesystem supporting locks and atomic same-directory replacement. Mount the directory together with its lock and temporary files. All writers must use the same vault path and locking protocol. Mutation through a symbolic link is rejected. Network shares, independent replicas and storage that ignores flushes have no durability or coordination guarantee here. |
+
+Readers open a snapshot without taking the writer lock. Separate updates to the same profile follow lock order. Multiple calls do not form a transaction. Keep backups and the original key separately.
+
 ## 3. Pluggable Extension Seams
 
 - **Protocol Connectors (`src/gtadx/connectors/base.py`, `probe.py`, `http_resilience.py`):** New enterprise protocols implement `discover_schema`, `inspect_side_effects`, `read_batches(..., max_rows=None)`, `write_batch`, and `compensate` (plus optional `LazyDescribingConnector.describe_entities()`). Outbound HTTP connectors reuse persistent SSRF-guarded keep-alive pools (`max_connections=20`, `max_keepalive_connections=10`), retry transient network/safe-read timeouts cleanly (`UpstreamNetworkError` -> structured `504`/`502`), share single-flight reactive `HTTP 401` refresh (`execute_with_auth_refresh`), and raise `CredentialExpiredError` on non-refreshable failures so `MigrationRunner` preserves `key_map` / WAL state cleanly without quarantining valid rows. `src/gtadx/connectors/probe.py` normalizes SPA/console browser URLs (`normalize_web_endpoint_url`) and resolves SSRF-validated canonical origins within bounded WAN budgets.

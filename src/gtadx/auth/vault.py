@@ -19,6 +19,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from pydantic import BaseModel, Field
 
+from gtadx.auth._vault_file import mutation_lock, replace_envelope
+
 
 class AuthType(StrEnum):
     """Supported authentication credential modalities."""
@@ -255,6 +257,7 @@ class EncryptedEnvelopeVault:
         envelope = json.loads(raw)
         if (
             not isinstance(envelope, dict)
+            or type(envelope.get("version")) is not int
             or envelope.get("version") != 1
             or envelope.get("kdf") != "pbkdf2-sha256"
             or envelope.get("cipher") != "aes-256-gcm"
@@ -268,7 +271,6 @@ class EncryptedEnvelopeVault:
         return dict(json.loads(plaintext.decode("utf-8")))
 
     def _save_all(self, data: dict[str, dict[str, object]]) -> None:
-        self.vault_path.parent.mkdir(parents=True, exist_ok=True)
         salt = os.urandom(16)
         nonce = os.urandom(12)
         key = self._derive_key(self._master_key, salt)
@@ -282,7 +284,7 @@ class EncryptedEnvelopeVault:
             "nonce": base64.b64encode(nonce).decode("ascii"),
             "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
         }
-        self.vault_path.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+        replace_envelope(self.vault_path, json.dumps(envelope, indent=2).encode("utf-8"))
 
     def get(self, profile_name: str) -> CredentialRecord | None:
         data = self._load_all()
@@ -292,15 +294,17 @@ class EncryptedEnvelopeVault:
         return CredentialRecord.model_validate(entry)
 
     def set(self, record: CredentialRecord) -> None:
-        data = self._load_all()
-        data[record.profile_name] = record.model_dump(mode="json")
-        self._save_all(data)
+        with mutation_lock(self.vault_path):
+            data = self._load_all()
+            data[record.profile_name] = record.model_dump(mode="json")
+            self._save_all(data)
 
     def delete(self, profile_name: str) -> None:
-        data = self._load_all()
-        if profile_name in data:
-            del data[profile_name]
-            self._save_all(data)
+        with mutation_lock(self.vault_path):
+            data = self._load_all()
+            if profile_name in data:
+                del data[profile_name]
+                self._save_all(data)
 
     def list_profiles(self) -> list[str]:
         return sorted(self._load_all().keys())
