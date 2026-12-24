@@ -230,6 +230,8 @@ class StateStore:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_wal_sequence ON wal_entries(run_id, seq_no);
+                CREATE INDEX IF NOT EXISTS idx_missing_identity ON wal_entries(run_id)
+                    WHERE action='UNKNOWN' AND target_id='' AND status='APPLIED';
                 CREATE INDEX IF NOT EXISTS idx_unresolved ON wal_entries(run_id)
                     WHERE action='UNRESOLVED' AND status='APPLIED';
                 CREATE INDEX IF NOT EXISTS idx_mapping_destination
@@ -1027,9 +1029,12 @@ class StateStore:
                     """SELECT target_entity, source_id FROM wal_entries
                        WHERE run_id=? AND action='UNRESOLVED' AND status='APPLIED'
                        UNION ALL
+                       SELECT target_entity, source_id FROM wal_entries
+                       WHERE run_id=? AND action='UNKNOWN' AND target_id='' AND status='APPLIED'
+                       UNION ALL
                        SELECT target_entity, source_id FROM write_intents
                        WHERE run_id=? AND status='DISPATCHING'""",
-                    (run_id, run_id),
+                    (run_id, run_id, run_id),
                 )
             }
 

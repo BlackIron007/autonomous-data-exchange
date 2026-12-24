@@ -304,8 +304,10 @@ class SQLConnector:
                         )
                         inserted_pk = (
                             str(res.inserted_primary_key[0])
-                            if res.inserted_primary_key
-                            else str(row.get(id_field, ""))
+                            if res.rowcount != 0
+                            and len(res.inserted_primary_key) == 1
+                            and res.inserted_primary_key[0] is not None
+                            else None
                         )
                         results.append(
                             WriteOperationResult(

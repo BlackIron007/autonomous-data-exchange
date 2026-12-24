@@ -21,9 +21,12 @@ from gtadx.connectors.base import (
     CompensateBatchResult,
     WriteEffect,
     WriteOperationResult,
+    ambiguous_write_status,
+    destination_id,
     filter_writable_batch_columns,
     is_idempotent_absent_response,
     is_idempotent_delete_error_code,
+    uncertain_write,
 )
 from gtadx.connectors.http_resilience import (
     is_idempotency_unsupported_response,
@@ -814,6 +817,8 @@ class ODataConnector:
                 retry_after=resp.headers.get("Retry-After"),
             )
 
+        if resp.status_code == 202:
+            return [uncertain_write(sid) for sid in source_ids]
         if resp.status_code >= 400:
             raise BatchAtomicFailureError(
                 f"OData $batch HTTP {resp.status_code}: {resp.text}",
@@ -835,6 +840,9 @@ class ODataConnector:
                 resp.content,
             )
 
+        # An ambiguous changeset does not prove atomic rollback or permit bisection.
+        if any(ambiguous_write_status(item["status_code"]) for item in items):
+            return [uncertain_write(sid) for sid in source_ids]
         # If atomic changeset failed and multiple rows were in the batch, trigger binary bisection!
         if len(rows) > 1 and any(item["status_code"] >= 400 for item in items):
             err_msg = next(
@@ -850,11 +858,13 @@ class ODataConnector:
             body = item["body"]
             if 200 <= sc < 300:
                 unwrapped = body.get("d", body) if isinstance(body, dict) else {}
-                minted_id = (
-                    EntitySchema.encode_key(unwrapped, key_fields)
-                    if isinstance(unwrapped, dict) and any(k in unwrapped for k in key_fields)
-                    else str(rows[idx].get(id_field, ""))
-                )
+                minted_id = destination_id(rows[idx].get(id_field)) if mode == "patch" else None
+                if (
+                    isinstance(unwrapped, dict)
+                    and key_fields
+                    and all(destination_id(unwrapped.get(k)) is not None for k in key_fields)
+                ):
+                    minted_id = EntitySchema.encode_key(unwrapped, key_fields)
                 results.append(
                     WriteOperationResult(
                         source_id=src_id,

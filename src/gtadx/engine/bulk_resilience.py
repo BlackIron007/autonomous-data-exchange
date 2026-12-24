@@ -20,15 +20,12 @@ from gtadx.connectors.base import (
     BatchRetryableError,
     ProtocolConnector,
     WriteOperationResult,
+    ambiguous_write_status,
     check_write_results,
     uncertain_write,
 )
 
 SleepFn = Callable[[float], Awaitable[None]]
-
-
-def _ambiguous_response(code: int | None) -> bool:
-    return code is not None and (code == 408 or code >= 500)
 
 
 class BulkRetryPolicy(BaseModel):
@@ -382,13 +379,6 @@ class BulkDispatcher:
                     resume_offset=resume_offset,
                 )
                 res = check_write_results(batch, res, source_id_field)
-                if guard_ambiguous_writes:
-                    res = [
-                        uncertain_write(r.source_id)
-                        if r.status == "REJECTED" and _ambiguous_response(r.status_code)
-                        else r
-                        for r in res
-                    ]
                 # Handle per-item retryable responses if an entire slice came back retryable.
                 if res and all(r.status == "REJECTED" and r.retryable for r in res):
                     retry_hdr = next((r.retry_after for r in res if r.retry_after), None)
@@ -417,7 +407,7 @@ class BulkDispatcher:
                     if not batch.num_rows:
                         return completed
                 # A gateway error or timeout does not establish rejection of the suffix.
-                if guard_ambiguous_writes and _ambiguous_response(exc.status_code):
+                if guard_ambiguous_writes and ambiguous_write_status(exc.status_code):
                     return completed + check_write_results(batch, [], source_id_field)
                 if attempt >= self.policy.max_retries:
                     return completed + [
@@ -439,7 +429,7 @@ class BulkDispatcher:
                 self.observed_delays.append(delay)
                 await self._sleep(delay)
             except BatchAtomicFailureError as exc:
-                if guard_ambiguous_writes and _ambiguous_response(exc.status_code):
+                if guard_ambiguous_writes and ambiguous_write_status(exc.status_code):
                     return completed + check_write_results(batch, [], source_id_field)
                 if self.policy.bisect_on_atomic_failure and batch.num_rows > 1:
                     mid = batch.num_rows // 2

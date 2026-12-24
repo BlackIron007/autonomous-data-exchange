@@ -112,13 +112,24 @@ The standard dispatcher treats timeout and server error responses as ambiguous. 
 
 Resume checks outstanding intents alongside unresolved log entries. An outstanding dispatch prevents applying even an earlier repair plan. The API and runner read both ledgers from one SQLite snapshot before Undo. A pending dispatch blocks every mutation even with zero compensation entries. Confirmed rejection and genuine empty runs can still have an empty Undo.
 
-The acknowledgement status answers whether a result can be attributed to a canonical input. The effect answers whether the target record was created. A unique success with an unknown effect can supply a foreign key but cannot authorize Undo. A confirmed rejection has no applied write. An `UNCERTAIN` result supplies no destination ID and creates a durable `UNRESOLVED` action in the existing SQLite log.
+Correlation identifies the submitted input. Acknowledgement describes fulfillment. A destination key links the input to a resource, and the effect records whether that resource was created. These checks are independent. The shared `WriteOperationResult` classifier runs on construction and when matching results, including completed prefixes and combined responses.
+
+| Evidence | Publication and recovery |
+| --- | --- |
+| HTTP 202 without verified completion, 408, server error or explicit uncertainty | Keep `UNCERTAIN`, discard any apparent key and creation claim, and persist `UNRESOLVED`. A job ID cannot identify a completed record. |
+| Confirmed fulfillment without a verified key, including a bodyless 204 insert | Keep the intent `SUCCEEDED` and log `UNKNOWN` with an empty target ID. Quarantine the record for review. A partial SQLite index includes these writes in resume and repair checks. |
+| Fulfillment with a verified key | Publish the crosswalk and release eligible children. Only independent creation evidence can authorize deletion. |
+| Confirmed rejection | No applied write or compensation entry. Existing rejection and repair rules apply. |
+
+The first two cases block automatic Undo, blind resume and repair of the affected input across restart. Neither supplies a mapping. Recovery depends on retained evidence. Previously guessed nonempty keys and historical rejections cannot be distinguished retroactively.
+
+HTTP adapters accept nonblank string or integer resource keys. YAML insert and upsert endpoints can declare `client_assigned_id: true` only when the destination guarantees that the submitted primary key identifies the fulfilled resource. The option defaults to false and does not turn an external lookup value into a resource key. A known resource addressed by a relationship patch can retain its key. A 204 alone provides no creation evidence.
 
 YAML jobs index normalized external keys or echoed input fields across both result streams. Each match must be unique on both sides. Empty streams and contradictory results cannot establish a mapping. A surplus success with no unresolved input makes the batch unsafe. The optional boolean `results_in_input_order` defaults to false. Enable it only when the service guarantees original order. Positions can resolve absent or identical echoes for a complete success-only or failure-only insert stream when all available signatures agree. Separate streams cannot reconstruct their interleaving. Duplicate external keys remain ambiguous even with this option.
 
 Dispatch and graph execution check returned source IDs against submitted canonical IDs before expanding merge lineage. Unresolved inputs remain in review and cannot release children. The runner checks the persisted log before resume, completion and Undo. Repair excludes unresolved inputs even when replaying a previously approved plan. Operators must reconcile these writes against destination history. Upgrading cannot reconstruct missing acknowledgements from earlier runs.
 
-For partial retries the dispatcher verifies a one-to-one match against the leading rows still outstanding. A nonempty prefix requires at least one completed request and at most one per row. A bulk request can cover multiple rows. Retry offsets advance by requests while the submitted table advances by rows. Malformed evidence stops that slice without replay. Dispatch rechecks the combined response against the original submissions.
+For partial retries the dispatcher verifies a one-to-one match against the leading rows still outstanding. A nonempty prefix requires at least one completed request and at most one per row. A bulk request can cover multiple rows. Retry offsets advance by requests while the submitted table advances by rows. Malformed coverage stops that slice without replay. A uniquely matched ambiguous reply stays in the prefix under review while a later rate-limited suffix may retry. Dispatch rechecks the combined response against the original submissions.
 
 The ledger checks creation claims in indexed batches scoped to run, destination entity and destination ID. Distinct canonical creators invalidate the disputed mappings in the transaction that records the writes. Earlier records enter quarantine, aliases lose their mappings and the disputed ID remains in the log for review. Only the checked results reach mapping publication in normal execution, graph writes, repairs and dependent replay. Aliases of one canonical creation produce no extra claim. The first index build also checks existing pending claims. Undo independently rejects repeated pending creations for one destination before counting compensation. This cannot reverse work already released before a contradiction became visible.
 
@@ -138,7 +149,7 @@ The API and runner use the same preflight over pending entries. Each cycle patch
 
 Recovery still requires the correct destination and connector. The ledger cannot detect later key reuse, restore prior field values or make a remote commit and a local checkpoint atomic. Review external side effects and uncertain acknowledgements using the destination's audit history or backups.
 
-Slice 3A assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Graph writes, separate relationship patches, repairs and dependent replay still lack their own pre-dispatch intent. Adapter-specific retries, inaccurate rejection reports and interrupted subrequests remain risks. Wider retry policy, additional execution paths and a manual resolution interface are separate work.
+The intent ledger assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Graph writes, separate relationship patches, repairs and dependent replay still lack their own pre-dispatch intent. Adapter-specific retries, inaccurate rejection reports, incorrect key contracts and interrupted subrequests remain risks. Retry capability policy, additional execution paths and a manual resolution interface are separate work.
 
 ## 4. Security, Multi-Session Isolation & Zero-Data-Retention Posture
 

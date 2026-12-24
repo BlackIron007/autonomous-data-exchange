@@ -18,7 +18,7 @@ import httpx
 import jmespath
 import pyarrow as pa
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
@@ -28,6 +28,7 @@ from gtadx.connectors.base import (
     CredentialExpiredError,
     WriteEffect,
     WriteOperationResult,
+    destination_id,
     filter_writable_batch_columns,
     http_create_effect,
     is_idempotent_absent_response,
@@ -71,6 +72,7 @@ class EndpointOpSpec(BaseModel):
     cursor_param: str = "cursor"
     id_jmespath: str = "id"
     created_jmespath: str | None = None
+    client_assigned_id: StrictBool = False
     depends_on: list[str] = Field(default_factory=list)
 
 
@@ -427,7 +429,7 @@ class YAMLSpecConnector:
                     results_by_ent[ent].append(
                         WriteOperationResult(
                             source_id=sid,
-                            target_id=str(minted) if minted is not None else sid,
+                            target_id=destination_id(minted),
                             effect=http_create_effect(sc, minted),
                             status="SUCCEEDED",
                             status_code=sc,
@@ -1306,8 +1308,10 @@ class YAMLSpecConnector:
                     completed_results=results,
                 )
             if 200 <= resp.status_code < 300:
-                data = resp.json() if resp.content else {}
+                data = resp.json() if resp.content and resp.status_code not in {202, 204} else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else None
+                if minted is None and op.client_assigned_id:
+                    minted = payload.get(id_field)
                 if mode == "patch":
                     effect = WriteEffect.UPDATED
                     minted = target_id
@@ -1318,7 +1322,7 @@ class YAMLSpecConnector:
                 results.append(
                     WriteOperationResult(
                         source_id=src_id,
-                        target_id=str(minted) if minted is not None else src_id,
+                        target_id=destination_id(minted),
                         effect=effect,
                         status="SUCCEEDED",
                         status_code=resp.status_code,
@@ -1418,8 +1422,10 @@ class YAMLSpecConnector:
                     completed_results=results,
                 )
             if 200 <= resp.status_code < 300:
-                data = resp.json() if resp.content else {}
+                data = resp.json() if resp.content and resp.status_code not in {202, 204} else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else None
+                if minted is None and op.client_assigned_id:
+                    minted = payload.get(id_field)
                 effect = WriteEffect.UNKNOWN
                 if op.created_jmespath:
                     effect = _reported_effect(jmespath.search(op.created_jmespath, data), minted)
@@ -1428,9 +1434,7 @@ class YAMLSpecConnector:
                 results.append(
                     WriteOperationResult(
                         source_id=src_id,
-                        target_id=str(
-                            minted if minted is not None else payload.get(id_field, ext_val)
-                        ),
+                        target_id=destination_id(minted),
                         effect=effect,
                         status="SUCCEEDED",
                         status_code=resp.status_code,

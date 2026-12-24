@@ -13,7 +13,7 @@ import pyarrow as pa
 from pydantic import BaseModel
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.connectors.base import BatchRetryableError, WriteOperationResult
+from gtadx.connectors.base import BatchRetryableError, WriteOperationResult, destination_id
 from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     send_with_idempotency_fallback,
@@ -383,6 +383,13 @@ class GraphQLConnector:
                 retry_after=resp.headers.get("Retry-After"),
             )
         resp.raise_for_status()
+        if resp.status_code in {202, 204}:
+            return [
+                WriteOperationResult(
+                    source_id=sid, status="SUCCEEDED", status_code=resp.status_code
+                )
+                for sid in source_ids
+            ]
         body = resp.json()
         await self._maybe_throttle(body)
 
@@ -441,7 +448,7 @@ class GraphQLConnector:
             results.append(
                 WriteOperationResult(
                     source_id=src_id,
-                    target_id=str(obj.get(id_field, "")),
+                    target_id=destination_id(obj.get(id_field)),
                     status="SUCCEEDED",
                     status_code=200,
                     created_payload=obj,

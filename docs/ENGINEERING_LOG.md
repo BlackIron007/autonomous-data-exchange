@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 3B.1 | Write responses and destination identity
+
+At `ee31912` the first run of `tests/unit/test_write_responses.py` had 12 failures and two passes. A 408 or 500 followed by a different row's 429 and 422 could lead to false Undo success. OpenAPI treated 202 and 204 as rejections. YAML published unverified keys. The tests use mock HTTP calls backed by real SQLite mutations and check restart, parent survival, child calls, crosswalks, intents, resume and Undo.
+
+Under `src/gtadx/connectors/`, `base.py` classifies results and validates prefix membership separately from fulfillment. `engine/bulk_resilience.py` uses the shared status rule. `openapi.py` and `yaml_spec.py` preserve pending and fulfilled responses. YAML client-assigned primary keys require an explicit endpoint contract. Focused regressions also exposed key substitution in `mcp.py`, `odata.py` and `sql.py`, and an ambiguous OData changeset treated as a rollback. `graphql.py` checks returned keys and pending or empty responses.
+
+`engine/state.py` includes applied unknown writes without keys in indexed review lookups. `tests/unit/test_self_heal.py` checks an existing repair plan and `test_mcp_bridge.py` checks missing keys. The v3.15 archive matches the baseline Git blob. `docs/FRD.md` v3.16 and `docs/ARCHITECTURE.md` document the contract.
+
+Windows verification passed with 303 backend tests in 323.60 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks. An additional 18 mixed-prefix cases preserved ambiguity and rejection separately. In an analyzed SQLite ledger of 12,000 successful writes the missing-identity index located the one keyless row.
+
+Remaining risks include historical guessed keys, incorrect adapter declarations and unverified live endpoints. Retry capability policy remains for 3B.2. Additional dispatch intent paths remain for 3C.
+
 ## 2026-12-24 | M8.1 Slice 3A | Durable migration write intent
 
 At `22a6001` the first ten cases in `tests/unit/test_write_intent.py` failed. Two destination rows survived timeout, cancellation and abrupt worker exit while Undo preflight found no blocker. A connector TypeError produced two writes and a gateway timeout produced five. A later transport test observed three POST attempts after a lost response.

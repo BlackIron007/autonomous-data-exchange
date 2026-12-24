@@ -81,6 +81,8 @@ async def test_mcp_risk_classification_ssrf_and_anti_rug_pull() -> None:
     ok = await conn.write_batch("accounts", batch, mode="insert")
     assert ok[0].status == "SUCCEEDED"
     assert ok[0].target_id == "mcp-acct-1"
+    missing = await conn.write_batch("accounts", batch, mode="insert", id_field="resource_id")
+    assert missing[0].target_id is None
 
     # Simulate post-approval tool rug-pull (mutating inputSchema!)
     session.tools[1] = mcp_types.Tool(

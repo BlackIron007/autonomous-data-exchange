@@ -7,10 +7,10 @@ import inspect
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from enum import StrEnum
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, Self, runtime_checkable
 
 import pyarrow as pa
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from gtadx.schema.ir import EntitySchema, SchemaCatalog, SideEffectDescriptor
 
@@ -23,9 +23,18 @@ class WriteEffect(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+def destination_id(value: Any) -> str | None:
+    """Accept only an explicit nonblank scalar resource key."""
+    return str(value) if type(value) in (str, int) and str(value).strip() else None
+
+
+def ambiguous_write_status(code: int | None) -> bool:
+    return code is not None and (code in {202, 408} or code >= 500)
+
+
 def http_create_effect(status: int, returned_id: Any) -> WriteEffect:
     """Require a Created acknowledgement and an explicit scalar resource key."""
-    if status == 201 and type(returned_id) in (str, int) and str(returned_id).strip():
+    if status == 201 and destination_id(returned_id) is not None:
         return WriteEffect.CREATED
     return WriteEffect.UNKNOWN
 
@@ -43,14 +52,28 @@ class WriteOperationResult(BaseModel):
     retry_after: str | None = None
     created_payload: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def classify(self) -> Self:
+        """Apply the same evidence rules to individual, prefix and combined results."""
+        if self.status == "UNCERTAIN" or ambiguous_write_status(self.status_code):
+            self.status = "UNCERTAIN"
+            self.target_id = None
+            self.effect = WriteEffect.UNKNOWN
+            self.retryable = False
+            self.error = "Write outcome unresolved. Check destination history before replay."
+        elif self.status_code == 204 and self.status == "REJECTED":
+            self.status = "SUCCEEDED"
+            self.target_id = None
+        if self.status == "SUCCEEDED" and destination_id(self.target_id) is None:
+            self.target_id = None
+            self.effect = WriteEffect.UNKNOWN
+            self.error = "Write fulfilled without a verified destination ID. Review before replay."
+        return self
+
 
 def uncertain_write(source_id: str) -> WriteOperationResult:
     """No reliable acknowledgement for this input. Do not replay or publish an ID."""
-    return WriteOperationResult(
-        source_id=source_id,
-        status="UNCERTAIN",
-        error="Write outcome unresolved. Check destination history before any further writes.",
-    )
+    return WriteOperationResult(source_id=source_id, status="UNCERTAIN")
 
 
 def check_write_results(
@@ -64,7 +87,8 @@ def check_write_results(
     returned = Counter(r.source_id for r in results)
     if any(sid not in submitted for sid in returned):
         return [uncertain_write(sid) for sid in ids]
-    by_id = {r.source_id: r for r in results}
+    # Also cover plugin results copied or modified after model construction.
+    by_id = {r.source_id: r.classify() for r in results}
     return [
         by_id[sid] if submitted[sid] == returned[sid] == 1 else uncertain_write(sid)
         for sid in ids
@@ -114,10 +138,12 @@ class BatchRetryableError(RuntimeError):
         submitted = batch.slice(0, len(rows))
         if submitted.column(source_id_field).null_count:
             return None
-        prefix = check_write_results(submitted, rows, source_id_field)
-        if any(r.status == "UNCERTAIN" for r in prefix):
+        # Correlation is independent of outcome. An uncertain but identified row
+        # must stay in the completed prefix and never be sent with the suffix.
+        ids = [str(v) for v in submitted.column(source_id_field).to_pylist()]
+        if len(set(ids)) != len(ids) or set(ids) != {r.source_id for r in rows}:
             return None
-        return prefix
+        return check_write_results(submitted, rows, source_id_field)
 
 
 class WriteDispatchError(RuntimeError):

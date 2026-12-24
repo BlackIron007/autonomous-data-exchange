@@ -79,7 +79,7 @@ def test_normalize_error_signature_scrubs_pii_and_ids() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unresolved", [False, True, "dispatching"])
+@pytest.mark.parametrize("unresolved", [False, True, "dispatching", "fulfilled"])
 async def test_self_healer_proposes_validates_and_replays_once(unresolved: bool | str) -> None:
     store = StateStore(":memory:")
     ledger = HITLLedger(store.conn)
@@ -173,7 +173,11 @@ async def test_self_healer_proposes_validates_and_replays_once(unresolved: bool 
         assert store.lookup_target_ids_map("r-heal", "src_depts") == {}
         store.close()
         return
-    if unresolved:
+    if unresolved == "fulfilled":
+        store.append_write_results("r-heal", "departments", [
+            WriteOperationResult(source_id="d2", status="SUCCEEDED", status_code=204)
+        ])
+    elif unresolved:
         store.append_write_results("r-heal", "departments", [uncertain_write("d2")])
     summary = await healer.apply_repairs(
         run_id="r-heal",

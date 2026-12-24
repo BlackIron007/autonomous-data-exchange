@@ -15,6 +15,7 @@ from gtadx.connectors.base import (
     CredentialExpiredError,
     WriteEffect,
     WriteOperationResult,
+    destination_id,
     filter_writable_batch_columns,
     http_create_effect,
     is_idempotent_absent_response,
@@ -408,16 +409,17 @@ class OpenAPIConnector:
                         ids = filtered.column(source_id_field).to_pylist()
                         exc.confirmed_rejected_ids = tuple(map(str, ids))
                     raise
-                if resp.status_code in {200, 201}:
-                    data = resp.json() if resp.content else {}
-                    minted = data.get(id_field)
+                if 200 <= resp.status_code < 300:
+                    data = resp.json() if resp.content and resp.status_code in {200, 201} else {}
+                    minted = data.get(id_field) if isinstance(data, dict) else None
                     results.append(
                         WriteOperationResult(
                             source_id=src_id,
-                            target_id=str(minted) if minted is not None else None,
+                            target_id=destination_id(minted),
+                            status_code=resp.status_code,
                             effect=http_create_effect(resp.status_code, minted),
                             status="SUCCEEDED",
-                            created_payload=data,
+                            created_payload=data if isinstance(data, dict) else {},
                         )
                     )
                 else:

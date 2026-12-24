@@ -15,7 +15,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, Field
 
-from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.base import WriteOperationResult, destination_id
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -346,11 +346,11 @@ class MCPBridgeConnector:
                     )
                 else:
                     parsed = _extract_tool_json_records(call_res)
-                    created = parsed[0] if parsed else {}
+                    created = parsed[0] if len(parsed) == 1 else {}
                     results.append(
                         WriteOperationResult(
                             source_id=src_id,
-                            target_id=str(created.get(id_field, src_id)),
+                            target_id=destination_id(created.get(id_field)),
                             status="SUCCEEDED",
                             created_payload=created,
                         )
