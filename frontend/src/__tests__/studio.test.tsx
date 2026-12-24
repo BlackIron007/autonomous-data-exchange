@@ -5059,6 +5059,43 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(techPre).toHaveTextContent("COALESCE");
   });
 
+  it("shows a blocked Undo without offering a retry", async () => {
+    const transport = new MockStudioTransport();
+    const summary = {
+      run_id: "blocked",
+      state: "COMPLETED" as const,
+      record_counts: { SUCCEEDED: 2 },
+      decisions: [],
+      reconciliation: { passed: true, entities: [] },
+      rollback_error: {
+        code: "ROLLBACK_BLOCKED",
+        title: "Automatic Undo blocked",
+        plain_english_reason: "Review destination records manually.",
+        suggested_fix: "Check the destination audit history.",
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    render(
+      <Step4TransferReport
+        transport={transport}
+        runId="blocked"
+        targetConnId="tgt"
+        targetProtocol="sql"
+        targetExportFormat="xlsx"
+        events={[]}
+        wsStatus="connected"
+        initialRunSummary={summary}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    expect(await screen.findByTestId("rollback-error-banner")).toHaveTextContent(
+      "Review destination records manually."
+    );
+    expect(screen.queryByText(/retry undo/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("undo-transfer-btn")).toBeDisabled();
+  });
+
   it("M8.0: Step 4 Undo uses background=true and closes modal to surface rollback errors visibly", async () => {
     const transport = new MockStudioTransport();
     const rollbackSpy = vi

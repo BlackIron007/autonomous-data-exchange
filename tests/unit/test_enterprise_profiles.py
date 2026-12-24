@@ -141,4 +141,5 @@ async def test_salesforce_composite_graph_profile_resolves_required_cycle(tmp_pa
     assert reqs[1]["body"]["AccountId"] == "@{ref_Account_a1.id}"
     assert res["Account"][0].target_id == "001SF1"
     assert res["Contact"][0].target_id == "003SF1"
+    assert res["Contact"][0].effect == res["Account"][0].effect == "CREATED"
     await conn.aclose()

@@ -14,6 +14,7 @@ from sqlalchemy import MetaData, Table, create_engine, inspect, text
 
 from gtadx.connectors.base import (
     CompensateBatchResult,
+    WriteEffect,
     WriteOperationResult,
     filter_writable_batch_columns,
 )
@@ -266,6 +267,17 @@ class SQLConnector:
         results: list[WriteOperationResult] = []
         rows = filtered.to_pylist()
         with self._engine.begin() as conn:
+            create_only = len(table.primary_key.columns) == 1
+            if mode == "insert" and conn.dialect.name == "sqlite":
+                # A table-level conflict policy can turn plain INSERT into REPLACE.
+                # Check the live definition once per batch, including UNIQUE constraints.
+                ddl = conn.scalar(
+                    text("SELECT sql FROM sqlite_master WHERE type='table' AND name=:name"),
+                    {"name": entity},
+                )
+                create_only = create_only and bool(ddl) and not re.search(
+                    r"\b(REPLACE|VIRTUAL)\b", ddl, re.IGNORECASE
+                )
             for row in rows:
                 src_id = str(row.pop(source_id_field, row.get(id_field, "")))
                 for dc, col_t in date_cols.items():
@@ -282,6 +294,14 @@ class SQLConnector:
                 try:
                     if mode == "insert":
                         res = conn.execute(table.insert().values(**row))
+                        # Compensation addresses a single PK. An ignored insert may
+                        # still expose a prior lastrowid on the same connection.
+                        created = (
+                            create_only
+                            and res.rowcount == 1
+                            and len(res.inserted_primary_key) == 1
+                            and res.inserted_primary_key[0] is not None
+                        )
                         inserted_pk = (
                             str(res.inserted_primary_key[0])
                             if res.inserted_primary_key
@@ -291,19 +311,25 @@ class SQLConnector:
                             WriteOperationResult(
                                 source_id=src_id,
                                 target_id=inserted_pk,
+                                effect=WriteEffect.CREATED if created else WriteEffect.UNKNOWN,
                                 status="SUCCEEDED",
                                 created_payload=row,
                             )
                         )
                     else:
                         target_id = row.pop(id_field)
-                        conn.execute(
+                        res = conn.execute(
                             table.update().where(table.c[id_field] == target_id).values(**row)
                         )
                         results.append(
                             WriteOperationResult(
                                 source_id=src_id,
                                 target_id=str(target_id),
+                                effect=(
+                                    WriteEffect.UPDATED
+                                    if res.rowcount == 1
+                                    else WriteEffect.UNKNOWN
+                                ),
                                 status="SUCCEEDED",
                                 created_payload=row,
                             )

@@ -84,6 +84,7 @@ default_entity:
     failed_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/failedResults
     result_format: csv
     result_id_field: sf__Id
+    result_created_field: sf__Created
     result_error_field: sf__Error
 entities:
   Account:
@@ -152,4 +153,5 @@ entities:
       failed_results_path_template: /services/data/${api_version}/jobs/ingest/{job_id}/failedResults
       result_format: csv
       result_id_field: sf__Id
+      result_created_field: sf__Created
       result_error_field: sf__Error

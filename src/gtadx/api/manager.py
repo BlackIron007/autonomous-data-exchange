@@ -122,7 +122,7 @@ from gtadx.engine.self_heal import (
     humanize_quarantine_error,
 )
 from gtadx.engine.sql_probe import humanize_sql_validation_error
-from gtadx.engine.state import RecordStatus, StateStore
+from gtadx.engine.state import RecordStatus, StateStore, rollback_blocker
 from gtadx.engine.transform import (
     build_field_expr_sql,
     build_field_projection_sql,
@@ -2103,6 +2103,7 @@ class ControlPlaneManager:
         return {
             "run_id": run_id,
             "applied_wal_count": len(wal_entries),
+            "rollback_error": rollback_blocker(wal_entries),
             "sequence_gap_warnings": seq_warnings,
             "requires_sequence_confirmation": len(seq_warnings) > 0,
         }
@@ -2128,7 +2129,7 @@ class ControlPlaneManager:
             raw_err_detail
             if (
                 raw_err_detail
-                and raw_err_detail.get("code") == "ROLLBACK_PARTIAL"
+                and raw_err_detail.get("code") in {"ROLLBACK_PARTIAL", "ROLLBACK_BLOCKED"}
                 and state != RunState.ROLLED_BACK
             )
             else None
@@ -2197,16 +2198,20 @@ class ControlPlaneManager:
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
-        target = self.build_connector(cfg["target_conn_id"])
-        target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
-        with use_ssrf_resolver(self._resolver):
-            return await self.runner.apply_self_heal(
-                run_id=run_id,
-                target=target,
-                target_catalog=target_catalog,
-                mapping=cfg["mapping"],
-                auto_approve=auto_approve,
-            )
+        lock = self._lock_for_run(run_id)
+        if run_id in self._active_runs or lock.locked():
+            raise RunConflictError(f"Run {run_id!r} is already executing")
+        async with lock:
+            target = self.build_connector(cfg["target_conn_id"])
+            target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
+            with use_ssrf_resolver(self._resolver):
+                return await self.runner.apply_self_heal(
+                    run_id=run_id,
+                    target=target,
+                    target_catalog=target_catalog,
+                    mapping=cfg["mapping"],
+                    auto_approve=auto_approve,
+                )
 
     async def rollback_run(
         self,
@@ -2215,18 +2220,28 @@ class ControlPlaneManager:
         confirm_sequence_gaps: bool = False,
         session_id: str = "default",
     ) -> MigrationResult:
-        self._assert_run_access(run_id, session_id)
+        sid = self._assert_run_access(run_id, session_id)
+        lock = self._lock_for_run(run_id)
+        if run_id in self._active_runs or lock.locked():
+            raise RunConflictError(f"Run {run_id!r} is already executing")
         cfg = self._run_configs.get(run_id)
         if cfg is None:
+            pre = self.get_rollback_preflight(run_id, session_id=sid)
+            if pre["rollback_error"]:
+                return self.runner.record_blocked_rollback(
+                    run_id, pre["rollback_error"], pre["applied_wal_count"],
+                    pre["sequence_gap_warnings"],
+                )
             raise KeyError(f"Unknown run_id={run_id!r}")
-        target = self.build_connector(cfg["target_conn_id"])
-        with use_ssrf_resolver(self._resolver):
-            return await self.runner.rollback(
-                run_id=run_id,
-                target=target,
-                mapping=cfg["mapping"],
-                confirm_sequence_gaps=confirm_sequence_gaps,
-            )
+        async with lock:
+            target = self.build_connector(cfg["target_conn_id"])
+            with use_ssrf_resolver(self._resolver):
+                return await self.runner.rollback(
+                    run_id=run_id,
+                    target=target,
+                    mapping=cfg["mapping"],
+                    confirm_sequence_gaps=confirm_sequence_gaps,
+                )
 
     async def start_rollback_background(
         self,
@@ -2237,19 +2252,6 @@ class ControlPlaneManager:
     ) -> dict[str, Any]:
         """Launch rollback in a tracked asyncio.Task and return HTTP 202 payload immediately."""
         sid = self._assert_run_access(run_id, session_id)
-        cfg = self._run_configs.get(run_id)
-        if cfg is None:
-            raise KeyError(f"Unknown run_id={run_id!r}")
-
-        pre = self.get_rollback_preflight(run_id, session_id=sid)
-        if pre["requires_sequence_confirmation"] and not confirm_sequence_gaps:
-            return {
-                "run_id": run_id,
-                "state": (self.state.get_run_state(run_id) or RunState.COMPLETED).value,
-                "status": "CONFIRMATION_REQUIRED",
-                "sequence_gap_warnings": pre["sequence_gap_warnings"],
-            }
-
         await self._await_paused_background_teardown(run_id)
         existing_task = self._background_tasks.get(run_id)
         if (
@@ -2258,6 +2260,28 @@ class ControlPlaneManager:
             or (existing_task is not None and not existing_task.done())
         ):
             raise RunConflictError(f"Run {run_id!r} is already executing")
+
+        pre = self.get_rollback_preflight(run_id, session_id=sid)
+        if pre["rollback_error"]:
+            result = self.runner.record_blocked_rollback(
+                run_id, pre["rollback_error"], pre["applied_wal_count"],
+                pre["sequence_gap_warnings"],
+            )
+            return {
+                **result.model_dump(mode="json"),
+                "status": "ROLLBACK_BLOCKED",
+                "rollback_error": pre["rollback_error"],
+            }
+        cfg = self._run_configs.get(run_id)
+        if cfg is None:
+            raise KeyError(f"Unknown run_id={run_id!r}")
+        if pre["requires_sequence_confirmation"] and not confirm_sequence_gaps:
+            return {
+                "run_id": run_id,
+                "state": (self.state.get_run_state(run_id) or RunState.COMPLETED).value,
+                "status": "CONFIRMATION_REQUIRED",
+                "sequence_gap_warnings": pre["sequence_gap_warnings"],
+            }
 
         prev_state = self.state.get_run_state(run_id) or RunState.COMPLETED
         restore_state = (

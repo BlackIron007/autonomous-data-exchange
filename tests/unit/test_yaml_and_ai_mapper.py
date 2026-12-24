@@ -120,6 +120,7 @@ entities:
       failed_results_path_template: /jobs/ingest/{job_id}/failedResults
       result_format: csv
       result_id_field: sf__Id
+      result_created_field: made
       result_error_field: sf__Error
       poll_interval_seconds: 0.01
 """
@@ -143,7 +144,10 @@ entities:
             state = "InProgress" if poll_count == 1 else "JobComplete"
             return httpx.Response(200, json={"id": "job-77", "state": state})
         if request.method == "GET" and request.url.path == "/jobs/ingest/job-77/successfulResults":
-            return httpx.Response(200, text="sf__Id,ext_id,name\n001xx1,EXT-1,Acme\n")
+            return httpx.Response(200, text=(
+                "sf__Id,ext_id,name,made\n001xx3,EXT-3,Other,false\n"
+                "001xx1,EXT-1,Acme,true\n001xx4,EXT-4,Missing,\n001xx5,EXT-5,Invalid,yes\n"
+            ))
         if request.method == "GET" and request.url.path == "/jobs/ingest/job-77/failedResults":
             return httpx.Response(
                 200,
@@ -161,9 +165,9 @@ entities:
     )
     batch = pa.table(
         {
-            "__source_id": ["s1", "s2"],
-            "ext_id": ["EXT-1", "EXT-2"],
-            "name": ["Acme", "BadDup"],
+            "__source_id": ["s1", "s2", "s3", "s4", "s5"],
+            "ext_id": ["EXT-1", "EXT-2", "EXT-3", "EXT-4", "EXT-5"],
+            "name": ["Acme", "BadDup", "Other", "Missing", "Invalid"],
         }
     )
     results = await conn.upsert_batch("accounts", batch, external_id_field="ext_id")
@@ -174,4 +178,7 @@ entities:
     assert by_sid["s1"].target_id == "001xx1"
     assert by_sid["s2"].status == "REJECTED"
     assert "DUPLICATE_VALUE" in (by_sid["s2"].error or "")
+    assert by_sid["s1"].effect == "CREATED"
+    assert by_sid["s3"].target_id == "001xx3" and by_sid["s3"].effect == "UPDATED"
+    assert by_sid["s4"].effect == by_sid["s5"].effect == "UNKNOWN"
     await conn.aclose()

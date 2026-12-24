@@ -1323,6 +1323,8 @@ def create_control_plane_app(
             return await mgr.apply_self_heal(
                 run_id, auto_approve=req.auto_approve, session_id=session_id
             )
+        except RunConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except CredentialExpiredError as exc:
             return JSONResponse(
                 status_code=401,

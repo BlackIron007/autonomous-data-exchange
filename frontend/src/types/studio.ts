@@ -717,6 +717,7 @@ export interface SelfHealPlan {
 
 export interface RollbackPreflight {
   run_id: string;
+  rollback_error?: RunFailureDetail | null;
   applied_wal_count: number;
   sequence_gap_warnings: string[];
   requires_sequence_confirmation: boolean;

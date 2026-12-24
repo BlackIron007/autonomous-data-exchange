@@ -654,6 +654,7 @@ class QuarantineSelfHealer:
                 id_field=tgt_schema.primary_key,
                 external_id_field=tgt_schema.external_id_field,
             )
+            state_store.append_write_results(run_id, prop.target_entity, results)
             repaired_lookup = {str(r["__source_id"]): r for r in repaired_tbl.to_pylist()}
             for res in results:
                 if res.status == "SUCCEEDED" and res.target_id is not None:
@@ -676,13 +677,6 @@ class QuarantineSelfHealer:
                         target_id=res.target_id,
                         payload=repaired_lookup.get(res.source_id),
                         heal_attempt=1,
-                    )
-                    state_store.append_wal(
-                        run_id=run_id,
-                        action=WALAction.INSERT,
-                        target_entity=prop.target_entity,
-                        target_id=res.target_id,
-                        source_id=res.source_id,
                     )
                     repaired_ok += 1
                 else:
@@ -805,6 +799,7 @@ class QuarantineSelfHealer:
                             id_field=tgt_schema.primary_key,
                             external_id_field=tgt_schema.external_id_field,
                         )
+                        state_store.append_write_results(run_id, tgt_ent, unblock_results)
                         replayed_lookup = {str(r["__source_id"]): r for r in ready_rows}
                         for res in unblock_results:
                             replayed_row = replayed_lookup.get(res.source_id)
@@ -832,13 +827,6 @@ class QuarantineSelfHealer:
                                     unblocked_payloads.setdefault(emap.source_entity, {})[
                                         res.source_id
                                     ] = dict(replayed_row)
-                                state_store.append_wal(
-                                    run_id=run_id,
-                                    action=WALAction.INSERT,
-                                    target_entity=tgt_ent,
-                                    target_id=res.target_id,
-                                    source_id=res.source_id,
-                                )
                                 unblocked_ok += 1
                             else:
                                 state_store.set_record_state(
@@ -917,6 +905,8 @@ class QuarantineSelfHealer:
                         )
                         patch_lookup = {str(r["__source_id"]): r for r in patch_rows}
                         for res in patch_results:
+                            if res.status == "SUCCEEDED" and res.target_id is None:
+                                state_store.append_write_results(run_id, tgt_ent, [res])
                             if res.status == "SUCCEEDED" and res.target_id is not None:
                                 patched_cols = {
                                     k: v

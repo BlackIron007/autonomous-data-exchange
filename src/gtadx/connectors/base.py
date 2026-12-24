@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import AsyncIterator, Callable
+from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import pyarrow as pa
@@ -13,12 +14,28 @@ from pydantic import BaseModel, Field
 from gtadx.schema.ir import EntitySchema, SchemaCatalog, SideEffectDescriptor
 
 
+class WriteEffect(StrEnum):
+    """Outcome of this write. CREATED requires proof for the exact returned target ID."""
+
+    CREATED = "CREATED"
+    UPDATED = "UPDATED"
+    UNKNOWN = "UNKNOWN"
+
+
+def http_create_effect(status: int, returned_id: Any) -> WriteEffect:
+    """Require a Created acknowledgement and an explicit scalar resource key."""
+    if status == 201 and type(returned_id) in (str, int) and str(returned_id).strip():
+        return WriteEffect.CREATED
+    return WriteEffect.UNKNOWN
+
+
 class WriteOperationResult(BaseModel):
     """Per-record result returned by a connector write_batch call."""
 
     source_id: str
     target_id: str | None = None
     status: Literal["SUCCEEDED", "REJECTED"]
+    effect: WriteEffect = WriteEffect.UNKNOWN
     error: str | None = None
     retryable: bool = False
     status_code: int | None = None
@@ -27,7 +44,11 @@ class WriteOperationResult(BaseModel):
 
 
 class BatchRetryableError(RuntimeError):
-    """Raised when an entire batch encounters a transient 429/5xx error."""
+    """A transient failure, optionally after a fully acknowledged prefix.
+
+    Sequential adapters reporting a prefix accept resume_offset on the remaining
+    slice to keep the original per-request idempotency keys.
+    """
 
     def __init__(
         self,
@@ -35,7 +56,13 @@ class BatchRetryableError(RuntimeError):
         *,
         status_code: int = 429,
         retry_after: str | None = None,
+        completed_results: list[WriteOperationResult] | None = None,
+        completed_requests: int | None = None,
     ) -> None:
+        self.completed_results = completed_results or []
+        self.completed_requests = (
+            len(self.completed_results) if completed_requests is None else completed_requests
+        )
         self.status_code = status_code
         self.retry_after = retry_after
         super().__init__(message)
@@ -120,7 +147,7 @@ class ProtocolConnector(Protocol):
         id_field: str = "id",
         source_id_field: str = "__source_id",
     ) -> list[WriteOperationResult]:
-        """Insert or patch a batch of records, returning per-record results and minted IDs."""
+        """Report effects per record. Leave ambiguous writes UNKNOWN, including upserts."""
 
     async def compensate(
         self,

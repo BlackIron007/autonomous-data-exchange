@@ -104,6 +104,7 @@ async def test_yaml_spec_supports_idempotency_key_and_profiles() -> None:
         )
         assert len(res) == 1
         assert res[0].status == "SUCCEEDED"
+        assert res[0].effect == "CREATED"
         assert all("idempotency-key" not in hdr for hdr in seen_headers)
 
 
@@ -620,8 +621,13 @@ async def test_oauth_pkce_leaves_result_status_for_manager_probe(tmp_path: Any) 
 
 
 @pytest.mark.asyncio
-async def test_end_to_end_excel_to_cloud_api_quarantine_heal_and_undo(tmp_path: Any) -> None:
+@pytest.mark.parametrize("ambiguous", [None, "Account", "Contact"])
+async def test_end_to_end_excel_to_cloud_api_quarantine_heal_and_undo(
+    tmp_path: Any, ambiguous: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Full Excel (Client_Accounts + Key_Contacts) -> Cloud API write, heal, & Undo."""
+    monkeypatch.setenv("GTADX_TEMP_DIR", str(tmp_path / "stage"))
+    deletes = []
     store_db: dict[str, dict[str, dict[str, Any]]] = {"Account": {}, "Contact": {}}
     seen_post_headers: list[dict[str, str]] = []
     seen_post_bodies: list[dict[str, Any]] = []
@@ -677,6 +683,8 @@ async def test_end_to_end_excel_to_cloud_api_quarantine_heal_and_undo(tmp_path: 
             seq["n"] += 1
             oid = f"0010000000000{seq['n']:02d}"
             store_db["Account"][oid] = {**body, "Id": oid}
+            if ambiguous == "Account" and rev == 50:
+                return httpx.Response(200, json={"id": oid})
             return httpx.Response(201, json={"id": oid, "success": True})
         if req.method == "POST" and path.endswith("/sobjects/Contact"):
             seen_post_headers.append({k.lower(): v for k, v in req.headers.items()})
@@ -685,8 +693,11 @@ async def test_end_to_end_excel_to_cloud_api_quarantine_heal_and_undo(tmp_path: 
             seq["n"] += 1
             oid = f"0030000000000{seq['n']:02d}"
             store_db["Contact"][oid] = {**body, "Id": oid}
+            if ambiguous == "Contact" and body["LastName"] == "Bob":
+                return httpx.Response(200, json={"id": oid})
             return httpx.Response(201, json={"id": oid, "success": True})
         if req.method == "DELETE" and "/sobjects/" in path:
+            deletes.append(path)
             parts = path.strip("/").split("/")
             ent, rec_id = parts[-2], parts[-1]
             store_db[ent].pop(rec_id, None)
@@ -858,6 +869,12 @@ async def test_end_to_end_excel_to_cloud_api_quarantine_heal_and_undo(tmp_path: 
         assert heal_out["repaired_succeeded"] == 1
         assert len(store_db["Account"]) == 2
 
-        await runner.rollback(run_id=run_id, target=target, mapping=mapping)
-        assert len(store_db["Account"]) == 0
-        assert len(store_db["Contact"]) == 0
+        assert len(store_db["Contact"]) == 2
+        rb = await runner.rollback(run_id=run_id, target=target, mapping=mapping)
+        if ambiguous:
+            assert not deletes and rb.error_message
+            assert len(store_db["Account"]) == len(store_db["Contact"]) == 2
+        else:
+            assert len(deletes) == 4
+            assert len(store_db["Account"]) == 0
+            assert len(store_db["Contact"]) == 0

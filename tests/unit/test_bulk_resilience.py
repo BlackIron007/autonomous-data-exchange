@@ -68,6 +68,7 @@ class MockBulkTarget:
             WriteOperationResult(
                 source_id=str(r[source_id_field]),
                 target_id=str(r.get(id_field, "upserted")),
+                effect="UPDATED",
                 status="SUCCEEDED",
             )
             for r in batch.to_pylist()
@@ -106,6 +107,7 @@ class MockBulkTarget:
             WriteOperationResult(
                 source_id=str(r[source_id_field]),
                 target_id=f"tgt-{r[source_id_field]}",
+                effect="CREATED",
                 status="SUCCEEDED",
             )
             for r in rows
@@ -176,3 +178,5 @@ async def test_bulk_dispatcher_retry_bisection_external_id_and_recycle_bin() -> 
     insert_calls = [c for c in target.calls if c[0] == "insert"]
     assert insert_calls[0][2] == insert_calls[1][2]  # retry reused identical key
     assert len({c[2] for c in insert_calls}) >= 4  # bisected slices got distinct keys
+    assert by_sid["s1"].effect == by_sid["s3"].effect == "CREATED"
+    assert by_sid["s5"].effect == "UPDATED"

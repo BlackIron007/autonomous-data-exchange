@@ -302,7 +302,9 @@ class BulkDispatcher:
         source_id_field: str,
         idempotency_key: str,
         external_id_field: str | None = None,
+        resume_offset: int = 0,
     ) -> list[WriteOperationResult]:
+        resume = {"resume_offset": resume_offset} if resume_offset else {}
         if mode == "upsert":
             upsert_fn = getattr(connector, "upsert_batch", None)
             if callable(upsert_fn):
@@ -313,6 +315,7 @@ class BulkDispatcher:
                     id_field=id_field,
                     source_id_field=source_id_field,
                     idempotency_key=idempotency_key,
+                    **resume,
                 )
             mode = "patch"
 
@@ -326,6 +329,7 @@ class BulkDispatcher:
                 id_field=id_field,
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,  # type: ignore[call-arg]
+                **resume,
             )
         except TypeError as exc:
             if "idempotency_key" not in str(exc):
@@ -352,6 +356,8 @@ class BulkDispatcher:
     ) -> list[WriteOperationResult]:
         idem_key = mint_idempotency_key(run_id=run_id, entity=entity, mode=mode, batch=batch)
         self.minted_keys.append(idem_key)
+        completed: list[WriteOperationResult] = []
+        resume_offset = 0
 
         for attempt in range(self.policy.max_retries + 1):
             try:
@@ -364,19 +370,24 @@ class BulkDispatcher:
                     source_id_field=source_id_field,
                     idempotency_key=idem_key,
                     external_id_field=external_id_field,
+                    resume_offset=resume_offset,
                 )
                 # Handle per-item retryable responses if an entire slice came back retryable.
-                if res and all(r.retryable for r in res):
+                if res and all(r.status == "REJECTED" and r.retryable for r in res):
                     retry_hdr = next((r.retry_after for r in res if r.retry_after), None)
                     raise BatchRetryableError(
                         res[0].error or "Transient batch failure",
                         status_code=res[0].status_code or 429,
                         retry_after=retry_hdr,
                     )
-                return res
+                return completed + res if completed else res
             except BatchRetryableError as exc:
+                if exc.completed_results:
+                    completed.extend(exc.completed_results)
+                    batch = batch.slice(len(exc.completed_results))
+                    resume_offset += exc.completed_requests
                 if attempt >= self.policy.max_retries:
-                    return [
+                    return completed + [
                         WriteOperationResult(
                             source_id=str(row.get(source_id_field, "")),
                             status="REJECTED",
@@ -417,8 +428,8 @@ class BulkDispatcher:
                         source_id_field=source_id_field,
                         external_id_field=external_id_field,
                     )
-                    return left + right
-                return [
+                    return completed + left + right
+                return completed + [
                     WriteOperationResult(
                         source_id=str(row.get(source_id_field, "")),
                         status="REJECTED",

@@ -606,7 +606,7 @@ async def test_yaml_batch_delete_500_ids_idempotent_and_chunk_checkpoint_resume(
             target_name="tgt",
         )
         wal_rows = [
-            (WALAction.INSERT, "Account", tid, f"src-{i}", None)
+            (WALAction.CREATED, "Account", tid, f"src-{i}", None)
             for i, tid in enumerate(ids_500)
         ]
         store.append_wal_bulk(run_id=run_id, entries=wal_rows)
@@ -849,8 +849,8 @@ def test_background_rollback_endpoint_returns_202_and_completes() -> None:
     mgr.state.append_wal_bulk(
         run_id=run_id,
         entries=[
-            (WALAction.INSERT, "Parent", "p1", "sp1", None),
-            (WALAction.INSERT, "Child", "c1", "sc1", None),
+            (WALAction.CREATED, "Parent", "p1", "sp1", None),
+            (WALAction.CREATED, "Child", "c1", "sc1", None),
         ],
     )
     # Persist rollback_order in SCHEMA_APPROVAL gate artifact: Child before Parent

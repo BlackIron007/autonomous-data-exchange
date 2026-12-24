@@ -9,7 +9,7 @@ import json
 import math
 import re
 import urllib.parse
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -26,8 +26,10 @@ from gtadx.connectors.base import (
     BulkJobFailedError,
     CompensateBatchResult,
     CredentialExpiredError,
+    WriteEffect,
     WriteOperationResult,
     filter_writable_batch_columns,
+    http_create_effect,
     is_idempotent_absent_response,
     is_idempotent_delete_error_code,
 )
@@ -67,6 +69,7 @@ class EndpointOpSpec(BaseModel):
     next_url_jmespath: str | None = None
     cursor_param: str = "cursor"
     id_jmespath: str = "id"
+    created_jmespath: str | None = None
     depends_on: list[str] = Field(default_factory=list)
 
 
@@ -91,6 +94,7 @@ class AsyncBulkJobSpec(BaseModel):
     failed_results_path_template: str
     result_format: Literal["csv", "json"] = "csv"
     result_id_field: str = "sf__Id"
+    result_created_field: str | None = None
     result_error_field: str = "sf__Error"
     poll_interval_seconds: float = 0.2
     max_poll_attempts: int = 20
@@ -196,6 +200,8 @@ class YAMLConnectorSpec(BaseModel):
                 if op is not None:
                     jmespath.compile(op.items_jmespath)
                     jmespath.compile(op.id_jmespath)
+                    if op.created_jmespath:
+                        jmespath.compile(op.created_jmespath)
                     if op.next_cursor_jmespath:
                         jmespath.compile(op.next_cursor_jmespath)
                     if op.next_url_jmespath:
@@ -412,10 +418,12 @@ class YAMLSpecConnector:
                 sc = int(item.get("httpStatusCode", 200))
                 body = item.get("body") or {}
                 if 200 <= sc < 300:
+                    minted = body.get(pk, body.get("id"))
                     results_by_ent[ent].append(
                         WriteOperationResult(
                             source_id=sid,
-                            target_id=str(body.get(pk, body.get("id", sid))),
+                            target_id=str(minted) if minted is not None else sid,
+                            effect=http_create_effect(sc, minted),
                             status="SUCCEEDED",
                             status_code=sc,
                             created_payload=body if isinstance(body, dict) else {},
@@ -1238,6 +1246,7 @@ class YAMLSpecConnector:
         id_field: str = "id",
         source_id_field: str = "__source_id",
         idempotency_key: str | None = None,
+        resume_offset: int = 0,
     ) -> list[WriteOperationResult]:
         if self._catalog is None:
             await self.discover_schema()
@@ -1260,6 +1269,7 @@ class YAMLSpecConnector:
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
                 force_insert=True,
+                resume_offset=resume_offset,
             )
 
         op = ent_spec.insert if mode == "insert" else ent_spec.patch
@@ -1267,7 +1277,7 @@ class YAMLSpecConnector:
             raise ValueError(f"YAML spec for {entity!r} defines no {mode!r} operation")
 
         results: list[WriteOperationResult] = []
-        for idx, row in enumerate(filtered.to_pylist()):
+        for idx, row in enumerate(filtered.to_pylist(), start=resume_offset):
             payload = dict(row)
             src_id = str(payload.pop(source_id_field, ""))
             if mode == "patch":
@@ -1288,14 +1298,23 @@ class YAMLSpecConnector:
                     f"YAML endpoint transient HTTP {resp.status_code}",
                     status_code=resp.status_code,
                     retry_after=resp.headers.get("Retry-After"),
+                    completed_results=results,
                 )
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else None
+                if mode == "patch":
+                    effect = WriteEffect.UPDATED
+                    minted = target_id
+                elif op.created_jmespath:
+                    effect = _reported_effect(jmespath.search(op.created_jmespath, data), minted)
+                else:
+                    effect = http_create_effect(resp.status_code, minted)
                 results.append(
                     WriteOperationResult(
                         source_id=src_id,
                         target_id=str(minted) if minted is not None else src_id,
+                        effect=effect,
                         status="SUCCEEDED",
                         status_code=resp.status_code,
                         created_payload=data if isinstance(data, dict) else {},
@@ -1321,6 +1340,7 @@ class YAMLSpecConnector:
         id_field: str = "id",
         source_id_field: str = "__source_id",
         idempotency_key: str | None = None,
+        resume_offset: int = 0,
     ) -> list[WriteOperationResult]:
         """Execute declarative External-ID upsert or async bulk upsert job."""
         if self._catalog is None:
@@ -1355,6 +1375,7 @@ class YAMLSpecConnector:
                 idempotency_key=idempotency_key,
                 explicit_external_id_field=external_id_field if confirmed_ext else None,
                 force_insert=not confirmed_ext,
+                resume_offset=resume_offset,
             )
         op = ent_spec.upsert or ent_spec.patch
         if op is None:
@@ -1365,18 +1386,17 @@ class YAMLSpecConnector:
                 id_field=id_field,
                 source_id_field=source_id_field,
                 idempotency_key=idempotency_key,
+                resume_offset=resume_offset,
             )
         results: list[WriteOperationResult] = []
-        for idx, row in enumerate(batch.to_pylist()):
+        for idx, row in enumerate(batch.to_pylist(), start=resume_offset):
             payload = dict(row)
             src_id = str(payload.pop(source_id_field, ""))
             ext_val = payload.get(external_id_field, payload.get(id_field, ""))
-            path = op.path.format(
-                entity=entity,
-                id=payload.get(id_field, ext_val),
-                external_id=ext_val,
-                **payload,
-            )
+            path = op.path.format_map({
+                **payload, "entity": entity, "id": payload.get(id_field, ext_val),
+                "external_id": ext_val,
+            })
             row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
             resp = await send_with_idempotency_fallback(
                 self,
@@ -1390,14 +1410,23 @@ class YAMLSpecConnector:
                     f"YAML endpoint transient HTTP {resp.status_code}",
                     status_code=resp.status_code,
                     retry_after=resp.headers.get("Retry-After"),
+                    completed_results=results,
                 )
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
-                minted = jmespath.search(op.id_jmespath, data) if data else ext_val
+                minted = jmespath.search(op.id_jmespath, data) if data else None
+                effect = WriteEffect.UNKNOWN
+                if op.created_jmespath:
+                    effect = _reported_effect(jmespath.search(op.created_jmespath, data), minted)
+                elif ent_spec.upsert is None:
+                    effect = WriteEffect.UPDATED
                 results.append(
                     WriteOperationResult(
                         source_id=src_id,
-                        target_id=str(minted),
+                        target_id=str(
+                            minted if minted is not None else payload.get(id_field, ext_val)
+                        ),
+                        effect=effect,
                         status="SUCCEEDED",
                         status_code=resp.status_code,
                         created_payload=data if isinstance(data, dict) else {},
@@ -1424,6 +1453,7 @@ class YAMLSpecConnector:
         idempotency_key: str | None,
         explicit_external_id_field: str | None = None,
         force_insert: bool = False,
+        resume_offset: int = 0,
     ) -> list[WriteOperationResult]:
         """Chunk large Bulk API 2.0 payloads (max 10k rows / 50 MB) across safe bulk jobs."""
         job_spec = ent_spec.async_bulk_job
@@ -1514,23 +1544,28 @@ class YAMLSpecConnector:
                 chunks.append((cur_sids, cur_rows))
 
         all_results: list[WriteOperationResult] = []
-        multi_chunk = len(chunks) > 1
+        multi_chunk = len(chunks) > 1 or resume_offset > 0
         for chunk_idx, (chunk_sids, chunk_rows) in enumerate(chunks):
             chunk_idem = (
-                f"{idempotency_key}-chunk{chunk_idx}"
+                f"{idempotency_key}-chunk{resume_offset + chunk_idx}"
                 if (idempotency_key and multi_chunk)
                 else idempotency_key
             )
-            chunk_res = await self._execute_single_async_bulk_job(
-                entity=entity,
-                ent_spec=ent_spec,
-                source_ids=chunk_sids,
-                clean_rows=chunk_rows,
-                fieldnames=fieldnames,
-                idempotency_key=chunk_idem,
-                explicit_external_id_field=explicit_external_id_field,
-                force_insert=force_insert,
-            )
+            try:
+                chunk_res = await self._execute_single_async_bulk_job(
+                    entity=entity,
+                    ent_spec=ent_spec,
+                    source_ids=chunk_sids,
+                    clean_rows=chunk_rows,
+                    fieldnames=fieldnames,
+                    idempotency_key=chunk_idem,
+                    explicit_external_id_field=explicit_external_id_field,
+                    force_insert=force_insert,
+                )
+            except BatchRetryableError as exc:
+                exc.completed_results = all_results
+                exc.completed_requests = chunk_idx
+                raise
             all_results.extend(chunk_res)
         return all_results
 
@@ -1705,6 +1740,7 @@ class YAMLSpecConnector:
                         fail_rows=fail_rows,
                         external_id_field=ext_field if can_upsert else None,
                         result_id_field=job_spec.result_id_field,
+                        result_created_field=job_spec.result_created_field,
                         result_error_field=job_spec.result_error_field,
                         field_types=field_types,
                     )
@@ -1735,6 +1771,7 @@ class YAMLSpecConnector:
             fail_rows=fail_rows,
             external_id_field=ext_field if can_upsert else None,
             result_id_field=job_spec.result_id_field,
+            result_created_field=job_spec.result_created_field,
             result_error_field=job_spec.result_error_field,
             field_types=field_types,
         )
@@ -1829,6 +1866,8 @@ class YAMLSpecConnector:
             )
             if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
+        else:
+            raise ValueError("The destination profile lacks this compensation operation.")
 
     async def compensate_batch(
         self,
@@ -2149,6 +2188,18 @@ def _coerce_arrow_value(val: Any, ft: FieldType) -> Any:
     return val
 
 
+def _reported_effect(value: Any, target_id: Any) -> WriteEffect:
+    """Interpret only a configured boolean result, including CSV true/false."""
+    if isinstance(value, str):
+        value = value.strip().lower()
+    if value is False or value == "false":
+        return WriteEffect.UPDATED
+    valid_id = type(target_id) in (str, int) and str(target_id).strip()
+    if (value is True or value == "true") and valid_id:
+        return WriteEffect.CREATED
+    return WriteEffect.UNKNOWN
+
+
 def _correlate_bulk_results(
     *,
     source_ids: list[str],
@@ -2158,23 +2209,43 @@ def _correlate_bulk_results(
     external_id_field: str | None,
     result_id_field: str,
     result_error_field: str,
+    result_created_field: str | None = None,
     field_types: dict[str, FieldType] | None = None,
 ) -> list[WriteOperationResult]:
     """Correlate async bulk job succeeded/failed results cleanly back to source_ids."""
     ftypes = field_types or {}
+
+    def success(row: dict[str, Any], sid: str = "") -> WriteOperationResult:
+        tid = row.get(result_id_field)
+        flag = row.get(result_created_field) if result_created_field else None
+        return WriteOperationResult(
+            source_id=sid,
+            target_id=str(tid) if tid is not None else None,
+            effect=_reported_effect(flag, tid),
+            status="SUCCEEDED",
+            status_code=200,
+            created_payload=row,
+        )
+
     if external_id_field:
+        def ext_key(row: dict[str, Any]) -> str:
+            return _norm_corr_cell(row.get(external_id_field), ftypes.get(external_id_field))
+
+        submitted = Counter(map(ext_key, clean_rows))
+        returned = Counter(map(ext_key, succ_rows + fail_rows))
+        unmatched_success = any(ext_key(row) not in submitted for row in succ_rows)
         by_ext: dict[str, WriteOperationResult] = {}
         for r in succ_rows:
-            ext_val = _norm_corr_cell(r.get(external_id_field), ftypes.get(external_id_field))
-            by_ext[ext_val] = WriteOperationResult(
-                source_id="",
-                target_id=str(r.get(result_id_field, "")),
-                status="SUCCEEDED",
-                status_code=200,
-                created_payload=r,
-            )
+            ext_val = ext_key(r)
+            result = success(r)
+            unique_match = ext_val and submitted[ext_val] == returned[ext_val] == 1
+            if unmatched_success or not unique_match:
+                result.effect = WriteEffect.UNKNOWN
+            by_ext[ext_val] = result
         for r in fail_rows:
-            ext_val = _norm_corr_cell(r.get(external_id_field), ftypes.get(external_id_field))
+            ext_val = ext_key(r)
+            if ext_val in by_ext and by_ext[ext_val].status == "SUCCEEDED":
+                continue
             by_ext[ext_val] = WriteOperationResult(
                 source_id="",
                 status="REJECTED",
@@ -2183,7 +2254,7 @@ def _correlate_bulk_results(
             )
         out: list[WriteOperationResult] = []
         for sid, crow in zip(source_ids, clean_rows, strict=True):
-            ext_val = _norm_corr_cell(crow.get(external_id_field), ftypes.get(external_id_field))
+            ext_val = ext_key(crow)
             matched = by_ext.get(ext_val)
             if matched is not None:
                 out.append(matched.model_copy(update={"source_id": sid}))
@@ -2191,8 +2262,10 @@ def _correlate_bulk_results(
                 out.append(
                     WriteOperationResult(
                         source_id=sid,
-                        status="REJECTED",
-                        error=f"Missing result row for {external_id_field}={ext_val}",
+                        # Keep an uncorrelated acknowledgement in the WAL without
+                        # publishing a guessed destination ID to dependent rows.
+                        status="SUCCEEDED" if unmatched_success else "REJECTED",
+                        error="Missing correlated external-key result row",
                     )
                 )
         return out
@@ -2200,13 +2273,7 @@ def _correlate_bulk_results(
     # Fast exact path when every row succeeded or every row failed
     if len(succ_rows) == len(source_ids) and not fail_rows:
         return [
-            WriteOperationResult(
-                source_id=sid,
-                target_id=str(r.get(result_id_field, "")),
-                status="SUCCEEDED",
-                status_code=200,
-                created_payload=r,
-            )
+            success(r, sid)
             for sid, r in zip(source_ids, succ_rows, strict=True)
         ]
     if len(fail_rows) == len(source_ids) and not succ_rows:
@@ -2233,13 +2300,7 @@ def _correlate_bulk_results(
     ordered_results: list[WriteOperationResult] = []
     for r in succ_rows:
         sig = tuple(_norm_corr_cell(r.get(k), ftypes.get(k)) for k in corr_cols)
-        op_res = WriteOperationResult(
-            source_id="",
-            target_id=str(r.get(result_id_field, "")),
-            status="SUCCEEDED",
-            status_code=200,
-            created_payload=r,
-        )
+        op_res = success(r)
         buckets.setdefault(sig, deque()).append(op_res)
         ordered_results.append(op_res)
     for r in fail_rows:

@@ -21,7 +21,7 @@ import pyarrow as pa
 from openpyxl.cell import WriteOnlyCell
 
 from gtadx.config import RuntimeSettings
-from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.base import WriteEffect, WriteOperationResult
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import (
     EntitySchema,
@@ -559,6 +559,7 @@ class FileExportConnector:
                         WriteOperationResult(
                             source_id=src_id,
                             target_id=target_id,
+                            effect=WriteEffect.CREATED,
                             status="SUCCEEDED",
                         )
                     )
@@ -634,6 +635,7 @@ class FileExportConnector:
                     WriteOperationResult(
                         source_id=src_id,
                         target_id=lookup_id,
+                        effect=WriteEffect.UPDATED,
                         status="SUCCEEDED",
                     )
                 )
@@ -678,25 +680,18 @@ class FileExportConnector:
                 or not self._db_path.exists()
             ):
                 return
-            pk_col = self._catalog.entities[entity].primary_key
-
             con = open_duckdb(self._db_path)
             try:
                 info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
                 table_cols = {str(r[1]) for r in info_rows}
-                if pk_col in table_cols and pk_col not in {
-                    "__source_id",
-                    "__target_id",
-                    "__row_id",
-                }:
-                    where_sql = (
-                        f'"__target_id" = ? OR "__source_id" = ? '
-                        f"OR CAST({_quote_ident(pk_col)} AS VARCHAR) = ?"
-                    )
-                    where_params: list[Any] = [str(target_id), str(target_id), str(target_id)]
-                else:
-                    where_sql = '"__target_id" = ? OR "__source_id" = ?'
-                    where_params = [str(target_id), str(target_id)]
+                where_sql = '"__target_id" = ?'
+                where_params = [str(target_id)]
+                matches = con.execute(
+                    f"SELECT count(*) FROM {_quote_ident(duck_table)} WHERE {where_sql}",
+                    where_params,
+                ).fetchone()
+                if matches and matches[0] > 1:
+                    raise ValueError("Ambiguous export target ID. Review duplicate keys.")
 
                 if action == "delete":
                     con.execute(

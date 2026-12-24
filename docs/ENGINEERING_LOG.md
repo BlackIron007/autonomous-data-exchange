@@ -1,5 +1,19 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 2 | Verified creation evidence for Undo
+
+On the `7eb9b91` baseline the first isolated regression selection had 11 failures and 3 passes. SQLite lost both the existing and new rows after a mixed write and restart. Ambiguous repairs and dependent replay each triggered four deletes. A legacy log triggered an unowned cycle patch. The report also offered a retry for a permanent block. Later tests caught SQLite conflict replacement and replay of an acknowledged YAML upsert.
+
+Under `src/gtadx/connectors/`, `base.py` defines the outcome contract. `sql.py`, `file_export.py`, `openapi.py`, `odata.py`, `yaml_spec.py` and `profiles/salesforce_bulk_v2.yaml` supply protocol evidence. Under `engine/`, `bulk_resilience.py` retains acknowledged prefixes and retry offsets. `runner.py`, `self_heal.py` and `state.py` share durable outcome recording and check every pending action before compensation. The existing SQLite action column distinguishes verified creates, updates, unknown outcomes and historical intent without a backfill.
+
+`api/manager.py` and `api/app.py` serialize Undo and repair and expose blocked attempts. `Step4TransferReport.tsx` and `types/studio.ts` distinguish manual recovery from resumable failures. `docs/FRD.md` v3.12 and `docs/ARCHITECTURE.md` document the contract. The archived `docs/frd_history/FRD_v3.11.md` matches the prior Git blob.
+
+Regression coverage spans `test_undo_evidence.py`, `test_bulk_resilience.py`, `test_enterprise_profiles.py`, `test_m7_2_write_path_and_ux.py`, `test_m8_0_sql_rules_and_rollback.py`, `test_yaml_and_ai_mapper.py` and `studio.test.tsx`. Existing positive checkpoint and ordering fixtures now declare verified creations. Separate historical SQLite fixtures prove that pending legacy inserts block Undo on reopen.
+
+Final Windows verification passed with 241 backend tests in 202.69 seconds, including 16 Undo evidence cases. Ruff, frontend typecheck, 41 Vitest tests, production build and Git whitespace checks passed. Vitest emitted non-failing jsdom navigation and React act warnings.
+
+Manual restoration still requires target history or backups. Evidence depends on truthful adapter responses and stable keys. A crash between remote mutation and local logging or a lost acknowledgement can require reconciliation. Live vendor endpoints and other SQL dialects remain unverified. M8.1 remains in progress.
+
 ## 2026-12-24 | M8.1 Slice 1A | Encrypted vault mutations
 
 At `b6c2fc7`, the first 12 cases in `tests/unit/test_vault_mutations.py` failed. A second run confirmed that a 128-byte partial write changed the live file and that competing additions and delete/update pairs lost changes in both threads and spawned processes.

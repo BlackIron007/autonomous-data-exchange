@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from gtadx.connectors.base import WriteEffect, WriteOperationResult
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState
 
@@ -28,10 +29,27 @@ class RecordStatus(StrEnum):
 
 
 class WALAction(StrEnum):
-    """Compensatable write actions logged in the Write-Ahead Log."""
+    """Persist outcomes in the existing TEXT column. INSERT is legacy intent only."""
 
     INSERT = "INSERT"
+    CREATED = "CREATED"
+    UPDATED = "UPDATED"
+    UNKNOWN = "UNKNOWN"
     PATCH_CYCLE_FK = "PATCH_CYCLE_FK"
+
+    @classmethod
+    def _missing_(cls, value: object) -> WALAction:
+        return cls.UNKNOWN
+
+    @classmethod
+    def from_write(cls, result: WriteOperationResult) -> WALAction:
+        effect = getattr(result, "effect", WriteEffect.UNKNOWN)
+        if result.status == "SUCCEEDED" and (result.target_id or "").strip():
+            if effect == WriteEffect.CREATED:
+                return cls.CREATED
+            if effect == WriteEffect.UPDATED:
+                return cls.UPDATED
+        return cls.UNKNOWN
 
 
 class WALEntry(BaseModel):
@@ -46,6 +64,48 @@ class WALEntry(BaseModel):
     source_id: str
     patch_fields: dict[str, Any]
     status: str
+
+
+def rollback_blocker(entries: list[WALEntry]) -> dict[str, str] | None:
+    """Validate the entire pending set, including ownership of every cycle patch."""
+    creations = {
+        (e.target_entity, e.target_id, e.source_id): e.seq_no
+        for e in entries
+        if e.action == WALAction.CREATED and e.target_entity.strip() and e.target_id.strip()
+    }
+    updated = unknown = legacy = unsafe_patches = 0
+    for entry in entries:
+        created_at = creations.get((entry.target_entity, entry.target_id, entry.source_id))
+        if entry.action == WALAction.CREATED and created_at is not None:
+            continue
+        if entry.action == WALAction.PATCH_CYCLE_FK:
+            if created_at is None or created_at >= entry.seq_no or not entry.patch_fields:
+                unsafe_patches += 1
+        elif entry.action == WALAction.UPDATED:
+            updated += 1
+        elif entry.action == WALAction.INSERT:
+            legacy += 1
+        else:
+            unknown += 1
+    if not (updated or unknown or legacy or unsafe_patches):
+        return None
+    fix = (
+        "Review destination IDs and relationships against a backup or audit history "
+        "with the destination administrator. Restore changes manually."
+    )
+    return {
+        "code": "ROLLBACK_BLOCKED",
+        "title": "Automatic Undo blocked",
+        "plain_english_reason": (
+            "Some records were updated or could not be verified as new. "
+            "Undo made no changes in this attempt. " + fix
+        ),
+        "suggested_fix": fix,
+        "technical_detail": (
+            f"Updated: {updated}, unknown: {unknown}, legacy inserts: {legacy}, "
+            f"unverified relationship patches: {unsafe_patches}."
+        ),
+    }
 
 
 class StateStore:
@@ -792,6 +852,19 @@ class StateStore:
         start = max(0, int(offset))
         end = start + max(1, int(limit))
         return total, filtered[start:end]
+
+    def append_write_results(
+        self, run_id: str, entity: str, results: list[WriteOperationResult]
+    ) -> None:
+        """Log every acknowledged write, even when no ID can enter the crosswalk."""
+        self.append_wal_bulk(
+            run_id=run_id,
+            entries=[
+                (WALAction.from_write(r), entity, r.target_id or "", r.source_id, None)
+                for r in results
+                if r.status == "SUCCEEDED"
+            ],
+        )
 
     def append_wal(
         self,

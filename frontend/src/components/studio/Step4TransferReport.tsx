@@ -198,10 +198,16 @@ export function Step4TransferReport({
   const [ackSeqGap, setAckSeqGap] = useState(false);
   const [undoing, setUndoing] = useState(false);
   const [showUndoTech, setShowUndoTech] = useState(false);
-  const [rollbackError, setRollbackError] = useState<{
+  const [rollbackFailure, setRollbackError] = useState<{
     summary: string;
     technical: string | null;
   } | null>(null);
+  const blocker =
+    rollbackPre?.rollback_error ??
+    (runSummary?.rollback_error?.code === "ROLLBACK_BLOCKED" ? runSummary.rollback_error : null);
+  const rollbackError = blocker
+    ? { summary: blocker.plain_english_reason, technical: blocker.technical_detail }
+    : rollbackFailure;
   const [downloadingFile, setDownloadingFile] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -491,6 +497,7 @@ export function Step4TransferReport({
     try {
       const pre = await transport.getRollbackPreflight(runId);
       setRollbackPre(pre);
+      if (pre.rollback_error) return;
       setAckSeqGap(!pre.requires_sequence_confirmation);
       setUndoModalOpen(true);
     } catch (err) {
@@ -837,19 +844,23 @@ export function Step4TransferReport({
             <div className="flex items-start gap-2 min-w-0">
               <AlertCircle className="w-4 h-4 text-gt-coral shrink-0 mt-0.5" strokeWidth={1.75} />
               <div className="space-y-0.5">
-                <div className="font-semibold text-gt-ink">Undo did not finish</div>
+                <div className="font-semibold text-gt-ink">
+                  {blocker?.title ?? "Undo did not finish"}
+                </div>
                 <div>{rollbackError.summary}</div>
               </div>
             </div>
-            <button
-              type="button"
-              disabled={undoing || (rollbackPre?.applied_wal_count ?? 1) === 0}
-              onClick={() => void handleOpenUndoModal()}
-              data-testid="retry-undo-btn"
-              className="px-3 py-1.5 rounded-md border border-gt-coral bg-white text-gt-coral hover:bg-red-50 text-xs font-semibold shrink-0 disabled:opacity-40"
-            >
-              Retry Undo
-            </button>
+            {!blocker && (
+              <button
+                type="button"
+                disabled={undoing || (rollbackPre?.applied_wal_count ?? 1) === 0}
+                onClick={() => void handleOpenUndoModal()}
+                data-testid="retry-undo-btn"
+                className="px-3 py-1.5 rounded-md border border-gt-coral bg-white text-gt-coral hover:bg-red-50 text-xs font-semibold shrink-0 disabled:opacity-40"
+              >
+                Retry Undo
+              </button>
+            )}
           </div>
           {rollbackError.technical && (
             <details className="pl-6 text-[11px] text-gt-slate">
@@ -1453,6 +1464,7 @@ export function Step4TransferReport({
                 type="button"
                 disabled={
                   undoing ||
+                  Boolean(blocker) ||
                   runSummary?.state === "ROLLED_BACK" ||
                   (rollbackPre?.applied_wal_count ?? 0) === 0
                 }
@@ -1461,7 +1473,7 @@ export function Step4TransferReport({
                 className="px-4 py-2 rounded-md border border-gt-coral text-gt-coral hover:bg-red-50 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
-                <span>{rollbackError ? "Retry Undo" : "Undo Transfer"}</span>
+                <span>{blocker ? "Undo unavailable" : rollbackError ? "Retry Undo" : "Undo Transfer"}</span>
               </button>
             </div>
           )}

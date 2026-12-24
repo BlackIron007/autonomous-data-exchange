@@ -19,6 +19,7 @@ from gtadx.connectors.base import (
     BatchAtomicFailureError,
     BatchRetryableError,
     CompensateBatchResult,
+    WriteEffect,
     WriteOperationResult,
     filter_writable_batch_columns,
     is_idempotent_absent_response,
@@ -552,7 +553,8 @@ class ODataConnector:
 
         items = (
             [
-                {"status_code": int(r.get("status", 500)), "body": r.get("body")}
+                {"status_code": int(r.get("status", 500)), "body": r.get("body"),
+                 "content_id": str(r.get("id", ""))}
                 for r in resp.json().get("responses", [])
             ]
             if self.batch_format == "json"
@@ -574,6 +576,7 @@ class ODataConnector:
                     WriteOperationResult(
                         source_id=sid,
                         target_id=minted,
+                        effect=_odata_create_effect(item, idx, unwrapped, key_fields),
                         status="SUCCEEDED",
                         status_code=sc,
                         created_payload=unwrapped if isinstance(unwrapped, dict) else {},
@@ -856,6 +859,10 @@ class ODataConnector:
                     WriteOperationResult(
                         source_id=src_id,
                         target_id=minted_id,
+                        effect=(
+                            _odata_create_effect(item, idx, unwrapped, key_fields)
+                            if mode == "insert" else WriteEffect.UPDATED
+                        ),
                         status="SUCCEEDED",
                         status_code=sc,
                         created_payload=unwrapped if isinstance(unwrapped, dict) else {},
@@ -1036,6 +1043,20 @@ class ODataConnector:
     async def aclose(self) -> None:
         await self._client.aclose()
         await self._token_client.aclose()
+
+
+def _odata_create_effect(
+    item: dict[str, Any], index: int, body: Any, key_fields: list[str]
+) -> WriteEffect:
+    if (
+        item["status_code"] == 201
+        and item.get("content_id") == str(index + 1)
+        and isinstance(body, dict)
+        and key_fields
+        and all(type(body.get(k)) in (int, str) and str(body[k]).strip() for k in key_fields)
+    ):
+        return WriteEffect.CREATED
+    return WriteEffect.UNKNOWN
 
 
 def _format_odata_key_segment(encoded_id: str, key_fields: list[str]) -> str:

@@ -34,7 +34,7 @@ from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
-from gtadx.engine.state import RecordStatus, StateStore, WALAction
+from gtadx.engine.state import RecordStatus, StateStore, WALAction, rollback_blocker
 from gtadx.engine.transform import (
     DuckDBTransformer,
     _mask_pii_fields,
@@ -1847,9 +1847,7 @@ class MigrationRunner:
                         row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
                         km_entries: list[tuple[str, list[str], str, str, str]] = []
                         rs_entries: list[dict[str, Any]] = []
-                        wal_entries: list[
-                            tuple[WALAction, str, str, str, dict[str, Any] | None]
-                        ] = []
+                        self.state.append_write_results(active_run_id, phase.entity, results)
                         q_events: list[dict[str, Any]] = []
                         chunk_succeeded = 0
 
@@ -1881,15 +1879,6 @@ class MigrationRunner:
                                         "payload": compact_payload,
                                     }
                                 )
-                                wal_entries.append(
-                                    (
-                                        WALAction.INSERT,
-                                        phase.entity,
-                                        res.target_id,
-                                        res.source_id,
-                                        None,
-                                    )
-                                )
                                 chunk_succeeded += 1
                                 if r_payload is not None:
                                     for nf in num_fields:
@@ -1918,7 +1907,6 @@ class MigrationRunner:
 
                         self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
                         self.state.set_record_states_bulk(rs_entries)
-                        self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
                         self.state.checkpoint_wal()
                         for qe in q_events:
                             self._emit(active_run_id, RunEventType.ROW_QUARANTINED, qe)
@@ -1998,9 +1986,7 @@ class MigrationRunner:
                         }
                         km_entries: list[tuple[str, list[str], str, str, str]] = []
                         rs_entries: list[dict[str, Any]] = []
-                        wal_entries: list[
-                            tuple[WALAction, str, str, str, dict[str, Any] | None]
-                        ] = []
+                        self.state.append_write_results(active_run_id, tgt_ent, res_list)
                         num_fields = emap.numeric_reconcile_fields
                         for res in res_list:
                             merged_ids = g_to_m_e.get(res.source_id, [res.source_id])
@@ -2018,9 +2004,6 @@ class MigrationRunner:
                                         "target_id": res.target_id,
                                         "payload": r_payload,
                                     }
-                                )
-                                wal_entries.append(
-                                    (WALAction.INSERT, tgt_ent, res.target_id, res.source_id, None)
                                 )
                                 if r_payload is not None:
                                     for nf in num_fields:
@@ -2041,7 +2024,6 @@ class MigrationRunner:
                                 quarantined_or_blocked_counts[src_e] += 1
                         self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
                         self.state.set_record_states_bulk(rs_entries)
-                        self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
                         self.state.checkpoint_wal()
                 async with exec_done_lock:
                     exec_progress_state["done"] += 1
@@ -2148,7 +2130,7 @@ class MigrationRunner:
                     patch_lookup = {str(r["__source_id"]): r for r in chunk_patch}
                     wal_entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]] = []
                     for res in patch_results:
-                        if res.status == "SUCCEEDED" and res.target_id is not None:
+                        if res.status == "SUCCEEDED":
                             patched_cols = {
                                 k: v
                                 for k, v in patch_lookup[res.source_id].items()
@@ -2158,7 +2140,7 @@ class MigrationRunner:
                                 (
                                     WALAction.PATCH_CYCLE_FK,
                                     phase.entity,
-                                    res.target_id,
+                                    res.target_id or "",
                                     res.source_id,
                                     patched_cols,
                                 )
@@ -2267,6 +2249,30 @@ class MigrationRunner:
             ),
         )
 
+    def record_blocked_rollback(
+        self, run_id: str, detail: dict[str, str], pending: int, warnings: list[str]
+    ) -> MigrationResult:
+        """Persist a non-retryable refusal without starting compensation."""
+        info = self.state.get_run_info(run_id)
+        state = self.state.get_run_state(run_id) or RunState.COMPLETED
+        if state in {RunState.ROLLING_BACK, RunState.ROLLED_BACK}:
+            state = RunState.FAILED
+        self.state.upsert_run(
+            run_id=run_id,
+            state=state,
+            source_name=info["source_name"] if info else "source",
+            target_name=info["target_name"] if info else "target",
+            error_detail=detail,
+        )
+        return MigrationResult(
+            run_id=run_id,
+            state=state,
+            total_wal_count=pending,
+            failed_count=pending,
+            error_message=detail["plain_english_reason"],
+            sequence_gap_warnings=warnings,
+        )
+
     async def rollback(
         self,
         *,
@@ -2283,6 +2289,11 @@ class MigrationRunner:
             seq_warnings = SequenceGuard.rollback_sequence_warnings(blast_report.sequence_findings)
 
         prev_state = self.state.get_run_state(run_id) or RunState.COMPLETED
+        entries = self.state.get_applied_wal_reverse(run_id)
+        total_pending = len(entries)
+        blocker = rollback_blocker(entries)
+        if blocker:
+            return self.record_blocked_rollback(run_id, blocker, total_pending, seq_warnings)
         if seq_warnings and not confirm_sequence_gaps:
             return MigrationResult(
                 run_id=run_id,
@@ -2304,8 +2315,6 @@ class MigrationRunner:
             clear_error_detail=True,
         )
 
-        entries = self.state.get_applied_wal_reverse(run_id)
-        total_pending = len(entries)
         if total_pending == 0:
             self.state.upsert_run(
                 run_id=run_id,
@@ -2340,7 +2349,7 @@ class MigrationRunner:
         for entry in entries:
             if entry.action == WALAction.PATCH_CYCLE_FK:
                 patch_by_entity.setdefault(entry.target_entity, []).append(entry)
-            else:
+            elif entry.action == WALAction.CREATED:
                 insert_by_entity.setdefault(entry.target_entity, []).append(entry)
                 if entry.target_entity not in entity_fallback_order:
                     entity_fallback_order.append(entry.target_entity)
@@ -2399,7 +2408,8 @@ class MigrationRunner:
                     failed_errors.update(err_map)
                     _emit_rollback_progress(_ent)
 
-                await call_compensate_batch(
+                before = compensated
+                outcome = await call_compensate_batch(
                     target,
                     ent,
                     action="patch_null",
@@ -2407,11 +2417,16 @@ class MigrationRunner:
                     patch_fields_by_id=patch_fields_by_id,
                     on_chunk_done=_on_patch_chunk,
                 )
+                failed_errors.update(outcome.failed_errors)
+                if failed_errors or compensated - before != len(ent_entries):
+                    break
                 completed_tables += 1
                 _emit_rollback_progress(ent)
 
             # Wave 1..N: delete inserted rows strictly in reverse dependency wave order
             for ent in ordered_delete_entities:
+                if failed_errors or completed_tables < len(ordered_patch_entities):
+                    break
                 ent_entries = insert_by_entity[ent]
                 wal_by_tid = {}
                 for e in ent_entries:
@@ -2449,13 +2464,17 @@ class MigrationRunner:
                     failed_errors.update(err_map)
                     _emit_rollback_progress(_ent)
 
-                await call_compensate_batch(
+                before = compensated
+                outcome = await call_compensate_batch(
                     target,
                     ent,
                     action="delete",
                     target_ids=list(wal_by_tid.keys()),
                     on_chunk_done=_on_delete_chunk,
                 )
+                failed_errors.update(outcome.failed_errors)
+                if failed_errors or compensated - before != len(ent_entries):
+                    break
                 completed_tables += 1
                 _emit_rollback_progress(ent)
         except Exception as exc:
