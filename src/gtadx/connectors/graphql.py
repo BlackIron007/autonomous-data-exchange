@@ -13,7 +13,12 @@ import pyarrow as pa
 from pydantic import BaseModel
 
 from gtadx.auth.broker import ConnectionBroker
-from gtadx.connectors.base import BatchRetryableError, WriteOperationResult, destination_id
+from gtadx.connectors.base import (
+    BatchRetryableError,
+    WriteOperationResult,
+    destination_id,
+    uncertain_write,
+)
 from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     send_with_idempotency_fallback,
@@ -213,7 +218,7 @@ class GraphQLConnector:
     async def discover_schema(self) -> SchemaCatalog:
         """Introspect __schema or fall back to user-supplied SDL when introspection is disabled."""
         introspection_q = graphql.get_introspection_query(descriptions=False)
-        resp = await self._request("POST", "", json={"query": introspection_q})
+        resp = await self._request("POST", "", json={"query": introspection_q}, read_only=True)
 
         schema_dict: dict[str, Any] | None = None
         if resp.status_code == 200:
@@ -308,6 +313,7 @@ class GraphQLConnector:
                 "",
                 json={"query": query, "variables": {"first": page_limit, "after": cursor}},
                 idempotent=True,
+                read_only=True,
             )
             if resp.status_code == 429:
                 raise BatchRetryableError(
@@ -382,7 +388,10 @@ class GraphQLConnector:
                 status_code=resp.status_code,
                 retry_after=resp.headers.get("Retry-After"),
             )
-        resp.raise_for_status()
+        if resp.is_redirect:
+            return [uncertain_write(sid) for sid in source_ids]
+        if resp.status_code != 400:
+            resp.raise_for_status()
         if resp.status_code in {202, 204}:
             return [
                 WriteOperationResult(
@@ -390,47 +399,66 @@ class GraphQLConnector:
                 )
                 for sid in source_ids
             ]
-        body = resp.json()
+        try:
+            body = resp.json()
+        except ValueError:
+            return [uncertain_write(sid) for sid in source_ids]
+        if not isinstance(body, dict):
+            return [uncertain_write(sid) for sid in source_ids]
         await self._maybe_throttle(body)
 
-        # Map HTTP 200 top-level errors[] by path[0] (alias) to specific batch items.
-        top_errors_by_alias: dict[str, list[str]] = {}
-        for err in body.get("errors") or []:
-            path = err.get("path") or []
-            alias_key = str(path[0]) if path else ""
-            top_errors_by_alias.setdefault(alias_key, []).append(str(err.get("message", err)))
-
-        data = body.get("data") or {}
+        errors = body.get("errors", [])
+        if not isinstance(errors, list):
+            return [uncertain_write(sid) for sid in source_ids]
+        # Request validation runs before any resolver. Execution errors can
+        # occur after a mutation commits, even at the root alias.
+        if "data" not in body and errors and all(
+            isinstance(err, dict)
+            and "path" not in err
+            and isinstance(err.get("extensions"), dict)
+            and err["extensions"].get("code") in (
+                "GRAPHQL_VALIDATION_FAILED", "GRAPHQL_PARSE_FAILED"
+            )
+            for err in errors
+        ):
+            return [
+                WriteOperationResult(
+                    source_id=sid, status="REJECTED", status_code=resp.status_code,
+                    error="Mutation request failed validation before execution.",
+                )
+                for sid in source_ids
+            ]
+        data = body.get("data")
+        if resp.status_code == 400 or not isinstance(data, dict):
+            return [uncertain_write(sid) for sid in source_ids]
+        affected = set()
+        known = set(aliases)
+        for err in errors:
+            path = err.get("path") if isinstance(err, dict) else None
+            if not isinstance(path, list) or not path or not isinstance(path[0], str):
+                return [uncertain_write(sid) for sid in source_ids]
+            if path[0] not in known:
+                return [uncertain_write(sid) for sid in source_ids]
+            affected.add(path[0])
         lower_ent = entity[0].lower() + entity[1:]
         results: list[WriteOperationResult] = []
 
         for alias, src_id in zip(aliases, source_ids, strict=True):
-            if alias in top_errors_by_alias or "" in top_errors_by_alias:
-                errs = top_errors_by_alias.get(alias) or top_errors_by_alias.get("", [])
-                results.append(
-                    WriteOperationResult(
-                        source_id=src_id,
-                        status="REJECTED",
-                        status_code=200,
-                        error="; ".join(errs),
-                    )
-                )
-                continue
-
             item_data = data.get(alias)
-            if not isinstance(item_data, dict):
-                results.append(
-                    WriteOperationResult(
-                        source_id=src_id,
-                        status="REJECTED",
-                        status_code=200,
-                        error=f"Missing mutation payload for {alias}",
-                    )
-                )
+            if alias in affected or not isinstance(item_data, dict):
+                results.append(uncertain_write(src_id))
                 continue
 
+            obj = item_data.get(lower_ent)
             user_errors = item_data.get(self.payload_error_field) or []
             if user_errors:
+                # Only structured validation feedback with no object proves refusal.
+                if obj is not None or not isinstance(user_errors, list) or not all(
+                    isinstance(e, dict) and isinstance(e.get("message"), str)
+                    and e["message"].strip() for e in user_errors
+                ):
+                    results.append(uncertain_write(src_id))
+                    continue
                 msg = "; ".join(
                     f"{e.get('field', '*')}: {e.get('message', e)}" for e in user_errors
                 )
@@ -444,7 +472,9 @@ class GraphQLConnector:
                 )
                 continue
 
-            obj = item_data.get(lower_ent) or {}
+            if not isinstance(obj, dict) or destination_id(obj.get(id_field)) is None:
+                results.append(uncertain_write(src_id))
+                continue
             results.append(
                 WriteOperationResult(
                     source_id=src_id,

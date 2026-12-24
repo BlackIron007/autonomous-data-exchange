@@ -852,7 +852,9 @@ class YAMLSpecConnector:
                         in_list = ", ".join(f"'{s}'" for s in safe_names)
                         query = f"{query} AND EntityDefinition.QualifiedApiName IN ({in_list})"
                 params[probe.query_param] = query
-            resp = await self._request(probe.method, probe.path, params=params or None)
+            resp = await self._request(
+                probe.method, probe.path, params=params or None, read_only=True
+            )
             if resp.status_code == 401:
                 raise CredentialExpiredError(
                     "Authentication expired while checking destination rules.",
@@ -1017,6 +1019,7 @@ class YAMLSpecConnector:
                     resp = await self._request(
                         read_op.method,
                         path,
+                        read_only=True,
                         params=params or None,
                     )
                 resp.raise_for_status()
@@ -1081,6 +1084,7 @@ class YAMLSpecConnector:
                     resp = await self._request(
                         read_op.method,
                         path,
+                        read_only=True,
                         params=params or None,
                     )
                 resp.raise_for_status()
@@ -1189,7 +1193,9 @@ class YAMLSpecConnector:
                         params: dict[str, str] = {read_op.query_param: _make_q(chunk_ids)}
                         if cursor:
                             params[read_op.cursor_param] = cursor
-                        resp = await self._request(read_op.method, path, params=params)
+                        resp = await self._request(
+                            read_op.method, path, params=params, read_only=True
+                        )
                     resp.raise_for_status()
                     payload = resp.json()
                     records = jmespath.search(read_op.items_jmespath, payload) or []
@@ -1234,6 +1240,7 @@ class YAMLSpecConnector:
         resp = await self._request(
             ent_spec.soft_delete_probe.method,
             ent_spec.soft_delete_probe.path.format(entity=entity),
+            read_only=True,
             params={"field": key_field, "values": ",".join(key_values), "include_deleted": "true"},
         )
         resp.raise_for_status()
@@ -1297,7 +1304,7 @@ class YAMLSpecConnector:
                 self,
                 idempotency_key=row_idem,
                 send_fn=lambda hdrs, p=path, body=payload: self._request(
-                    op.method, p, json=body, headers=hdrs
+                    op.method, p, json=body, headers=hdrs, read_only=False
                 ),
             )
             if resp.status_code in {429, 502, 503, 504}:
@@ -1411,7 +1418,7 @@ class YAMLSpecConnector:
                 self,
                 idempotency_key=row_idem,
                 send_fn=lambda hdrs, p=path, body=payload: self._request(
-                    op.method, p, json=body, headers=hdrs
+                    op.method, p, json=body, headers=hdrs, read_only=False
                 ),
             )
             if resp.status_code in {429, 502, 503, 504}:
@@ -1625,6 +1632,8 @@ class YAMLSpecConnector:
         base_extra: dict[str, str] = {}
         if idempotency_key and getattr(self, "_supports_idempotency_key", True):
             base_extra["Idempotency-Key"] = idempotency_key
+        if create_resp.is_redirect:
+            return [uncertain_write(sid) for sid in source_ids]
         if create_resp.status_code in {429, 502, 503, 504}:
             raise BatchRetryableError(
                 f"Bulk job create transient HTTP {create_resp.status_code}",
@@ -1678,6 +1687,8 @@ class YAMLSpecConnector:
                 json=clean_rows,
                 headers=upload_headers,
             )
+        if up_resp.is_redirect:
+            return [uncertain_write(sid) for sid in source_ids]
         if up_resp.status_code in {429, 502, 503, 504}:
             raise BatchRetryableError(
                 f"Bulk upload transient HTTP {up_resp.status_code}",
@@ -1702,6 +1713,8 @@ class YAMLSpecConnector:
             json=job_spec.close_body,
             headers=base_extra,
         )
+        if close_resp.is_redirect:
+            return [uncertain_write(sid) for sid in source_ids]
         if close_resp.status_code in {429, 502, 503, 504}:
             raise BatchRetryableError(
                 f"Bulk close transient HTTP {close_resp.status_code}",

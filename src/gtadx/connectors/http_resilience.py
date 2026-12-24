@@ -59,12 +59,19 @@ async def request_with_transient_retry(
     max_attempts: int = 3,
     backoff_delays: tuple[float, ...] = DEFAULT_TRANSIENT_BACKOFF,
     idempotent: bool = False,
+    read_only: bool | None = None,
     sleep_fn: SleepFn = asyncio.sleep,
     **request_kwargs: Any,
 ) -> httpx.Response:
     """Execute HTTP request with OAuth 401 auto-refresh and bounded transient transport retries."""
     attempts = max(1, int(max_attempts))
     can_retry_read_timeout = idempotent or method.upper() in _IDEMPOTENT_METHODS
+    # Keep this per request, including a 401 refresh. A redirect can replay the
+    # mutation or replace its acknowledgement with an unrelated receipt.
+    if read_only is None:
+        read_only = method.upper() in _IDEMPOTENT_METHODS
+    if not read_only:
+        request_kwargs["follow_redirects"] = False
     last_exc: Exception | None = None
 
     for attempt in range(attempts):

@@ -126,6 +126,7 @@ async def test_graphql_http_200_partial_errors_and_user_errors_quarantine() -> N
     assert by_sid["s1"].target_id == "g-101"
     assert by_sid["s2"].status == "REJECTED"
     assert "Duplicate email" in (by_sid["s2"].error or "")
-    assert by_sid["s3"].status == "REJECTED"
-    assert "Invalid input on m2" in (by_sid["s3"].error or "")
+    # A resolver error with a path is not proof of non-application.
+    assert by_sid["s3"].status == "UNCERTAIN"
+    assert by_sid["s3"].target_id is None
     await conn.aclose()

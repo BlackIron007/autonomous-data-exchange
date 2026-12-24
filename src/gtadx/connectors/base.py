@@ -29,7 +29,7 @@ def destination_id(value: Any) -> str | None:
 
 
 def ambiguous_write_status(code: int | None) -> bool:
-    return code is not None and (code in {202, 408} or code >= 500)
+    return code is not None and (code in {202, 408} or 300 <= code < 400 or code >= 500)
 
 
 def http_create_effect(status: int, returned_id: Any) -> WriteEffect:

@@ -8,6 +8,7 @@ import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from email.parser import BytesParser
 from typing import Any, Literal
 
 import httpx
@@ -398,61 +399,40 @@ def parse_multipart_batch_response(
     raw_body: bytes,
 ) -> list[dict[str, Any]]:
     """Parse an OData multipart/mixed $batch response into per-item HTTP statuses and bodies."""
-    boundary = _extract_boundary(content_type)
-    if not boundary:
-        raise ValueError(f"Missing multipart boundary in Content-Type: {content_type!r}")
-
-    text = raw_body.decode("utf-8", errors="replace")
-    parts = [p for p in text.split(f"--{boundary}") if p.strip() and not p.strip().startswith("--")]
-    parsed_items: list[dict[str, Any]] = []
-
-    for part in parts:
-        # Unwrap nested changeset boundary if present.
-        nested_boundary = None
-        for line in part.splitlines():
-            if line.lower().startswith("content-type:") and "boundary=" in line.lower():
-                nested_boundary = _extract_boundary(line.split(":", 1)[1].strip())
-                break
-        if nested_boundary:
-            sub_parts = [
-                sp
-                for sp in part.split(f"--{nested_boundary}")
-                if sp.strip() and not sp.strip().startswith("--")
-            ]
-            for sp in sub_parts:
-                parsed_items.append(_parse_single_http_part(sp))
-        else:
-            parsed_items.append(_parse_single_http_part(part))
-    return parsed_items
-
-
-def _extract_boundary(header_val: str) -> str | None:
-    m = re.search(r'boundary="?([^";\s]+)"?', header_val, re.IGNORECASE)
-    return m.group(1) if m else None
-
-
-def _parse_single_http_part(part_text: str) -> dict[str, Any]:
-    normalized = part_text.replace("\r\n", "\n").lstrip("\n")
-    sections = normalized.split("\n\n", 2)
-    # Part has outer MIME headers, then embedded HTTP status+headers, then optional JSON body.
-    http_block = (
-        sections[1] if len(sections) >= 2 and sections[1].startswith("HTTP/") else sections[0]
+    message = BytesParser().parsebytes(
+        b"Content-Type: " + content_type.encode("ascii") + b"\r\n\r\n" + raw_body
     )
-    body_block = sections[2] if len(sections) >= 3 else (sections[1] if len(sections) == 2 else "")
-    if http_block == sections[0] and len(sections) >= 2:
-        body_block = sections[1]
+    items = []
+    for part in message.walk():
+        if part.defects:
+            return []
+        if part.is_multipart():
+            if part.get_content_type() != "multipart/mixed":
+                return []
+            continue
+        if part.get_content_type() != "application/http":
+            return []
+        ids = part.get_all("Content-ID", [])
+        if len(ids) > 1:
+            return []
+        content_id = ids[0].strip() if ids else None
+        payload = part.get_payload(decode=True)
+        items.append(_parse_single_http_part(payload.decode("utf-8"), content_id))
+    return items
 
-    outer_headers = sections[0].splitlines() if len(sections) >= 2 else []
-    content_id: str | None = None
-    for hl in outer_headers:
-        if hl.lower().startswith("content-id:"):
-            content_id = hl.split(":", 1)[1].strip()
 
-    http_lines = http_block.splitlines()
-    status_line = http_lines[0] if http_lines else "HTTP/1.1 500 Internal Server Error"
-    m = re.search(r"HTTP/\d(?:\.\d)?\s+(\d{3})", status_line)
-    status_code = int(m.group(1)) if m else 500
-
+def _parse_single_http_part(part_text: str, content_id: str | None) -> dict[str, Any]:
+    http_block, _, body_block = part_text.replace("\r\n", "\n").partition("\n\n")
+    embedded_ids = [
+        line.split(":", 1)[1].strip()
+        for line in http_block.splitlines() if line.lower().startswith("content-id:")
+    ]
+    if embedded_ids:
+        if len(embedded_ids) != 1 or (content_id is not None and content_id != embedded_ids[0]):
+            return {"content_id": None, "status_code": 500, "body": None}
+        content_id = embedded_ids[0]
+    match = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})\b", http_block)
+    status_code = int(match.group(1)) if match else 500
     parsed_body: Any = None
     body_str = body_block.strip()
     if body_str:
@@ -462,6 +442,54 @@ def _parse_single_http_part(part_text: str) -> dict[str, Any]:
             parsed_body = {"raw": body_str}
 
     return {"content_id": content_id, "status_code": status_code, "body": parsed_body}
+
+
+def _batch_items(resp: httpx.Response, batch_format: str) -> list[dict[str, Any]]:
+    if batch_format != "json":
+        return parse_multipart_batch_response(resp.headers.get("content-type", ""), resp.content)
+    try:
+        body = resp.json()
+    except ValueError:
+        return []
+    rows = body.get("responses") if isinstance(body, dict) else None
+    if not isinstance(rows, list) or not all(
+        isinstance(row, dict) and ("id" not in row or isinstance(row["id"], str))
+        for row in rows
+    ):
+        return []
+    return [
+        {
+            "content_id": r.get("id"),
+            "status_code": r.get("status"),
+            "body": r.get("body"),
+        }
+        for r in rows
+    ]
+
+
+def _correlate_items(
+    items: list[dict[str, Any]], operations: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """Require exact request coverage before exposing any key or atomic rejection."""
+    if len(items) != len(operations):
+        return None
+    if any(
+        type(item["status_code"]) is not int
+        or not 200 <= item["status_code"] < 500
+        or ambiguous_write_status(item["status_code"])
+        for item in items
+    ):
+        return None
+    if len(items) == 1 and items[0]["content_id"] is None:
+        # Exactly one reply to one operation has no competing association.
+        return items
+    by_id = {item["content_id"]: item for item in items if isinstance(item["content_id"], str)}
+    expected = [str(op["content_id"]) for op in operations]
+    if set(by_id) != set(expected):
+        return None
+    if any(i["status_code"] >= 400 for i in items) and any(i["status_code"] < 400 for i in items):
+        return None
+    return [by_id[key] for key in expected]
 
 
 class ODataConnector:
@@ -554,26 +582,22 @@ class ODataConnector:
             resp = await self._send_batch_request(operations, idempotency_key=None)
         resp.raise_for_status()
 
-        items = (
-            [
-                {"status_code": int(r.get("status", 500)), "body": r.get("body"),
-                 "content_id": str(r.get("id", ""))}
-                for r in resp.json().get("responses", [])
-            ]
-            if self.batch_format == "json"
-            else parse_multipart_batch_response(resp.headers.get("content-type", ""), resp.content)
-        )
+        items = _correlate_items(_batch_items(resp, self.batch_format), operations)
         results_by_ent: dict[str, list[WriteOperationResult]] = {e: [] for e in cluster_entities}
         for idx, (ent, sid, key_fields) in enumerate(meta):
-            item = items[idx] if idx < len(items) else {"status_code": 500, "body": "Missing"}
+            if items is None:
+                results_by_ent[ent].append(uncertain_write(sid))
+                continue
+            item = items[idx]
             sc = item["status_code"]
             body = item["body"]
             if 200 <= sc < 300:
                 unwrapped = body.get("d", body) if isinstance(body, dict) else {}
                 minted = (
                     EntitySchema.encode_key(unwrapped, key_fields)
-                    if isinstance(unwrapped, dict) and any(k in unwrapped for k in key_fields)
-                    else sid
+                    if isinstance(unwrapped, dict) and key_fields
+                    and all(destination_id(unwrapped.get(k)) is not None for k in key_fields)
+                    else None
                 )
                 results_by_ent[ent].append(
                     WriteOperationResult(
@@ -817,7 +841,7 @@ class ODataConnector:
                 retry_after=resp.headers.get("Retry-After"),
             )
 
-        if resp.status_code == 202:
+        if resp.status_code == 202 or resp.is_redirect:
             return [uncertain_write(sid) for sid in source_ids]
         if resp.status_code >= 400:
             raise BatchAtomicFailureError(
@@ -825,35 +849,23 @@ class ODataConnector:
                 status_code=resp.status_code,
             )
 
-        if self.batch_format == "json":
-            items = [
-                {
-                    "content_id": str(r.get("id", "")),
-                    "status_code": int(r.get("status", 500)),
-                    "body": r.get("body"),
-                }
-                for r in resp.json().get("responses", [])
-            ]
-        else:
-            items = parse_multipart_batch_response(
-                resp.headers.get("content-type", ""),
-                resp.content,
-            )
-
-        # An ambiguous changeset does not prove atomic rollback or permit bisection.
-        if any(ambiguous_write_status(item["status_code"]) for item in items):
+        replies = _batch_items(resp, self.batch_format)
+        # A changeset-level refusal is one unnumbered MIME response for the group.
+        if (
+            len(rows) > 1 and self.batch_format != "json" and len(replies) == 1
+            and replies[0]["content_id"] is None and 400 <= replies[0]["status_code"] < 500
+            and not ambiguous_write_status(replies[0]["status_code"])
+        ):
+            raise BatchAtomicFailureError("OData changeset rejected", status_code=422)
+        items = _correlate_items(replies, operations)
+        if items is None:
             return [uncertain_write(sid) for sid in source_ids]
-        # If atomic changeset failed and multiple rows were in the batch, trigger binary bisection!
-        if len(rows) > 1 and any(item["status_code"] >= 400 for item in items):
-            err_msg = next(
-                (str(item["body"]) for item in items if item["status_code"] >= 400),
-                "OData changeset failed",
-            )
-            raise BatchAtomicFailureError(f"OData changeset rollback: {err_msg}", status_code=422)
+        if len(rows) > 1 and all(item["status_code"] >= 400 for item in items):
+            raise BatchAtomicFailureError("OData changeset rejected", status_code=422)
 
         results: list[WriteOperationResult] = []
         for idx, src_id in enumerate(source_ids):
-            item = items[idx] if idx < len(items) else {"status_code": 500, "body": "Missing part"}
+            item = items[idx]
             sc = item["status_code"]
             body = item["body"]
             if 200 <= sc < 300:

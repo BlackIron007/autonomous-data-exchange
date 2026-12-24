@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 3B.1 corrective | Response correlation and uncertain writes
+
+At `a7390ce` the first focused run had 19 failures and 11 passes. Reversed JSON responses swapped keys 901 and 902. Uncertain GraphQL replies left no review entry. A redirected receipt supplied its own ID and 307 or 308 sent a second POST. The multipart parser also counted the nested changeset wrapper as a reply.
+
+Under `src/gtadx/connectors/`, `odata.py` uses the standard MIME parser and validates request identity before mapping JSON or multipart results. `graphql.py` separates validation refusals from execution uncertainty by alias. `http_resilience.py` disables automatic redirects per write through authentication refresh. `base.py` classifies redirected writes as uncertain. `yaml_spec.py` identifies reads explicitly and stops redirected job submissions. OpenAPI inherits the shared protection. The existing SSRF transport, state transactions, replay guards and compensation checks remain in place.
+
+`tests/unit/test_response_correlation.py` exercises mock transports backed by SQLite commits, parent and child records, connector counts, restart, an earlier repair plan, resume and Undo. `test_graphql_driver.py` now expects uncertainty for an execution error while preserving sibling success and validation rejection. `docs/FRD.md` v3.17 and `docs/ARCHITECTURE.md` document the rules. The v3.16 archive matches the baseline Git blob.
+
+Windows verification passed with 335 backend tests in 320.33 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks. A separate check matched 10,000 shuffled OData responses and rejected duplicate coverage and repeated MIME Content-ID headers.
+
+Historical incorrect mappings need destination review. Adapters still depend on truthful operation IDs, atomicity and validation contracts. Redirected writes require reconciliation and a canonical endpoint. Live endpoints, broader retry capabilities and additional pre-dispatch intent paths remain outside this correction.
+
 ## 2026-12-24 | M8.1 Slice 3B.1 | Write responses and destination identity
 
 At `ee31912` the first run of `tests/unit/test_write_responses.py` had 12 failures and two passes. A 408 or 500 followed by a different row's 429 and 422 could lead to false Undo success. OpenAPI treated 202 and 204 as rejections. YAML published unverified keys. The tests use mock HTTP calls backed by real SQLite mutations and check restart, parent survival, child calls, crosswalks, intents, resume and Undo.
