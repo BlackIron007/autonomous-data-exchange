@@ -7,12 +7,13 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from enum import StrEnum
+from itertools import batched, groupby
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
 
-from gtadx.connectors.base import WriteEffect, WriteOperationResult
+from gtadx.connectors.base import WriteEffect, WriteOperationResult, uncertain_write
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState
 
@@ -77,9 +78,14 @@ def rollback_blocker(entries: list[WALEntry]) -> dict[str, str] | None:
         if e.action == WALAction.CREATED and e.target_entity.strip() and e.target_id.strip()
     }
     updated = unknown = legacy = unsafe_patches = unresolved = 0
+    seen_creations: set[tuple[str, str]] = set()
     for entry in entries:
         created_at = creations.get((entry.target_entity, entry.target_id, entry.source_id))
         if entry.action == WALAction.CREATED and created_at is not None:
+            key = (entry.target_entity, entry.target_id)
+            if key in seen_creations:
+                unresolved += 1
+            seen_creations.add(key)
             continue
         if entry.action == WALAction.PATCH_CYCLE_FK:
             if created_at is None or created_at >= entry.seq_no or not entry.patch_fields:
@@ -190,6 +196,10 @@ class StateStore:
                     status TEXT NOT NULL DEFAULT 'APPLIED'
                 );
 
+                CREATE INDEX IF NOT EXISTS idx_wal_sequence ON wal_entries(run_id, seq_no);
+                CREATE INDEX IF NOT EXISTS idx_mapping_destination
+                    ON key_map(run_id, target_entity, target_id);
+
                 CREATE TABLE IF NOT EXISTS hygiene_lineage (
                     run_id TEXT NOT NULL,
                     entity TEXT NOT NULL,
@@ -221,6 +231,29 @@ class StateStore:
                     "ALTER TABLE pipeline_runs ADD COLUMN error_detail_json TEXT"
                 )
             self.conn.commit()
+            self._upgrade_creation_claims()
+
+    def _upgrade_creation_claims(self) -> None:
+        """Build the lookup index and invalidate old contradictions in one transaction."""
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_wal_destination'"
+        ).fetchone():
+            return
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_wal_destination ON wal_entries
+                   (run_id, target_entity, target_id, action, status, source_id)"""
+            )
+            conflicts = self.conn.execute(
+                """SELECT run_id, target_entity, target_id FROM wal_entries
+                   WHERE action='CREATED' AND status='APPLIED'
+                   GROUP BY run_id, target_entity, target_id HAVING MIN(source_id)<>MAX(source_id)
+                   ORDER BY run_id, target_entity"""
+            ).fetchall()
+            for (run_id, entity), rows in groupby(conflicts, key=lambda row: row[:2]):
+                for ids in batched((row[2] for row in rows), 900):
+                    self._revoke_claims(run_id, entity, ids)
 
     def upsert_run(
         self,
@@ -872,16 +905,63 @@ class StateStore:
 
     def append_write_results(
         self, run_id: str, entity: str, results: list[WriteOperationResult]
-    ) -> None:
-        """Log every acknowledged write, even when no ID can enter the crosswalk."""
-        self.append_wal_bulk(
-            run_id=run_id,
-            entries=[
-                (WALAction.from_write(r), entity, r.target_id or "", r.source_id, None)
-                for r in results
-                if r.status in {"SUCCEEDED", "UNCERTAIN"}
-            ],
+    ) -> list[WriteOperationResult]:
+        """Commit claims and revoke disputed mappings before releasing any results."""
+        entries = [
+            (WALAction.from_write(r), entity, r.target_id or "", r.source_id, None)
+            for r in results
+            if r.status in {"SUCCEEDED", "UNCERTAIN"}
+        ]
+        ids = {tid for _, _, tid, _, _ in entries if tid}
+        disputed: set[str] = set()
+        with self._lock, self.conn:
+            self._insert_wal_bulk(run_id=run_id, entries=entries)
+            for chunk in batched(ids, 900):
+                marks = ",".join("(?)" for _ in chunk)
+                rows = self.conn.execute(
+                    f"""WITH submitted(id) AS (VALUES {marks})
+                        SELECT id FROM submitted WHERE EXISTS (
+                            SELECT 1 FROM wal_entries
+                            WHERE run_id=? AND target_entity=? AND target_id=submitted.id
+                              AND action='UNRESOLVED' AND status='APPLIED'
+                        ) OR EXISTS (
+                            SELECT 1 FROM wal_entries
+                            WHERE run_id=? AND target_entity=? AND target_id=submitted.id
+                              AND action='CREATED' AND status='APPLIED'
+                            GROUP BY target_id HAVING MIN(source_id)<>MAX(source_id)
+                        )""",
+                    (*chunk, run_id, entity, run_id, entity),
+                )
+                conflicts = tuple(row[0] for row in rows)
+                if conflicts:
+                    self._revoke_claims(run_id, entity, conflicts)
+                    disputed.update(conflicts)
+        return [
+            uncertain_write(r.source_id)
+            if r.status == "SUCCEEDED" and r.target_id in disputed else r
+            for r in results
+        ]
+
+    def _revoke_claims(self, run_id: str, entity: str, ids: tuple[str, ...]) -> None:
+        """Retain disputed IDs only in the ledger, including after a later batch."""
+        marks = ",".join("?" for _ in ids)
+        scope = f"run_id=? AND target_entity=? AND target_id IN ({marks})"
+        params = (run_id, entity, *ids)
+        self.conn.execute(
+            f"""UPDATE wal_entries SET action='UNRESOLVED'
+                WHERE {scope} AND status='APPLIED' AND action IN ('CREATED','UPDATED','UNKNOWN')""",
+            params,
         )
+        self.conn.execute(
+            f"""UPDATE record_states SET status='QUARANTINED', target_id=NULL,
+                    error_message='Conflicting creation claims. Review destination history.',
+                    updated_at_utc=?
+                WHERE (run_id, entity, source_id) IN (
+                    SELECT run_id, source_entity, source_id FROM key_map WHERE {scope}
+                )""",
+            (datetime.now(UTC).isoformat(), *params),
+        )
+        self.conn.execute(f"DELETE FROM key_map WHERE {scope}", params)
 
     def append_wal(
         self,
@@ -952,7 +1032,16 @@ class StateStore:
         run_id: str,
         entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]],
     ) -> int:
-        """Append a batch of WAL entries in a single atomic SQLite commit."""
+        with self._lock, self.conn:
+            return self._insert_wal_bulk(run_id=run_id, entries=entries)
+
+    def _insert_wal_bulk(
+        self,
+        *,
+        run_id: str,
+        entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]],
+    ) -> int:
+        """Append within the caller's transaction."""
         if not entries:
             return 0
         with self._lock:
@@ -984,7 +1073,6 @@ class StateStore:
                 """,
                 rows_to_insert,
             )
-            self.conn.commit()
         return base_seq + len(entries)
 
     def mark_wal_compensated(self, entry_id: int) -> None:

@@ -20,6 +20,7 @@ from gtadx.connectors.base import (
     ProtocolConnector,
     WriteOperationResult,
     check_write_results,
+    uncertain_write,
 )
 
 SleepFn = Callable[[float], Awaitable[None]]
@@ -229,7 +230,7 @@ class BulkDispatcher:
                     else:
                         keep_indices.append(idx)
                 if not keep_indices:
-                    return results
+                    return check_write_results(batch, results, source_id_field)
                 filtered_batch = batch.take(keep_indices)
 
             # Route active External-ID matches through upsert/patch if supported.
@@ -275,7 +276,7 @@ class BulkDispatcher:
                             )
                         )
                 if not insert_rows:
-                    return results
+                    return check_write_results(batch, results, source_id_field)
                 filtered_batch = pa.Table.from_pylist(insert_rows)
 
         results.extend(
@@ -290,7 +291,7 @@ class BulkDispatcher:
                 external_id_field=external_id_field,
             )
         )
-        return results
+        return check_write_results(batch, results, source_id_field)
 
     async def _call_connector_write(
         self,
@@ -384,10 +385,23 @@ class BulkDispatcher:
                     )
                 return completed + res if completed else res
             except BatchRetryableError as exc:
-                if exc.completed_results:
-                    completed.extend(exc.completed_results)
-                    batch = batch.slice(len(exc.completed_results))
+                prefix = exc.verified_prefix(batch, source_id_field)
+                if prefix and not completed:
+                    # A repeated source straddling a slice boundary is ambiguous even
+                    # when the prefix alone appears to have perfect coverage.
+                    ids = batch.column(source_id_field).to_pylist()
+                    if len(set(map(str, ids))) != len(ids):
+                        prefix = None
+                if prefix is None:
+                    if source_id_field not in batch.column_names:
+                        return completed + [uncertain_write("") for _ in range(batch.num_rows)]
+                    return completed + check_write_results(batch, [], source_id_field)
+                if prefix:
+                    completed.extend(prefix)
+                    batch = batch.slice(len(prefix))
                     resume_offset += exc.completed_requests
+                    if not batch.num_rows:
+                        return completed
                 if attempt >= self.policy.max_retries:
                     return completed + [
                         WriteOperationResult(

@@ -87,13 +87,37 @@ class BatchRetryableError(RuntimeError):
         completed_results: list[WriteOperationResult] | None = None,
         completed_requests: int | None = None,
     ) -> None:
-        self.completed_results = completed_results or []
+        self.completed_results = [] if completed_results is None else completed_results
         self.completed_requests = (
             len(self.completed_results) if completed_requests is None else completed_requests
         )
         self.status_code = status_code
         self.retry_after = retry_after
         super().__init__(message)
+
+    def verified_prefix(
+        self, batch: pa.Table, source_id_field: str
+    ) -> list[WriteOperationResult] | None:
+        """One request may cover multiple rows. Only advance past an exact prefix."""
+        rows = self.completed_results
+        requests = self.completed_requests
+        if not isinstance(rows, list) or type(requests) is not int:
+            return None
+        if not rows:
+            return [] if requests == 0 else None
+        if not 1 <= requests <= len(rows) <= batch.num_rows:
+            return None
+        if source_id_field not in batch.column_names or any(
+            not isinstance(r, WriteOperationResult) or not r.source_id.strip() for r in rows
+        ):
+            return None
+        submitted = batch.slice(0, len(rows))
+        if submitted.column(source_id_field).null_count:
+            return None
+        prefix = check_write_results(submitted, rows, source_id_field)
+        if any(r.status == "UNCERTAIN" for r in prefix):
+            return None
+        return prefix
 
 
 class BulkJobFailedError(RuntimeError):

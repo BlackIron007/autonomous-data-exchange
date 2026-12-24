@@ -1858,7 +1858,9 @@ class MigrationRunner:
                         row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
                         km_entries: list[tuple[str, list[str], str, str, str]] = []
                         rs_entries: list[dict[str, Any]] = []
-                        self.state.append_write_results(active_run_id, phase.entity, results)
+                        results = self.state.append_write_results(
+                            active_run_id, phase.entity, results
+                        )
                         q_events: list[dict[str, Any]] = []
                         chunk_succeeded = 0
 
@@ -1998,7 +2000,7 @@ class MigrationRunner:
                         }
                         km_entries: list[tuple[str, list[str], str, str, str]] = []
                         rs_entries: list[dict[str, Any]] = []
-                        self.state.append_write_results(active_run_id, tgt_ent, res_list)
+                        res_list = self.state.append_write_results(active_run_id, tgt_ent, res_list)
                         num_fields = emap.numeric_reconcile_fields
                         for res in res_list:
                             merged_ids = g_to_m_e.get(res.source_id, [res.source_id])

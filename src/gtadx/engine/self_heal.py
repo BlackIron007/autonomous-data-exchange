@@ -660,7 +660,7 @@ class QuarantineSelfHealer:
                 id_field=tgt_schema.primary_key,
                 external_id_field=tgt_schema.external_id_field,
             )
-            state_store.append_write_results(run_id, prop.target_entity, results)
+            results = state_store.append_write_results(run_id, prop.target_entity, results)
             repaired_lookup = {str(r["__source_id"]): r for r in repaired_tbl.to_pylist()}
             for res in results:
                 if res.status == "SUCCEEDED" and res.target_id is not None:
@@ -804,7 +804,9 @@ class QuarantineSelfHealer:
                             id_field=tgt_schema.primary_key,
                             external_id_field=tgt_schema.external_id_field,
                         )
-                        state_store.append_write_results(run_id, tgt_ent, unblock_results)
+                        unblock_results = state_store.append_write_results(
+                            run_id, tgt_ent, unblock_results
+                        )
                         replayed_lookup = {str(r["__source_id"]): r for r in ready_rows}
                         for res in unblock_results:
                             replayed_row = replayed_lookup.get(res.source_id)

@@ -1,5 +1,15 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 2B | Creation claims and partial retries
+
+At `f252da3`, the first focused run of `tests/unit/test_bulk_acknowledgements.py` had 12 failures and 12 passes. Independent creators published the same destination ID and malformed retry prefixes advanced the batch. Further red tests exposed stale mappings on upgrade and a duplicate source split across the retry boundary.
+
+Under `src/gtadx/`, `connectors/base.py` and `engine/bulk_resilience.py` validate prefix membership, request offsets and combined coverage. `engine/state.py` checks indexed creation claims and revokes disputed mappings transactionally. `engine/runner.py` and `engine/self_heal.py` use the checked results before releasing dependents. The regression suite checks SQLite rows, crosswalks, calls, offsets, restart and compensation counts. `docs/ARCHITECTURE.md` and `docs/FRD.md` v3.14 describe the changes. The v3.13 archive matches the baseline Git blob.
+
+Verification passed with 270 backend tests in 344.09 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks. A separate in-memory SQLite check processed 12,000 claims in 15 batched lookups, retained 8,000 mappings and flagged both sides of 2,000 conflicts.
+
+Adapters must still supply truthful identities and request counts. A later conflict cannot recall an earlier external side effect. The remote write and local ledger remain separate commits. M8.1 remains in progress.
+
 ## 2026-12-24 | M8.1 Slice 2A | Bulk acknowledgements and record mappings
 
 At `59e37e6`, `tests/unit/test_bulk_acknowledgements.py` produced ten failures and one pass. Reversed successes swapped destination IDs. Missing and duplicate results broke destination survival or dependent key assertions. The new cases exercise actual SQLite parent and child rows, connector calls, restart, resume, rejection and valid Undo.

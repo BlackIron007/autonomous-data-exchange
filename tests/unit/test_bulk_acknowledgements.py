@@ -2,12 +2,15 @@
 
 import sqlite3
 
+import pyarrow as pa
 import pytest
 
+from gtadx.connectors.base import BatchRetryableError, WriteEffect, WriteOperationResult
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import _correlate_bulk_results
+from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.runner import MigrationRunner
-from gtadx.engine.state import StateStore
+from gtadx.engine.state import RecordStatus, StateStore, WALAction
 from gtadx.hitl.gates import RunState
 from gtadx.schema.ir import EntityMapping, FieldMapping, MappingSpec
 
@@ -74,7 +77,9 @@ def test_position_requires_complete_ordered_stream():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["missing", "empty", "duplicate", "reverse", "extra", "omitted"])
+@pytest.mark.parametrize(
+    "reply", ["missing", "empty", "duplicate", "reverse", "extra", "omitted", "claims", "prefix"]
+)
 async def test_bulk_parent_survival_and_dependent_keys(tmp_path, monkeypatch, reply):
     monkeypatch.setenv("GTADX_TEMP_DIR", str(tmp_path / "stage"))
     src, dst, log = (tmp_path / name for name in ["src.db", "dst.db", "log.db"])
@@ -88,12 +93,21 @@ async def test_bulk_parent_survival_and_dependent_keys(tmp_path, monkeypatch, re
                 db.execute("INSERT INTO parents VALUES ('1','A'), ('2','B')")
                 db.execute("INSERT INTO children VALUES ('c1','1'), ('c2','2')")
     calls = []
+    submissions = []
 
     class Bulk(SQLConnector):
         async def write_batch(self, entity, batch, *, mode, **kwargs):
             if entity == "parents":
+                submissions.append(batch.num_rows)
+                if len(submissions) > 1:
+                    return [created("2", "20")]
                 with sqlite3.connect(dst) as db:
                     db.execute("INSERT INTO parents VALUES ('10','A'), ('20','B')")
+                if reply == "claims":
+                    return [created("1"), created("2")]
+                if reply == "prefix":
+                    wrong = batch.column("__source_id")[1].as_py()
+                    raise BatchRetryableError("busy", completed_results=[created(str(wrong))])
                 if reply == "omitted":
                     return []
                 return correlate(
@@ -141,6 +155,7 @@ async def test_bulk_parent_survival_and_dependent_keys(tmp_path, monkeypatch, re
         "duplicate": {"2": "20"},
         "reverse": {"1": "10", "2": "20"},
     }.get(reply, {})
+    assert submissions == [2]
     assert store.lookup_target_ids_map("r", "parents") == expected
     assert sorted(calls) == sorted(expected.values())
     with sqlite3.connect(dst) as db:
@@ -153,6 +168,7 @@ async def test_bulk_parent_survival_and_dependent_keys(tmp_path, monkeypatch, re
     if reply == "reverse":
         assert rb.state == RunState.ROLLED_BACK and not parents and calls.count("delete") == 2
     else:
+        assert rb.compensated_count == 0
         assert parents == {"10": "A", "20": "B"} and "delete" not in calls
         assert rb.error_message and rb.state != RunState.ROLLED_BACK
         assert result.state == RunState.QUARANTINE_REVIEW
@@ -167,3 +183,180 @@ async def test_bulk_parent_survival_and_dependent_keys(tmp_path, monkeypatch, re
         assert sorted(calls) == sorted(expected.values())
         assert any(e.action.value == "UNRESOLVED" for e in store.get_applied_wal_reverse("r"))
     store.close()
+
+
+def created(sid, target="10"):
+    return WriteOperationResult(
+        source_id=sid, target_id=target, status="SUCCEEDED", effect=WriteEffect.CREATED
+    )
+
+
+def test_persisted_claim_revokes_canonical_and_alias_only(tmp_path):
+    path = tmp_path / "ledger.db"
+    store = StateStore(path)
+    for entity in ("parents", "other"):
+        store.append_write_results("r", entity, [created("1")])
+        store.put_key_mapping(
+            run_id="r",
+            source_entity=entity,
+            source_ids=["1", "alias"],
+            golden_source_id="1",
+            target_entity=entity,
+            target_id="10",
+        )
+        assert store.lookup_target_ids_map("r", entity) == {"1": "10", "alias": "10"}
+        store.set_record_state(
+            run_id="r", entity=entity, source_id="1", target_id="10", status=RecordStatus.SUCCEEDED
+        )
+    store.append_write_results("other-run", "parents", [created("2")])
+    assert not store.unresolved_writes("other-run")
+    store.close()
+    store = StateStore(path)
+    results = store.append_write_results("r", "parents", [created("2"), created("3", "30")])
+    assert [r.target_id for r in results] == [None, "30"]
+    store.close()
+    store = StateStore(path)
+    assert store.lookup_target_ids_map("r", "parents") == {}
+    assert store.lookup_target_ids_map("r", "other") == {"1": "10", "alias": "10"}
+    assert store.unresolved_writes("r") == {("parents", "1"), ("parents", "2")}
+    _, records = store.list_run_record_crosswalk("r", entity="parents")
+    assert records[0]["target_id"] is None and records[0]["status"] == "QUARANTINED"
+    assert store.append_write_results("r", "parents", [created("4")])[0].target_id is None
+    store.close()
+
+
+def test_upgrade_revokes_already_persisted_conflicting_mappings(tmp_path):
+    path = tmp_path / "old.db"
+    store = StateStore(path)
+    for sid in ("1", "2"):
+        store.append_wal(
+            run_id="r",
+            action=WALAction.CREATED,
+            target_entity="parents",
+            target_id="10",
+            source_id=sid,
+        )
+        store.put_key_mapping(
+            run_id="r",
+            source_entity="src",
+            source_ids=[sid],
+            golden_source_id=sid,
+            target_entity="parents",
+            target_id="10",
+        )
+    store.conn.execute("DROP INDEX IF EXISTS idx_wal_destination")
+    store.close()
+    store = StateStore(path)
+    assert store.lookup_target_ids_map("r", "src") == {}
+    assert store.unresolved_writes("r") == {("parents", "1"), ("parents", "2")}
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_previous_duplicate_claims_block_before_delete(tmp_path):
+    path = tmp_path / "target.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE parents(id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO parents VALUES ('10')")
+    store = StateStore(tmp_path / "ledger.db")
+    store.append_wal_bulk(
+        run_id="r", entries=[(WALAction.CREATED, "parents", "10", s, None) for s in ("1", "2")]
+    )
+    result = await MigrationRunner(store).rollback(
+        run_id="r", target=SQLConnector(f"sqlite:///{path}"), mapping=MappingSpec(entities=[])
+    )
+    assert result.compensated_count == 0 and result.error_message
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM parents").fetchall() == [("10",)]
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ids,count",
+    [
+        (["2"], 1),
+        (["1", "1"], 2),
+        (["1", "3"], 2),
+        (["1", "2", "3", "4"], 4),
+        (["1"], -1),
+        (["1"], 0),
+        (["1"], 2),
+        ([], 1),
+        (["1", "2"], 1),
+    ],
+)
+async def test_prefix_coverage_and_request_offsets(ids, count):
+    calls = []
+
+    class Adapter:
+        async def write_batch(self, entity, batch, *, idempotency_key, resume_offset=0, **kwargs):
+            sids = batch.column("sid").to_pylist()
+            calls.append((sids, idempotency_key, resume_offset))
+            if len(calls) == 1:
+                raise BatchRetryableError(
+                    "busy",
+                    completed_results=[created(s, s) for s in ids],
+                    completed_requests=count,
+                    retry_after="0",
+                )
+            return [created(s, s) for s in sids]
+
+    original = ["1", "2", "3"]
+    results = await BulkDispatcher().dispatch_batch(
+        run_id="r",
+        connector=Adapter(),
+        entity="parents",
+        batch=pa.table({"sid": original}),
+        source_id_field="sid",
+    )
+    assert [r.source_id for r in results] == original
+    if ids == ["1", "2"]:
+        assert calls == [(original, calls[0][1], 0), (["3"], calls[0][1], 1)]
+        assert [r.target_id for r in results] == original
+    else:
+        assert len(calls) == 1
+        assert all(r.status == "UNCERTAIN" and r.target_id is None for r in results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [True, False])
+async def test_later_bad_coverage_preserves_only_verified_prefix(raises):
+    calls = []
+
+    class Adapter:
+        async def write_batch(self, entity, batch, *, resume_offset=0, **kwargs):
+            calls.append((batch.num_rows, resume_offset))
+            repeated = [created("1")]
+            if raises or not resume_offset:
+                raise BatchRetryableError("busy", completed_results=repeated, retry_after="0")
+            return repeated
+
+    results = await BulkDispatcher().dispatch_batch(
+        run_id="r",
+        connector=Adapter(),
+        entity="parents",
+        batch=pa.table({"__source_id": ["1", "2", "3"]}),
+    )
+    assert calls == [(3, 0), (2, 1)]
+    assert [(r.source_id, r.target_id) for r in results] == [("1", "10"), ("2", None), ("3", None)]
+    assert all(r.status == "UNCERTAIN" for r in results[1:])
+
+
+@pytest.mark.asyncio
+async def test_prefix_cannot_split_duplicate_source_id():
+    calls = []
+
+    class Adapter:
+        async def write_batch(self, entity, batch, **kwargs):
+            calls.append(batch.num_rows)
+            raise BatchRetryableError("busy", completed_results=[created("1")], retry_after="0")
+
+    results = await BulkDispatcher().dispatch_batch(
+        run_id="r",
+        connector=Adapter(),
+        entity="parents",
+        batch=pa.table({"__source_id": ["1", "1"]}),
+    )
+    assert calls == [2]
+    assert len(results) == 2 and all(r.status == "UNCERTAIN" for r in results)
