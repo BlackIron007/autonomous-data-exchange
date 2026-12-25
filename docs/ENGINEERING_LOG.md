@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-24 | M8.1 Slice 3B.2 | Write retry and replay safety
+
+At `0150bbc` the first focused run had 23 failures and 34 passes. SQLite-backed tests in `tests/unit/test_response_correlation.py` reproduced the extra POST after a committed 422 and the missing review entry after a GraphQL receipt failure. Reopening the ledger now preserves the surviving row, withholds its key and dependent writes, and blocks repair, resume and Undo. Verified sibling results still settle.
+
+In `src/gtadx/connectors/`, `base.py` separates non-application evidence from a keyed replay guarantee. `http_resilience.py` limits exact replay to the buffered request within a dispatch. `openapi.py`, `odata.py`, `graphql.py` and `yaml_spec.py` no longer negotiate headers by repeating mutations. GraphQL payload refusals require documented codes. OData retains proven atomic refusals and requires a token challenge for CSRF refresh. Later job failures cannot resubmit creation. In `engine/bulk_resilience.py` and `engine/runner.py` every dispatch now requires evidence before retry or bisection. Existing intent and settlement transactions, authentication refresh and guarded reads remain in place.
+
+`tests/unit/test_write_replay.py` checks transport loss, false retry hints, throttling, exact keys and bodies, replay exhaustion, CSRF refresh and job stages. Existing bulk, write response, GraphQL, header, Undo and integration fixtures declare the refusals they actually enforce. The control-plane integration test caught a loss of repair grouping. Confirmed HTTP refusals now retain a structured diagnostic identifier without copying free-form details. The original repair and Undo assertions pass. `docs/ARCHITECTURE.md` and `docs/FRD.md` v3.18 describe the decisions. The archived v3.17 matches the baseline Git blob.
+
+The first full backend run had 370 passes and one control-plane repair failure. After preserving the diagnostic identifier and declaring the fixture's pre-write refusal, all 371 backend tests passed in 265.76 seconds. Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks passed.
+
+The guarantees depend on accurate endpoint contracts, key scope and retention. Live endpoints and historical duplicates remain unverified. Graph, separate patch and repair intent integration and manual recovery remain outside this slice.
+
 ## 2026-12-24 | M8.1 Slice 3B.1 corrective | Response correlation and uncertain writes
 
 At `a7390ce` the first focused run had 19 failures and 11 passes. Reversed JSON responses swapped keys 901 and 902. Uncertain GraphQL replies left no review entry. A redirected receipt supplied its own ID and 307 or 308 sent a second POST. The multipart parser also counted the nested changeset wrapper as a reply.

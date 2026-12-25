@@ -22,8 +22,9 @@ from gtadx.connectors.base import (
     is_idempotent_delete_error_code,
 )
 from gtadx.connectors.http_resilience import (
+    DEFAULT_HTTP_WRITE,
+    OperationPolicies,
     request_with_transient_retry,
-    send_with_idempotency_fallback,
 )
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -86,6 +87,7 @@ class OpenAPIConnector:
         auth_profile: str | None = None,
         broker: ConnectionBroker | None = None,
         inner_transport: httpx.AsyncBaseTransport | None = None,
+        write_policies: OperationPolicies | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.openapi_path = openapi_path
@@ -108,7 +110,7 @@ class OpenAPIConnector:
         self._catalog: SchemaCatalog | None = None
         self._entity_paths: dict[str, str] = {}
         self._raw_spec: dict[str, Any] = {}
-        self._supports_idempotency_key: bool = True
+        self._write_policies = dict(write_policies or {})
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
@@ -373,6 +375,7 @@ class OpenAPIConnector:
         id_field: str = "id",
         source_id_field: str = "__source_id",
         idempotency_key: str | None = None,
+        resume_offset: int = 0,
     ) -> list[WriteOperationResult]:
         """Execute POST (insert) or PATCH (deferred FK update) per record."""
         if self._catalog is None:
@@ -387,17 +390,14 @@ class OpenAPIConnector:
         )
         path = self._entity_paths.get(entity, f"/{entity}")
         results: list[WriteOperationResult] = []
-        for idx, row in enumerate(filtered.to_pylist()):
+        policy = self._write_policies.get((entity, mode), DEFAULT_HTTP_WRITE)
+        for idx, row in enumerate(filtered.to_pylist(), start=resume_offset):
             src_id = str(row.pop(source_id_field, ""))
+            row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
             if mode == "insert":
-                row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
                 try:
-                    resp = await send_with_idempotency_fallback(
-                        self,
-                        idempotency_key=row_idem,
-                        send_fn=lambda hdrs, body=row: self._request(
-                            "POST", path, json=body, headers=hdrs or None
-                        ),
+                    resp = await policy.send_row(
+                        self._request, "POST", path, row, row_idem, results
                     )
                 except CredentialExpiredError as exc:
                     if (
@@ -423,17 +423,12 @@ class OpenAPIConnector:
                         )
                     )
                 else:
-                    results.append(
-                        WriteOperationResult(
-                            source_id=src_id,
-                            status="REJECTED",
-                            status_code=resp.status_code,
-                            error=f"HTTP {resp.status_code}: {resp.text}",
-                        )
-                    )
+                    results.append(policy.failure(src_id, resp))
             else:
                 target_id = str(row.pop(id_field))
-                resp = await self._request("PATCH", f"{path}/{target_id}", json=row)
+                resp = await policy.send_row(
+                    self._request, "PATCH", f"{path}/{target_id}", row, row_idem, results
+                )
                 if resp.status_code in {200, 204}:
                     results.append(
                         WriteOperationResult(
@@ -445,15 +440,7 @@ class OpenAPIConnector:
                         )
                     )
                 else:
-                    results.append(
-                        WriteOperationResult(
-                            source_id=src_id,
-                            target_id=target_id,
-                            status="REJECTED",
-                            status_code=resp.status_code,
-                            error=f"HTTP {resp.status_code}: {resp.text}",
-                        )
-                    )
+                    results.append(policy.failure(src_id, resp))
         return results
 
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:

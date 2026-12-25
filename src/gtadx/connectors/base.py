@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Any, Literal, Protocol, Self, runtime_checkable
 
 import pyarrow as pa
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from gtadx.schema.ir import EntitySchema, SchemaCatalog, SideEffectDescriptor
 
@@ -39,6 +39,34 @@ def http_create_effect(status: int, returned_id: Any) -> WriteEffect:
     return WriteEffect.UNKNOWN
 
 
+class WriteEvidence(StrEnum):
+    UNKNOWN = "UNKNOWN"
+    NOT_APPLIED = "NOT_APPLIED"
+
+
+class WriteRetry(StrEnum):
+    STOP = "STOP"
+    RETRY = "RETRY"
+    REPLAY_EXACT = "REPLAY_EXACT"
+
+
+class WriteCapabilities(BaseModel):
+    """One operation's contract. Replay requires deduplication and the original outcome."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    guaranteed_keyed_replay: StrictBool = False
+
+    def decide(self, evidence: WriteEvidence, *, key: str | None = None) -> WriteRetry:
+        if evidence is WriteEvidence.NOT_APPLIED:
+            return WriteRetry.RETRY
+        if self.guaranteed_keyed_replay and key and key.strip():
+            return WriteRetry.REPLAY_EXACT
+        return WriteRetry.STOP
+
+
+DEFAULT_WRITE_CAPABILITIES = WriteCapabilities()
+
+
 class WriteOperationResult(BaseModel):
     """Per-record result returned by a connector write_batch call."""
 
@@ -48,6 +76,7 @@ class WriteOperationResult(BaseModel):
     effect: WriteEffect = WriteEffect.UNKNOWN
     error: str | None = None
     retryable: bool = False
+    evidence: WriteEvidence = WriteEvidence.UNKNOWN
     status_code: int | None = None
     retry_after: str | None = None
     created_payload: dict[str, Any] = Field(default_factory=dict)
@@ -55,7 +84,15 @@ class WriteOperationResult(BaseModel):
     @model_validator(mode="after")
     def classify(self) -> Self:
         """Apply the same evidence rules to individual, prefix and combined results."""
-        if self.status == "UNCERTAIN" or ambiguous_write_status(self.status_code):
+        if (
+            self.status == "UNCERTAIN"
+            or ambiguous_write_status(self.status_code)
+            or (
+                (self.retryable or self.status_code == 429)
+                and self.status == "REJECTED"
+                and self.evidence is not WriteEvidence.NOT_APPLIED
+            )
+        ):
             self.status = "UNCERTAIN"
             self.target_id = None
             self.effect = WriteEffect.UNKNOWN
@@ -110,7 +147,9 @@ class BatchRetryableError(RuntimeError):
         retry_after: str | None = None,
         completed_results: list[WriteOperationResult] | None = None,
         completed_requests: int | None = None,
+        evidence: WriteEvidence = WriteEvidence.UNKNOWN,
     ) -> None:
+        self.evidence = evidence
         self.completed_results = [] if completed_results is None else completed_results
         self.completed_requests = (
             len(self.completed_results) if completed_requests is None else completed_requests
@@ -176,9 +215,13 @@ class BulkJobFailedError(WriteDispatchError):
 
 
 class BatchAtomicFailureError(RuntimeError):
-    """Raised when an atomic batch/changeset fails and should be bisected to isolate rows."""
+    """Only a confirmed refusal of the whole group permits bisection."""
 
-    def __init__(self, message: str, *, status_code: int = 422) -> None:
+    def __init__(
+        self, message: str, *, status_code: int = 422,
+        evidence: WriteEvidence = WriteEvidence.UNKNOWN,
+    ) -> None:
+        self.evidence = evidence
         self.status_code = status_code
         super().__init__(message)
 

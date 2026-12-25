@@ -18,9 +18,9 @@ from lxml import etree
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     BatchAtomicFailureError,
-    BatchRetryableError,
     CompensateBatchResult,
     WriteEffect,
+    WriteEvidence,
     WriteOperationResult,
     ambiguous_write_status,
     destination_id,
@@ -30,8 +30,11 @@ from gtadx.connectors.base import (
     uncertain_write,
 )
 from gtadx.connectors.http_resilience import (
-    is_idempotency_unsupported_response,
+    DEFAULT_HTTP_WRITE,
+    HTTPWritePolicy,
+    OperationPolicies,
     request_with_transient_retry,
+    write_headers,
 )
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -504,6 +507,7 @@ class ODataConnector:
         auth_profile: str | None = None,
         broker: ConnectionBroker | None = None,
         inner_transport: httpx.AsyncBaseTransport | None = None,
+        write_policies: OperationPolicies | None = None,
         batch_format: Literal["multipart", "json"] = "multipart",
         enable_csrf_handshake: bool = True,
         reference_loader: ReferenceLoader | None = None,
@@ -531,7 +535,7 @@ class ODataConnector:
         self._csrf_token: str | None = None
         self.csrf_fetch_count: int = 0
         self.supports_atomic_graph: bool = True
-        self._supports_idempotency_key: bool = True
+        self._write_policies = dict(write_policies or {})
 
     async def write_atomic_graph_cluster(
         self,
@@ -577,9 +581,6 @@ class ODataConnector:
                 meta.append((ent, sid, key_fields))
 
         resp = await self._send_batch_request(operations, idempotency_key=None)
-        if resp.status_code == 403 and self.enable_csrf_handshake:
-            await self._ensure_csrf_token(force_refresh=True)
-            resp = await self._send_batch_request(operations, idempotency_key=None)
         resp.raise_for_status()
 
         items = _correlate_items(_batch_items(resp, self.batch_format), operations)
@@ -652,8 +653,10 @@ class ODataConnector:
         resp = await self._request("GET", "/$metadata", headers={"x-csrf-token": "fetch"})
         token = resp.headers.get("x-csrf-token")
         self.csrf_fetch_count += 1
-        if token and token.lower() != "required":
+        if resp.is_success and token and token.lower() != "required":
             self._csrf_token = token
+        elif force_refresh:
+            self._csrf_token = None
         return self._csrf_token
 
     async def discover_schema(self) -> SchemaCatalog:
@@ -822,46 +825,48 @@ class ODataConnector:
                     }
                 )
 
-        resp = await self._send_batch_request(operations, idempotency_key=idempotency_key)
-        if resp.status_code == 403 and self.enable_csrf_handshake:
-            await self._ensure_csrf_token(force_refresh=True)
-            resp = await self._send_batch_request(operations, idempotency_key=idempotency_key)
-        if (
-            idempotency_key
-            and self._supports_idempotency_key
-            and is_idempotency_unsupported_response(resp)
-        ):
-            self._supports_idempotency_key = False
-            resp = await self._send_batch_request(operations, idempotency_key=None)
-
-        if resp.status_code in {429, 502, 503, 504}:
-            raise BatchRetryableError(
-                f"OData $batch transient HTTP {resp.status_code}",
-                status_code=resp.status_code,
-                retry_after=resp.headers.get("Retry-After"),
-            )
-
+        policy = self._write_policies.get((entity, mode), DEFAULT_HTTP_WRITE)
+        resp = await self._send_batch_request(
+            operations, idempotency_key=idempotency_key, policy=policy
+        )
+        policy.check_rate_limit(resp)
         if resp.status_code == 202 or resp.is_redirect:
             return [uncertain_write(sid) for sid in source_ids]
         if resp.status_code >= 400:
-            raise BatchAtomicFailureError(
-                f"OData $batch HTTP {resp.status_code}: {resp.text}",
-                status_code=resp.status_code,
-            )
+            if policy.evidence(resp) is WriteEvidence.NOT_APPLIED:
+                raise BatchAtomicFailureError(
+                    "OData batch refused", status_code=resp.status_code,
+                    evidence=WriteEvidence.NOT_APPLIED,
+                )
+            return [uncertain_write(sid) for sid in source_ids]
 
         replies = _batch_items(resp, self.batch_format)
+        # An inner throttle or an error on replay cannot authorize a different batch.
+        if any(
+            item["status_code"] == 429
+            or (
+                resp.extensions.get("write_replayed")
+                and item["status_code"] not in (200, 201, 204)
+            )
+            for item in replies
+        ):
+            return [uncertain_write(sid) for sid in source_ids]
         # A changeset-level refusal is one unnumbered MIME response for the group.
         if (
             len(rows) > 1 and self.batch_format != "json" and len(replies) == 1
             and replies[0]["content_id"] is None and 400 <= replies[0]["status_code"] < 500
             and not ambiguous_write_status(replies[0]["status_code"])
         ):
-            raise BatchAtomicFailureError("OData changeset rejected", status_code=422)
+            raise BatchAtomicFailureError(
+                "OData changeset rejected", evidence=WriteEvidence.NOT_APPLIED
+            )
         items = _correlate_items(replies, operations)
         if items is None:
             return [uncertain_write(sid) for sid in source_ids]
         if len(rows) > 1 and all(item["status_code"] >= 400 for item in items):
-            raise BatchAtomicFailureError("OData changeset rejected", status_code=422)
+            raise BatchAtomicFailureError(
+                "OData changeset rejected", evidence=WriteEvidence.NOT_APPLIED
+            )
 
         results: list[WriteOperationResult] = []
         for idx, src_id in enumerate(source_ids):
@@ -906,13 +911,12 @@ class ODataConnector:
         operations: list[dict[str, Any]],
         *,
         idempotency_key: str | None,
+        policy: HTTPWritePolicy = DEFAULT_HTTP_WRITE,
     ) -> httpx.Response:
-        extra_headers: dict[str, str] = {}
+        extra_headers = write_headers(idempotency_key)
         csrf = await self._ensure_csrf_token()
         if csrf:
             extra_headers["x-csrf-token"] = csrf
-        if idempotency_key and getattr(self, "_supports_idempotency_key", True):
-            extra_headers["Idempotency-Key"] = idempotency_key
 
         if self.batch_format == "json":
             extra_headers["Content-Type"] = "application/json"
@@ -929,13 +933,27 @@ class ODataConnector:
                     for op in operations
                 ]
             }
+            body = httpx.Request("POST", "/$batch", json=payload_json).content
+        else:
+            content_type, body = build_multipart_batch(operations)
+            extra_headers["Content-Type"] = content_type
+
+        async def send() -> httpx.Response:
             return await self._request(
-                "POST", "/$batch", json=payload_json, headers=extra_headers
+                "POST", "/$batch", content=body, headers=extra_headers, write_policy=policy
             )
 
-        content_type, raw_bytes = build_multipart_batch(operations)
-        extra_headers["Content-Type"] = content_type
-        return await self._request("POST", "/$batch", content=raw_bytes, headers=extra_headers)
+        resp = await send()
+        if (
+            resp.status_code == 403 and self.enable_csrf_handshake
+            and resp.headers.get("x-csrf-token", "").lower() == "required"
+            and not resp.extensions.get("write_replayed")
+        ):
+            token = await self._ensure_csrf_token(force_refresh=True)
+            if token:
+                extra_headers["x-csrf-token"] = token
+                resp = await send()
+        return resp
 
     async def _compensate_one(
         self,

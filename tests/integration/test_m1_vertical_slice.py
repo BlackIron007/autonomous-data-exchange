@@ -9,6 +9,7 @@ import httpx
 import pytest
 from tests.fixtures.openapi_target_app import create_target_app
 
+from gtadx.connectors.http_resilience import HTTPWritePolicy
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
 from gtadx.engine.runner import MigrationRunner
@@ -141,6 +142,10 @@ async def test_m1_vertical_slice_hitl_hygiene_cycle_reconcile_and_rollback(tmp_p
         "http://127.0.0.1:8000",
         allow_private_network=True,
         inner_transport=httpx.ASGITransport(app=app),
+        # The fixture rejects invalid departments before allocating or storing a row.
+        write_policies={
+            ("departments", "insert"): HTTPWritePolicy(non_application_statuses={422}),
+        },
     )
 
     try:
@@ -248,6 +253,10 @@ async def test_m1_mid_batch_quarantine_and_cascading_child_block(tmp_path: Path)
         "http://127.0.0.1:8000",
         allow_private_network=True,
         inner_transport=httpx.ASGITransport(app=app),
+        # The fixture rejects invalid departments before allocating or storing a row.
+        write_policies={
+            ("departments", "insert"): HTTPWritePolicy(non_application_statuses={422}),
+        },
     )
 
     try:

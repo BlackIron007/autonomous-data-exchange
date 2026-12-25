@@ -13,6 +13,7 @@ from tests.fixtures.openapi_target_app import create_target_app
 from gtadx.api.app import create_control_plane_app
 from gtadx.api.manager import ControlPlaneManager, RunConflictError
 from gtadx.api.models import ConnectionSummary, RegisterConnectionRequest
+from gtadx.connectors.http_resilience import HTTPWritePolicy
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.schema.ir import MappingSpec
 
@@ -49,6 +50,10 @@ def test_api_self_service_discovery_compile_hitl_self_heal_ws_and_certificate(
         "http://127.0.0.1:8000",
         allow_private_network=True,
         inner_transport=httpx.ASGITransport(app=target_app),
+        # The fixture rejects invalid departments before allocating or storing a row.
+        write_policies={
+            ("departments", "insert"): HTTPWritePolicy(non_application_statuses={422}),
+        },
     )
     mgr.register_injected_connector(
         "tgt_api",

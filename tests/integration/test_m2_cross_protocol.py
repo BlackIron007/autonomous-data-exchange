@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from gtadx.connectors.http_resilience import HTTPWritePolicy
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.yaml_spec import (
     EndpointOpSpec,
@@ -186,6 +187,7 @@ async def test_m2_yaml_source_to_odata_batch_with_ai_mapper_and_rollback(tmp_pat
         "https://odata.example.com/sap",
         allow_private_network=True,
         inner_transport=httpx.MockTransport(tgt_handler),
+        write_policies={("Accounts", "insert"): HTTPWritePolicy(non_application_statuses={429})},
     )
 
     # 3. Compile mapping via metadata-only AI mapper (0 runtime LLM tokens!)

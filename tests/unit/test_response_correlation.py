@@ -60,6 +60,7 @@ def connector(protocol, handler):
 system_name: test
 base_url: https://example.com
 allow_private_network: true
+supports_idempotency_key: true
 entities:
   parents:
     insert: {method: POST, path: /parents}
@@ -79,6 +80,12 @@ entities:
         ),
         *(("graphql", c) for c in ("nested", "null", "absent", "empty", "contradiction")),
         ("graphql", "solo"),
+        ("graphql", "receipt"),
+        ("graphql", "validation_text"),
+        *((p, "invalid_key") for p in ("openapi", "yaml", "json", "multipart", "graphql")),
+        *((p, "limited") for p in ("openapi", "yaml", "json", "graphql")),
+        ("json", "atomic"),
+        ("json", "inner_throttle"),
         *((p, c) for p in ("yaml", "openapi") for c in (200, 404, 429)),
     ],
 )
@@ -86,7 +93,7 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
     monkeypatch.setenv("GTADX_TEMP_DIR", str(tmp_path / "stage"))
     src, dst, log = (tmp_path / n for n in ("src", "dst", "ledger"))
     redirect = protocol in ("yaml", "openapi")
-    single = redirect or case == "solo"
+    single = redirect or case in ("solo", "receipt", "limited", "invalid_key")
     for path in (src, dst):
         with sqlite3.connect(path) as db:
             db.execute("CREATE TABLE parents(id TEXT PRIMARY KEY,label TEXT)")
@@ -98,20 +105,40 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
                     db.execute("INSERT INTO parents VALUES ('2','B')")
                     db.execute("INSERT INTO children VALUES ('c2','2')")
     calls = []
+    requests = []
     records = {"901": "A"} if single else {"901": "A", "902": "B"}
 
     def handler(request):
         calls.append(request.method)
         if request.method == "GET":
             return httpx.Response(case, json={"id": "receipt"}, headers={"Retry-After": "0"})
+        requests.append((request.headers.get("Idempotency-Key"), request.content))
         with sqlite3.connect(dst) as db:
+            if len(requests) > 1:
+                db.execute("INSERT OR IGNORE INTO parents VALUES ('911','A')")
+                return httpx.Response(201, json={"id": "911"})
             db.executemany("INSERT OR IGNORE INTO parents VALUES (?,?)", records.items())
+        if case == "invalid_key":
+            return httpx.Response(422, text="idempotency invalid")
+        if case == "limited":
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        if case == "inner_throttle":
+            return httpx.Response(200, json={"responses": [
+                {"id": "1", "status": 422}, {"id": "2", "status": 429},
+            ]})
+        if case == "atomic":
+            return httpx.Response(422, text="changeset failed")
         if redirect:
             return httpx.Response(303, headers={"Location": "/receipt"})
         if protocol == "graphql":
             data = {"m1": {"parents": {"id": "902"}, "userErrors": []}}
             errors = []
-            if case == "solo":
+            if case in ("receipt", "validation_text"):
+                if single:
+                    data.clear()
+                msg = "Receipt generation failed" if single else "Invalid email"
+                data["m0"] = {"parents": None, "userErrors": [{"field": "email", "message": msg}]}
+            elif case == "solo":
                 data = {"m0": None}
                 errors = [{"message": "field error", "path": ["m0", "parents", "id"]}]
             elif case == "nested":
@@ -159,6 +186,7 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
     try:
         with closing(StateStore(log)) as store:
             await MigrationRunner(store).run(source=source, auto_approve=True, **args)
+        assert len(requests) == 1 and all(requests[0])
         expected = {"2": "902"} if protocol == "graphql" and not single else {}
         if case == "reverse":
             expected = {"1": "901", "2": "902"}

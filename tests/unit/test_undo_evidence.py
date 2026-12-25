@@ -360,7 +360,11 @@ allow_private_network: true
 entities:
   items:
     external_id_field: key
-    upsert: {method: PUT, path: "/items/{external_id}", created_jmespath: new}
+    upsert:
+      method: PUT
+      path: "/items/{external_id}"
+      created_jmespath: new
+      write_policy: {non_application_statuses: [429]}
 """)
     conn = YAMLSpecConnector(spec, inner_transport=httpx.MockTransport(handler))
     try:
@@ -418,6 +422,7 @@ entities:
     external_id_field: key
     async_bulk_job:
       create_job_path: /jobs
+      create_write_policy: {non_application_statuses: [429]}
       create_job_body: {operation: upsert}
       upload_path_template: /{job_id}/rows
       close_path_template: /{job_id}

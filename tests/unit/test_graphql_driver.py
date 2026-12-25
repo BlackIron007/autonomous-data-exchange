@@ -98,7 +98,9 @@ async def test_graphql_http_200_partial_errors_and_user_errors_quarantine() -> N
                     "m0": {"user": {"id": "g-101"}, "userErrors": []},
                     "m1": {
                         "user": None,
-                        "userErrors": [{"field": "email", "message": "Duplicate email"}],
+                        "userErrors": [
+                            {"field": "email", "message": "Duplicate email", "code": "DUPLICATE"}
+                        ],
                     },
                     "m2": None,
                 },
@@ -113,6 +115,7 @@ async def test_graphql_http_200_partial_errors_and_user_errors_quarantine() -> N
         sdl_text=_SDL,
         allow_private_network=True,
         inner_transport=httpx.MockTransport(handler),
+        non_application_codes={("User", "insert"): frozenset({"DUPLICATE"})},
     )
     batch = pa.table(
         {

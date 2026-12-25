@@ -109,9 +109,9 @@ async def test_yaml_spec_supports_idempotency_key_and_profiles() -> None:
 
 
 @pytest.mark.asyncio
-async def test_universal_runtime_idempotency_fallback_across_connectors() -> None:
-    """OpenAPI, YAML, OData, and GraphQL auto-disable Idempotency-Key after 400 rejection."""
-    # 1. YAMLSpecConnector runtime fallback
+async def test_no_key_stripping_across_connectors() -> None:
+    """Untrusted errors never disable the key or cause another write."""
+    # 1. YAMLSpecConnector
     yaml_calls: list[bool] = []
 
     def yaml_handler(req: httpx.Request) -> httpx.Response:
@@ -160,12 +160,12 @@ async def test_universal_runtime_idempotency_fallback_across_connectors() -> Non
         )
         b1 = pa.Table.from_pylist([{"__source_id": "s1", "Name": "Acme"}])
         res1 = await yaml_conn.write_batch("Account", b1, mode="insert", idempotency_key="k1")
-        assert res1[0].status == "SUCCEEDED"
+        assert res1[0].status == "UNCERTAIN"
         res2 = await yaml_conn.write_batch("Account", b1, mode="insert", idempotency_key="k2")
-        assert res2[0].status == "SUCCEEDED"
-        assert yaml_calls == [True, False, False]
+        assert res2[0].status == "UNCERTAIN"
+        assert yaml_calls == [True, True]
 
-        # 2. OpenAPIConnector runtime fallback
+        # 2. OpenAPIConnector
         oa_calls: list[bool] = []
         oa_spec = {
             "paths": {
@@ -210,10 +210,10 @@ async def test_universal_runtime_idempotency_fallback_across_connectors() -> Non
         )
         oa_res1 = await oa_conn.write_batch("items", b1, mode="insert", idempotency_key="ok1")
         oa_res2 = await oa_conn.write_batch("items", b1, mode="insert", idempotency_key="ok2")
-        assert oa_res1[0].status == "SUCCEEDED" and oa_res2[0].status == "SUCCEEDED"
-        assert oa_calls == [True, False, False]
+        assert oa_res1[0].status == "UNCERTAIN" and oa_res2[0].status == "UNCERTAIN"
+        assert oa_calls == [True, True]
 
-        # 3. ODataConnector runtime fallback
+        # 3. ODataConnector
         od_calls: list[bool] = []
 
         def od_handler(req: httpx.Request) -> httpx.Response:
@@ -248,10 +248,10 @@ async def test_universal_runtime_idempotency_fallback_across_connectors() -> Non
             },
         )
         od_res = await od_conn.write_batch("Accounts", b1, mode="insert", idempotency_key="odk1")
-        assert od_res[0].status == "SUCCEEDED"
-        assert od_calls == [True, False]
+        assert od_res[0].status == "UNCERTAIN"
+        assert od_calls == [True]
 
-        # 4. GraphQLConnector runtime fallback
+        # 4. GraphQLConnector
         gql_calls: list[bool] = []
 
         def gql_handler(req: httpx.Request) -> httpx.Response:
@@ -273,8 +273,8 @@ async def test_universal_runtime_idempotency_fallback_across_connectors() -> Non
             inner_transport=httpx.MockTransport(gql_handler),
         )
         gql_res = await gql_conn.write_batch("Account", b1, mode="insert", idempotency_key="gqk1")
-        assert gql_res[0].status == "SUCCEEDED"
-        assert gql_calls == [True, False]
+        assert gql_res[0].status == "UNCERTAIN"
+        assert gql_calls == [True]
 
 
 def test_indian_lakh_crore_currency_normalization() -> None:
@@ -788,7 +788,10 @@ async def test_end_to_end_excel_to_cloud_api_quarantine_heal_and_undo(
         },
         default_entity={
             "primary_key": "Id",
-            "insert": {"method": "POST", "path": "/sobjects/{entity}", "id_jmespath": "id"},
+            "insert": {
+                "method": "POST", "path": "/sobjects/{entity}", "id_jmespath": "id",
+                "write_policy": {"non_application_statuses": [400]},
+            },
             "delete": {"method": "DELETE", "path": "/sobjects/{entity}/{id}", "id_jmespath": "id"},
         },
         entities={},

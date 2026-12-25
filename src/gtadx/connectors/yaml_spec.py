@@ -36,8 +36,9 @@ from gtadx.connectors.base import (
     uncertain_write,
 )
 from gtadx.connectors.http_resilience import (
+    HTTPWritePolicy,
     request_with_transient_retry,
-    send_with_idempotency_fallback,
+    write_headers,
 )
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
@@ -73,6 +74,7 @@ class EndpointOpSpec(BaseModel):
     id_jmespath: str = "id"
     created_jmespath: str | None = None
     client_assigned_id: StrictBool = False
+    write_policy: HTTPWritePolicy = HTTPWritePolicy()
     depends_on: list[str] = Field(default_factory=list)
 
 
@@ -80,6 +82,7 @@ class AsyncBulkJobSpec(BaseModel):
     """Declarative multi-step Async Bulk Job (Salesforce Bulk 2.0 / Workday / Snowflake)."""
 
     create_job_path: str
+    create_write_policy: HTTPWritePolicy = HTTPWritePolicy()
     create_job_method: Literal["POST", "PUT"] = "POST"
     create_job_body: dict[str, Any] = Field(default_factory=dict)
     job_id_jmespath: str = "id"
@@ -1300,20 +1303,10 @@ class YAMLSpecConnector:
             else:
                 path = op.path.format(entity=entity, **payload)
             row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
-            resp = await send_with_idempotency_fallback(
-                self,
-                idempotency_key=row_idem,
-                send_fn=lambda hdrs, p=path, body=payload: self._request(
-                    op.method, p, json=body, headers=hdrs, read_only=False
-                ),
+            resp = await op.write_policy.send_row(
+                self._request, op.method, path, payload,
+                row_idem if self._supports_idempotency_key else None, results,
             )
-            if resp.status_code in {429, 502, 503, 504}:
-                raise BatchRetryableError(
-                    f"YAML endpoint transient HTTP {resp.status_code}",
-                    status_code=resp.status_code,
-                    retry_after=resp.headers.get("Retry-After"),
-                    completed_results=results,
-                )
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content and resp.status_code not in {202, 204} else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else None
@@ -1337,14 +1330,7 @@ class YAMLSpecConnector:
                     )
                 )
             else:
-                results.append(
-                    WriteOperationResult(
-                        source_id=src_id,
-                        status="REJECTED",
-                        status_code=resp.status_code,
-                        error=f"HTTP {resp.status_code}: {resp.text}",
-                    )
-                )
+                results.append(op.write_policy.failure(src_id, resp))
         return results
 
     async def upsert_batch(
@@ -1414,20 +1400,10 @@ class YAMLSpecConnector:
                 "external_id": ext_val,
             })
             row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
-            resp = await send_with_idempotency_fallback(
-                self,
-                idempotency_key=row_idem,
-                send_fn=lambda hdrs, p=path, body=payload: self._request(
-                    op.method, p, json=body, headers=hdrs, read_only=False
-                ),
+            resp = await op.write_policy.send_row(
+                self._request, op.method, path, payload,
+                row_idem if self._supports_idempotency_key else None, results,
             )
-            if resp.status_code in {429, 502, 503, 504}:
-                raise BatchRetryableError(
-                    f"YAML endpoint transient HTTP {resp.status_code}",
-                    status_code=resp.status_code,
-                    retry_after=resp.headers.get("Retry-After"),
-                    completed_results=results,
-                )
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content and resp.status_code not in {202, 204} else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else None
@@ -1449,14 +1425,7 @@ class YAMLSpecConnector:
                     )
                 )
             else:
-                results.append(
-                    WriteOperationResult(
-                        source_id=src_id,
-                        status="REJECTED",
-                        status_code=resp.status_code,
-                        error=f"HTTP {resp.status_code}: {resp.text}",
-                    )
-                )
+                results.append(op.write_policy.failure(src_id, resp))
         return results
 
     async def _execute_async_bulk_job(
@@ -1619,37 +1588,16 @@ class YAMLSpecConnector:
             job_body["externalIdFieldName"] = ext_field
 
         # 1. Create async bulk job (with idempotency header only when supported)
-        create_resp = await send_with_idempotency_fallback(
-            self,
-            idempotency_key=idempotency_key,
-            send_fn=lambda hdrs: self._request(
-                job_spec.create_job_method,
-                job_spec.create_job_path.format(entity=entity),
-                json=job_body,
-                headers=hdrs,
-            ),
+        key = idempotency_key if self._supports_idempotency_key else None
+        base_extra = write_headers(key)
+        create_resp = await self._request(
+            job_spec.create_job_method,
+            job_spec.create_job_path.format(entity=entity),
+            json=job_body, headers=base_extra, write_policy=job_spec.create_write_policy,
         )
-        base_extra: dict[str, str] = {}
-        if idempotency_key and getattr(self, "_supports_idempotency_key", True):
-            base_extra["Idempotency-Key"] = idempotency_key
-        if create_resp.is_redirect:
-            return [uncertain_write(sid) for sid in source_ids]
-        if create_resp.status_code in {429, 502, 503, 504}:
-            raise BatchRetryableError(
-                f"Bulk job create transient HTTP {create_resp.status_code}",
-                status_code=create_resp.status_code,
-                retry_after=create_resp.headers.get("Retry-After"),
-            )
-        if create_resp.status_code >= 400:
-            return [
-                WriteOperationResult(
-                    source_id=sid,
-                    status="REJECTED",
-                    status_code=create_resp.status_code,
-                    error=f"HTTP {create_resp.status_code}: {create_resp.text}",
-                )
-                for sid in source_ids
-            ]
+        job_spec.create_write_policy.check_rate_limit(create_resp)
+        if not create_resp.is_success:
+            return [job_spec.create_write_policy.failure(sid, create_resp) for sid in source_ids]
         job_id = str(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
 
         # 2. Upload batch payload (CSV, NDJSON, or JSON)
@@ -1657,7 +1605,7 @@ class YAMLSpecConnector:
         field_types = (
             {f.name: f.field_type for f in ent_schema.fields} if ent_schema is not None else {}
         )
-        upload_headers = dict(base_extra)
+        upload_headers = write_headers(f"{key}:upload" if key else None)
         if job_spec.upload_format == "csv":
             csv_bytes = self._serialize_bulk_csv(
                 fieldnames=fieldnames,
@@ -1687,41 +1635,19 @@ class YAMLSpecConnector:
                 json=clean_rows,
                 headers=upload_headers,
             )
-        if up_resp.is_redirect:
+        # Never restart an existing job on a later step's refusal or lost reply.
+        if not up_resp.is_success:
             return [uncertain_write(sid) for sid in source_ids]
-        if up_resp.status_code in {429, 502, 503, 504}:
-            raise BatchRetryableError(
-                f"Bulk upload transient HTTP {up_resp.status_code}",
-                status_code=up_resp.status_code,
-                retry_after=up_resp.headers.get("Retry-After"),
-            )
-        if up_resp.status_code >= 400:
-            return [
-                WriteOperationResult(
-                    source_id=sid,
-                    status="REJECTED",
-                    status_code=up_resp.status_code,
-                    error=f"HTTP {up_resp.status_code}: {up_resp.text}",
-                )
-                for sid in source_ids
-            ]
 
         # 3. Close job to trigger server-side processing
         close_resp = await self._request(
             job_spec.close_method,
             job_spec.close_path_template.format(job_id=job_id, entity=entity),
             json=job_spec.close_body,
-            headers=base_extra,
+            headers=write_headers(f"{key}:close" if key else None),
         )
-        if close_resp.is_redirect:
+        if not close_resp.is_success:
             return [uncertain_write(sid) for sid in source_ids]
-        if close_resp.status_code in {429, 502, 503, 504}:
-            raise BatchRetryableError(
-                f"Bulk close transient HTTP {close_resp.status_code}",
-                status_code=close_resp.status_code,
-                retry_after=close_resp.headers.get("Retry-After"),
-            )
-        close_resp.raise_for_status()
 
         # 4. Poll job status with exponential backoff
         final_status = ""
@@ -1870,29 +1796,14 @@ class YAMLSpecConnector:
     ) -> None:
         if action == "patch_null" and ent_spec.patch and patch_fields:
             path = ent_spec.patch.path.format(entity=entity, id=target_id)
-            resp = await send_with_idempotency_fallback(
-                self,
-                idempotency_key=None,
-                send_fn=lambda hdrs: self._request(
-                    ent_spec.patch.method,
-                    path,
-                    headers=hdrs or None,
-                    json=dict.fromkeys(patch_fields, None),
-                ),
+            resp = await self._request(
+                ent_spec.patch.method, path, read_only=False, json=dict.fromkeys(patch_fields, None)
             )
             if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
         elif action == "delete" and ent_spec.delete:
             path = ent_spec.delete.path.format(entity=entity, id=target_id)
-            resp = await send_with_idempotency_fallback(
-                self,
-                idempotency_key=None,
-                send_fn=lambda hdrs: self._request(
-                    ent_spec.delete.method,
-                    path,
-                    headers=hdrs or None,
-                ),
-            )
+            resp = await self._request(ent_spec.delete.method, path, read_only=False)
             if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
         else:
@@ -1963,16 +1874,8 @@ class YAMLSpecConnector:
                         f"{urllib.parse.quote(str(pv), safe='')}"
                     )
                 req_url = f"{base_path}?{'&'.join(qs_parts)}"
-                resp = await send_with_idempotency_fallback(
-                    self,
-                    idempotency_key=None,
-                    send_fn=lambda hdrs, url=req_url: self._request(
-                        bd.method,
-                        url,
-                        headers=hdrs or None,
-                    ),
-                )
-                if resp.status_code in {405, 501}:
+                resp = await self._request(bd.method, req_url, read_only=False)
+                if resp.status_code == 405:
                     chunk_ok, chunk_err = await _single_fallback(chunk)
                 elif resp.status_code in {404, 410}:
                     chunk_ok, chunk_err = list(chunk), {}

@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from pydantic import StrictInt, field_validator
 
 from gtadx.auth.oauth import execute_with_auth_refresh
+from gtadx.connectors.base import (
+    BatchRetryableError,
+    CredentialExpiredError,
+    WriteCapabilities,
+    WriteEvidence,
+    WriteOperationResult,
+    WriteRetry,
+    uncertain_write,
+)
 from gtadx.security.redactor import redact_text
 
 if TYPE_CHECKING:
@@ -19,12 +30,99 @@ SleepFn = Callable[[float], Awaitable[Any]]
 DEFAULT_TRANSIENT_BACKOFF: tuple[float, ...] = (0.5, 1.5)
 POOL_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
 
-_ALWAYS_RETRYABLE_ERRORS = (
-    httpx.ConnectTimeout,
-    httpx.ConnectError,
-    httpx.RemoteProtocolError,
-)
+_TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class HTTPWritePolicy(WriteCapabilities):
+    """Trusted operation metadata. Header support alone grants no retry permission."""
+
+    non_application_statuses: frozenset[StrictInt] = frozenset()
+
+    @field_validator("non_application_statuses")
+    @classmethod
+    def validate_refusals(cls, codes: frozenset[int]) -> frozenset[int]:
+        if any(not 400 <= code < 500 or code == 408 for code in codes):
+            raise ValueError("Only explicit client refusals can prove non-application")
+        return codes
+
+    def evidence(self, response: httpx.Response) -> WriteEvidence:
+        if response.status_code in self.non_application_statuses and not response.extensions.get(
+            "write_replayed"
+        ):
+            return WriteEvidence.NOT_APPLIED
+        return WriteEvidence.UNKNOWN
+
+    async def send_row(
+        self,
+        request: Callable[..., Awaitable[httpx.Response]],
+        method: str,
+        path: str,
+        payload: dict[str, Any],
+        key: str | None,
+        prefix: list[WriteOperationResult],
+    ) -> httpx.Response:
+        """Keep completed operations outside any retry of this row."""
+        try:
+            response = await request(
+                method,
+                path,
+                json=payload,
+                read_only=False,
+                write_policy=self,
+                headers=write_headers(key),
+            )
+        except UpstreamNetworkError as exc:
+            if not prefix:
+                raise
+            raise BatchRetryableError(
+                "Unacknowledged write", status_code=exc.status_code, completed_results=prefix
+            ) from exc
+        self.check_rate_limit(response, prefix)
+        return response
+
+    def check_rate_limit(
+        self, response: httpx.Response, prefix: list[WriteOperationResult] | None = None
+    ) -> None:
+        if response.status_code == 429:
+            raise BatchRetryableError(
+                "Write rate limited",
+                status_code=429,
+                evidence=self.evidence(response),
+                retry_after=response.headers.get("Retry-After"),
+                completed_results=prefix,
+            )
+
+    def failure(self, sid: str, response: httpx.Response) -> WriteOperationResult:
+        if self.evidence(response) is not WriteEvidence.NOT_APPLIED:
+            return uncertain_write(sid)
+        # Keep a diagnostic identifier for repair grouping only after proving refusal.
+        # Free-form details can echo submitted values.
+        try:
+            error = response.json()
+        except ValueError:
+            error = None
+        if isinstance(error, list) and error:
+            error = error[0]
+        reason = "Write refused by destination"
+        if isinstance(error, dict):
+            code = error.get("code") or error.get("errorCode")
+            if not code and isinstance(error.get("detail"), str):
+                prefix, sep, _ = error["detail"].partition(":")
+                code = prefix if sep else None
+            if isinstance(code, str) and re.fullmatch(r"[A-Za-z][\w.()-]{0,95}", code):
+                reason = code
+        return WriteOperationResult(
+            source_id=sid,
+            status="REJECTED",
+            status_code=response.status_code,
+            evidence=WriteEvidence.NOT_APPLIED,
+            error=f"HTTP {response.status_code}: {reason}",
+        )
+
+
+DEFAULT_HTTP_WRITE = HTTPWritePolicy()
+OperationPolicies = dict[tuple[str, str], HTTPWritePolicy]
 
 
 class UpstreamNetworkError(RuntimeError):
@@ -59,24 +157,39 @@ async def request_with_transient_retry(
     max_attempts: int = 3,
     backoff_delays: tuple[float, ...] = DEFAULT_TRANSIENT_BACKOFF,
     idempotent: bool = False,
+    write_policy: HTTPWritePolicy = DEFAULT_HTTP_WRITE,
     read_only: bool | None = None,
     sleep_fn: SleepFn = asyncio.sleep,
     **request_kwargs: Any,
 ) -> httpx.Response:
     """Execute HTTP request with OAuth 401 auto-refresh and bounded transient transport retries."""
     attempts = max(1, int(max_attempts))
-    can_retry_read_timeout = idempotent or method.upper() in _IDEMPOTENT_METHODS
     # Keep this per request, including a 401 refresh. A redirect can replay the
     # mutation or replace its acknowledgement with an unrelated receipt.
     if read_only is None:
         read_only = method.upper() in _IDEMPOTENT_METHODS
+    replay = False
     if not read_only:
         request_kwargs["follow_redirects"] = False
+        # A legacy idempotent hint or HTTP verb cannot authorize a mutation retry.
+        headers = dict(headers or {})
+        key = httpx.Headers(headers).get("Idempotency-Key")
+        replay = write_policy.decide(WriteEvidence.UNKNOWN, key=key) is WriteRetry.REPLAY_EXACT
+        if replay:
+            # Freeze the serialized bytes once. Never rewind streams or rebuild a batch.
+            if "json" in request_kwargs:
+                body = httpx.Request(method, url, json=request_kwargs.pop("json"))
+                request_kwargs["content"] = body.content
+                headers.setdefault("Content-Type", "application/json")
+            if not isinstance(request_kwargs.get("content"), bytes) or any(
+                arg in request_kwargs for arg in ("files", "data", "params")
+            ):
+                replay = False
     last_exc: Exception | None = None
 
     for attempt in range(attempts):
         try:
-            return await execute_with_auth_refresh(
+            response = await execute_with_auth_refresh(
                 client,
                 method,
                 url,
@@ -86,35 +199,36 @@ async def request_with_transient_retry(
                 headers=headers,
                 **request_kwargs,
             )
-        except _ALWAYS_RETRYABLE_ERRORS as exc:
+            if read_only or not replay:
+                return response
+            if attempt:
+                response.extensions["write_replayed"] = True
+            if (
+                response.status_code not in {408, 429, 500, 502, 503, 504}
+                or write_policy.evidence(response) is WriteEvidence.NOT_APPLIED
+                or attempt + 1 >= attempts
+            ):
+                return response
+            # Do not issue an early replay against a server-imposed wait.
+            wait = response.headers.get("Retry-After", "0")
+            if not wait.isascii() or not wait.isdecimal() or len(wait) > 2:
+                return response
+            minimum_delay = int(wait)
+        except CredentialExpiredError as exc:
+            if attempt and replay:
+                # A later authentication refusal says nothing about the original send.
+                raise UpstreamNetworkError("Replay outcome unresolved") from exc
+            raise
+        except _TRANSIENT_ERRORS as exc:
             last_exc = exc
-            if isinstance(exc, httpx.RemoteProtocolError) and not can_retry_read_timeout:
-                # The peer may have committed before closing the connection.
+            if not read_only and not replay:
                 break
-        except httpx.ReadTimeout as exc:
-            if not can_retry_read_timeout:
-                raise UpstreamNetworkError(
-                    "The remote service took too long to reply to a write request.",
-                    status_code=504,
-                    error_title="Upstream service timed out",
-                    technical_detail=redact_text(str(exc)),
-                    code="TIMEOUT",
-                ) from exc
-            last_exc = exc
-        except httpx.TimeoutException as exc:
-            last_exc = exc
-            if not can_retry_read_timeout:
-                raise UpstreamNetworkError(
-                    "The remote service timed out while processing the request.",
-                    status_code=504,
-                    error_title="Upstream service timed out",
-                    technical_detail=redact_text(str(exc)),
-                    code="TIMEOUT",
-                ) from exc
+            minimum_delay = 0
 
         if attempt + 1 >= attempts:
             break
         delay = backoff_delays[min(attempt, len(backoff_delays) - 1)] if backoff_delays else 0.0
+        delay = max(delay, minimum_delay)
         if delay > 0:
             await sleep_fn(delay)
 
@@ -135,37 +249,6 @@ async def request_with_transient_retry(
     ) from last_exc
 
 
-def is_idempotency_unsupported_response(resp: Any) -> bool:
-    """Return True when HTTP 400/422 indicates the endpoint rejects Idempotency-Key."""
-    status_code = getattr(resp, "status_code", None)
-    if status_code not in {400, 422}:
-        return False
-    try:
-        raw_text = str(getattr(resp, "text", "") or "")
-    except Exception:
-        raw_text = ""
-    low = raw_text.lower()
-    if "idempotency_not_supported" in low:
-        return True
-    return "idempotency" in low and (
-        "not supported" in low
-        or "unsupported" in low
-        or "not_supported" in low
-        or "invalid" in low
-    )
-
-
-async def send_with_idempotency_fallback(
-    connector: Any,
-    *,
-    idempotency_key: str | None,
-    send_fn: Callable[[dict[str, str]], Awaitable[Any]],
-) -> Any:
-    """Attach Idempotency-Key when supported; cache False and retry once if rejected."""
-    use_idem = bool(idempotency_key and getattr(connector, "_supports_idempotency_key", True))
-    headers = {"Idempotency-Key": str(idempotency_key)} if use_idem else {}
-    resp = await send_fn(headers)
-    if use_idem and is_idempotency_unsupported_response(resp):
-        connector._supports_idempotency_key = False
-        resp = await send_fn({})
-    return resp
+def write_headers(key: str | None) -> dict[str, str]:
+    """Send the configured key unchanged. Never negotiate against a mutation."""
+    return {"Idempotency-Key": key} if key else {}

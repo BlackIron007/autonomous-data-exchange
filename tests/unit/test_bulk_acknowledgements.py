@@ -5,7 +5,12 @@ import sqlite3
 import pyarrow as pa
 import pytest
 
-from gtadx.connectors.base import BatchRetryableError, WriteEffect, WriteOperationResult
+from gtadx.connectors.base import (
+    BatchRetryableError,
+    WriteEffect,
+    WriteEvidence,
+    WriteOperationResult,
+)
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import _correlate_bulk_results
 from gtadx.engine.bulk_resilience import BulkDispatcher
@@ -298,6 +303,7 @@ async def test_prefix_coverage_and_request_offsets(ids, count):
                     "busy",
                     completed_results=[created(s, s) for s in ids],
                     completed_requests=count,
+                    evidence=WriteEvidence.NOT_APPLIED,
                     retry_after="0",
                 )
             return [created(s, s) for s in sids]
@@ -329,7 +335,10 @@ async def test_later_bad_coverage_preserves_only_verified_prefix(raises):
             calls.append((batch.num_rows, resume_offset))
             repeated = [created("1")]
             if raises or not resume_offset:
-                raise BatchRetryableError("busy", completed_results=repeated, retry_after="0")
+                raise BatchRetryableError(
+                    "busy", completed_results=repeated, retry_after="0",
+                    evidence=WriteEvidence.NOT_APPLIED,
+                )
             return repeated
 
     results = await BulkDispatcher().dispatch_batch(

@@ -20,8 +20,10 @@ from gtadx.connectors.base import (
     uncertain_write,
 )
 from gtadx.connectors.http_resilience import (
+    DEFAULT_HTTP_WRITE,
+    OperationPolicies,
     request_with_transient_retry,
-    send_with_idempotency_fallback,
+    write_headers,
 )
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -161,8 +163,10 @@ class GraphQLConnector:
         auth_profile: str | None = None,
         broker: ConnectionBroker | None = None,
         inner_transport: httpx.AsyncBaseTransport | None = None,
+        write_policies: OperationPolicies | None = None,
         query_budget: QueryBudget | None = None,
         payload_error_field: str = "userErrors",
+        non_application_codes: dict[tuple[str, str], frozenset[str]] | None = None,
         sleep_fn: SleepFn = asyncio.sleep,
     ) -> None:
         self.endpoint_url = endpoint_url
@@ -172,6 +176,7 @@ class GraphQLConnector:
         self.broker = broker
         self.budget = query_budget or QueryBudget()
         self.payload_error_field = payload_error_field
+        self._non_application_codes = dict(non_application_codes or {})
         self._sleep = sleep_fn
         self._client = create_guarded_async_client(
             base_url=endpoint_url,
@@ -188,7 +193,7 @@ class GraphQLConnector:
         self._catalog: SchemaCatalog | None = None
         self._raw_schema: dict[str, Any] = {}
         self.throttle_pauses: list[float] = []
-        self._supports_idempotency_key: bool = True
+        self._write_policies = dict(write_policies or {})
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
@@ -359,6 +364,9 @@ class GraphQLConnector:
             return []
 
         op_prefix = "create" if mode == "insert" else "update"
+        policy = self._write_policies.get((entity, mode), DEFAULT_HTTP_WRITE)
+        refusal_codes = self._non_application_codes.get((entity, mode), frozenset())
+        error_fields = "field message code" if refusal_codes else "field message"
         mutation_parts: list[str] = []
         source_ids: list[str] = []
         aliases: list[str] = []
@@ -373,25 +381,17 @@ class GraphQLConnector:
             mutation_parts.append(
                 f"{alias}: {op_prefix}{entity}(input: {{ {args_str} }}) {{ "
                 f"{entity[0].lower() + entity[1:]} {{ {id_field} }} "
-                f"{self.payload_error_field} {{ field message }} }}"
+                f"{self.payload_error_field} {{ {error_fields} }} }}"
             )
 
         query = "mutation { " + " ".join(mutation_parts) + " }"
-        resp = await send_with_idempotency_fallback(
-            self,
-            idempotency_key=idempotency_key,
-            send_fn=lambda hdrs: self._request("POST", "", json={"query": query}, headers=hdrs),
+        resp = await self._request(
+            "POST", "", json={"query": query}, headers=write_headers(idempotency_key),
+            write_policy=policy,
         )
-        if resp.status_code in {429, 502, 503, 504}:
-            raise BatchRetryableError(
-                f"GraphQL transient HTTP {resp.status_code}",
-                status_code=resp.status_code,
-                retry_after=resp.headers.get("Retry-After"),
-            )
-        if resp.is_redirect:
-            return [uncertain_write(sid) for sid in source_ids]
-        if resp.status_code != 400:
-            resp.raise_for_status()
+        policy.check_rate_limit(resp)
+        if not resp.is_success and resp.status_code != 400:
+            return [policy.failure(sid, resp) for sid in source_ids]
         if resp.status_code in {202, 204}:
             return [
                 WriteOperationResult(
@@ -412,7 +412,8 @@ class GraphQLConnector:
             return [uncertain_write(sid) for sid in source_ids]
         # Request validation runs before any resolver. Execution errors can
         # occur after a mutation commits, even at the root alias.
-        if "data" not in body and errors and all(
+        replayed = resp.extensions.get("write_replayed")
+        if not replayed and "data" not in body and errors and all(
             isinstance(err, dict)
             and "path" not in err
             and isinstance(err.get("extensions"), dict)
@@ -452,9 +453,11 @@ class GraphQLConnector:
             obj = item_data.get(lower_ent)
             user_errors = item_data.get(self.payload_error_field) or []
             if user_errors:
-                # Only structured validation feedback with no object proves refusal.
-                if obj is not None or not isinstance(user_errors, list) or not all(
-                    isinstance(e, dict) and isinstance(e.get("message"), str)
+                # A message (even with a field path) may describe a post-commit failure.
+                if replayed or obj is not None or not isinstance(user_errors, list) or not all(
+                    isinstance(e, dict) and isinstance(e.get("code"), str)
+                    and e["code"].strip() and e["code"] in refusal_codes
+                    and isinstance(e.get("message"), str)
                     and e["message"].strip() for e in user_errors
                 ):
                     results.append(uncertain_write(src_id))

@@ -1870,7 +1870,6 @@ class MigrationRunner:
                                 entity=phase.entity,
                                 batch=send_table,
                                 mode=write_mode,
-                                guard_ambiguous_writes=True,
                                 id_field=tgt_schema.primary_key,
                                 external_id_field=tgt_schema.external_id_field,
                             )

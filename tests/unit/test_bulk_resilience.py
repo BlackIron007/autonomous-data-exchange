@@ -12,6 +12,7 @@ import pytest
 from gtadx.connectors.base import (
     BatchAtomicFailureError,
     BatchRetryableError,
+    WriteEvidence,
     WriteOperationResult,
 )
 from gtadx.engine.bulk_resilience import (
@@ -98,10 +99,14 @@ class MockBulkTarget:
 
         if self.fail_first_429:
             self.fail_first_429 = False
-            raise BatchRetryableError("Rate limited", status_code=429, retry_after="2")
+            raise BatchRetryableError(
+                "Rate limited", status_code=429, retry_after="2", evidence=WriteEvidence.NOT_APPLIED
+            )
 
         if any(r.get("name") == "POISON" for r in rows):
-            raise BatchAtomicFailureError("Atomic validation failure on POISON")
+            raise BatchAtomicFailureError(
+                "Atomic validation failure on POISON", evidence=WriteEvidence.NOT_APPLIED
+            )
 
         return [
             WriteOperationResult(

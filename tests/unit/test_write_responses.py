@@ -8,6 +8,7 @@ import httpx
 import pyarrow as pa
 import pytest
 
+from gtadx.connectors.http_resilience import HTTPWritePolicy
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
@@ -22,7 +23,8 @@ def adapter(protocol, handler, client_key=False):
     transport = httpx.MockTransport(handler)
     if protocol == "openapi":
         return OpenAPIConnector(
-            "https://example.com", allow_private_network=True, inner_transport=transport
+            "https://example.com", allow_private_network=True, inner_transport=transport,
+            write_policies={("parents", "insert"): HTTPWritePolicy(non_application_statuses={422})},
         )
     spec = YAMLConnectorSpec.from_yaml(f"""
 system_name: test
@@ -30,7 +32,11 @@ base_url: https://example.com
 allow_private_network: true
 entities:
   parents:
-    insert: {{method: POST, path: /parents, client_assigned_id: {client_key}}}
+    insert:
+      method: POST
+      path: /parents
+      client_assigned_id: {client_key}
+      write_policy: {{non_application_statuses: [422, 429]}}
     upsert: {{method: PUT, path: /parents, client_assigned_id: {client_key}}}
 """)
     return YAMLSpecConnector(spec, inner_transport=transport)
