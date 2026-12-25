@@ -1,20 +1,108 @@
 """A transport retry must preserve the exact operation or have proof of refusal."""
 
 import sqlite3
+from contextlib import closing
 
 import httpx
 import pyarrow as pa
 import pytest
+import sqlalchemy as sa
 
-from gtadx.connectors.base import BatchAtomicFailureError, BatchRetryableError, WriteOperationResult
+from gtadx.connectors.base import (
+    BatchAtomicFailureError,
+    BatchRetryableError,
+    WriteEffect,
+    WriteEvidence,
+    WriteOperationResult,
+)
 from gtadx.connectors.http_resilience import (
     HTTPWritePolicy,
     UpstreamNetworkError,
     request_with_transient_retry,
 )
 from gtadx.connectors.odata import ODataConnector
+from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher, BulkRetryPolicy
+from gtadx.engine.state import StateStore, WriteIntent
+
+
+@pytest.mark.parametrize("code", [None, 204, 400, 422])
+def test_unproven_rejection(code):
+    result = WriteOperationResult(source_id="a", status="REJECTED", status_code=code)
+    assert result.status == "UNCERTAIN"
+
+
+def test_modified_settlement(tmp_path):
+    refused = WriteOperationResult(
+        source_id="a", status="REJECTED", evidence=WriteEvidence.NOT_APPLIED
+    )
+    assert refused.status == "REJECTED"
+    copied = refused.model_copy(update={
+        "target_id": "901", "effect": WriteEffect.CREATED, "evidence": WriteEvidence.UNKNOWN,
+    })
+    intent = WriteIntent("r", "items", "items", "migration", ("a",))
+    path = tmp_path / "ledger"
+    with closing(StateStore(path)) as store:
+        store.begin_write(intent)
+        (result,) = store.settle_write(intent, [copied], payloads={"a": {}}, aliases={})
+        assert result.status == "UNCERTAIN" and result.target_id is None
+        assert result.effect == WriteEffect.UNKNOWN
+    with closing(StateStore(path)) as store:
+        assert store.unresolved_writes("r") == {("items", "a")}
+        assert store.get_applied_wal_reverse("r")[0].action == "UNRESOLVED"
+        with pytest.raises(RuntimeError, match="prevents dispatch"):
+            store.begin_write(intent)
+
+
+async def test_modified_prefix_cannot_be_rejected_or_retried():
+    calls = []
+
+    class Adapter:
+        async def write_batch(self, entity, batch, *, resume_offset=0, **kwargs):
+            calls.append((batch.column("__source_id").to_pylist(), resume_offset))
+            if not resume_offset:
+                prefix = WriteOperationResult(source_id="a", status="SUCCEEDED", target_id="901")
+                prefix.status = "REJECTED"
+                raise BatchRetryableError(
+                    "busy", completed_results=[prefix], evidence=WriteEvidence.NOT_APPLIED,
+                    retry_after="0",
+                )
+            return [WriteOperationResult(source_id="b", status="SUCCEEDED", target_id="902")]
+
+    results = await BulkDispatcher().dispatch_batch(
+        run_id="r", connector=Adapter(), entity="items", batch=pa.table({"__source_id": ["a", "b"]})
+    )
+    assert calls == [(["a", "b"], 0), (["b"], 1)]
+    assert [(r.status, r.target_id) for r in results] == [("UNCERTAIN", None), ("SUCCEEDED", "902")]
+
+
+async def test_sql_constraint_refusal_and_post_execute_failure(tmp_path):
+    path = tmp_path / "db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT UNIQUE)")
+        db.execute("INSERT INTO items VALUES (900, 'taken')")
+        db.execute("""CREATE TRIGGER fail_receipt AFTER INSERT ON items WHEN NEW.label='trigger'
+                      BEGIN SELECT RAISE(FAIL, 'receipt failed'); END""")
+    conn = SQLConnector(f"sqlite:///{path}")
+
+    @sa.event.listens_for(conn._engine, "after_cursor_execute")
+    def lose_receipt(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT"):
+            raise RuntimeError("receipt lost")
+
+    results = await conn.write_batch(
+        "items",
+        pa.table({"__source_id": ["a", "b", "c"], "label": ["taken", "new", "trigger"]}),
+        mode="insert",
+    )
+    with sqlite3.connect(path) as db:
+        assert dict(db.execute("SELECT * FROM items")) == {900: "taken", 901: "new", 902: "trigger"}
+    assert [(r.status, r.evidence) for r in results] == [
+        ("REJECTED", WriteEvidence.NOT_APPLIED),
+        ("UNCERTAIN", WriteEvidence.UNKNOWN),
+        ("UNCERTAIN", WriteEvidence.UNKNOWN),
+    ]
 
 
 @pytest.mark.parametrize("failure", ["atomic", "busy", "rows", "throttle", "prefix"])
@@ -138,16 +226,7 @@ async def test_guarantee_needs_key_and_refusals_are_strict():
     assert response.status_code == 503 and calls == [b"test"]
 
 
-@pytest.mark.parametrize("stage", ["PUT", "PATCH"])
-async def test_bulk_throttle_after_create_cannot_restart_job(stage):
-    calls = []
-
-    def handler(request):
-        calls.append((request.method, request.headers["Idempotency-Key"]))
-        if request.method == stage:
-            return httpx.Response(429, headers={"Retry-After": "0"})
-        return httpx.Response(201, json={"id": "job"})
-
+def job_connector(handler):
     spec = YAMLConnectorSpec.from_yaml("""
 system_name: test
 base_url: https://example.com
@@ -164,7 +243,47 @@ entities:
       succeeded_results_path_template: /{job_id}/success
       failed_results_path_template: /{job_id}/failure
 """)
-    conn = YAMLSpecConnector(spec, inner_transport=httpx.MockTransport(handler))
+    return YAMLSpecConnector(spec, inner_transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("body", [
+    b"", b"invalid", b"{}", b'{"id":null}', b'{"id":true}', b'{"id":false}',
+    b'{"id":""}', b'{"id":"  "}', b'{"id":[]}', b'{"id":{}}', b'{"id":1.2}',
+    b'{"id":"../other"}', b'{"id":".."}', b'{"id":"?"}', b'{"id":"bad#id"}',
+    b'{"id":"a%2Fb"}', b'{"id":" a "}', b'{"id":"a\\\\b"}',
+])
+async def test_invalid_job_identity_stops_at_creation(body):
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        return httpx.Response(201, content=body) if len(calls) == 1 else httpx.Response(429)
+
+    conn = job_connector(handler)
+    try:
+        results = await BulkDispatcher().dispatch_batch(
+            run_id="r", connector=conn, entity="items",
+            batch=pa.table({"__source_id": ["a", "b"], "label": ["one", "two"]}),
+        )
+        assert calls == ["POST"]
+        assert [r.status for r in results] == ["UNCERTAIN", "UNCERTAIN"]
+    finally:
+        await conn.aclose()
+
+
+@pytest.mark.parametrize(("stage", "job_id"), [("PUT", "job"), ("PATCH", "job"), ("PUT", 0)])
+async def test_bulk_throttle_after_create_cannot_restart_job(stage, job_id):
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.headers["Idempotency-Key"]))
+        if request.method == "PUT":
+            assert request.url.path == f"/{job_id}/rows"
+        if request.method == stage:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        return httpx.Response(201, json={"id": job_id})
+
+    conn = job_connector(handler)
     try:
         results = await BulkDispatcher().dispatch_batch(
             run_id="r",

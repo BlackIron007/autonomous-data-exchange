@@ -27,6 +27,7 @@ from gtadx.connectors.base import (
     CompensateBatchResult,
     CredentialExpiredError,
     WriteEffect,
+    WriteEvidence,
     WriteOperationResult,
     destination_id,
     filter_writable_batch_columns,
@@ -413,10 +414,14 @@ class YAMLSpecConnector:
             if not graph.get("isSuccessful", True):
                 err_txt = json.dumps(graph.get("graphResponse", {}), default=str)
                 for ref_id, (ent, sid, _) in meta_by_ref.items():
+                    if graph.get("isSuccessful") is not False:
+                        results_by_ent[ent].append(uncertain_write(sid))
+                        continue
                     results_by_ent[ent].append(
                         WriteOperationResult(
                             source_id=sid,
                             status="REJECTED",
+                            evidence=WriteEvidence.NOT_APPLIED,
                             status_code=422,
                             error=f"Composite graph rollback ({ref_id}): {err_txt}",
                         )
@@ -440,14 +445,7 @@ class YAMLSpecConnector:
                         )
                     )
                 else:
-                    results_by_ent[ent].append(
-                        WriteOperationResult(
-                            source_id=sid,
-                            status="REJECTED",
-                            status_code=sc,
-                            error=json.dumps(body, default=str),
-                        )
-                    )
+                    results_by_ent[ent].append(uncertain_write(sid))
         return results_by_ent
 
     async def _auth_headers(self) -> dict[str, str]:
@@ -1598,7 +1596,15 @@ class YAMLSpecConnector:
         job_spec.create_write_policy.check_rate_limit(create_resp)
         if not create_resp.is_success:
             return [job_spec.create_write_policy.failure(sid, create_resp) for sid in source_ids]
-        job_id = str(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
+        try:
+            job_id = destination_id(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
+        except ValueError:
+            job_id = None
+        # Templates interpolate one opaque path segment. Never follow a malformed receipt.
+        if job_id is None or job_id in {".", ".."} or not re.fullmatch(
+            r"[A-Za-z0-9._~!$&'()*+,;=:@-]+", job_id
+        ):
+            return [uncertain_write(sid) for sid in source_ids]
 
         # 2. Upload batch payload (CSV, NDJSON, or JSON)
         ent_schema = self._catalog.entities.get(entity) if self._catalog else None
@@ -2158,6 +2164,7 @@ def _correlate_bulk_results(
             return WriteOperationResult(
                 source_id=sid,
                 status="REJECTED",
+                evidence=WriteEvidence.NOT_APPLIED,
                 status_code=422,
                 error=str(row.get(result_error_field) or "Bulk row failed"),
             )

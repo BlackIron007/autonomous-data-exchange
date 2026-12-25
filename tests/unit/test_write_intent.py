@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from gtadx.api.manager import ControlPlaneManager
-from gtadx.connectors.base import BatchRetryableError, WriteOperationResult
+from gtadx.connectors.base import BatchRetryableError, WriteEvidence, WriteOperationResult
 from gtadx.connectors.http_resilience import UpstreamNetworkError, request_with_transient_retry
 from gtadx.connectors.sql import SQLConnector
 from gtadx.engine.runner import MigrationRunner
@@ -63,7 +63,10 @@ class Target(SQLConnector):
             db.execute("INSERT INTO calls VALUES (?)", (mode,))
         if self.fault == "reject":
             return [
-                WriteOperationResult(source_id=s, status="REJECTED", status_code=422)
+                WriteOperationResult(
+                    source_id=s, status="REJECTED", status_code=422,
+                    evidence=WriteEvidence.NOT_APPLIED,
+                )
                 for s in batch.column("__source_id").to_pylist()
             ]
         results = await super().write_batch(entity, batch, mode="insert")

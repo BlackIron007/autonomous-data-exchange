@@ -21,7 +21,7 @@ import pyarrow as pa
 from openpyxl.cell import WriteOnlyCell
 
 from gtadx.config import RuntimeSettings
-from gtadx.connectors.base import WriteEffect, WriteOperationResult
+from gtadx.connectors.base import WriteEffect, WriteEvidence, WriteOperationResult
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import (
     EntitySchema,
@@ -538,6 +538,7 @@ class FileExportConnector:
                             WriteOperationResult(
                                 source_id=src_id,
                                 status="REJECTED",
+                                evidence=WriteEvidence.NOT_APPLIED,
                                 error=err,
                             )
                         )

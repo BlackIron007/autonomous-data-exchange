@@ -15,7 +15,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, Field
 
-from gtadx.connectors.base import WriteOperationResult, destination_id
+from gtadx.connectors.base import WriteOperationResult, destination_id, uncertain_write
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -336,14 +336,8 @@ class MCPBridgeConnector:
                 src_id = str(payload.pop(source_id_field, ""))
                 call_res = await self._verify_and_call_tool(session, tool_name, payload)
                 if call_res.is_error:
-                    err_txt = _extract_tool_text(call_res)
-                    results.append(
-                        WriteOperationResult(
-                            source_id=src_id,
-                            status="REJECTED",
-                            error=err_txt,
-                        )
-                    )
+                    # A tool can commit before reporting a receipt error.
+                    results.append(uncertain_write(src_id))
                 else:
                     parsed = _extract_tool_json_records(call_res)
                     created = parsed[0] if len(parsed) == 1 else {}

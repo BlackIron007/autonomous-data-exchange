@@ -87,15 +87,13 @@ class WriteOperationResult(BaseModel):
         if (
             self.status == "UNCERTAIN"
             or ambiguous_write_status(self.status_code)
-            or (
-                (self.retryable or self.status_code == 429)
-                and self.status == "REJECTED"
-                and self.evidence is not WriteEvidence.NOT_APPLIED
-            )
+            or (self.status == "REJECTED" and self.evidence is not WriteEvidence.NOT_APPLIED)
         ):
             self.status = "UNCERTAIN"
             self.target_id = None
             self.effect = WriteEffect.UNKNOWN
+            self.evidence = WriteEvidence.UNKNOWN
+            self.created_payload = {}
             self.retryable = False
             self.error = "Write outcome unresolved. Check destination history before replay."
         elif self.status_code == 204 and self.status == "REJECTED":
@@ -118,7 +116,7 @@ def check_write_results(
 ) -> list[WriteOperationResult]:
     """Require one result per submitted canonical source ID, independent of response order."""
     if source_id_field not in batch.column_names:
-        return results
+        return [r.classify() for r in results]
     ids = [str(v) for v in batch.column(source_id_field).to_pylist()]
     submitted = Counter(ids)
     returned = Counter(r.source_id for r in results)

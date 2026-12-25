@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 from collections.abc import AsyncIterator, Callable
 from datetime import date, datetime
 from typing import Any, Literal
@@ -15,8 +16,10 @@ from sqlalchemy import MetaData, Table, create_engine, inspect, text
 from gtadx.connectors.base import (
     CompensateBatchResult,
     WriteEffect,
+    WriteEvidence,
     WriteOperationResult,
     filter_writable_batch_columns,
+    uncertain_write,
 )
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -267,6 +270,7 @@ class SQLConnector:
         results: list[WriteOperationResult] = []
         rows = filtered.to_pylist()
         with self._engine.begin() as conn:
+            driver = conn.connection.driver_connection
             create_only = len(table.primary_key.columns) == 1
             if mode == "insert" and conn.dialect.name == "sqlite":
                 # A table-level conflict policy can turn plain INSERT into REPLACE.
@@ -291,6 +295,15 @@ class SQLConnector:
                                 row[dc] = date.fromisoformat(s_v[:10])
                         except ValueError:
                             pass
+                if mode == "patch" and (id_field not in row or id_field not in table.c):
+                    results.append(
+                        WriteOperationResult(
+                            source_id=src_id, status="REJECTED", evidence=WriteEvidence.NOT_APPLIED,
+                            error="Missing SQL patch key",
+                        )
+                    )
+                    continue
+                before = driver.total_changes if isinstance(driver, sqlite3.Connection) else None
                 try:
                     if mode == "insert":
                         res = conn.execute(table.insert().values(**row))
@@ -336,14 +349,23 @@ class SQLConnector:
                                 created_payload=row,
                             )
                         )
-                except Exception as exc:
-                    results.append(
-                        WriteOperationResult(
-                            source_id=src_id,
-                            status="REJECTED",
-                            error=str(exc),
+                except sa.exc.IntegrityError as exc:
+                    # Even a constraint error can follow a write (e.g. an AFTER
+                    # trigger raising FAIL). Require an unchanged connection counter.
+                    if (
+                        before is not None and isinstance(exc.orig, sqlite3.IntegrityError)
+                        and not exc.connection_invalidated and driver.total_changes == before
+                    ):
+                        results.append(
+                            WriteOperationResult(
+                                source_id=src_id, status="REJECTED",
+                                evidence=WriteEvidence.NOT_APPLIED, error=str(exc.orig),
+                            )
                         )
-                    )
+                    else:
+                        results.append(uncertain_write(src_id))
+                except Exception:
+                    results.append(uncertain_write(src_id))
         return results
 
     async def compensate_batch(

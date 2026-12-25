@@ -228,6 +228,7 @@ class BulkDispatcher:
                             WriteOperationResult(
                                 source_id=sid,
                                 status="REJECTED",
+                                evidence=WriteEvidence.NOT_APPLIED,
                                 status_code=409,
                                 error=collision_by_sid[sid].reason,
                             )

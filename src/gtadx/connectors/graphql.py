@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     BatchRetryableError,
+    WriteEvidence,
     WriteOperationResult,
     destination_id,
     uncertain_write,
@@ -425,6 +426,7 @@ class GraphQLConnector:
             return [
                 WriteOperationResult(
                     source_id=sid, status="REJECTED", status_code=resp.status_code,
+                    evidence=WriteEvidence.NOT_APPLIED,
                     error="Mutation request failed validation before execution.",
                 )
                 for sid in source_ids
@@ -469,6 +471,7 @@ class GraphQLConnector:
                     WriteOperationResult(
                         source_id=src_id,
                         status="REJECTED",
+                        evidence=WriteEvidence.NOT_APPLIED,
                         status_code=200,
                         error=msg,
                     )

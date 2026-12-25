@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-25 | M8.1 Slice 3B.2 corrective | Rejection evidence and bulk job identity
+
+At `43ec1d1` the focused baseline run had 25 failures and three passes. In `tests/unit/test_response_correlation.py`, a mocked MCP tool and a custom adapter each committed parent 901 to SQLite and reported an error. Neither left an unresolved write on restart. A job response with a boolean ID led to a PUT. The regressions now verify one submission, the surviving parent, an uncertain intent and unresolved compensation entry, no crosswalk or child, and blocked redispatch, resume, previously approved repair and Undo.
+
+Under `src/gtadx/`, `connectors/base.py` requires positive non-application evidence. Dispatch checks prefixes and combined results, and `engine/state.py` reclassifies copies and mutations before selecting ledger entries in the existing transaction. `connectors/mcp.py` keeps tool errors uncertain. `connectors/sql.py` checks SQLite constraint failures against the connection change counter. A trigger raising FAIL after insertion can leave the row in place. `connectors/file_export.py`, `engine/bulk_resilience.py`, `connectors/graphql.py`, `connectors/odata.py` and `connectors/yaml_spec.py` identify verified refusals at their source. YAML validates the returned job ID before any follow-up request.
+
+`tests/unit/test_write_replay.py` covers result mutation, suffix retry, direct settlement, SQL execution faults, invalid job receipts and integer job ID zero. The pre-write refusal fixtures in `test_write_intent.py`, `test_connection_probe.py` and `test_self_heal.py` now declare their evidence. `docs/ARCHITECTURE.md` and `docs/FRD.md` v3.19 describe the rules. The archived v3.18 matches the baseline Git blob.
+
+Windows verification passed with 400 backend tests in 382.56 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks.
+
+Historical rejections still require destination review. The ledger relies on accurate adapter evidence. SQL failures without proof and accepted jobs with unusable receipts require reconciliation. Live endpoints, graph intent integration and recovery UI remain outside this correction.
+
 ## 2026-12-24 | M8.1 Slice 3B.2 | Write retry and replay safety
 
 At `0150bbc` the first focused run had 23 failures and 34 passes. SQLite-backed tests in `tests/unit/test_response_correlation.py` reproduced the extra POST after a committed 422 and the missing review entry after a GraphQL receipt failure. Reopening the ledger now preserves the surviving row, withholds its key and dependent writes, and blocks repair, resume and Undo. Verified sibling results still settle.

@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from gtadx.api.app import create_control_plane_app
 from gtadx.api.manager import ControlPlaneManager
 from gtadx.api.models import RegisterConnectionRequest
-from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.base import WriteEvidence, WriteOperationResult
 from gtadx.connectors.file_export import FileExportConnector, sanitize_formula_cell
 from gtadx.engine.state import RecordStatus
 from gtadx.hitl.gates import GateName, RunState
@@ -622,6 +622,7 @@ class _HierarchicalValidationTarget:
                         WriteOperationResult(
                             source_id=sid,
                             status="REJECTED",
+                            evidence=WriteEvidence.NOT_APPLIED,
                             error=f"ValidationRule: negative budget '{row.get('budget')}'",
                         )
                     )
@@ -638,6 +639,7 @@ class _HierarchicalValidationTarget:
                         WriteOperationResult(
                             source_id=sid,
                             status="REJECTED",
+                            evidence=WriteEvidence.NOT_APPLIED,
                             error="FK parent department missing",
                         )
                     )

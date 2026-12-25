@@ -615,6 +615,9 @@ class ODataConnector:
                     WriteOperationResult(
                         source_id=sid,
                         status="REJECTED",
+                        evidence=(
+                            WriteEvidence.NOT_APPLIED if sc != 429 else WriteEvidence.UNKNOWN
+                        ),
                         status_code=sc,
                         error=json.dumps(body, default=str),
                     )
@@ -900,6 +903,7 @@ class ODataConnector:
                     WriteOperationResult(
                         source_id=src_id,
                         status="REJECTED",
+                        evidence=WriteEvidence.NOT_APPLIED,
                         status_code=sc,
                         error=json.dumps(body, default=str),
                     )

@@ -7,7 +7,7 @@ from typing import Any, Literal
 import pyarrow as pa
 import pytest
 
-from gtadx.connectors.base import WriteOperationResult, uncertain_write
+from gtadx.connectors.base import WriteEvidence, WriteOperationResult, uncertain_write
 from gtadx.engine.self_heal import QuarantineSelfHealer, normalize_error_signature
 from gtadx.engine.state import RecordStatus, StateStore, WriteIntent
 from gtadx.hitl.gates import GateName, RunState
@@ -54,7 +54,10 @@ class MockRepairTarget:
             self.written_rows.append(row)
             if float(row.get("budget", 0)) < 0:
                 res.append(
-                    WriteOperationResult(source_id=sid, status="REJECTED", error="Negative budget")
+                    WriteOperationResult(
+                        source_id=sid, status="REJECTED", error="Negative budget",
+                        evidence=WriteEvidence.NOT_APPLIED,
+                    )
                 )
             else:
                 res.append(

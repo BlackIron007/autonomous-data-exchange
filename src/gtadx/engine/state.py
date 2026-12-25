@@ -1048,6 +1048,8 @@ class StateStore:
     def _append_write_results(
         self, run_id: str, entity: str, results: list[WriteOperationResult]
     ) -> list[WriteOperationResult]:
+        # Copies and assignments can bypass model validation after dispatch.
+        results = [r.classify() for r in results]
         entries = [
             (WALAction.from_write(r), entity, r.target_id or "", r.source_id, None)
             for r in results

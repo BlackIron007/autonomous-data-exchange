@@ -5,16 +5,19 @@ import sqlite3
 from contextlib import closing
 
 import httpx
+import mcp.types as mcp_types
 import pyarrow as pa
 import pytest
 
+from gtadx.connectors.base import WriteOperationResult
 from gtadx.connectors.graphql import GraphQLConnector
+from gtadx.connectors.mcp import MCPBridgeConnector
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.runner import MigrationRunner
-from gtadx.engine.state import StateStore
+from gtadx.engine.state import StateStore, WriteIntent
 from gtadx.hitl.gates import GateName, RunState
 from gtadx.schema.ir import EntityMapping, FieldMapping, MappingSpec
 
@@ -50,6 +53,25 @@ def odata_response(protocol, case):
 def connector(protocol, handler):
     kwargs = dict(allow_private_network=True, inner_transport=httpx.MockTransport(handler))
     url = "https://example.com"
+    if protocol == "job":
+        return YAMLSpecConnector(
+            YAMLConnectorSpec.from_yaml("""
+system_name: test
+base_url: https://example.com
+allow_private_network: true
+supports_idempotency_key: true
+entities:
+  parents:
+    async_bulk_job:
+      create_job_path: /jobs
+      upload_path_template: /jobs/{job_id}/rows
+      close_path_template: /jobs/{job_id}
+      poll_path_template: /jobs/{job_id}
+      succeeded_results_path_template: /jobs/{job_id}/success
+      failed_results_path_template: /jobs/{job_id}/failure
+"""),
+            inner_transport=kwargs["inner_transport"],
+        )
     if protocol == "graphql":
         return GraphQLConnector(url, **kwargs)
     if protocol == "openapi":
@@ -80,6 +102,9 @@ entities:
         ),
         *(("graphql", c) for c in ("nested", "null", "absent", "empty", "contradiction")),
         ("graphql", "solo"),
+        ("mcp", "solo"),
+        ("custom", "solo"),
+        ("job", "solo"),
         ("graphql", "receipt"),
         ("graphql", "validation_text"),
         *((p, "invalid_key") for p in ("openapi", "yaml", "json", "multipart", "graphql")),
@@ -110,6 +135,8 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
 
     def handler(request):
         calls.append(request.method)
+        if protocol == "job" and len(calls) > 1:
+            return httpx.Response(429)
         if request.method == "GET":
             return httpx.Response(case, json={"id": "receipt"}, headers={"Retry-After": "0"})
         requests.append((request.headers.get("Idempotency-Key"), request.content))
@@ -122,6 +149,8 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
             return httpx.Response(422, text="idempotency invalid")
         if case == "limited":
             return httpx.Response(429, headers={"Retry-After": "0"})
+        if protocol == "job":
+            return httpx.Response(201, json={"id": False})
         if case == "inner_throttle":
             return httpx.Response(200, json={"responses": [
                 {"id": "1", "status": 422}, {"id": "2", "status": 429},
@@ -153,12 +182,33 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
             return httpx.Response(200, json={"data": data, "errors": errors})
         return odata_response(protocol, case)
 
-    http = connector(protocol, handler)
+    async def tool_call(*args):
+        calls.append("tool")
+        with sqlite3.connect(dst) as db:
+            db.execute("INSERT INTO parents VALUES ('901','A')")
+        return mcp_types.CallToolResult(is_error=True, content=[
+            mcp_types.TextContent(type="text", text="receipt failed"),
+        ])
+
+    if protocol == "mcp":
+        adapter = MCPBridgeConnector(session=object())
+        monkeypatch.setattr(adapter, "_verify_and_call_tool", tool_call)
+    elif protocol == "custom":
+        adapter = None
+    else:
+        adapter = connector(protocol, handler)
 
     class Target(SQLConnector):
         async def write_batch(self, entity, batch, *, mode, **kwargs):
             if entity == "parents":
-                return await http.write_batch(entity, batch.sort_by("label"), mode=mode, **kwargs)
+                if adapter is None:
+                    await tool_call()
+                    return [WriteOperationResult(source_id="1", status="REJECTED", status_code=422)]
+                if protocol == "mcp":
+                    return await adapter.write_batch(entity, batch, mode=mode)
+                return await adapter.write_batch(
+                    entity, batch.sort_by("label"), mode=mode, **kwargs
+                )
             calls.append("child")
             return await super().write_batch(entity, batch, mode=mode)
 
@@ -168,7 +218,8 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
 
     target = Target(f"sqlite:///{dst}")
     catalog = await target.discover_schema()
-    http._catalog = catalog
+    if adapter:
+        adapter._catalog = catalog
     mapping = MappingSpec(
         entities=[
             EntityMapping(
@@ -186,7 +237,8 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
     try:
         with closing(StateStore(log)) as store:
             await MigrationRunner(store).run(source=source, auto_approve=True, **args)
-        assert len(requests) == 1 and all(requests[0])
+        if protocol not in ("mcp", "custom"):
+            assert len(requests) == 1 and all(requests[0])
         expected = {"2": "902"} if protocol == "graphql" and not single else {}
         if case == "reverse":
             expected = {"1": "901", "2": "902"}
@@ -205,6 +257,13 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
                 if entry.action == "UNRESOLVED"
             } == {sid for _, sid in unresolved}
             if unresolved:
+                for entity, sid in unresolved:
+                    assert store.conn.execute(
+                        "SELECT status FROM write_intents WHERE target_entity=? AND source_id=?",
+                        (entity, sid),
+                    ).fetchone()[0] == "UNCERTAIN"
+                    with pytest.raises(RuntimeError, match="prevents dispatch"):
+                        store.begin_write(WriteIntent("r", entity, entity, "migration", (sid,)))
                 assert (await runner.run(source=source, auto_approve=True, **args)).error_message
                 runner.ledger.save_gate_artifact(
                     run_id="r",
@@ -236,11 +295,13 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
             assert (rb.state == RunState.ROLLED_BACK) == (not unresolved)
             with sqlite3.connect(dst) as db:
                 assert dict(db.execute("SELECT * FROM parents")) == (records if unresolved else {})
-            assert calls == ["POST"] + (["child"] if expected else []) + (
+            first = "tool" if protocol in ("mcp", "custom") else "POST"
+            assert calls == [first] + (["child"] if expected else []) + (
                 [] if unresolved else ["undo", "undo"]
             )
     finally:
-        await http.aclose()
+        if adapter and protocol != "mcp":
+            await adapter.aclose()
 
 
 @pytest.mark.parametrize("status", [303, 307, 308])
