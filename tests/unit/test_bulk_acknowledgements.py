@@ -49,6 +49,41 @@ def test_exact_matches_and_confirmed_failures(external):
     assert second.effect == "UNKNOWN"
 
 
+@pytest.mark.parametrize("metadata", [
+    {"target": 901, "made": True}, {"made": " TRUE "}, {"target": "901"},
+    {"target": 0, "made": False}, {"target": "901", "made": "false"},
+])
+def test_failed_stream_conflicts_preserve_verified_sibling(metadata):
+    first, second = correlate([B], [{"label": "A", "error": "receipt", **metadata}])
+    assert (first.status, first.evidence) == ("UNCERTAIN", WriteEvidence.UNKNOWN)
+    assert first.target_id is None and first.effect == WriteEffect.UNKNOWN
+    assert (second.status, second.target_id, second.effect) == ("SUCCEEDED", "20", "CREATED")
+
+
+def test_unmatched_failed_receipt_cannot_disappear_behind_validation_rows():
+    results = correlate([], [
+        {"label": "A", "error": "invalid"}, {"label": "B", "error": "invalid"},
+        {"label": "X", "target": "901", "made": True, "error": "receipt"},
+    ])
+    assert all(r.status == "UNCERTAIN" for r in results)
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize(("returned", "flag", "expected"), [
+    ("17", None, "REJECTED"), ("17", "false", "REJECTED"), ("", "", "REJECTED"),
+    ("17", True, "UNCERTAIN"), ("18", None, "UNCERTAIN"),
+])
+def test_failed_echo_of_submitted_identifier(ordered, returned, flag, expected):
+    (result,) = _correlate_bulk_results(
+        source_ids=["1"], clean_rows=[{"key": 17, "label": "A"}], succ_rows=[],
+        fail_rows=[{"key": returned, "label": "A", "flag": flag, "error": "invalid"}],
+        external_id_field=None if ordered else "label", result_id_field="key",
+        result_error_field="error", result_created_field="flag", results_in_input_order=ordered,
+    )
+    assert result.status == expected
+    assert (result.evidence == WriteEvidence.NOT_APPLIED) == (expected == "REJECTED")
+
+
 @pytest.mark.parametrize("external", [False, True])
 def test_ambiguous_keys_never_publish_ids(external):
     for results in (

@@ -2155,12 +2155,29 @@ def _correlate_bulk_results(
     ftypes = field_types or {}
 
     rows = succ_rows + fail_rows
-    if not rows:
+    if not rows or len(clean_rows) != len(source_ids):
         return [uncertain_write(sid) for sid in source_ids]
 
-    def result(sid: str, index: int) -> WriteOperationResult:
+    def conflicting_failure(row: dict[str, Any], original: dict[str, Any]) -> bool:
+        # A failure can describe a lost receipt. Only discount an ID echoed
+        # from this same input field. A creation claim still conflicts.
+        flag = row.get(result_created_field) if result_created_field else None
+        if isinstance(flag, str):
+            flag = flag.strip().lower()
+        if flag is not None and flag is not False and flag not in ("", "false"):
+            return True
+        tid = row.get(result_id_field)
+        if tid is None or (isinstance(tid, str) and not tid.strip()):
+            return False
+        submitted_id = destination_id(original.get(result_id_field))
+        return submitted_id is None or destination_id(tid) != submitted_id
+
+    def result(input_index: int, index: int) -> WriteOperationResult:
+        sid = source_ids[input_index]
         row = rows[index]
         if index >= len(succ_rows):
+            if conflicting_failure(row, clean_rows[input_index]):
+                return uncertain_write(sid)
             return WriteOperationResult(
                 source_id=sid,
                 status="REJECTED",
@@ -2214,24 +2231,26 @@ def _correlate_bulk_results(
         and not (succ_rows and fail_rows)
         and (not columns or inputs == outputs)
     ):
-        return [result(sid, i) for i, sid in enumerate(source_ids)]
+        return [result(i, i) for i in range(len(source_ids))]
     submitted = Counter(inputs)
     returned = Counter(outputs)
     positions = {key: i for i, key in enumerate(outputs)}
     correlated = [
-        result(sid, positions[key])
+        result(i, positions[key])
         if (
             key is not None
             and submitted[key] == returned[key] == 1
             and (positions[key] >= len(succ_rows) or any(value.strip() for value in key))
         )
-        else uncertain_write(sid)
-        for sid, key in zip(source_ids, inputs, strict=True)
+        else uncertain_write(source_ids[i])
+        for i, key in enumerate(inputs)
     ]
-    # A surplus success cannot disappear just because every input also matched.
-    if any(k not in submitted for k in outputs[:len(succ_rows)]) and not any(
-        r.status == "UNCERTAIN" for r in correlated
-    ):
+    # A surplus possible write cannot disappear just because every input also matched.
+    surplus = any(
+        key not in submitted and (i < len(succ_rows) or conflicting_failure(rows[i], {}))
+        for i, key in enumerate(outputs)
+    )
+    if surplus and not any(r.status == "UNCERTAIN" for r in correlated):
         return [uncertain_write(sid) for sid in source_ids]
     return correlated
 

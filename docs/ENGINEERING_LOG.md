@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-25 | M8.1 Slice 3B.2 closing | Bulk rejection evidence and SQL transaction outcomes
+
+At `b34a9a3` the first focused run had 12 failures and 10 passes. A mocked async job committed parent 901 to SQLite and returned its ID and a positive creation flag with a receipt error in the failed stream. The reopened ledger had no unresolved write. The real SQLAlchemy connector reported A as successful after both a unique constraint and an after-trigger rolled back the transaction. A separate test showed A and a later committed C both claimed the reused key 901.
+
+In `src/gtadx/connectors/yaml_spec.py`, correlation retains the matched input for checking configured result fields. A same-field ID echo can accompany validation failure. A creation claim or unexplained ID requires review. A further regression caught an unmatched conflicting receipt hidden by otherwise complete validation rows. `tests/unit/test_bulk_acknowledgements.py` covers these cases and verified siblings. `tests/unit/test_response_correlation.py` checks the job request sequence, surviving parent, withheld child, restarted ledger, blocked redispatch, approved repair and Undo.
+
+In `src/gtadx/connectors/sql.py` the SQLite driver’s transaction state bounds the provisional results revoked after a native constraint rollback. No extra queries or per-row commits are needed. `tests/unit/test_sql_write_outcomes.py` verifies destination rows, intents, compensation evidence, mappings, children, restart, eligibility and Undo. The baseline already preserved A on ABORT and left a surviving FAIL row uncertain. A deferred foreign key failure at commit and loss of acknowledgement after commit both already propagated out of SQLAlchemy and kept intents dispatching, despite opposite destination outcomes. The tests retain those controls and cover unexpected transaction loss.
+
+`docs/ARCHITECTURE.md` and `docs/FRD.md` v3.20 document the rules. The archived v3.19 matches the baseline Git blob. Windows verification passed with 425 backend tests in 381.98 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks.
+
+Evidence still depends on accurate result field declarations. Native rollback detection is SQLite-specific. Lost commit acknowledgements and historical claims require destination review. Live endpoints and other database engines were not exercised.
+
 ## 2026-12-25 | M8.1 Slice 3B.2 corrective | Rejection evidence and bulk job identity
 
 At `43ec1d1` the focused baseline run had 25 failures and three passes. In `tests/unit/test_response_correlation.py`, a mocked MCP tool and a custom adapter each committed parent 901 to SQLite and reported an error. Neither left an unresolved write on restart. A job response with a boolean ID led to a PUT. The regressions now verify one submission, the surviving parent, an uncertain intent and unresolved compensation entry, no crosswalk or child, and blocked redispatch, resume, previously approved repair and Undo.

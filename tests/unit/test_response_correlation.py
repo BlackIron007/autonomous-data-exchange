@@ -69,6 +69,9 @@ entities:
       poll_path_template: /jobs/{job_id}
       succeeded_results_path_template: /jobs/{job_id}/success
       failed_results_path_template: /jobs/{job_id}/failure
+      result_id_field: destination
+      result_created_field: made
+      result_error_field: error
 """),
             inner_transport=kwargs["inner_transport"],
         )
@@ -105,6 +108,7 @@ entities:
         ("mcp", "solo"),
         ("custom", "solo"),
         ("job", "solo"),
+        ("job", "receipt"),
         ("graphql", "receipt"),
         ("graphql", "validation_text"),
         *((p, "invalid_key") for p in ("openapi", "yaml", "json", "multipart", "graphql")),
@@ -135,6 +139,23 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
 
     def handler(request):
         calls.append(request.method)
+        if protocol == "job" and case == "receipt":
+            if request.method == "POST":
+                requests.append((request.headers.get("Idempotency-Key"), request.content))
+                return httpx.Response(201, json={"id": "work"})
+            if request.method == "PUT":
+                return httpx.Response(204)
+            if request.method == "PATCH":
+                with sqlite3.connect(dst) as db:
+                    db.execute("INSERT INTO parents VALUES ('901','A')")
+                return httpx.Response(200)
+            if request.url.path.endswith("/failure"):
+                return httpx.Response(
+                    200, text="label,destination,made,error\nA,901,true,Receipt failed\n"
+                )
+            if request.url.path.endswith("/success"):
+                return httpx.Response(200, text="label,destination,made\n")
+            return httpx.Response(200, json={"state": "Failed"})
         if protocol == "job" and len(calls) > 1:
             return httpx.Response(429)
         if request.method == "GET":
@@ -295,8 +316,10 @@ async def test_commit_before_reply(tmp_path, monkeypatch, protocol, case):
             assert (rb.state == RunState.ROLLED_BACK) == (not unresolved)
             with sqlite3.connect(dst) as db:
                 assert dict(db.execute("SELECT * FROM parents")) == (records if unresolved else {})
-            first = "tool" if protocol in ("mcp", "custom") else "POST"
-            assert calls == [first] + (["child"] if expected else []) + (
+            submission = ["tool"] if protocol in ("mcp", "custom") else ["POST"]
+            if protocol == "job" and case == "receipt":
+                submission += ["PUT", "PATCH", "GET", "GET", "GET"]
+            assert calls == submission + (["child"] if expected else []) + (
                 [] if unresolved else ["undo", "undo"]
             )
     finally:

@@ -271,6 +271,8 @@ class SQLConnector:
         rows = filtered.to_pylist()
         with self._engine.begin() as conn:
             driver = conn.connection.driver_connection
+            sqlite = driver if isinstance(driver, sqlite3.Connection) else None
+            transaction_start = 0
             create_only = len(table.primary_key.columns) == 1
             if mode == "insert" and conn.dialect.name == "sqlite":
                 # A table-level conflict policy can turn plain INSERT into REPLACE.
@@ -303,7 +305,11 @@ class SQLConnector:
                         )
                     )
                     continue
-                before = driver.total_changes if isinstance(driver, sqlite3.Connection) else None
+                # SQLite can end the native transaction while SQLAlchemy's outer
+                # context remains open. The next DML then starts a new one.
+                if sqlite is not None and not sqlite.in_transaction:
+                    transaction_start = len(results)
+                before = sqlite.total_changes if sqlite is not None else None
                 try:
                     if mode == "insert":
                         res = conn.execute(table.insert().values(**row))
@@ -350,21 +356,41 @@ class SQLConnector:
                             )
                         )
                 except sa.exc.IntegrityError as exc:
-                    # Even a constraint error can follow a write (e.g. an AFTER
-                    # trigger raising FAIL). Require an unchanged connection counter.
-                    if (
-                        before is not None and isinstance(exc.orig, sqlite3.IntegrityError)
-                        and not exc.connection_invalidated and driver.total_changes == before
-                    ):
-                        results.append(
-                            WriteOperationResult(
-                                source_id=src_id, status="REJECTED",
-                                evidence=WriteEvidence.NOT_APPLIED, error=str(exc.orig),
-                            )
-                        )
-                    else:
+                    if exc.connection_invalidated or conn.invalidated:
+                        raise
+                    if sqlite is None:
                         results.append(uncertain_write(src_id))
+                        continue
+                    # FAIL in an AFTER trigger can leave a write behind. Only a
+                    # native constraint with no changes proves non-application.
+                    code = getattr(exc.orig, "sqlite_errorcode", 0)
+                    if (
+                        not isinstance(exc.orig, sqlite3.IntegrityError)
+                        or (code & 0xFF) != sqlite3.SQLITE_CONSTRAINT
+                        or sqlite.total_changes != before
+                    ):
+                        if not sqlite.in_transaction:
+                            raise
+                        results.append(uncertain_write(src_id))
+                        continue
+                    # ABORT leaves the transaction open. ROLLBACK also undoes
+                    # earlier statements, whose provisional keys may be reused.
+                    if not sqlite.in_transaction:
+                        for i in range(transaction_start, len(results)):
+                            results[i] = WriteOperationResult(
+                                source_id=results[i].source_id, status="REJECTED",
+                                evidence=WriteEvidence.NOT_APPLIED,
+                                error="SQL transaction rolled back",
+                            )
+                    results.append(
+                        WriteOperationResult(
+                            source_id=src_id, status="REJECTED",
+                            evidence=WriteEvidence.NOT_APPLIED, error=str(exc.orig),
+                        )
+                    )
                 except Exception:
+                    if conn.invalidated or (sqlite is not None and not sqlite.in_transaction):
+                        raise
                     results.append(uncertain_write(src_id))
         return results
 
