@@ -111,6 +111,52 @@ def uncertain_write(source_id: str) -> WriteOperationResult:
     return WriteOperationResult(source_id=source_id, status="UNCERTAIN")
 
 
+def check_atomic_results(
+    expected: dict[str, tuple[str, ...]], results: object,
+) -> dict[str, list[WriteOperationResult]]:
+    """An atomic receipt proves one outcome for the entire submitted set."""
+    def unresolved() -> dict[str, list[WriteOperationResult]]:
+        return {e: [uncertain_write(s) for s in ids] for e, ids in expected.items()}
+
+    if not isinstance(results, dict) or results.keys() != expected.keys():
+        return unresolved()
+    checked = {}
+    outcomes = set()
+    for entity, ids in expected.items():
+        rows = results[entity]
+        if not isinstance(rows, list) or len(rows) != len(ids):
+            return unresolved()
+        by_id = {}
+        for row in rows:
+            if not isinstance(row, WriteOperationResult) or not isinstance(row.source_id, str):
+                return unresolved()
+            code = row.status_code
+            if code is not None and type(code) is not int:
+                return unresolved()
+            row = row.classify()
+            if row.status == "SUCCEEDED":
+                if (
+                    not isinstance(row.target_id, str) or row.error or row.retryable
+                    or row.evidence != WriteEvidence.UNKNOWN
+                    or (code is not None and not 200 <= code < 300)
+                ):
+                    return unresolved()
+            elif row.status == "REJECTED":
+                if (
+                    row.target_id is not None or row.effect != WriteEffect.UNKNOWN
+                    or row.created_payload or (code is not None and not 400 <= code < 500)
+                ):
+                    return unresolved()
+            else:
+                return unresolved()
+            outcomes.add(row.status)
+            by_id[row.source_id] = row
+        if len(by_id) != len(ids) or by_id.keys() != set(ids) or len(outcomes) > 1:
+            return unresolved()
+        checked[entity] = [by_id[sid] for sid in ids]
+    return checked
+
+
 def check_write_results(
     batch: pa.Table, results: list[WriteOperationResult], source_id_field: str = "__source_id"
 ) -> list[WriteOperationResult]:

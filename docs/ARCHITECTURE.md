@@ -97,7 +97,7 @@ Readers open a snapshot without taking the writer lock. Separate updates to the 
 
 ### Write evidence and automatic Undo
 
-Standard migration inserts and upserts use one SQLite `write_intents` row per canonical input. The primary key combines run ID, source entity, destination entity, logical operation (`migration`) and source ID. Order, batch boundaries, retries and the connector's choice of route do not change this key. Aliases share the canonical write. The table stores only the key and status. Other operations can use distinct scopes.
+Standard migration inserts, upserts and atomic graph writes use one SQLite `write_intents` row per canonical input. The primary key combines run ID, source entity, destination entity, logical operation (`migration`) and source ID. Order, batch boundaries, retries and the connector's choice of route do not change this key. Aliases share the canonical write. Grouped rows also carry two digests. Other operations can use distinct scopes.
 
 | Boundary | Durable evidence |
 | --- | --- |
@@ -105,6 +105,16 @@ Standard migration inserts and upserts use one SQLite `write_intents` row per ca
 | During dispatch | No SQLite transaction spans network I/O. `DISPATCHING` means the destination may have changed. A crash before the first call, during a lookup or between subrequests can conservatively hold the entire batch for review. |
 | After a response | `settle_write` verifies coverage and commits claims, conflict revocations, compensation entries, alias mappings, record states and intent outcomes together. A failed publication leaves the prior evidence intact. Progress events and checkpoints follow the commit. |
 | After an exception | Only explicit confirmation covering every submitted ID can mark the batch `REJECTED`. Otherwise interruption, cancellation and lost responses leave `DISPATCHING` in place. No timeout or age threshold clears it. |
+
+**Atomic graph execution**
+
+The planner emits one atomic phase per required cycle. `WriteGroup` binds its entity batches to the existing migration intents. The run and a hash of sorted destination entity names identify the group. A second hash covers sorted scopes, canonical IDs, alias sets and transformed rows. Both columns are nullable for existing ledgers. The partial group index supports lookup on restart. Intent storage contains no row bodies.
+
+Before execution the runner checks that prior groups still occur in the plan. `begin_group` compares all persisted members and their common digest in one SQLite write transaction. A matching success with published canonical keys and record states skips the connector and contributes to reconciliation. A proven refusal permits only the identical group to reopen. A changed group enters review, even after a refusal with an empty compensation log. Individual dispatch, settlement and repair cannot split grouped intents.
+
+The connector receives one request for the group after registration commits. OData checks changeset content IDs and recognizes an unnumbered MIME refusal. The declarative composite adapter requires a matching graph ID, an explicit outcome and consistent reference responses. An explicit rollback may end processing early. A success claim in a rollback receipt requires review.
+
+`settle_group` validates exact entity and canonical ID coverage, including IDs repeated across entities. All members must have verified keys or all must have positive refusal evidence. The shared claim checks run before any mappings are published. Uncertainty or a disputed creation holds every member. A single commit covers all claims, compensation entries, crosswalks, aliases, record states and intents. A failed commit leaves the original dispatch evidence intact. Only after commit may the runner checkpoint and release dependents.
 
 `SUCCEEDED` records acknowledgement. The compensation log remains authoritative for creation evidence and later disputes. Only a `REJECTED` result with reliable `NOT_APPLIED` evidence can skip the compensation log and enter normal repair. `WriteOperationResult.classify` runs at construction, during dispatch checks and again before the ledger selects entries. This catches copies and assignments that bypass model validation. An unproven rejection becomes `UNCERTAIN`, loses any key and creation claim, and receives an `UNRESOLVED` entry in the settlement transaction. A verified prefix can settle independently of an ambiguous suffix. If the dispatcher raises without proof of refusal the full batch stays under review.
 
@@ -135,7 +145,7 @@ Resume checks outstanding intents alongside unresolved log entries. An outstandi
 
 Correlation identifies the submitted input. Acknowledgement describes fulfillment. A destination key links the input to a resource, and the effect records whether that resource was created. These checks are independent. The shared `WriteOperationResult` classifier runs on construction and when matching results, including completed prefixes and combined responses.
 
-| Evidence | Publication and recovery |
+| Standard write evidence | Publication and recovery |
 | --- | --- |
 | HTTP 202 without verified completion, 3xx write response, 408, server error or explicit uncertainty | Keep `UNCERTAIN`, discard any apparent key and creation claim, and persist `UNRESOLVED`. A job ID cannot identify a completed record. |
 | Confirmed fulfillment without a verified key, including a bodyless 204 insert | Keep the intent `SUCCEEDED` and log `UNKNOWN` with an empty target ID. Quarantine the record for review. A partial SQLite index includes these writes in resume and repair checks. |
@@ -148,7 +158,7 @@ HTTP adapters accept nonblank string or integer resource keys. YAML insert and u
 
 The shared HTTP request helper overrides redirect following for each write, including a send after credential refresh. A 303 cannot turn a receipt GET into a mutation result. A 307 or 308 cannot replay the request body. A write redirect requires reconciliation. Configure the canonical destination URL directly. The existing guarded client follows read redirects with SSRF checks on each hop. GraphQL introspection, queries and YAML read operations can explicitly identify reads even when using POST. Retry eligibility and read semantics are separate.
 
-OData indexes JSON responses by request ID and multipart responses by Content-ID. The MIME parser unwraps nested changesets and checks header consistency. For multiple operations the complete ID set must match exactly once before results are put in request order. An omitted ID is acceptable for a single reply to one operation, with no creation claim from the missing ID. An explicit mismatch, mixed acceptance and refusal, or ambiguous status holds the group for review. A single unnumbered multipart changeset refusal or complete correlated rejection can still support atomic bisection. Creation evidence separately requires a matching ID, HTTP 201 and all key components.
+OData indexes JSON responses by request ID and multipart responses by Content-ID. The MIME parser unwraps nested changesets and checks header consistency. For multiple operations the complete ID set must match exactly once before results are put in request order. A standard single-operation reply may omit its ID without proving creation. Graph successes require explicit IDs. An explicit mismatch, mixed acceptance and refusal, or ambiguous status holds the group for review. A single unnumbered multipart changeset refusal or complete correlated rejection can support bisection of standard batches. Required cycles stay intact. Creation evidence separately requires a matching ID, HTTP 201 and all key components.
 
 GraphQL treats parse or validation errors with explicit request error codes, absent data and no execution paths as pre-execution refusals. Payload errors require a trusted set of non-application codes for that entity and mode. Only configured mutations request the code field. Every error must match, with no object, execution error or prior ambiguous send. A message and field path alone can also describe a failed receipt after commit. An execution error can follow a commit, including a failure reading a nested resource ID. Its path identifies the affected mutation alias. Other aliases with reliable results can settle independently. Missing objects or keys, contradictory replies and null payloads require review. Errors that cannot be attributed safely hold the batch. A verified sibling key alone supplies no creation evidence.
 
@@ -176,7 +186,7 @@ The API and runner use the same preflight over pending entries. Each cycle patch
 
 Recovery still requires the correct destination and connector. The ledger cannot detect later key reuse, restore prior field values or make a remote commit and a local checkpoint atomic. Review external side effects and uncertain acknowledgements using the destination's audit history or backups.
 
-The intent ledger assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Graph writes, separate relationship patches, repairs and dependent replay still lack their own pre-dispatch intent. Inaccurate refusal or replay declarations, expired key retention and interrupted subrequests remain risks. Additional execution paths and a manual resolution interface are separate work.
+The intent ledger assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Earlier graph submissions without durable evidence cannot be reconstructed. Separate relationship patches, repairs and dependent replay still lack their own pre-dispatch intent. Inaccurate refusal or replay declarations, expired key retention and interrupted subrequests remain risks. Additional execution paths and a manual resolution interface are separate work.
 
 ## 4. Security, Multi-Session Isolation & Zero-Data-Retention Posture
 

@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-25 | M8.1 Slice 3C.1 | Durable atomic graph execution
+
+At `2f17291` all 11 initial runner regressions failed. A timeout or cancellation after two SQLite inserts left both destination rows in place while Undo reported `ROLLED_BACK`. Aborting record publication for B left A marked successful. Reopening a successful run produced a second graph call after the child write. The adapter regressions then exposed nine failures in twelve cases, including a mismatched graph envelope and conflicting changeset evidence.
+
+In `src/gtadx/engine/state.py`, two nullable digests and a partial index extend the existing write intents. Registration commits all canonical members before dispatch. Grouped and standard settlement share claim checks and publication helpers. `engine/runner.py` checks the plan and transformed inputs on restart, reuses completed groups and holds dependents after unsafe outcomes. `engine/self_heal.py` excludes grouped rows from individual repair and checks unresolved parents before dependent replay.
+
+`connectors/base.py` checks entity-scoped coverage and a single consistent outcome. `connectors/odata.py` and `connectors/yaml_spec.py` retain protocol evidence for verified rollback and reject contradictory acknowledgements. `tests/unit/test_graph_intent.py` exercises separate SQLite files, process exits on both sides of the remote commit, cancellation, failed registration and settlement, repair, dependent release, restart and Undo. `tests/unit/test_graph_receipts.py` covers protocol envelopes and correlation. The v3.20 archive matches the baseline blob. `docs/FRD.md` v3.21 and `docs/ARCHITECTURE.md` describe the boundaries.
+
+Windows verification passed with 64 focused tests, 460 backend tests in 405.66 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks.
+
+The ledger still requires one active owner and retained SQLite storage. Interrupted calls require destination review even if the process stopped before sending. A legacy graph with no recorded evidence cannot be reconstructed. Tests used local databases and simulated protocol responses. No deployment changes were needed.
+
 ## 2026-12-25 | M8.1 Slice 3B.2 closing | Bulk rejection evidence and SQL transaction outcomes
 
 At `b34a9a3` the first focused run had 12 failures and 10 passes. A mocked async job committed parent 901 to SQLite and returned its ID and a positive creation flag with a receipt error in the failed stream. The reopened ledger had no unresolved write. The real SQLAlchemy connector reported A as successful after both a unique constraint and an after-trigger rolled back the transaction. A separate test showed A and a later committed C both claimed the reused key 901.

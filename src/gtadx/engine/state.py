@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -15,7 +16,12 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from gtadx.connectors.base import WriteEffect, WriteOperationResult, uncertain_write
+from gtadx.connectors.base import (
+    WriteEffect,
+    WriteOperationResult,
+    check_atomic_results,
+    uncertain_write,
+)
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState
 
@@ -33,6 +39,64 @@ class WriteIntent:
     @property
     def scope(self) -> tuple[str, str, str, str]:
         return self.run_id, self.source_entity, self.target_entity, self.operation
+
+
+@dataclass(frozen=True)
+class WriteBatch:
+    """The canonical inputs and lineage needed to publish one entity's results."""
+
+    intent: WriteIntent
+    payloads: dict[str, dict[str, Any]]
+    aliases: dict[str, list[str]]
+
+
+@dataclass(frozen=True)
+class WriteGroup:
+    """One atomic operation, independent of traversal, chunk and response order."""
+
+    batches: tuple[WriteBatch, ...]
+
+    @staticmethod
+    def identity(entities: Iterable[str]) -> str:
+        return hashlib.sha256(json.dumps(sorted(entities)).encode()).hexdigest()
+
+    @property
+    def group_id(self) -> str:
+        return self.identity(b.intent.target_entity for b in self.batches)
+
+    @property
+    def run_id(self) -> str:
+        return self.batches[0].intent.run_id
+
+    def digest(self) -> str:
+        digest = hashlib.sha256()
+        targets: set[str] = set()
+        seen: set[tuple[str, str]] = set()
+        for batch in sorted(self.batches, key=lambda b: b.intent.scope):
+            intent = batch.intent
+            if (
+                intent.run_id != self.run_id or intent.target_entity in targets
+                or len(intent.source_ids) != len(batch.payloads)
+                or set(intent.source_ids) != batch.payloads.keys()
+            ):
+                raise ValueError("Invalid atomic membership")
+            targets.add(intent.target_entity)
+            digest.update(json.dumps(intent.scope).encode())
+            for sid in sorted(intent.source_ids):
+                aliases = sorted(set(batch.aliases.get(sid, [])) | {sid})
+                for alias in aliases:
+                    key = (intent.source_entity, alias)
+                    if key in seen:
+                        raise ValueError("Overlapping atomic membership")
+                    seen.add(key)
+                row = batch.payloads[sid]
+                if not sid.strip() or str(row["__source_id"]) != sid:
+                    raise ValueError("Invalid atomic source ID")
+                digest.update(json.dumps(
+                    [sid, aliases, row], sort_keys=True,
+                    default=lambda v: [type(v).__name__, str(v)],
+                ).encode())
+        return digest.hexdigest()
 
 
 class RecordStatus(StrEnum):
@@ -267,6 +331,14 @@ class StateStore:
                 self.conn.execute(
                     "ALTER TABLE pipeline_runs ADD COLUMN error_detail_json TEXT"
                 )
+            columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(write_intents)")}
+            for column in ("group_id", "group_digest"):
+                if column not in columns:
+                    self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
+            self.conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_write_group ON write_intents(run_id, group_id)
+                   WHERE group_id IS NOT NULL"""
+            )
             self.conn.commit()
             self._upgrade_creation_claims()
 
@@ -940,15 +1012,114 @@ class StateStore:
     def begin_write(self, intent: WriteIntent) -> None:
         """Commit eligibility before I/O. Only a confirmed rejection can be reopened."""
         with self._lock, self.conn:
-            cursor = self.conn.executemany(
-                """INSERT INTO write_intents
-                   (run_id, source_entity, target_entity, operation, source_id, status)
-                   VALUES (?, ?, ?, ?, ?, 'DISPATCHING')
-                   ON CONFLICT DO UPDATE SET status='DISPATCHING' WHERE status='REJECTED'""",
-                ((*intent.scope, sid) for sid in intent.source_ids),
+            self._begin_write(intent)
+
+    def _begin_write(
+        self, intent: WriteIntent, group_id: str | None = None, digest: str | None = None,
+    ) -> None:
+        cursor = self.conn.executemany(
+            """INSERT INTO write_intents
+               (run_id, source_entity, target_entity, operation, source_id, status,
+                group_id, group_digest)
+               VALUES (?, ?, ?, ?, ?, 'DISPATCHING', ?, ?)
+               ON CONFLICT DO UPDATE SET status='DISPATCHING' WHERE status='REJECTED'
+                 AND group_id IS excluded.group_id AND group_digest IS excluded.group_digest""",
+            ((*intent.scope, sid, group_id, digest) for sid in intent.source_ids),
+        )
+        if cursor.rowcount != len(intent.source_ids):
+            raise RuntimeError("Existing write evidence prevents dispatch. Review history.")
+
+    def check_write_groups(self, run_id: str, planned: set[str]) -> None:
+        """Detect a dropped or repartitioned group before any replacement wave can run."""
+        with self._lock, self.conn:
+            previous = {r[0] for r in self.conn.execute(
+                """SELECT DISTINCT group_id FROM write_intents
+                   WHERE run_id=? AND group_id IS NOT NULL""", (run_id,),
+            )}
+            missing = previous - planned
+            if missing:
+                self.conn.executemany(
+                    """UPDATE write_intents SET status='UNCERTAIN'
+                       WHERE run_id=? AND group_id=?""", ((run_id, g) for g in missing),
+                )
+        if missing:
+            raise RuntimeError("Atomic membership changed. Review destination history.")
+
+    def begin_group(self, group: WriteGroup) -> bool:
+        """Register every member or reuse a fully published identical group."""
+        group_id, digest = group.group_id, group.digest()
+        members = {
+            (b.intent.source_entity, b.intent.target_entity, b.intent.operation, sid)
+            for b in group.batches for sid in b.intent.source_ids
+        }
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            rows = self.conn.execute(
+                """SELECT i.source_entity, i.target_entity, i.operation, i.source_id,
+                          i.status, i.group_digest, k.target_id AS published
+                   FROM write_intents i
+                   LEFT JOIN record_states r ON r.run_id=i.run_id AND r.entity=i.source_entity
+                     AND r.source_id=i.source_id AND r.status='SUCCEEDED'
+                   LEFT JOIN key_map k ON k.run_id=i.run_id AND k.source_entity=i.source_entity
+                     AND k.source_id=i.source_id AND k.target_entity=i.target_entity
+                     AND k.target_id=r.target_id AND k.is_canonical=1
+                   WHERE i.run_id=? AND i.group_id=?""",
+                (group.run_id, group_id),
+            ).fetchall()
+            if not rows:
+                # An older installation may have published records without intents.
+                for batch in group.batches:
+                    if self.conn.execute(
+                        """SELECT 1 FROM record_states WHERE run_id=? AND entity=?
+                           AND status IN ('SUCCEEDED','COMPENSATED') LIMIT 1""",
+                        (group.run_id, batch.intent.source_entity),
+                    ).fetchone():
+                        raise RuntimeError("Existing records prevent atomic dispatch.")
+            elif any(r["status"] in {"DISPATCHING", "UNCERTAIN"} for r in rows):
+                raise RuntimeError("Existing write evidence prevents atomic dispatch.")
+
+            matches = (
+                {r[:4] for r in rows} == members and all(r["group_digest"] == digest for r in rows)
             )
-            if cursor.rowcount != len(intent.source_ids):
-                raise RuntimeError("Existing write evidence prevents dispatch. Review history.")
+            if not rows or (matches and all(r["status"] == "REJECTED" for r in rows)):
+                for batch in group.batches:
+                    self._begin_write(batch.intent, group_id, digest)
+                return bool(members)
+            if matches and all(r["status"] == "SUCCEEDED" and r["published"] for r in rows):
+                return False
+
+            # Commit the review hold before raising so reopening cannot bypass it.
+            self.conn.execute(
+                """UPDATE write_intents SET status='UNCERTAIN'
+                   WHERE run_id=? AND group_id=?""", (group.run_id, group_id),
+            )
+        raise RuntimeError("Atomic membership or payload changed. Review destination history.")
+
+    def settle_group(
+        self, group: WriteGroup, results: object,
+    ) -> dict[str, list[WriteOperationResult]]:
+        """Only a complete, consistent atomic response can publish any member's key."""
+        expected = {b.intent.target_entity: b.intent.source_ids for b in group.batches}
+        checked = check_atomic_results(expected, results)
+        group_id, digest = group.group_id, group.digest()
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            count = self.conn.execute(
+                """SELECT COUNT(*) FROM write_intents WHERE run_id=? AND group_id=?""",
+                (group.run_id, group_id),
+            ).fetchone()[0]
+            if count != sum(map(len, expected.values())):
+                raise RuntimeError("Incomplete atomic settlement")
+            for entity in expected:
+                checked[entity] = self._append_write_results(group.run_id, entity, checked[entity])
+            # A disputed creation discovered in the ledger also holds the entire group.
+            if any(r.status == "UNCERTAIN" for rows in checked.values() for r in rows):
+                checked = check_atomic_results(expected, None)
+            for batch in group.batches:
+                self._publish_write(
+                    batch, checked[batch.intent.target_entity], group_id=group_id, digest=digest,
+                )
+        return checked
 
     def settle_write(
         self,
@@ -967,41 +1138,56 @@ class StateStore:
         with self._lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             checked = self._append_write_results(intent.run_id, intent.target_entity, results)
-            mappings = []
-            records = []
-            for result in checked:
-                sid = result.source_id
-                payload = payloads[sid]
-                record: dict[str, Any] = {
-                    "run_id": intent.run_id, "entity": intent.source_entity, "source_id": sid,
-                }
-                if result.status == "SUCCEEDED" and result.target_id is not None:
-                    mappings.append((
-                        intent.source_entity, aliases.get(sid, [sid]), sid,
-                        intent.target_entity, result.target_id,
-                    ))
-                    record.update(status=RecordStatus.SUCCEEDED, target_id=result.target_id)
-                    if compact_fields is not None:
-                        payload = {field: payload.get(field) for field in compact_fields}
-                else:
-                    record.update(status=RecordStatus.QUARANTINED, error_message=result.error)
-                records.append({**record, "payload": payload})
-            self._put_key_mappings_bulk(run_id=intent.run_id, entries=mappings)
-            self._set_record_states_bulk(records)
-            self._finish_write(intent, ((r.status, r.source_id) for r in checked))
+            self._publish_write(WriteBatch(intent, payloads, aliases), checked, compact_fields)
         return checked
+
+    def _publish_write(
+        self, batch: WriteBatch, checked: list[WriteOperationResult],
+        compact_fields: list[str] | None = None, *,
+        group_id: str | None = None, digest: str | None = None,
+    ) -> None:
+        intent, payloads, aliases = batch.intent, batch.payloads, batch.aliases
+        mappings = []
+        records = []
+        for result in checked:
+            sid = result.source_id
+            payload = payloads[sid]
+            record: dict[str, Any] = {
+                "run_id": intent.run_id, "entity": intent.source_entity, "source_id": sid,
+            }
+            if result.status == "SUCCEEDED" and result.target_id is not None:
+                source_ids = aliases.get(sid, [sid])
+                if group_id is not None and sid not in source_ids:
+                    source_ids = [sid, *source_ids]
+                mappings.append((
+                    intent.source_entity, source_ids, sid,
+                    intent.target_entity, result.target_id,
+                ))
+                record.update(status=RecordStatus.SUCCEEDED, target_id=result.target_id)
+                if compact_fields is not None:
+                    payload = {field: payload.get(field) for field in compact_fields}
+            else:
+                record.update(status=RecordStatus.QUARANTINED, error_message=result.error)
+            records.append({**record, "payload": payload})
+        self._put_key_mappings_bulk(run_id=intent.run_id, entries=mappings)
+        self._set_record_states_bulk(records)
+        self._finish_write(intent, ((r.status, r.source_id) for r in checked), group_id, digest)
 
     def reject_write(self, intent: WriteIntent) -> None:
         """A confirmed whole-dispatch refusal can resume without row-level repair."""
         with self._lock, self.conn:
             self._finish_write(intent, (("REJECTED", sid) for sid in intent.source_ids))
 
-    def _finish_write(self, intent: WriteIntent, outcomes: Iterable[tuple[str, str]]) -> None:
+    def _finish_write(
+        self, intent: WriteIntent, outcomes: Iterable[tuple[str, str]],
+        group_id: str | None = None, digest: str | None = None,
+    ) -> None:
         cursor = self.conn.executemany(
             """UPDATE write_intents SET status=?
                WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
-                 AND source_id=? AND status='DISPATCHING'""",
-            ((status, *intent.scope, sid) for status, sid in outcomes),
+                 AND source_id=? AND status='DISPATCHING'
+                 AND group_id IS ? AND group_digest IS ?""",
+            ((status, *intent.scope, sid, group_id, digest) for status, sid in outcomes),
         )
         if cursor.rowcount != len(intent.source_ids):
             raise RuntimeError("Write intent no longer eligible for settlement")
@@ -1018,9 +1204,19 @@ class StateStore:
         with self._lock, self.conn:
             self.conn.execute("BEGIN")
             entries = self.get_applied_wal_reverse(run_id)
-            return entries, rollback_blocker(entries, self.dispatching_count(run_id))
+            blocker = rollback_blocker(entries, self.dispatching_count(run_id))
+            if blocker is None:
+                # A membership conflict can survive even a previously empty refusal.
+                uncertain = self.conn.execute(
+                    """SELECT COUNT(*) FROM write_intents WHERE run_id=?
+                       AND group_id IS NOT NULL AND status='UNCERTAIN'""", (run_id,),
+                ).fetchone()[0]
+                blocker = rollback_blocker(entries, uncertain)
+            return entries, blocker
 
-    def unresolved_writes(self, run_id: str) -> set[tuple[str, str]]:
+    def unresolved_writes(
+        self, run_id: str, *, for_repair: bool = False,
+    ) -> set[tuple[str, str]]:
         """Return target entity and canonical source ID pairs requiring manual review."""
         with self._lock:
             return {
@@ -1033,8 +1229,11 @@ class StateStore:
                        WHERE run_id=? AND action='UNKNOWN' AND target_id='' AND status='APPLIED'
                        UNION ALL
                        SELECT target_entity, source_id FROM write_intents
-                       WHERE run_id=? AND status='DISPATCHING'""",
-                    (run_id, run_id, run_id),
+                       WHERE run_id=? AND status='DISPATCHING'
+                       UNION ALL
+                       SELECT target_entity, source_id FROM write_intents
+                       WHERE run_id=? AND group_id IS NOT NULL AND (status='UNCERTAIN' OR ?)""",
+                    (run_id, run_id, run_id, run_id, for_repair),
                 )
             }
 

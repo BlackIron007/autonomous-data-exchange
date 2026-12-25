@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, StrictBool
 
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
+    BatchAtomicFailureError,
     BatchRetryableError,
     BulkJobFailedError,
     CompensateBatchResult,
@@ -29,6 +30,8 @@ from gtadx.connectors.base import (
     WriteEffect,
     WriteEvidence,
     WriteOperationResult,
+    ambiguous_write_status,
+    check_atomic_results,
     destination_id,
     filter_writable_batch_columns,
     http_create_effect,
@@ -362,7 +365,10 @@ class YAMLSpecConnector:
         composite_reqs: list[dict[str, Any]] = []
         meta_by_ref: dict[str, tuple[str, str, str]] = {}
 
-        counter = 0
+        if sum(map(len, rows_by_ent.values())) > cg.max_subrequests:
+            raise BatchAtomicFailureError(
+                "Atomic request exceeds configured capacity", evidence=WriteEvidence.NOT_APPLIED,
+            )
         for ent in cluster_entities:
             ent_spec = self.spec.entities[ent]
             if ent_spec.insert is None:
@@ -370,9 +376,12 @@ class YAMLSpecConnector:
             emap = mapping.by_target(ent)
             src_ent = emap.source_entity if emap else ent
             for row in rows_by_ent.get(ent, []):
-                counter += 1
                 sid = str(row.get("__source_id", ""))
                 ref_id = f"{cg.reference_prefix}{ent}_{sid}"
+                if ref_id in meta_by_ref:
+                    raise BatchAtomicFailureError(
+                        "Duplicate graph reference", evidence=WriteEvidence.NOT_APPLIED,
+                    )
                 ref_lookup[(src_ent, sid)] = ref_id
                 meta_by_ref[ref_id] = (ent, sid, ent_spec.primary_key)
 
@@ -409,44 +418,72 @@ class YAMLSpecConnector:
         )
         resp.raise_for_status()
         payload = resp.json()
-        results_by_ent: dict[str, list[WriteOperationResult]] = {e: [] for e in cluster_entities}
-        for graph in payload.get("graphs", []):
-            if not graph.get("isSuccessful", True):
-                err_txt = json.dumps(graph.get("graphResponse", {}), default=str)
-                for ref_id, (ent, sid, _) in meta_by_ref.items():
-                    if graph.get("isSuccessful") is not False:
-                        results_by_ent[ent].append(uncertain_write(sid))
-                        continue
-                    results_by_ent[ent].append(
-                        WriteOperationResult(
-                            source_id=sid,
-                            status="REJECTED",
-                            evidence=WriteEvidence.NOT_APPLIED,
-                            status_code=422,
-                            error=f"Composite graph rollback ({ref_id}): {err_txt}",
-                        )
-                    )
+        expected = {
+            e: tuple(str(row["__source_id"]) for row in rows_by_ent.get(e, []))
+            for e in cluster_entities
+        }
+        graphs = payload.get("graphs") if isinstance(payload, dict) else None
+        if (
+            not isinstance(graphs, list) or len(graphs) != 1 or not isinstance(graphs[0], dict)
+            or graphs[0].get("graphId") != "g0" or ambiguous_write_status(resp.status_code)
+            or type(graphs[0].get("isSuccessful")) is not bool
+        ):
+            return check_atomic_results(expected, None)
+
+        graph = graphs[0]
+        success = graph["isSuccessful"]
+        response = graph.get("graphResponse", {})
+        items = response.get("compositeResponse", []) if isinstance(response, dict) else None
+        if not isinstance(items, list) or (success and (
+            payload.get("errors") or graph.get("errors") or response.get("errors")
+        )):
+            return check_atomic_results(expected, None)
+        results: dict[str, list[WriteOperationResult]] = {e: [] for e in cluster_entities}
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                return check_atomic_results(expected, None)
+            ref = item.get("referenceId")
+            sc = item.get("httpStatusCode")
+            if (
+                not isinstance(ref, str) or ref not in meta_by_ref or ref in seen
+                or type(sc) is not int or ambiguous_write_status(sc) or sc == 429
+            ):
+                return check_atomic_results(expected, None)
+            seen.add(ref)
+            ent, sid, pk = meta_by_ref[ref]
+            body = item.get("body")
+            if not success:
+                details = body if isinstance(body, list) else [body]
+                if not 400 <= sc < 500 or any(
+                    isinstance(detail, dict) and (
+                        detail.get("success") or detail.get("created")
+                        or pk in detail or "id" in detail
+                    ) for detail in details
+                ):
+                    return check_atomic_results(expected, None)
                 continue
-            for item in graph.get("graphResponse", {}).get("compositeResponse", []):
-                ref_id = str(item.get("referenceId", ""))
-                ent, sid, pk = meta_by_ref[ref_id]
-                sc = int(item.get("httpStatusCode", 200))
-                body = item.get("body") or {}
-                if 200 <= sc < 300:
-                    minted = body.get(pk, body.get("id"))
-                    results_by_ent[ent].append(
-                        WriteOperationResult(
-                            source_id=sid,
-                            target_id=destination_id(minted),
-                            effect=http_create_effect(sc, minted),
-                            status="SUCCEEDED",
-                            status_code=sc,
-                            created_payload=body if isinstance(body, dict) else {},
-                        )
-                    )
-                else:
-                    results_by_ent[ent].append(uncertain_write(sid))
-        return results_by_ent
+            if (
+                not 200 <= sc < 300 or not isinstance(body, dict)
+                or body.get("success", True) is not True or body.get("errors") or body.get("error")
+                or (sc == 201 and body.get("created", True) is not True)
+                or (pk in body and "id" in body and body[pk] != body["id"])
+            ):
+                return check_atomic_results(expected, None)
+            minted = body.get(pk, body.get("id"))
+            results[ent].append(WriteOperationResult(
+                source_id=sid, target_id=destination_id(minted),
+                effect=http_create_effect(sc, minted), status="SUCCEEDED",
+                status_code=sc, created_payload=body,
+            ))
+        if not success:
+            # The matching envelope proves rollback even if processing stopped early.
+            for ent, sid, _ in meta_by_ref.values():
+                results[ent].append(WriteOperationResult(
+                    source_id=sid, status="REJECTED", evidence=WriteEvidence.NOT_APPLIED,
+                    status_code=422, error="Atomic graph rolled back.",
+                ))
+        return check_atomic_results(expected, results)
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.spec.auth_profile is not None:

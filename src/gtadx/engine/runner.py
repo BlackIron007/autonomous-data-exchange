@@ -20,14 +20,16 @@ from pydantic import BaseModel, Field
 
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import (
+    BatchAtomicFailureError,
     BulkJobFailedError,
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
     WriteDispatchError,
+    WriteEvidence,
+    WriteOperationResult,
     call_compensate_batch,
     call_inspect_side_effects,
-    check_write_results,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
@@ -36,7 +38,14 @@ from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
-from gtadx.engine.state import RecordStatus, StateStore, WALAction, WriteIntent
+from gtadx.engine.state import (
+    RecordStatus,
+    StateStore,
+    WALAction,
+    WriteBatch,
+    WriteGroup,
+    WriteIntent,
+)
 from gtadx.engine.transform import (
     DuckDBTransformer,
     _mask_pii_fields,
@@ -1639,6 +1648,11 @@ class MigrationRunner:
             exec_done_lock = asyncio.Lock()
             exec_progress_state = {"done": 0, "rows": 0}
             wave_sem = asyncio.Semaphore(4)
+            held_graph_entities: set[str] = set()
+            self.state.check_write_groups(active_run_id, {
+                WriteGroup.identity(p.cluster_entities) for p in plan.phases
+                if p.mode == "atomic_graph"
+            })
 
             async def _enrich_parent_alt_fk_maps(
                 *,
@@ -1812,7 +1826,7 @@ class MigrationRunner:
                             parent_status = parent_status_maps.get(psrc, {}).get(
                                 resolved_parent_golden
                             )
-                            if parent_status in {
+                            if fk.target_entity in held_graph_entities or parent_status in {
                                 RecordStatus.QUARANTINED,
                                 RecordStatus.BLOCKED_ON_PARENT,
                                 RecordStatus.REJECTED,
@@ -1820,7 +1834,7 @@ class MigrationRunner:
                                 blocked_reason = (
                                     f"Blocked on parent {fk.target_entity} "
                                     f"(source_id={resolved_parent_golden}, "
-                                    f"status={parent_status.value})"
+                                    f"status={parent_status or 'unresolved'})"
                                 )
                                 break
                             target_parent_id = parent_target_maps.get(psrc, {}).get(
@@ -1937,16 +1951,27 @@ class MigrationRunner:
                     )
 
             async def _run_atomic_phase(phase: WritePhase) -> None:
+                # A later required cycle cannot be split to bypass an unsafe parent.
+                if any(
+                    dep in held_graph_entities or (
+                        (parent := mapping.by_target(dep)) is not None
+                        and quarantined_or_blocked_counts[parent.source_entity]
+                    )
+                    for dep in phase.depends_on_entities
+                ):
+                    held_graph_entities.update(phase.cluster_entities)
+                    return
                 cluster_fn = getattr(target, "write_atomic_graph_cluster", None)
                 if not callable(cluster_fn):
                     raise RuntimeError(
                         f"Target lacks write_atomic_graph_cluster for {phase.cluster_entities}"
                     )
                 cluster_batches: dict[str, pa.Table] = {}
+                members = []
                 for ent in phase.cluster_entities:
                     emap = mapping.by_target(ent)
                     if emap is None:
-                        continue
+                        raise ValueError("Missing mapping for atomic group")
                     t_schema = target_catalog.entities[ent]
                     s_schema = source_catalog.entities[emap.source_entity]
                     p_fk = t_schema.foreign_keys[0].source_field if t_schema.foreign_keys else None
@@ -1964,65 +1989,53 @@ class MigrationRunner:
                     if non_empty:
                         cluster_batches[ent] = pa.concat_tables(non_empty)
 
-                if cluster_batches:
-                    cluster_res = await cluster_fn(
-                        phase.cluster_entities,
-                        cluster_batches,
-                        target_catalog=target_catalog,
-                        mapping=mapping,
-                    )
-                    for tgt_ent, submitted in cluster_batches.items():
-                        res_list = check_write_results(submitted, cluster_res.get(tgt_ent, []))
-                        emap = mapping.by_target(tgt_ent)
-                        if emap is None:
-                            continue
-                        src_e = emap.source_entity
-                        h_e = hygiene_by_source.get(src_e)
-                        g_to_m_e = h_e.golden_to_merged if h_e is not None else {}
-                        rows_map = {
-                            str(r["__source_id"]): r for r in cluster_batches[tgt_ent].to_pylist()
+                    src = emap.source_entity
+                    hygiene = hygiene_by_source.get(src)
+                    rows = cluster_batches[ent].to_pylist() if non_empty else []
+                    ids = tuple(row["__source_id"] for row in rows)
+                    if any(not isinstance(sid, str) for sid in ids):
+                        raise ValueError("Missing atomic source ID")
+                    members.append(WriteBatch(
+                        WriteIntent(active_run_id, src, ent, "migration", ids),
+                        dict(zip(ids, rows, strict=True)),
+                        hygiene.golden_to_merged if hygiene else {},
+                    ))
+
+                group = WriteGroup(tuple(members))
+                if self.state.begin_group(group):
+                    try:
+                        response = await cluster_fn(
+                            phase.cluster_entities, cluster_batches,
+                            target_catalog=target_catalog, mapping=mapping,
+                        )
+                    except BatchAtomicFailureError as exc:
+                        if exc.evidence is not WriteEvidence.NOT_APPLIED:
+                            raise
+                        response = {
+                            b.intent.target_entity: [
+                                WriteOperationResult(
+                                    source_id=sid, status="REJECTED", evidence=exc.evidence,
+                                    status_code=exc.status_code, error="Atomic write refused.",
+                                )
+                                for sid in b.intent.source_ids
+                            ]
+                            for b in members
                         }
-                        km_entries: list[tuple[str, list[str], str, str, str]] = []
-                        rs_entries: list[dict[str, Any]] = []
-                        res_list = self.state.append_write_results(active_run_id, tgt_ent, res_list)
-                        num_fields = emap.numeric_reconcile_fields
-                        for res in res_list:
-                            merged_ids = g_to_m_e.get(res.source_id, [res.source_id])
-                            r_payload = rows_map.get(res.source_id)
-                            if res.status == "SUCCEEDED" and res.target_id is not None:
-                                km_entries.append(
-                                    (src_e, merged_ids, res.source_id, tgt_ent, res.target_id)
-                                )
-                                rs_entries.append(
-                                    {
-                                        "run_id": active_run_id,
-                                        "entity": src_e,
-                                        "source_id": res.source_id,
-                                        "status": RecordStatus.SUCCEEDED,
-                                        "target_id": res.target_id,
-                                        "payload": r_payload,
-                                    }
-                                )
-                                if r_payload is not None:
-                                    for nf in num_fields:
-                                        v = r_payload.get(nf)
-                                        if v is not None:
-                                            expected_numeric_sums[src_e][nf] += float(v)
-                            else:
-                                rs_entries.append(
-                                    {
-                                        "run_id": active_run_id,
-                                        "entity": src_e,
-                                        "source_id": res.source_id,
-                                        "status": RecordStatus.QUARANTINED,
-                                        "error_message": res.error,
-                                        "payload": r_payload,
-                                    }
-                                )
-                                quarantined_or_blocked_counts[src_e] += 1
-                        self.state.put_key_mappings_bulk(run_id=active_run_id, entries=km_entries)
-                        self.state.set_record_states_bulk(rs_entries)
-                        self.state.checkpoint_wal()
+                    settled = self.state.settle_group(group, response)
+                    self.state.checkpoint_wal()
+                    if any(r.status != "SUCCEEDED" for rs in settled.values() for r in rs):
+                        held_graph_entities.update(phase.cluster_entities)
+
+                for batch in members:
+                    src = batch.intent.source_entity
+                    entity = batch.intent.target_entity
+                    if entity in held_graph_entities:
+                        quarantined_or_blocked_counts[src] += len(batch.payloads)
+                        continue
+                    for field in expected_numeric_sums.get(src, {}):
+                        for row in batch.payloads.values():
+                            if row.get(field) is not None:
+                                expected_numeric_sums[src][field] += float(row[field])
                 async with exec_done_lock:
                     exec_progress_state["done"] += 1
                     self._emit(

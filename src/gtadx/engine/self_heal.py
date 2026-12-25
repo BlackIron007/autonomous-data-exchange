@@ -492,7 +492,7 @@ class QuarantineSelfHealer:
             r for r in state_store.list_quarantined_records(run_id) if int(r["heal_attempt"]) < 1
         ]
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        unresolved = state_store.unresolved_writes(run_id)
+        unresolved = state_store.unresolved_writes(run_id, for_repair=True)
         for rec in quarantined:
             mapped = mapping.by_source(rec["entity"])
             if mapped and (mapped.target_entity, rec["source_id"]) in unresolved:
@@ -631,7 +631,7 @@ class QuarantineSelfHealer:
 
         for prop in plan.proposals:
             tgt_schema = target_catalog.entities[prop.target_entity]
-            unresolved = state_store.unresolved_writes(run_id)
+            unresolved = state_store.unresolved_writes(run_id, for_repair=True)
             rows_to_fix: list[dict[str, Any]] = []
             for sid in prop.affected_source_ids:
                 if (prop.target_entity, sid) in unresolved:
@@ -706,6 +706,7 @@ class QuarantineSelfHealer:
                 blocked_by_entity.setdefault(str(rec["entity"]), []).append(rec)
 
         if blocked_by_entity and mapping.entities:
+            unresolved_parents = state_store.unresolved_writes(run_id)
             topo_plan = CycleBreakingPlanner().build_plan(
                 target_catalog,
                 [em.target_entity for em in mapping.entities],
@@ -770,6 +771,8 @@ class QuarantineSelfHealer:
                                 if (
                                     parent_status != RecordStatus.SUCCEEDED
                                     or target_parent_id is None
+                                    or (fk.target_entity, resolved_parent_golden)
+                                    in unresolved_parents
                                 ):
                                     still_blocked = True
                                     break

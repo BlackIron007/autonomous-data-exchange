@@ -23,6 +23,7 @@ from gtadx.connectors.base import (
     WriteEvidence,
     WriteOperationResult,
     ambiguous_write_status,
+    check_atomic_results,
     destination_id,
     filter_writable_batch_columns,
     is_idempotent_absent_response,
@@ -583,17 +584,39 @@ class ODataConnector:
         resp = await self._send_batch_request(operations, idempotency_key=None)
         resp.raise_for_status()
 
-        items = _correlate_items(_batch_items(resp, self.batch_format), operations)
+        replies = _batch_items(resp, self.batch_format)
+        expected = {
+            e: tuple(str(s) for s in cluster_batches[e]["__source_id"].to_pylist())
+            if e in cluster_batches else ()
+            for e in cluster_entities
+        }
+        if resp.extensions.get("write_replayed"):
+            return check_atomic_results(expected, None)
+        if (
+            self.batch_format == "multipart" and len(replies) == 1
+            and replies[0]["content_id"] is None
+            and 400 <= replies[0]["status_code"] < 500
+            and replies[0]["status_code"] not in (408, 429)
+        ):
+            # One unnumbered MIME failure can cover the whole changeset.
+            items = replies * len(operations)
+        else:
+            items = _correlate_items(replies, operations)
+        if items is None:
+            return check_atomic_results(expected, None)
         results_by_ent: dict[str, list[WriteOperationResult]] = {e: [] for e in cluster_entities}
         for idx, (ent, sid, key_fields) in enumerate(meta):
-            if items is None:
-                results_by_ent[ent].append(uncertain_write(sid))
-                continue
             item = items[idx]
             sc = item["status_code"]
             body = item["body"]
+            unwrapped = body.get("d", body) if isinstance(body, dict) else {}
             if 200 <= sc < 300:
-                unwrapped = body.get("d", body) if isinstance(body, dict) else {}
+                if (
+                    item["content_id"] != str(idx + 1) or not isinstance(body, dict)
+                    or not isinstance(unwrapped, dict)
+                    or body.get("error") or body.get("odata.error") or unwrapped.get("error")
+                ):
+                    return check_atomic_results(expected, None)
                 minted = (
                     EntitySchema.encode_key(unwrapped, key_fields)
                     if isinstance(unwrapped, dict) and key_fields
@@ -611,18 +634,22 @@ class ODataConnector:
                     )
                 )
             else:
+                if (
+                    sc == 429 or not isinstance(unwrapped, dict)
+                    or any(k in unwrapped for k in key_fields)
+                    or unwrapped.get("created") or unwrapped.get("success")
+                ):
+                    return check_atomic_results(expected, None)
                 results_by_ent[ent].append(
                     WriteOperationResult(
                         source_id=sid,
                         status="REJECTED",
-                        evidence=(
-                            WriteEvidence.NOT_APPLIED if sc != 429 else WriteEvidence.UNKNOWN
-                        ),
+                        evidence=WriteEvidence.NOT_APPLIED,
                         status_code=sc,
-                        error=json.dumps(body, default=str),
+                        error="Atomic changeset rejected.",
                     )
                 )
-        return results_by_ent
+        return check_atomic_results(expected, results_by_ent)
 
     async def _auth_headers(self) -> dict[str, str]:
         if self.broker is not None and self.auth_profile is not None:
