@@ -1,11 +1,13 @@
 """Exercise atomic graph boundaries against independent SQLite files."""
 
 import asyncio
+import json
 import multiprocessing
 import os
 import sqlite3
 from contextlib import closing
 
+import httpx
 import pytest
 
 from gtadx.connectors.base import (
@@ -14,7 +16,9 @@ from gtadx.connectors.base import (
     WriteEvidence,
     WriteOperationResult,
 )
+from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.sql import SQLConnector
+from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import StateStore, WriteBatch, WriteGroup, WriteIntent
 from gtadx.hitl.gates import GateName, RunState
@@ -137,14 +141,189 @@ class Graph(SQLConnector):
             return [db.execute(f"SELECT * FROM {e}").fetchall() for e in ("A", "B", "Child")]
 
 
-async def transfer(store, target):
+async def transfer(store, target, mapping=SPEC):
     return await MigrationRunner(store).run(
         source=SQLConnector(f"sqlite:///{target.root / 'source.db'}"),
         target=target,
-        mapping=SPEC,
+        mapping=mapping,
         run_id="r",
         auto_approve=True,
     )
+
+
+class RelatedGraph(Graph):
+    async def write_atomic_graph_cluster(self, entities, batches, **kwargs):
+        self.calls.append("graph")
+        if self.fault == "refusal":
+            raise BatchAtomicFailureError("refused", evidence=WriteEvidence.NOT_APPLIED)
+        with sqlite3.connect(self.root / "destination.db") as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN")
+            db.execute("PRAGMA defer_foreign_keys=ON")
+            db.execute("INSERT INTO A VALUES ('A1','B1',?)", (batches["A"]["parent"][0].as_py(),))
+            db.execute("INSERT INTO B VALUES ('B1','A1')")
+        return {
+            e: [WriteOperationResult(
+                source_id="1", target_id=e + "1", status="SUCCEEDED", effect=WriteEffect.CREATED,
+            )] for e in entities
+        }
+
+
+def related_mapping(files, case):
+    mapping = SPEC.model_copy(deep=True)
+    mapping.entities.append(EntityMapping(
+        source_entity="Parents", target_entity="P",
+        field_mappings=[FieldMapping(source_field="dest", target_field="id")],
+    ))
+    parent = FieldMapping(source_field="link", target_field="parent")
+    if case == "constant":
+        parent = FieldMapping(mapping_kind="constant", target_field="parent", constant_value="7")
+    mapping.by_target("A").field_mappings.append(parent)
+    with sqlite3.connect(files / "source.db") as db:
+        db.execute("CREATE TABLE Parents(id TEXT PRIMARY KEY, code TEXT, dest TEXT)")
+        db.execute("INSERT INTO Parents VALUES ('7','other','P900')")
+        if case == "merged":
+            mapping.by_target("P").fuzzy_match_fields = ["name"]
+            db.execute("INSERT INTO Parents VALUES ('8','other','P900')")
+            db.execute("ALTER TABLE Parents ADD COLUMN name TEXT DEFAULT 'Central Store'")
+        key = "id"
+        if case in {"alternate", "ambiguous"}:
+            key = "code"
+            db.execute("INSERT INTO Parents VALUES ('8','7','P800')")
+        if case == "ambiguous":
+            db.execute("INSERT INTO Parents VALUES ('9','7','P901')")
+        db.execute(f"ALTER TABLE A ADD COLUMN link TEXT REFERENCES Parents({key})")
+        db.execute("UPDATE A SET link=?", ({"merged": "8", "missing": "missing"}.get(case, "7"),))
+        if case == "internal":
+            db.execute("UPDATE A SET ref='unknown'")
+    with sqlite3.connect(files / "destination.db") as db:
+        db.execute("CREATE TABLE P(id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO P VALUES ('7'),('missing')")
+        db.execute("ALTER TABLE A ADD COLUMN parent TEXT REFERENCES P(id)")
+    return mapping
+
+
+@pytest.mark.parametrize("case", [
+    "direct", "alternate", "constant", "missing", "ambiguous", "merged", "internal",
+])
+async def test_graph_relationship(files, case):
+    mapping = related_mapping(files, case)
+    target = RelatedGraph(files)
+    for _ in range(2):
+        with closing(StateStore(files / "state.db")) as store:
+            await transfer(store, target, mapping)
+            assert store.lookup_target_id("r", "Parents", "7") == "P900"
+            if case == "merged":
+                assert store.get_hygiene_lineage_map("r", "Parents")["8"] == "7"
+            if case in {"missing", "ambiguous", "internal"}:
+                assert target.calls == ["P"]
+                assert target.rows() == [[], [], []]
+                for e in ("A", "B", "Child"):
+                    (record,) = store.list_record_states("r", e)
+                    assert record["status"] == "BLOCKED_ON_PARENT"
+                    assert "parent" in record["error_message"].lower()
+            else:
+                key = {"alternate": "P800", "constant": "7"}.get(case, "P900")
+                assert target.rows()[0] == [("A1", "B1", key)]
+                assert target.calls == ["P", "graph", "Child"]
+
+
+@pytest.mark.parametrize("change", ["key", "lost", "scope"])
+async def test_graph_relationship_restart(files, change):
+    mapping = related_mapping(files, "direct")
+    target = RelatedGraph(files, "refusal")
+    with closing(StateStore(files / "state.db")) as store:
+        await transfer(store, target, mapping)
+        assert target.calls == ["P", "graph"]
+        with store.conn as db:
+            if change == "lost":
+                db.execute("DELETE FROM key_map WHERE source_entity='Parents'")
+            elif change == "scope":
+                db.execute("UPDATE key_map SET target_entity='Other' WHERE source_entity='Parents'")
+            else:
+                db.execute("UPDATE key_map SET target_id='7' WHERE source_entity='Parents'")
+                db.execute("UPDATE record_states SET target_id='7' WHERE entity='Parents'")
+    with closing(StateStore(files / "state.db")) as store:
+        if change == "key":
+            with pytest.raises(RuntimeError, match="payload changed"):
+                await transfer(store, target, mapping)
+        else:
+            await transfer(store, target, mapping)
+        assert target.calls == ["P", "graph"]
+        assert store.rollback_preflight("r")[1]
+
+
+@pytest.mark.parametrize("case", ["yaml", "odata", "identity", "refusal", "envelope"])
+async def test_graph_wire_and_review(files, case):
+    target = Graph(files)
+    mapping = SPEC.model_copy(deep=True)
+    mapping.by_target("B").fuzzy_match_fields = ["name"]
+    mapping.by_target("B").field_mappings[1] = FieldMapping(
+        target_field="ref", mapping_kind="constant", constant_value="1",
+    )
+    with sqlite3.connect(files / "source.db") as db:
+        db.execute("INSERT INTO B VALUES ('2','1')")
+        db.execute("ALTER TABLE B ADD COLUMN name TEXT DEFAULT 'Central Store'")
+        db.execute("UPDATE A SET ref='2'")
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        if case == "yaml":
+            return httpx.Response(200, json={"graphs": [{"graphId": "g0", "isSuccessful": False}]})
+        status = 400 if case == "refusal" else 201
+        rows = [{"id": str(i), "status": status, "body": {"id": e + "1"}}
+                for i, e in enumerate(("A", "B"), 1)]
+        envelope = {"responses": rows}
+        if case == "identity":
+            rows[0]["body"]["d"] = {"id": "UNRELATED"}
+        if case == "envelope":
+            envelope["error"] = {"code": "failed"}
+        if case == "refusal":
+            for row in rows:
+                row["body"]["d"] = {"error": {"code": "failed"}}
+        return httpx.Response(200, json=envelope)
+
+    transport = httpx.MockTransport(respond)
+    if case == "yaml":
+        adapter = YAMLSpecConnector(YAMLConnectorSpec.from_yaml("""
+system_name: test
+base_url: https://example.com
+allow_private_network: true
+composite_graph: {path: /graphs}
+entities:
+  A: {insert: {method: POST, path: /A}}
+  B: {insert: {method: POST, path: /B}}
+"""), inner_transport=transport)
+    else:
+        adapter = ODataConnector(
+            "https://example.com", allow_private_network=True, batch_format="json",
+            enable_csrf_handshake=False, inner_transport=transport,
+        )
+        adapter._catalog = await target.discover_schema()
+    target.write_atomic_graph_cluster = adapter.write_atomic_graph_cluster
+    try:
+        with closing(StateStore(files / "state.db")) as store:
+            await transfer(store, target, mapping)
+            assert store.get_hygiene_lineage_map("r", "B")["2"] == "1"
+            (wire,) = requests
+            if case == "yaml":
+                a, b = wire["graphs"][0]["compositeRequest"]
+                assert a["body"]["ref"] == "@{ref_B_1.id}"
+                assert b["body"]["ref"] == "1"
+            elif case == "odata":
+                assert wire["requests"][0]["body"]["ref"] == "$2"
+                assert wire["requests"][1]["body"]["ref"] == "1"
+        if case in {"identity", "refusal", "envelope"}:
+            with closing(StateStore(files / "state.db")) as store:
+                await transfer(store, target, mapping)
+                assert len(requests) == 1
+                assert not target.calls
+                assert store.unresolved_writes("r") == {("A", "1"), ("B", "1")}
+                assert not store.lookup_target_ids_map("r", "A")
+                assert store.rollback_preflight("r")[1]
+    finally:
+        await adapter.aclose()
 
 
 @pytest.mark.parametrize("fault", ["timeout", "cancel", "settlement"])

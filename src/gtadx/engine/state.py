@@ -55,6 +55,7 @@ class WriteGroup:
     """One atomic operation, independent of traversal, chunk and response order."""
 
     batches: tuple[WriteBatch, ...]
+    relationships: tuple[tuple[str, ...], ...] = ()
 
     @staticmethod
     def identity(entities: Iterable[str]) -> str:
@@ -70,6 +71,8 @@ class WriteGroup:
 
     def digest(self) -> str:
         digest = hashlib.sha256()
+        if self.relationships:
+            digest.update(json.dumps(sorted(self.relationships)).encode())
         targets: set[str] = set()
         seen: set[tuple[str, str]] = set()
         for batch in sorted(self.batches, key=lambda b: b.intent.scope):
@@ -642,6 +645,25 @@ class StateStore:
             rows_to_write,
         )
 
+    def verified_parent_keys(
+        self, run_id: str, source_entity: str, target_entity: str,
+    ) -> dict[str, str]:
+        """Only release canonical keys corroborated by successful parent publication."""
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT k.source_id, k.target_id FROM key_map k
+                   JOIN record_states r ON r.run_id=k.run_id AND r.entity=k.source_entity
+                     AND r.source_id=k.source_id AND r.target_id=k.target_id
+                   JOIN write_intents i ON i.run_id=k.run_id AND i.source_entity=k.source_entity
+                     AND i.target_entity=k.target_entity AND i.source_id=k.source_id
+                   WHERE k.run_id=? AND k.source_entity=? AND k.target_entity=?
+                     AND k.is_canonical=1 AND k.merged_into_source_id=k.source_id
+                     AND r.status='SUCCEEDED' AND i.status='SUCCEEDED'
+                     AND i.operation='migration'""",
+                (run_id, source_entity, target_entity),
+            )
+            return {sid: key for sid, key in rows if key.strip()}
+
     def lookup_target_ids_map(self, run_id: str, source_entity: str) -> dict[str, str]:
         with self._lock:
             rows = self.conn.execute(
@@ -1044,6 +1066,28 @@ class StateStore:
                 )
         if missing:
             raise RuntimeError("Atomic membership changed. Review destination history.")
+
+    def block_group(self, group: WriteGroup, reason: str) -> None:
+        """Record a local hold without manufacturing a remote refusal or repair payload."""
+        with self._lock, self.conn:
+            prior = self.conn.execute(
+                """UPDATE write_intents SET status='UNCERTAIN'
+                   WHERE run_id=? AND group_id=?""", (group.run_id, group.group_id),
+            )
+            if prior.rowcount:
+                # Preserve previously published results for destination review.
+                self.conn.execute(
+                    """UPDATE record_states SET error_message=? WHERE run_id=? AND
+                       (entity,source_id) IN (SELECT source_entity,source_id FROM write_intents
+                       WHERE run_id=? AND group_id=?)""",
+                    (reason, group.run_id, group.run_id, group.group_id),
+                )
+                return
+            self._set_record_states_bulk([
+                dict(run_id=group.run_id, entity=b.intent.source_entity, source_id=sid,
+                     status=RecordStatus.BLOCKED_ON_PARENT, error_message=reason)
+                for b in group.batches for sid in b.intent.source_ids
+            ])
 
     def begin_group(self, group: WriteGroup) -> bool:
         """Register every member or reuse a fully published identical group."""

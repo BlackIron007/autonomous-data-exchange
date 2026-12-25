@@ -30,6 +30,7 @@ from gtadx.connectors.base import (
     WriteOperationResult,
     call_compensate_batch,
     call_inspect_side_effects,
+    graph_relationships,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
@@ -1654,49 +1655,45 @@ class MigrationRunner:
                 if p.mode == "atomic_graph"
             })
 
-            async def _enrich_parent_alt_fk_maps(
+            async def _parent_alt_pairs(
                 *,
                 child_src_schema: EntitySchema,
                 child_entity_map: Any,
                 tgt_fk_field: str,
                 parent_src_name: str,
-                lineage_map: dict[str, str],
-                target_map: dict[str, str],
-            ) -> None:
-                """Index non-PK promoted FK columns (e.g. Excel Client Ref -> __row_id)."""
+                graph: bool = False,
+            ) -> list[tuple[Any, Any]] | None:
+                """None denotes a primary-key edge. An unavailable alternate has no matches."""
                 parent_src_schema = source_catalog.entities.get(parent_src_name)
                 if parent_src_schema is None:
-                    return
+                    return []
                 mapped_src_cols = {
                     sf
                     for fm in child_entity_map.field_mappings
                     if fm.target_field == tgt_fk_field
                     for sf in fm.effective_source_fields()
                 }
-                src_fk = next(
-                    (
-                        sfk
-                        for sfk in child_src_schema.foreign_keys
-                        if sfk.target_entity == parent_src_name
-                        and (not mapped_src_cols or sfk.source_field in mapped_src_cols)
-                    ),
-                    None,
-                )
-                if src_fk is None:
-                    return
-                alt_col = src_fk.target_field
+                columns = [
+                    sfk.target_field for sfk in child_src_schema.foreign_keys
+                    if sfk.target_entity == parent_src_name
+                    and (not mapped_src_cols or sfk.source_field in mapped_src_cols)
+                ]
+                if graph and len(set(columns)) > 1:
+                    return []
+                alt_col = columns[0] if columns else None
                 if not alt_col or alt_col == parent_src_schema.primary_key:
-                    return
+                    return None
                 p_idx = idx_by_source.get(parent_src_name)
                 if p_idx is None:
-                    return
-                src_tbl = (
-                    f"raw_{p_idx}"
-                    if f"raw_{p_idx}" in existing_tables
-                    else (f"clean_{p_idx}" if f"clean_{p_idx}" in existing_tables else None)
-                )
-                if src_tbl is None:
-                    return
+                    return []
+                # The initial table snapshot predates fresh extractions. Graph lookups
+                # need the raw aliases even when hygiene merged their rows.
+                src_tbl = f"raw_{p_idx}"
+                fresh_raw = graph and raw_source_counts[parent_src_name] > 0
+                if src_tbl not in existing_tables and not fresh_raw:
+                    src_tbl = f"clean_{p_idx}"
+                    if src_tbl not in existing_tables:
+                        return []
                 pk_q = '"' + parent_src_schema.primary_key.replace('"', '""') + '"'
                 alt_q = '"' + alt_col.replace('"', '""') + '"'
 
@@ -1713,7 +1710,23 @@ class MigrationRunner:
                     ).fetchall()
 
                 async with duck_write_lock:
-                    pairs = await asyncio.to_thread(_fetch_pairs)
+                    return await asyncio.to_thread(_fetch_pairs)
+
+            async def _enrich_parent_alt_fk_maps(
+                *,
+                child_src_schema: EntitySchema,
+                child_entity_map: Any,
+                tgt_fk_field: str,
+                parent_src_name: str,
+                lineage_map: dict[str, str],
+                target_map: dict[str, str],
+            ) -> None:
+                pairs = await _parent_alt_pairs(
+                    child_src_schema=child_src_schema, child_entity_map=child_entity_map,
+                    tgt_fk_field=tgt_fk_field, parent_src_name=parent_src_name,
+                )
+                if not pairs:
+                    return
                 for raw_pk, raw_alt in pairs:
                     if raw_pk is None or raw_alt is None:
                         continue
@@ -1950,17 +1963,82 @@ class MigrationRunner:
                         },
                     )
 
+            async def _resolve_graph(
+                members: list[WriteBatch], tables: dict[str, pa.Table],
+                bindings: list[tuple[str, ...]],
+            ) -> str | None:
+                internal = {b.intent.target_entity: b.payloads for b in members}
+                parents: dict[str, dict[str, str]] = {}
+                lineage: dict[str, dict[str, str]] = {}
+                for batch in members:
+                    ent = batch.intent.target_entity
+                    if not batch.payloads:
+                        continue
+                    schema = target_catalog.entities[ent]
+                    em = mapping.by_target(ent)
+                    for fk in graph_relationships(schema, mapping):
+                        field, parent = fk.source_field, fk.target_entity
+                        parent_map = mapping.by_target(parent)
+                        assert parent_map is not None
+                        edge = f"Atomic graph blocked on parent {ent}.{field} -> {parent}"
+                        if field not in tables[ent].column_names:
+                            if fk.nullable:
+                                continue
+                            return f"{edge}. Map the required relationship."
+                        src = parent_map.source_entity
+                        if src not in lineage:
+                            lineage[src] = self.state.get_hygiene_lineage_map(active_run_id, src)
+                        if parent not in internal and parent not in parents:
+                            parents[parent] = self.state.verified_parent_keys(
+                                active_run_id, src, parent,
+                            )
+                        aliases = lineage[src]
+                        pairs = await _parent_alt_pairs(
+                            child_src_schema=source_catalog.entities[batch.intent.source_entity],
+                            child_entity_map=em, tgt_fk_field=field,
+                            parent_src_name=src, graph=True,
+                        )
+                        # An alternate lives in its own namespace, even if it equals a primary ID.
+                        alternate: dict[str, str | None] = {}
+                        for pk, alt in pairs or ():
+                            canonical = aliases.get(str(pk), str(pk))
+                            if alternate.setdefault(str(alt), canonical) != canonical:
+                                alternate[str(alt)] = None
+                        values = []
+                        for sid, row in batch.payloads.items():
+                            raw = row[field]
+                            if raw is None and fk.nullable:
+                                values.append(None)
+                                continue
+                            if raw is None or not str(raw).strip():
+                                return f"{edge}. Supply a valid parent reference."
+                            ref = str(raw)
+                            golden = (
+                                alternate.get(ref) if pairs is not None else aliases.get(ref, ref)
+                            )
+                            if parent in internal:
+                                value = golden if golden in internal[parent] else None
+                            else:
+                                value = parents[parent].get(golden)
+                            if not value or parent in held_graph_entities:
+                                return (
+                                    f"{edge}. Check the parent key, merged aliases and successful "
+                                    "crosswalk before retrying the group."
+                                )
+                            bindings.append((
+                                ent, sid, field, src, parent, fk.target_field, ref, golden, value,
+                            ))
+                            if parent not in internal:
+                                value = _coerce_fk_value(value, schema, field)
+                            row[field] = value
+                            values.append(row[field])
+                        table = tables[ent]
+                        tables[ent] = table.set_column(
+                            table.schema.get_field_index(field), field, pa.array(values),
+                        )
+                return None
+
             async def _run_atomic_phase(phase: WritePhase) -> None:
-                # A later required cycle cannot be split to bypass an unsafe parent.
-                if any(
-                    dep in held_graph_entities or (
-                        (parent := mapping.by_target(dep)) is not None
-                        and quarantined_or_blocked_counts[parent.source_entity]
-                    )
-                    for dep in phase.depends_on_entities
-                ):
-                    held_graph_entities.update(phase.cluster_entities)
-                    return
                 cluster_fn = getattr(target, "write_atomic_graph_cluster", None)
                 if not callable(cluster_fn):
                     raise RuntimeError(
@@ -2001,8 +2079,13 @@ class MigrationRunner:
                         hygiene.golden_to_merged if hygiene else {},
                     ))
 
-                group = WriteGroup(tuple(members))
-                if self.state.begin_group(group):
+                bindings: list[tuple[str, ...]] = []
+                reason = await _resolve_graph(members, cluster_batches, bindings)
+                group = WriteGroup(tuple(members), tuple(bindings))
+                if reason:
+                    self.state.block_group(group, reason)
+                    held_graph_entities.update(phase.cluster_entities)
+                elif self.state.begin_group(group):
                     try:
                         response = await cluster_fn(
                             phase.cluster_entities, cluster_batches,

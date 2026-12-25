@@ -12,7 +12,25 @@ from typing import Any, Literal, Protocol, Self, runtime_checkable
 import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from gtadx.schema.ir import EntitySchema, SchemaCatalog, SideEffectDescriptor
+from gtadx.schema.ir import (
+    EntitySchema,
+    ForeignKeyEdge,
+    MappingSpec,
+    SchemaCatalog,
+    SideEffectDescriptor,
+)
+
+
+def graph_relationships(schema: EntitySchema, mapping: MappingSpec) -> list[ForeignKeyEdge]:
+    """Constants and references outside the migration already use destination values."""
+    entity = mapping.by_target(schema.name)
+    constants = {
+        f.target_field for f in entity.field_mappings if f.mapping_kind == "constant"
+    } if entity else set()
+    return [
+        edge for edge in schema.foreign_keys
+        if edge.source_field not in constants and mapping.by_target(edge.target_entity) is not None
+    ]
 
 
 class WriteEffect(StrEnum):

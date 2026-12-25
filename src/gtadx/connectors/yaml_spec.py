@@ -34,6 +34,7 @@ from gtadx.connectors.base import (
     check_atomic_results,
     destination_id,
     filter_writable_batch_columns,
+    graph_relationships,
     http_create_effect,
     is_idempotent_absent_response,
     is_idempotent_delete_error_code,
@@ -373,8 +374,6 @@ class YAMLSpecConnector:
             ent_spec = self.spec.entities[ent]
             if ent_spec.insert is None:
                 raise ValueError(f"Composite graph entity {ent!r} missing insert path")
-            emap = mapping.by_target(ent)
-            src_ent = emap.source_entity if emap else ent
             for row in rows_by_ent.get(ent, []):
                 sid = str(row.get("__source_id", ""))
                 ref_id = f"{cg.reference_prefix}{ent}_{sid}"
@@ -382,24 +381,23 @@ class YAMLSpecConnector:
                     raise BatchAtomicFailureError(
                         "Duplicate graph reference", evidence=WriteEvidence.NOT_APPLIED,
                     )
-                ref_lookup[(src_ent, sid)] = ref_id
+                ref_lookup[(ent, sid)] = ref_id
                 meta_by_ref[ref_id] = (ent, sid, ent_spec.primary_key)
 
         for ent in cluster_entities:
             ent_spec = self.spec.entities[ent]
             assert ent_spec.insert is not None
             tgt_schema = target_catalog.entities[ent]
+            relationships = graph_relationships(tgt_schema, mapping)
             for row in rows_by_ent.get(ent, []):
                 sid = str(row.get("__source_id", ""))
                 ref_id = f"{cg.reference_prefix}{ent}_{sid}"
                 body = {k: v for k, v in row.items() if k != "__source_id"}
-                for fk in tgt_schema.foreign_keys:
+                for fk in relationships:
                     raw_ref = body.get(fk.source_field)
                     if raw_ref is None:
                         continue
-                    parent_map = mapping.by_target(fk.target_entity)
-                    parent_src = parent_map.source_entity if parent_map else fk.target_entity
-                    parent_ref_id = ref_lookup.get((parent_src, str(raw_ref)))
+                    parent_ref_id = ref_lookup.get((fk.target_entity, str(raw_ref)))
                     if parent_ref_id is not None:
                         body[fk.source_field] = f"@{{{parent_ref_id}.{fk.target_field}}}"
                 composite_reqs.append(

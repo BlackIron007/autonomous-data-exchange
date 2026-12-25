@@ -26,6 +26,7 @@ from gtadx.connectors.base import (
     check_atomic_results,
     destination_id,
     filter_writable_batch_columns,
+    graph_relationships,
     is_idempotent_absent_response,
     is_idempotent_delete_error_code,
     uncertain_write,
@@ -425,6 +426,13 @@ def parse_multipart_batch_response(
     return items
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate OData response field")
+    return fields
+
+
 def _parse_single_http_part(part_text: str, content_id: str | None) -> dict[str, Any]:
     http_block, _, body_block = part_text.replace("\r\n", "\n").partition("\n\n")
     embedded_ids = [
@@ -441,22 +449,57 @@ def _parse_single_http_part(part_text: str, content_id: str | None) -> dict[str,
     body_str = body_block.strip()
     if body_str:
         try:
-            parsed_body = json.loads(body_str)
-        except json.JSONDecodeError:
-            parsed_body = {"raw": body_str}
+            parsed_body = json.loads(body_str, object_pairs_hook=_unique_fields)
+        except ValueError:
+            # Preserve non-JSON HTTP errors, but never discard conflicting JSON.
+            if body_str.startswith(("{", "[")):
+                status_code = 500
 
     return {"content_id": content_id, "status_code": status_code, "body": parsed_body}
+
+
+def _has_error(data: dict[str, Any]) -> bool:
+    return any(data.get(k) not in (None, [], "") for k in ("error", "odata.error", "errors"))
+
+
+def _contradicts_refusal(resp: httpx.Response, keys: list[str] | None = None) -> bool:
+    """A configured outer HTTP refusal cannot override a possible applied write."""
+    if "multipart/mixed" in resp.headers.get("content-type", "").lower():
+        return True
+    if not resp.content.lstrip().startswith((b"{", b"[")):
+        return False
+    try:
+        body = resp.json(object_pairs_hook=_unique_fields)
+    except ValueError:
+        return True
+    if not isinstance(body, dict):
+        return True
+    if keys is None:
+        # A CSRF challenge precedes entity correlation and cannot carry a resource.
+        return bool(body.keys() - {"error", "odata.error", "errors", "message", "code"})
+    for layer in (body, body.get("d", {})):
+        if (
+            not isinstance(layer, dict) or "responses" in layer
+            or layer.get("created") or layer.get("success") or any(k in layer for k in keys)
+        ):
+            return True
+    return False
 
 
 def _batch_items(resp: httpx.Response, batch_format: str) -> list[dict[str, Any]]:
     if batch_format != "json":
         return parse_multipart_batch_response(resp.headers.get("content-type", ""), resp.content)
     try:
-        body = resp.json()
+        body = resp.json(object_pairs_hook=_unique_fields)
     except ValueError:
         return []
     rows = body.get("responses") if isinstance(body, dict) else None
-    if not isinstance(rows, list) or not all(
+    if (
+        not isinstance(rows, list) or _has_error(body)
+        or "d" in body or "created" in body or "success" in body
+    ):
+        return []
+    if not all(
         isinstance(row, dict) and ("id" not in row or isinstance(row["id"], str))
         for row in rows
     ):
@@ -466,6 +509,7 @@ def _batch_items(resp: httpx.Response, batch_format: str) -> list[dict[str, Any]
             "content_id": r.get("id"),
             "status_code": r.get("status"),
             "body": r.get("body"),
+            "envelope": r,
         }
         for r in rows
     ]
@@ -494,6 +538,52 @@ def _correlate_items(
     if any(i["status_code"] >= 400 for i in items) and any(i["status_code"] < 400 for i in items):
         return None
     return [by_id[key] for key in expected]
+
+
+def _validated_items(
+    resp: httpx.Response, batch_format: str, operations: list[dict[str, Any]],
+    keys: list[list[str]],
+) -> list[dict[str, Any]] | None:
+    """Check every layer before exposing an entity or authorizing changeset bisection."""
+    replies = _batch_items(resp, batch_format)
+    if (
+        batch_format == "multipart" and len(replies) == 1
+        and replies[0]["content_id"] is None
+        and 400 <= replies[0]["status_code"] < 500
+        and not ambiguous_write_status(replies[0]["status_code"])
+    ):
+        # Check an unnumbered refusal against every possible entity's keys.
+        items = replies * len(operations)
+    else:
+        items = _correlate_items(replies, operations)
+    if items is None:
+        return None
+    checked = []
+    for item, key_fields in zip(items, keys, strict=True):
+        code = item["status_code"]
+        if code == 429 or (resp.extensions.get("write_replayed") and code not in (200, 201, 204)):
+            return None
+        outer = item["body"] if item["body"] is not None else {}
+        if not isinstance(outer, dict):
+            return None
+        entity = outer.get("d", outer)
+        if not isinstance(entity, dict) or "d" in entity:
+            return None
+        # The response id is correlation metadata. Only the body carries entity keys.
+        for layer in (item.get("envelope", {}), outer, entity):
+            if "success" in layer and layer["success"] is not (code < 300):
+                return None
+            if "created" in layer and layer["created"] is not (code == 201):
+                return None
+            if code < 300 and _has_error(layer):
+                return None
+        for key in key_fields:
+            if code >= 400 and (key in outer or key in entity):
+                return None
+            if key in outer and destination_id(outer[key]) != destination_id(entity.get(key)):
+                return None
+        checked.append({**item, "body": entity})
+    return checked
 
 
 class ODataConnector:
@@ -547,32 +637,28 @@ class ODataConnector:
         mapping: Any,
     ) -> dict[str, list[WriteOperationResult]]:
         """Execute required-cycle cluster in one atomic OData $batch using $Content-ID refs."""
-        catalog = self._catalog or await self.discover_schema()
         operations: list[dict[str, Any]] = []
         meta: list[tuple[str, str, list[str]]] = []
         cid_map: dict[tuple[str, str], int] = {}
 
         cid = 0
         for ent in cluster_entities:
-            emap = mapping.by_target(ent)
-            src_ent = emap.source_entity if emap else ent
             for row in cluster_batches.get(ent, pa.table({})).to_pylist():
                 cid += 1
-                cid_map[(src_ent, str(row.get("__source_id", "")))] = cid
+                cid_map[(ent, str(row.get("__source_id", "")))] = cid
 
         for ent in cluster_entities:
-            ent_schema = catalog.entities[ent]
+            ent_schema = target_catalog.entities[ent]
+            relationships = graph_relationships(ent_schema, mapping)
             key_fields = ent_schema.effective_key_fields()
             for row in cluster_batches.get(ent, pa.table({})).to_pylist():
                 sid = str(row.get("__source_id", ""))
                 body = {k: v for k, v in row.items() if k != "__source_id"}
-                for fk in ent_schema.foreign_keys:
+                for fk in relationships:
                     raw_ref = body.get(fk.source_field)
                     if raw_ref is None:
                         continue
-                    parent_map = mapping.by_target(fk.target_entity)
-                    parent_src = parent_map.source_entity if parent_map else fk.target_entity
-                    ref_cid = cid_map.get((parent_src, str(raw_ref)))
+                    ref_cid = cid_map.get((fk.target_entity, str(raw_ref)))
                     if ref_cid is not None:
                         body[fk.source_field] = f"${ref_cid}"
                 op_cid = len(operations) + 1
@@ -584,42 +670,27 @@ class ODataConnector:
         resp = await self._send_batch_request(operations, idempotency_key=None)
         resp.raise_for_status()
 
-        replies = _batch_items(resp, self.batch_format)
         expected = {
             e: tuple(str(s) for s in cluster_batches[e]["__source_id"].to_pylist())
             if e in cluster_batches else ()
             for e in cluster_entities
         }
-        if resp.extensions.get("write_replayed"):
+        if resp.extensions.get("write_replayed") or resp.status_code == 202:
             return check_atomic_results(expected, None)
-        if (
-            self.batch_format == "multipart" and len(replies) == 1
-            and replies[0]["content_id"] is None
-            and 400 <= replies[0]["status_code"] < 500
-            and replies[0]["status_code"] not in (408, 429)
-        ):
-            # One unnumbered MIME failure can cover the whole changeset.
-            items = replies * len(operations)
-        else:
-            items = _correlate_items(replies, operations)
+        items = _validated_items(resp, self.batch_format, operations, [m[2] for m in meta])
         if items is None:
             return check_atomic_results(expected, None)
         results_by_ent: dict[str, list[WriteOperationResult]] = {e: [] for e in cluster_entities}
         for idx, (ent, sid, key_fields) in enumerate(meta):
             item = items[idx]
             sc = item["status_code"]
-            body = item["body"]
-            unwrapped = body.get("d", body) if isinstance(body, dict) else {}
+            unwrapped = item["body"]
             if 200 <= sc < 300:
-                if (
-                    item["content_id"] != str(idx + 1) or not isinstance(body, dict)
-                    or not isinstance(unwrapped, dict)
-                    or body.get("error") or body.get("odata.error") or unwrapped.get("error")
-                ):
+                if item["content_id"] != str(idx + 1):
                     return check_atomic_results(expected, None)
                 minted = (
                     EntitySchema.encode_key(unwrapped, key_fields)
-                    if isinstance(unwrapped, dict) and key_fields
+                    if key_fields
                     and all(destination_id(unwrapped.get(k)) is not None for k in key_fields)
                     else None
                 )
@@ -630,16 +701,10 @@ class ODataConnector:
                         effect=_odata_create_effect(item, idx, unwrapped, key_fields),
                         status="SUCCEEDED",
                         status_code=sc,
-                        created_payload=unwrapped if isinstance(unwrapped, dict) else {},
+                        created_payload=unwrapped,
                     )
                 )
             else:
-                if (
-                    sc == 429 or not isinstance(unwrapped, dict)
-                    or any(k in unwrapped for k in key_fields)
-                    or unwrapped.get("created") or unwrapped.get("success")
-                ):
-                    return check_atomic_results(expected, None)
                 results_by_ent[ent].append(
                     WriteOperationResult(
                         source_id=sid,
@@ -859,6 +924,11 @@ class ODataConnector:
         resp = await self._send_batch_request(
             operations, idempotency_key=idempotency_key, policy=policy
         )
+        if (
+            policy.evidence(resp) is WriteEvidence.NOT_APPLIED
+            and _contradicts_refusal(resp, key_fields)
+        ):
+            return [uncertain_write(sid) for sid in source_ids]
         policy.check_rate_limit(resp)
         if resp.status_code == 202 or resp.is_redirect:
             return [uncertain_write(sid) for sid in source_ids]
@@ -870,27 +940,7 @@ class ODataConnector:
                 )
             return [uncertain_write(sid) for sid in source_ids]
 
-        replies = _batch_items(resp, self.batch_format)
-        # An inner throttle or an error on replay cannot authorize a different batch.
-        if any(
-            item["status_code"] == 429
-            or (
-                resp.extensions.get("write_replayed")
-                and item["status_code"] not in (200, 201, 204)
-            )
-            for item in replies
-        ):
-            return [uncertain_write(sid) for sid in source_ids]
-        # A changeset-level refusal is one unnumbered MIME response for the group.
-        if (
-            len(rows) > 1 and self.batch_format != "json" and len(replies) == 1
-            and replies[0]["content_id"] is None and 400 <= replies[0]["status_code"] < 500
-            and not ambiguous_write_status(replies[0]["status_code"])
-        ):
-            raise BatchAtomicFailureError(
-                "OData changeset rejected", evidence=WriteEvidence.NOT_APPLIED
-            )
-        items = _correlate_items(replies, operations)
+        items = _validated_items(resp, self.batch_format, operations, [key_fields] * len(rows))
         if items is None:
             return [uncertain_write(sid) for sid in source_ids]
         if len(rows) > 1 and all(item["status_code"] >= 400 for item in items):
@@ -904,11 +954,10 @@ class ODataConnector:
             sc = item["status_code"]
             body = item["body"]
             if 200 <= sc < 300:
-                unwrapped = body.get("d", body) if isinstance(body, dict) else {}
+                unwrapped = body
                 minted_id = destination_id(rows[idx].get(id_field)) if mode == "patch" else None
                 if (
-                    isinstance(unwrapped, dict)
-                    and key_fields
+                    key_fields
                     and all(destination_id(unwrapped.get(k)) is not None for k in key_fields)
                 ):
                     minted_id = EntitySchema.encode_key(unwrapped, key_fields)
@@ -922,7 +971,7 @@ class ODataConnector:
                         ),
                         status="SUCCEEDED",
                         status_code=sc,
-                        created_payload=unwrapped if isinstance(unwrapped, dict) else {},
+                        created_payload=unwrapped,
                     )
                 )
             else:
@@ -932,7 +981,7 @@ class ODataConnector:
                         status="REJECTED",
                         evidence=WriteEvidence.NOT_APPLIED,
                         status_code=sc,
-                        error=json.dumps(body, default=str),
+                        error="OData changeset rejected.",
                     )
                 )
         return results
@@ -979,6 +1028,7 @@ class ODataConnector:
             resp.status_code == 403 and self.enable_csrf_handshake
             and resp.headers.get("x-csrf-token", "").lower() == "required"
             and not resp.extensions.get("write_replayed")
+            and not _contradicts_refusal(resp)
         ):
             token = await self._ensure_csrf_token(force_refresh=True)
             if token:

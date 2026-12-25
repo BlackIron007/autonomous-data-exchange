@@ -1,5 +1,19 @@
 # GT-ADX engineering log
 
+## 2026-12-25 | M8.1 Slice 3C.1 corrective | Graph relationships and OData evidence
+
+At `dc88626` the first calibrated regressions failed in 12 of 13 runner cases and 10 of 15 standard OData cases. With SQLite foreign keys enforced, A pointed to unrelated parent 7 even though the runner had published P900. Missing and ambiguous references released the graph and child. YAML and OData both sent merged alias 2. An outer error or conflicting 201 identity released the child. A contradictory 400 triggered a second graph request on restart.
+
+`src/gtadx/engine/runner.py` resolves source alternate keys by edge, follows merge lineage and checks internal membership or verified parent publication before registration. `engine/state.py` joins canonical crosswalks to successful records and intents, binds relationship inputs to the group digest and persists local holds. A previously registered group that loses its parent evidence requires review. No new tables or deployment settings are needed.
+
+`connectors/base.py` identifies mapped relationships. `connectors/yaml_spec.py` and `connectors/odata.py` serialize internal references by target entity and preserve constants even when their values collide with member IDs. Standard and grouped OData writes check envelopes, operation outcomes and direct and wrapped identities before exposing keys or authorizing retries. Additional tests caught duplicate JSON fields and an outer HTTP refusal policy masking successful operations.
+
+`tests/unit/test_graph_intent.py` verifies P900 in the destination, alternate and alias resolution, durable holds, restart, Undo preflight and serialized requests. `tests/unit/test_graph_receipts.py` covers composite keys, contradictory responses, verified refusals and multipart evidence. The v3.21 archive matches the baseline blob. `docs/FRD.md` v3.22 and `docs/ARCHITECTURE.md` describe the corrective scope.
+
+Windows verification passed with 71 focused tests and 493 backend tests in 449.08 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks.
+
+The ledger still requires a single active owner. Earlier digests without matching relationship evidence require review. Database tests use local SQLite files and protocol tests use simulated HTTP responses. Cyclic patch execution and repair intent integration remain outside this slice.
+
 ## 2026-12-25 | M8.1 Slice 3C.1 | Durable atomic graph execution
 
 At `2f17291` all 11 initial runner regressions failed. A timeout or cancellation after two SQLite inserts left both destination rows in place while Undo reported `ROLLED_BACK`. Aborting record publication for B left A marked successful. Reopening a successful run produced a second graph call after the child write. The adapter regressions then exposed nine failures in twelve cases, including a mismatched graph envelope and conflicting changeset evidence.
