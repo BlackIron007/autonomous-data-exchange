@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-26 | M8.1 Slice 3C.2 | Durable cyclic relationship patches
+
+On main at `77ce01e81b4aa450b1bb8e6e564d2f903597028b`, eight full-runner cases in `tests/unit/test_cycle_patch.py` failed before production changes. SQLite with FK enforcement lost one sparse relationship. A text reference `007` reached the integer receiver as `7`. Reopening state repeated a successful mutation. A missing parent and a lost response left no patch intent. A verified refusal, a conflicting destination ID and an unknown effect all allowed completion.
+
+In `src/gtadx/engine/`, `runner.py` caches deferred fields, shares alternate indexing with graph binding and stops subsequent waves on incomplete patches. `cycle_patch.py` validates published selectors and parents, hashes the typed operation and sends bounded batches with identical field presence. `state.py` adds nullable digest and diagnostic columns plus a partial index. It commits phase registration before dispatch and commits each batch's outcomes and exact compensation fields together. Original migration intents, ownership, canonical mappings and aliases remain intact. Staged approvals can restore merged aliases from the published crosswalk. `bulk_resilience.py` checks refusal consistency before retry. `self_heal.py` blocks application while patches remain incomplete.
+
+In `src/gtadx/connectors/`, `base.py` defines the patch refusal check. `sql.py` and `file_export.py` require an exact selector and one affected row. `http_resilience.py`, `openapi.py`, `yaml_spec.py` and `odata.py` preserve scalar selectors and check conflicting receipts. The tests inspect Arrow and HTTP payloads, actual joins, mixed outcomes, local failures, process exits, restart, schema upgrade, API guards and Undo. The focused suite passed 247 tests. Full Windows verification passed with 581 backend tests in 345.81 seconds, Ruff, frontend typecheck, 41 frontend tests and the production build. All returned exit code 0.
+
+`docs/FRD.md` v3.25 and `docs/ARCHITECTURE.md` document the lifecycle. `docs/frd_history/FRD_v3.24.md` matches baseline blob `d4013badd5d8f77da64c669bb64780d0c32b94e3`. No deployment changes are required.
+
+Registration and lookup memory scale with the phase and parent indexes. Sparse field combinations can increase request counts. An interruption holds unsettled registered rows, including any unsent batches, for destination review. A single active owner and retained state are still required. Standard inserts still use permissive parent conversion. Self-heal repairs, dependent replay and repair patches still lack independent dispatch intents. Repair patches retain permissive conversions and sparse-row exposure. Historical writes cannot be reconstructed from missing receipts.
+
 ## 2026-12-26 | M8.1 Slice 3C.1 Final | Lossless external graph identity
 
 At `067922c`, the full runner confirmed the reported collision. The verified parent was text `007`. With foreign keys enforced, SQLite joined integer A.parent to text P.id `7` and reported zero violations. A, B and Child all succeeded. Without the second parent the commit failed. Malformed text reached SQLite and overflow raised during Arrow conversion. Both HTTP adapters dispatched the unsafe case. Four of six initial runner cases and three of fifteen wire and restart cases failed before the fix.

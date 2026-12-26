@@ -18,6 +18,7 @@ from gtadx.connectors.base import (
     WriteEffect,
     WriteEvidence,
     WriteOperationResult,
+    destination_id,
     filter_writable_batch_columns,
     uncertain_write,
 )
@@ -297,11 +298,14 @@ class SQLConnector:
                                 row[dc] = date.fromisoformat(s_v[:10])
                         except ValueError:
                             pass
-                if mode == "patch" and (id_field not in row or id_field not in table.c):
+                if mode == "patch" and (
+                    destination_id(row.get(id_field)) is None
+                    or list(table.primary_key.columns.keys()) != [id_field]
+                ):
                     results.append(
                         WriteOperationResult(
                             source_id=src_id, status="REJECTED", evidence=WriteEvidence.NOT_APPLIED,
-                            error="Missing SQL patch key",
+                            error="Missing or ambiguous SQL patch key",
                         )
                     )
                     continue
@@ -342,15 +346,14 @@ class SQLConnector:
                         res = conn.execute(
                             table.update().where(table.c[id_field] == target_id).values(**row)
                         )
+                        if res.rowcount != 1:
+                            results.append(uncertain_write(src_id))
+                            continue
                         results.append(
                             WriteOperationResult(
                                 source_id=src_id,
                                 target_id=str(target_id),
-                                effect=(
-                                    WriteEffect.UPDATED
-                                    if res.rowcount == 1
-                                    else WriteEffect.UNKNOWN
-                                ),
+                                effect=WriteEffect.UPDATED,
                                 status="SUCCEEDED",
                                 created_payload=row,
                             )

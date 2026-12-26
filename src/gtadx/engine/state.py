@@ -335,12 +335,16 @@ class StateStore:
                     "ALTER TABLE pipeline_runs ADD COLUMN error_detail_json TEXT"
                 )
             columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(write_intents)")}
-            for column in ("group_id", "group_digest"):
+            for column in ("group_id", "group_digest", "patch_digest", "patch_issue"):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
             self.conn.execute(
                 """CREATE INDEX IF NOT EXISTS idx_write_group ON write_intents(run_id, group_id)
                    WHERE group_id IS NOT NULL"""
+            )
+            self.conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_cycle_patch ON write_intents(run_id,target_entity)
+                   WHERE operation='cycle_patch'"""
             )
             self.conn.commit()
             self._upgrade_creation_claims()
@@ -663,6 +667,21 @@ class StateStore:
                 (run_id, source_entity, target_entity),
             )
             return {sid: key for sid, key in rows if key.strip()}
+
+    def published_lineage(
+        self, run_id: str, source: str, target: str, keys: dict[str, str],
+    ) -> dict[str, str]:
+        """Corroborate merged aliases, including runs restored from a staged approval."""
+        lineage = self.get_hygiene_lineage_map(run_id, source)
+        with self._lock:
+            for sid, canonical, key in self.conn.execute(
+                """SELECT source_id,merged_into_source_id,target_id FROM key_map
+                   WHERE run_id=? AND source_entity=? AND target_entity=?""",
+                (run_id, source, target),
+            ):
+                if lineage.setdefault(sid, canonical) != canonical or keys.get(canonical) != key:
+                    lineage[sid] = ""
+        return lineage
 
     def lookup_target_ids_map(self, run_id: str, source_entity: str) -> dict[str, str]:
         with self._lock:
@@ -1236,6 +1255,107 @@ class StateStore:
         if cursor.rowcount != len(intent.source_ids):
             raise RuntimeError("Write intent no longer eligible for settlement")
 
+    def incomplete_patches(self, run_id: str, target: str | None = None) -> bool:
+        with self._lock:
+            return self.conn.execute(
+                """SELECT 1 FROM write_intents WHERE run_id=? AND operation='cycle_patch'
+                   AND status!='SUCCEEDED' AND (? IS NULL OR target_entity=?) LIMIT 1""",
+                (run_id, target, target),
+            ).fetchone() is not None
+
+    def check_patch_plan(self, run_id: str, scopes: set[tuple[str, str]]) -> None:
+        """A removed phase cannot silently strand previously registered operations."""
+        with self._lock, self.conn:
+            prior = {tuple(row) for row in self.conn.execute(
+                """SELECT DISTINCT source_entity,target_entity FROM write_intents
+                   WHERE run_id=? AND operation='cycle_patch'""", (run_id,),
+            )}
+            missing = prior - scopes
+            if missing:
+                self.conn.executemany(
+                    """UPDATE write_intents SET status='UNCERTAIN',
+                       patch_issue='Patch phase removed. Review destination history.'
+                       WHERE run_id=? AND source_entity=? AND target_entity=?
+                       AND operation='cycle_patch'""", ((run_id, *pair) for pair in missing),
+                )
+        if missing:
+            raise RuntimeError("Patch phase removed. Review destination history.")
+
+    def begin_patches(
+        self, intent: WriteIntent, digests: dict[str, str], issues: dict[str, str],
+    ) -> set[str]:
+        """Compare the whole phase before releasing any batch. Never republish insertions."""
+        if intent.operation != "cycle_patch" or set(intent.source_ids) != digests.keys():
+            raise ValueError("Invalid patch membership")
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            prior = {r[0]: r[1:] for r in self.conn.execute(
+                """SELECT source_id,status,patch_digest FROM write_intents
+                   WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?""",
+                intent.scope,
+            )}
+            applied = {r[0] for r in self.conn.execute(
+                """SELECT source_id FROM wal_entries WHERE run_id=? AND target_entity=?
+                   AND action='PATCH_CYCLE_FK' AND status='APPLIED'""",
+                (intent.run_id, intent.target_entity),
+            )}
+            for sid in applied.intersection(digests).difference(prior):
+                issues[sid] = "Earlier patch lacks a durable intent. Review destination history."
+            conflicts = [
+                sid for sid, (status, digest) in prior.items()
+                if status not in ("SUCCEEDED", "REJECTED") or sid in issues
+                or sid not in digests or digests[sid] != digest
+                or (status == 'SUCCEEDED') != (sid in applied)
+            ]
+            if conflicts:
+                self.conn.executemany(
+                    """UPDATE write_intents SET status='UNCERTAIN',
+                       patch_issue='Patch changed or removed. Review destination history.'
+                       WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
+                       AND source_id=?""", ((*intent.scope, sid) for sid in conflicts),
+                )
+                return set()
+            pending = [sid for sid in digests if sid not in prior or prior[sid][0] == "REJECTED"]
+            cursor = self.conn.executemany(
+                """INSERT INTO write_intents
+                   (run_id,source_entity,target_entity,operation,source_id,status,
+                    patch_digest,patch_issue) VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT DO UPDATE SET status=excluded.status,patch_issue=excluded.patch_issue
+                   WHERE status='REJECTED' AND patch_digest=excluded.patch_digest""",
+                ((*intent.scope, sid, "UNCERTAIN" if sid in issues else "DISPATCHING",
+                  digests[sid], issues.get(sid)) for sid in pending),
+            )
+            if cursor.rowcount != len(pending):
+                raise RuntimeError("Incomplete patch registration")
+            return set(pending) - issues.keys()
+
+    def settle_patches(
+        self, intent: WriteIntent, digests: dict[str, str],
+        outcomes: dict[str, str], verified: dict[str, tuple[str, dict[str, Any]]],
+    ) -> None:
+        """Consume only the registered operations and append compensation in the same commit."""
+        if (
+            intent.operation != "cycle_patch" or set(intent.source_ids) != outcomes.keys()
+            or verified.keys() != {sid for sid, status in outcomes.items() if status == "SUCCEEDED"}
+        ):
+            raise ValueError("Incomplete patch settlement")
+        with self._lock, self.conn:
+            cursor = self.conn.executemany(
+                """UPDATE write_intents SET status=?,patch_issue=?
+                   WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
+                     AND source_id=? AND patch_digest=? AND status='DISPATCHING'""",
+                ((status, None if status == "SUCCEEDED" else
+                  "Patch refused." if status == "REJECTED" else
+                  "Unverified patch receipt. Review destination history.",
+                  *intent.scope, sid, digests[sid]) for sid, status in outcomes.items()),
+            )
+            if cursor.rowcount != len(intent.source_ids):
+                raise RuntimeError("Patch no longer eligible for settlement")
+            self._insert_wal_bulk(run_id=intent.run_id, entries=[
+                (WALAction.PATCH_CYCLE_FK, intent.target_entity, key, sid, fields)
+                for sid, (key, fields) in verified.items()
+            ])
+
     def dispatching_count(self, run_id: str) -> int:
         with self._lock:
             return self.conn.execute(
@@ -1253,7 +1373,8 @@ class StateStore:
                 # A membership conflict can survive even a previously empty refusal.
                 uncertain = self.conn.execute(
                     """SELECT COUNT(*) FROM write_intents WHERE run_id=?
-                       AND group_id IS NOT NULL AND status='UNCERTAIN'""", (run_id,),
+                       AND (group_id IS NOT NULL OR operation='cycle_patch')
+                       AND status='UNCERTAIN'""", (run_id,),
                 ).fetchone()[0]
                 blocker = rollback_blocker(entries, uncertain)
             return entries, blocker
@@ -1276,7 +1397,8 @@ class StateStore:
                        WHERE run_id=? AND status='DISPATCHING'
                        UNION ALL
                        SELECT target_entity, source_id FROM write_intents
-                       WHERE run_id=? AND group_id IS NOT NULL AND (status='UNCERTAIN' OR ?)""",
+                       WHERE run_id=? AND (group_id IS NOT NULL OR operation='cycle_patch')
+                         AND (status='UNCERTAIN' OR ?)""",
                     (run_id, run_id, run_id, run_id, for_repair),
                 )
             }

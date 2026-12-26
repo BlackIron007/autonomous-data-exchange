@@ -21,7 +21,13 @@ import pyarrow as pa
 from openpyxl.cell import WriteOnlyCell
 
 from gtadx.config import RuntimeSettings
-from gtadx.connectors.base import WriteEffect, WriteEvidence, WriteOperationResult
+from gtadx.connectors.base import (
+    WriteEffect,
+    WriteEvidence,
+    WriteOperationResult,
+    destination_id,
+    uncertain_write,
+)
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import (
     EntitySchema,
@@ -611,27 +617,23 @@ class FileExportConnector:
             for row in rows:
                 src_id = str(row.pop(source_id_field, row.get(id_field, "")))
                 row.pop("__row_id", None)
-                raw_target_id = row.pop(id_field, None)
-                lookup_id = str(raw_target_id) if raw_target_id is not None else src_id
-                update_cols = [
-                    c for c in row if c in table_col_set and c not in {"__source_id", "__target_id"}
-                ]
-                if update_cols:
-                    set_sql = ", ".join(f"{_quote_ident(c)} = ?" for c in update_cols)
-                    params = [row[c] for c in update_cols]
-                    if id_field in table_col_set:
-                        where_sql = (
-                            f'"__target_id" = ? OR "__source_id" = ? '
-                            f"OR CAST({_quote_ident(id_field)} AS VARCHAR) = ?"
-                        )
-                        params.extend([lookup_id, src_id, lookup_id])
-                    else:
-                        where_sql = '"__target_id" = ? OR "__source_id" = ?'
-                        params.extend([lookup_id, src_id])
-                    con.execute(
-                        f"UPDATE {_quote_ident(duck_table)} SET {set_sql} WHERE {where_sql}",
-                        params,
-                    )
+                lookup_id = destination_id(row.pop(id_field, None))
+                if not lookup_id or not row or not row.keys() <= table_col_set - {
+                    "__source_id", "__target_id",
+                }:
+                    results.append(WriteOperationResult(
+                        source_id=src_id, status="REJECTED", evidence=WriteEvidence.NOT_APPLIED,
+                        error="Invalid export patch selector or fields",
+                    ))
+                    continue
+                set_sql = ", ".join(f"{_quote_ident(c)} = ?" for c in row)
+                changed = con.execute(
+                    f'UPDATE {_quote_ident(duck_table)} SET {set_sql} WHERE "__target_id" = ?',
+                    [*row.values(), lookup_id],
+                ).fetchone()
+                if changed != (1,):
+                    results.append(uncertain_write(src_id))
+                    continue
                 results.append(
                     WriteOperationResult(
                         source_id=src_id,

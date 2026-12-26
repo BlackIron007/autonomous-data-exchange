@@ -34,6 +34,7 @@ from gtadx.connectors.base import (
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
+from gtadx.engine.cycle_patch import alternate_index, execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
@@ -1650,6 +1651,10 @@ class MigrationRunner:
             exec_progress_state = {"done": 0, "rows": 0}
             wave_sem = asyncio.Semaphore(4)
             held_graph_entities: set[str] = set()
+            self.state.check_patch_plan(active_run_id, {
+                (em.source_entity, em.target_entity) for em in mapping.entities
+                if em.target_entity in patch_targets
+            })
             self.state.check_write_groups(active_run_id, {
                 WriteGroup.identity(p.cluster_entities) for p in plan.phases
                 if p.mode == "atomic_graph"
@@ -1814,7 +1819,9 @@ class MigrationRunner:
                         raw_row = dict(row)
                         golden_sid = str(row["__source_id"])
                         if needs_patch_cache:
-                            patch_cache[golden_sid] = raw_row
+                            patch_cache[golden_sid] = {
+                                f: raw_row[f] for f in deferred_set if raw_row.get(f) is not None
+                            }
 
                         if existing_statuses.get(golden_sid) == RecordStatus.SUCCEEDED:
                             for nf in num_fields:
@@ -2007,11 +2014,7 @@ class MigrationRunner:
                             parent_src_name=src, graph=True,
                         )
                         # An alternate lives in its own namespace, even if it equals a primary ID.
-                        alternate: dict[str, str | None] = {}
-                        for pk, alt in pairs or ():
-                            canonical = aliases.get(str(pk), str(pk))
-                            if alternate.setdefault(str(alt), canonical) != canonical:
-                                alternate[str(alt)] = None
+                        alternate = alternate_index(pairs, aliases)
                         values = []
                         for sid, row in batch.payloads.items():
                             raw = row[field]
@@ -2022,7 +2025,8 @@ class MigrationRunner:
                                 return f"{edge}. Supply a valid parent reference."
                             ref = str(raw)
                             golden = (
-                                alternate.get(ref) if pairs is not None else aliases.get(ref, ref)
+                                alternate.get(ref) if alternate is not None
+                                else aliases.get(ref, ref)
                             )
                             if parent in internal:
                                 value = golden if golden in internal[parent] else None
@@ -2152,116 +2156,14 @@ class MigrationRunner:
                     )
 
             async def _run_patch_phase(phase: WritePhase) -> None:
-                entity_map = mapping.by_target(phase.entity)
-                if entity_map is None:
-                    return
-                tgt_schema = target_catalog.entities[phase.entity]
-                src_name = entity_map.source_entity
-                orig_rows = cached_rows_by_target.get(phase.entity, {})
-                status_map = self.state.get_record_statuses_map(active_run_id, src_name)
-                self_keymap = self.state.lookup_target_ids_map(active_run_id, src_name)
-                ref_keymaps: dict[str, dict[str, str]] = {}
-                ref_lineages: dict[str, dict[str, str]] = {}
-                child_src_schema = source_catalog.entities[src_name]
-                for df in phase.deferred_fk_fields:
-                    fk_edge = next(
-                        (fk for fk in tgt_schema.foreign_keys if fk.source_field == df),
-                        None,
-                    )
-                    if fk_edge is not None:
-                        rmap = mapping.by_target(fk_edge.target_entity)
-                        if rmap is not None:
-                            if rmap.source_entity not in ref_keymaps:
-                                ref_keymaps[rmap.source_entity] = (
-                                    self.state.lookup_target_ids_map(
-                                        active_run_id, rmap.source_entity
-                                    )
-                                )
-                                ref_lineages[rmap.source_entity] = (
-                                    self.state.get_hygiene_lineage_map(
-                                        active_run_id, rmap.source_entity
-                                    )
-                                )
-                            await _enrich_parent_alt_fk_maps(
-                                child_src_schema=child_src_schema,
-                                child_entity_map=entity_map,
-                                tgt_fk_field=df,
-                                parent_src_name=rmap.source_entity,
-                                lineage_map=ref_lineages[rmap.source_entity],
-                                target_map=ref_keymaps[rmap.source_entity],
-                            )
-
-                patch_rows: list[dict[str, Any]] = []
-                for golden_sid, orig_row in orig_rows.items():
-                    if status_map.get(golden_sid) != RecordStatus.SUCCEEDED:
-                        continue
-                    target_id = self_keymap.get(golden_sid)
-                    if target_id is None:
-                        continue
-                    patch_payload: dict[str, Any] = {
-                        "__source_id": golden_sid,
-                        tgt_schema.primary_key: _coerce_fk_value(
-                            target_id, tgt_schema, tgt_schema.primary_key
-                        ),
-                    }
-                    has_any_patch = False
-                    for df in phase.deferred_fk_fields:
-                        raw_ref = orig_row.get(df)
-                        if raw_ref is None:
-                            continue
-                        fk_edge = next(
-                            (fk for fk in tgt_schema.foreign_keys if fk.source_field == df),
-                            None,
-                        )
-                        if fk_edge is None:
-                            continue
-                        ref_map = mapping.by_target(fk_edge.target_entity)
-                        if ref_map is None:
-                            continue
-                        resolved_target_id = ref_keymaps.get(ref_map.source_entity, {}).get(
-                            str(raw_ref)
-                        )
-                        if resolved_target_id is not None:
-                            patch_payload[df] = _coerce_fk_value(resolved_target_id, tgt_schema, df)
-                            has_any_patch = True
-                    if has_any_patch:
-                        patch_rows.append(patch_payload)
-
-                patched_count = 0
-                for start in range(0, len(patch_rows), chunk_size):
-                    chunk_patch = patch_rows[start : start + chunk_size]
-                    patch_table = pa.Table.from_pylist(chunk_patch)
-                    patch_results = await self.dispatcher.dispatch_batch(
-                        run_id=active_run_id,
-                        connector=target,
-                        entity=phase.entity,
-                        batch=patch_table,
-                        mode="patch",
-                        id_field=tgt_schema.primary_key,
-                    )
-                    patch_lookup = {str(r["__source_id"]): r for r in chunk_patch}
-                    wal_entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]] = []
-                    for res in patch_results:
-                        if res.status == "UNCERTAIN":
-                            self.state.append_write_results(active_run_id, phase.entity, [res])
-                        if res.status == "SUCCEEDED":
-                            patched_cols = {
-                                k: v
-                                for k, v in patch_lookup[res.source_id].items()
-                                if k not in {"__source_id", tgt_schema.primary_key}
-                            }
-                            wal_entries.append(
-                                (
-                                    WALAction.PATCH_CYCLE_FK,
-                                    phase.entity,
-                                    res.target_id or "",
-                                    res.source_id,
-                                    patched_cols,
-                                )
-                            )
-                            patched_count += 1
-                    self.state.append_wal_bulk(run_id=active_run_id, entries=wal_entries)
-                    self.state.checkpoint_wal()
+                patched_count = await execute_patches(
+                    state=self.state, run_id=active_run_id, entity=phase.entity,
+                    deferred=phase.deferred_fk_fields,
+                    rows=cached_rows_by_target.pop(phase.entity, {}),
+                    mapping=mapping, source=source_catalog, destination=target_catalog,
+                    parent_pairs=_parent_alt_pairs, held=held_graph_entities,
+                    dispatcher=self.dispatcher, target=target, chunk_size=chunk_size,
+                )
                 if patched_count > 0:
                     self._emit(
                         active_run_id,
@@ -2284,6 +2186,10 @@ class MigrationRunner:
             for wave in _split_phases_into_waves(plan.phases):
                 if len(wave) == 1:
                     await _guarded_wave_phase(wave[0])
+                    if wave[0].mode == "patch" and self.state.incomplete_patches(
+                        active_run_id, wave[0].entity,
+                    ):
+                        break
                 else:
                     await _gather_or_cancel_all(_guarded_wave_phase(p) for p in wave)
         finally:
@@ -2311,7 +2217,10 @@ class MigrationRunner:
         blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
         succeeded_cnt = counts.get(RecordStatus.SUCCEEDED.value, 0)
 
-        if quarantined_cnt > 0 or blocked_cnt > 0 or self.state.unresolved_writes(active_run_id):
+        if (
+            quarantined_cnt > 0 or blocked_cnt > 0 or self.state.unresolved_writes(active_run_id)
+            or self.state.incomplete_patches(active_run_id)
+        ):
             final_state = RunState.QUARANTINE_REVIEW
         elif reconcile_report.passed:
             final_state = RunState.COMPLETED

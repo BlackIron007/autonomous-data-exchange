@@ -99,6 +99,15 @@ class WriteOperationResult(BaseModel):
     retry_after: str | None = None
     created_payload: dict[str, Any] = Field(default_factory=dict)
 
+    def patch_refused(self) -> bool:
+        """Only consistent refusal evidence can release the same update for retry."""
+        return (
+            self.status == "REJECTED" and self.evidence is WriteEvidence.NOT_APPLIED
+            and self.effect == WriteEffect.UNKNOWN and self.target_id is None
+            and not self.created_payload
+            and (self.status_code is None or 400 <= self.status_code < 500)
+        )
+
     @model_validator(mode="after")
     def classify(self) -> Self:
         """Apply the same evidence rules to individual, prefix and combined results."""

@@ -42,7 +42,9 @@ from gtadx.connectors.base import (
 )
 from gtadx.connectors.http_resilience import (
     HTTPWritePolicy,
+    patch_receipt,
     request_with_transient_retry,
+    resource_segment,
     write_headers,
 )
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
@@ -1326,29 +1328,41 @@ class YAMLSpecConnector:
         if op is None:
             raise ValueError(f"YAML spec for {entity!r} defines no {mode!r} operation")
 
+        if mode == "patch":
+            if "{id}" not in op.path or op.method not in {"PATCH", "PUT", "POST"}:
+                raise ValueError("A patch endpoint must address the destination key")
+            extract_id = jmespath.compile(op.id_jmespath).search
+            extract_created = (
+                jmespath.compile(op.created_jmespath).search if op.created_jmespath else None
+            )
         results: list[WriteOperationResult] = []
         for idx, row in enumerate(filtered.to_pylist(), start=resume_offset):
             payload = dict(row)
             src_id = str(payload.pop(source_id_field, ""))
             if mode == "patch":
-                target_id = str(payload.pop(id_field))
-                path = op.path.format(entity=entity, id=target_id, **payload)
+                target_id = destination_id(payload.pop(id_field))
+                if target_id is None:
+                    raise ValueError("Missing patch selector")
+                path = op.path.format(entity=entity, id=resource_segment(target_id), **payload)
             else:
                 path = op.path.format(entity=entity, **payload)
             row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
             resp = await op.write_policy.send_row(
                 self._request, op.method, path, payload,
                 row_idem if self._supports_idempotency_key else None, results,
+                patch=mode == "patch",
             )
-            if 200 <= resp.status_code < 300:
+            if mode == "patch":
+                results.append(patch_receipt(
+                    src_id, target_id, resp, op.write_policy, id_field, results,
+                    extract_id=extract_id, extract_created=extract_created,
+                ))
+            elif 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content and resp.status_code not in {202, 204} else {}
                 minted = jmespath.search(op.id_jmespath, data) if data else None
                 if minted is None and op.client_assigned_id:
                     minted = payload.get(id_field)
-                if mode == "patch":
-                    effect = WriteEffect.UPDATED
-                    minted = target_id
-                elif op.created_jmespath:
+                if op.created_jmespath:
                     effect = _reported_effect(jmespath.search(op.created_jmespath, data), minted)
                 else:
                     effect = http_create_effect(resp.status_code, minted)
@@ -1836,14 +1850,14 @@ class YAMLSpecConnector:
         patch_fields: dict[str, Any] | None = None,
     ) -> None:
         if action == "patch_null" and ent_spec.patch and patch_fields:
-            path = ent_spec.patch.path.format(entity=entity, id=target_id)
+            path = ent_spec.patch.path.format(entity=entity, id=resource_segment(target_id))
             resp = await self._request(
                 ent_spec.patch.method, path, read_only=False, json=dict.fromkeys(patch_fields, None)
             )
             if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
         elif action == "delete" and ent_spec.delete:
-            path = ent_spec.delete.path.format(entity=entity, id=target_id)
+            path = ent_spec.delete.path.format(entity=entity, id=resource_segment(target_id))
             resp = await self._request(ent_spec.delete.method, path, read_only=False)
             if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()

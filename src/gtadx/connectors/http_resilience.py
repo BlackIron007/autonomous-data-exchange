@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import httpx
 from pydantic import StrictInt, field_validator
@@ -15,9 +16,11 @@ from gtadx.connectors.base import (
     BatchRetryableError,
     CredentialExpiredError,
     WriteCapabilities,
+    WriteEffect,
     WriteEvidence,
     WriteOperationResult,
     WriteRetry,
+    destination_id,
     uncertain_write,
 )
 from gtadx.security.redactor import redact_text
@@ -61,6 +64,7 @@ class HTTPWritePolicy(WriteCapabilities):
         payload: dict[str, Any],
         key: str | None,
         prefix: list[WriteOperationResult],
+        *, patch: bool = False,
     ) -> httpx.Response:
         """Keep completed operations outside any retry of this row."""
         try:
@@ -78,7 +82,8 @@ class HTTPWritePolicy(WriteCapabilities):
             raise BatchRetryableError(
                 "Unacknowledged write", status_code=exc.status_code, completed_results=prefix
             ) from exc
-        self.check_rate_limit(response, prefix)
+        if not patch:  # Check an addressed update for conflicting evidence first.
+            self.check_rate_limit(response, prefix)
         return response
 
     def check_rate_limit(
@@ -119,6 +124,48 @@ class HTTPWritePolicy(WriteCapabilities):
             evidence=WriteEvidence.NOT_APPLIED,
             error=f"HTTP {response.status_code}: {reason}",
         )
+
+
+def resource_segment(value: Any) -> str:
+    """Preserve the whole scalar key as one path segment."""
+    key = destination_id(value)
+    if key is None or key in {".", ".."}:
+        raise ValueError("Invalid destination selector")
+    return quote(key, safe="")
+
+
+def patch_receipt(
+    sid: str, selector: str, response: httpx.Response, policy: HTTPWritePolicy,
+    id_field: str, prefix: list[WriteOperationResult], *,
+    extract_id: Callable[[Any], Any] | None = None,
+    extract_created: Callable[[Any], Any] | None = None,
+) -> WriteOperationResult:
+    """An addressed update can return no representation, never a conflicting one."""
+    try:
+        data = response.json() if response.content else {}
+    except ValueError:
+        return uncertain_write(sid)
+    if not isinstance(data, dict):
+        return uncertain_write(sid)
+    key = extract_id(data) if extract_id else data.get(id_field)
+    created = extract_created(data) if extract_created else data.get("created")
+    code = response.status_code
+    if code not in (200, 204):
+        if key is not None or id_field in data or data.get("success") or created:
+            return uncertain_write(sid)
+        policy.check_rate_limit(response, prefix)
+        return policy.failure(sid, response)
+    if (
+        (key is not None and destination_id(key) != selector)
+        or (id_field in data and destination_id(data[id_field]) != selector)
+        or data.get("success", True) is not True or data.get("errors") or data.get("error")
+        or (created is not None and created is not False)
+    ):
+        return uncertain_write(sid)
+    return WriteOperationResult(
+        source_id=sid, target_id=selector, status="SUCCEEDED", status_code=code,
+        effect=WriteEffect.UPDATED, created_payload=data,
+    )
 
 
 DEFAULT_HTTP_WRITE = HTTPWritePolicy()

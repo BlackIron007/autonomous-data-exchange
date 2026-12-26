@@ -13,7 +13,6 @@ from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     CompensateBatchResult,
     CredentialExpiredError,
-    WriteEffect,
     WriteOperationResult,
     destination_id,
     filter_writable_batch_columns,
@@ -24,7 +23,9 @@ from gtadx.connectors.base import (
 from gtadx.connectors.http_resilience import (
     DEFAULT_HTTP_WRITE,
     OperationPolicies,
+    patch_receipt,
     request_with_transient_retry,
+    resource_segment,
 )
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
@@ -425,22 +426,14 @@ class OpenAPIConnector:
                 else:
                     results.append(policy.failure(src_id, resp))
             else:
-                target_id = str(row.pop(id_field))
+                target_id = destination_id(row.pop(id_field))
+                if target_id is None:
+                    raise ValueError("Missing patch selector")
                 resp = await policy.send_row(
-                    self._request, "PATCH", f"{path}/{target_id}", row, row_idem, results
+                    self._request, "PATCH", f"{path}/{resource_segment(target_id)}",
+                    row, row_idem, results, patch=True,
                 )
-                if resp.status_code in {200, 204}:
-                    results.append(
-                        WriteOperationResult(
-                            source_id=src_id,
-                            target_id=target_id,
-                            status="SUCCEEDED",
-                            effect=WriteEffect.UPDATED,
-                            created_payload=row,
-                        )
-                    )
-                else:
-                    results.append(policy.failure(src_id, resp))
+                results.append(patch_receipt(src_id, target_id, resp, policy, id_field, results))
         return results
 
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
@@ -477,11 +470,13 @@ class OpenAPIConnector:
     ) -> None:
         if action == "patch_null" and patch_fields:
             null_body = dict.fromkeys(patch_fields, None)
-            resp = await self._request("PATCH", f"{path}/{target_id}", json=null_body)
+            resp = await self._request(
+                "PATCH", f"{path}/{resource_segment(target_id)}", json=null_body,
+            )
             if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
         elif action == "delete":
-            resp = await self._request("DELETE", f"{path}/{target_id}")
+            resp = await self._request("DELETE", f"{path}/{resource_segment(target_id)}")
             if not is_idempotent_absent_response(resp.status_code, resp.text):
                 resp.raise_for_status()
 

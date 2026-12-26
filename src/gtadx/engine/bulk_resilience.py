@@ -381,7 +381,8 @@ class BulkDispatcher:
                 # Handle per-item retryable responses if an entire slice came back retryable.
                 if res and all(
                     r.status == "REJECTED" and r.retryable
-                    and r.evidence is WriteEvidence.NOT_APPLIED for r in res
+                    and r.evidence is WriteEvidence.NOT_APPLIED
+                    and (mode != "patch" or r.patch_refused()) for r in res
                 ):
                     retry_hdr = next((r.retry_after for r in res if r.retry_after), None)
                     raise BatchRetryableError(
@@ -413,6 +414,8 @@ class BulkDispatcher:
                 if (
                     DEFAULT_WRITE_CAPABILITIES.decide(exc.evidence) is not WriteRetry.RETRY
                     or ambiguous_write_status(exc.status_code)
+                    or (mode == "patch" and exc.status_code is not None
+                        and not 400 <= exc.status_code < 500)
                 ):
                     return completed + check_write_results(batch, [], source_id_field)
                 if attempt >= self.policy.max_retries:
@@ -439,6 +442,8 @@ class BulkDispatcher:
                 if (
                     DEFAULT_WRITE_CAPABILITIES.decide(exc.evidence) is not WriteRetry.RETRY
                     or ambiguous_write_status(exc.status_code)
+                    or (mode == "patch" and exc.status_code is not None
+                        and not 400 <= exc.status_code < 500)
                 ):
                     return completed + check_write_results(batch, [], source_id_field)
                 if self.policy.bisect_on_atomic_failure and batch.num_rows > 1:

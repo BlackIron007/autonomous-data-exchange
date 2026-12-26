@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from email.parser import BytesParser
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 import pyarrow as pa
@@ -909,8 +910,10 @@ class ODataConnector:
                     }
                 )
             else:
-                target_id = str(payload.pop(id_field))
-                key_path = _format_odata_key_segment(target_id, key_fields)
+                target_id = destination_id(payload.pop(id_field))
+                if target_id is None:
+                    raise ValueError("Missing patch selector")
+                key_path = _format_odata_key_segment(target_id, key_fields, ent_schema)
                 operations.append(
                     {
                         "content_id": idx,
@@ -956,6 +959,12 @@ class ODataConnector:
             if 200 <= sc < 300:
                 unwrapped = body
                 minted_id = destination_id(rows[idx].get(id_field)) if mode == "patch" else None
+                if mode == "patch" and (
+                    sc not in (200, 204) or minted_id is None
+                    or (id_field in unwrapped and destination_id(unwrapped[id_field]) != minted_id)
+                ):
+                    results.append(uncertain_write(src_id))
+                    continue
                 if (
                     key_fields
                     and all(destination_id(unwrapped.get(k)) is not None for k in key_fields)
@@ -1046,7 +1055,8 @@ class ODataConnector:
         patch_fields: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        key_path = _format_odata_key_segment(target_id, key_fields)
+        schema = self._catalog.entities[entity] if self._catalog else None
+        key_path = _format_odata_key_segment(target_id, key_fields, schema)
         hdrs = dict(extra_headers or {})
         if action == "patch_null" and patch_fields:
             resp = await self._request(
@@ -1180,8 +1190,18 @@ def _odata_create_effect(
     return WriteEffect.UNKNOWN
 
 
-def _format_odata_key_segment(encoded_id: str, key_fields: list[str]) -> str:
+def _format_odata_key_segment(
+    encoded_id: str, key_fields: list[str], schema: EntitySchema | None = None,
+) -> str:
     if len(key_fields) == 1:
+        field = schema.get_field(key_fields[0]) if schema else None
+        if field and field.field_type == FieldType.STRING:
+            escaped = quote(encoded_id.replace("'", "''"), safe="'")
+            return f"'{escaped}'"
+        if field and field.field_type == FieldType.INT64:
+            if not re.fullmatch(r"0|-?[1-9][0-9]*", encoded_id):
+                raise ValueError("Invalid numeric destination selector")
+            return encoded_id
         return encoded_id if encoded_id.isdigit() else f"'{encoded_id}'"
     parts: list[str] = []
     for kv in encoded_id.split("|"):
