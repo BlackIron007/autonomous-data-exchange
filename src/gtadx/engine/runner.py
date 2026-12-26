@@ -1988,7 +1988,13 @@ class MigrationRunner:
                         src = parent_map.source_entity
                         if src not in lineage:
                             lineage[src] = self.state.get_hygiene_lineage_map(active_run_id, src)
-                        if parent not in internal and parent not in parents:
+                        use_parent_id = (
+                            parent not in internal
+                            and target_catalog.entities[parent].scalar_id_represents(
+                                fk.target_field
+                            )
+                        )
+                        if use_parent_id and parent not in parents:
                             parents[parent] = self.state.verified_parent_keys(
                                 active_run_id, src, parent,
                             )
@@ -2018,6 +2024,11 @@ class MigrationRunner:
                             )
                             if parent in internal:
                                 value = golden if golden in internal[parent] else None
+                            elif not use_parent_id:
+                                return (
+                                    f"{edge}.{fk.target_field}. The published parent ID cannot "
+                                    "verify this destination field."
+                                )
                             else:
                                 value = parents[parent].get(golden)
                             if not value or parent in held_graph_entities:

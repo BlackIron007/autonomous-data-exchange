@@ -240,6 +240,16 @@ class EntitySchema(BaseModel):
         """Return ordered primary/composite key fields."""
         return self.key_fields if self.key_fields else [self.primary_key]
 
+    def scalar_id_represents(self, field: str) -> bool:
+        """A published ID represents a field only for an unambiguous single key."""
+        # Some catalogs describe composite keys only through field flags.
+        return (
+            bool(field)
+            and self.primary_key == field
+            and self.effective_key_fields() == [field]
+            and all(f.name == field for f in self.fields if f.is_primary_key)
+        )
+
     @staticmethod
     def encode_key(row: dict[str, Any], key_fields: list[str]) -> str:
         """Encode single or composite primary key into a deterministic crosswalk string."""

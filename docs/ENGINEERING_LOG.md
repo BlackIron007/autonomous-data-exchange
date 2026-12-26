@@ -1,5 +1,23 @@
 # GT-ADX engineering log
 
+## 2026-12-26 | M8.1 Slice 3C.1 Closing | External graph destination keys
+
+At `d52fd55`, the real runner published P900 for source parent 7. The enforced SQLite join in `tests/unit/test_graph_intent.py` found A linked through code P900 to unrelated ID 7, with zero foreign key violations. Without a collision the same dispatch failed at commit. A test adapter publishing an encoded composite ID also linked to an unrelated row through one component.
+
+`src/gtadx/schema/ir.py` checks whether a scalar ID identifies the referenced field, including catalogs that flag multiple key columns without listing them. In `engine/runner.py` each external graph edge checks that condition independently before using cached parent IDs. The ledger has no verified alternate-field values. The existing local hold protects the group and its dependents across restart without deriving evidence from source rows. Internal references, constants, group digests, settlement and Undo retain their existing paths.
+
+`docs/FRD.md` v3.23 and `docs/ARCHITECTURE.md` document this boundary. The v3.22 archive matches the baseline blob. No deployment changes are required.
+
+Windows verification passed with 73 focused tests, 498 backend tests in 472.16 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks.
+
+Separate follow-up findings from inspection only
+
+- Standard inserts in `runner.py` assign IDs from parent maps after source lookup.
+- Cyclic patches in `runner.py` assign IDs from reference maps to deferred fields.
+- Dependent repair and deferred repair patches in `engine/self_heal.py` assign crosswalk IDs directly.
+
+These paths still lack destination-field verification. This change neither discovers alternate values nor repairs previously committed relationships.
+
 ## 2026-12-25 | M8.1 Slice 3C.1 corrective | Graph relationships and OData evidence
 
 At `dc88626` the first calibrated regressions failed in 12 of 13 runner cases and 10 of 15 standard OData cases. With SQLite foreign keys enforced, A pointed to unrelated parent 7 even though the runner had published P900. Missing and ambiguous references released the graph and child. YAML and OData both sent merged alias 2. An outer error or conflicting 201 identity released the child. A contradictory 400 triggered a second graph request on restart.

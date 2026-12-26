@@ -22,7 +22,7 @@ from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import StateStore, WriteBatch, WriteGroup, WriteIntent
 from gtadx.hitl.gates import GateName, RunState
-from gtadx.schema.ir import EntityMapping, FieldMapping, MappingSpec
+from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, MappingSpec
 
 SPEC = MappingSpec(
     entities=[
@@ -169,6 +169,31 @@ class RelatedGraph(Graph):
         }
 
 
+class CompositeParentGraph(RelatedGraph):
+    async def discover_schema(self):
+        catalog = await super().discover_schema()
+        if self.fault != "flags_only":
+            catalog.entities["P"].key_fields = ["id", "code"]
+        return catalog
+
+    async def write_batch(
+        self, entity, batch, *, mode, id_field="id", source_id_field="__source_id"
+    ):
+        if entity != "P":
+            return await super().write_batch(
+                entity, batch, mode=mode, id_field=id_field, source_id_field=source_id_field,
+            )
+        self.calls.append(entity)
+        (row,) = batch.to_pylist()
+        with sqlite3.connect(self.root / "destination.db") as db:
+            db.execute("INSERT INTO P VALUES (:id,:code)", row)
+        return [WriteOperationResult(
+            source_id=str(row[source_id_field]),
+            target_id=EntitySchema.encode_key(row, ["id", "code"]),
+            status="SUCCEEDED", effect=WriteEffect.CREATED,
+        )]
+
+
 def related_mapping(files, case):
     mapping = SPEC.model_copy(deep=True)
     mapping.entities.append(EntityMapping(
@@ -176,7 +201,9 @@ def related_mapping(files, case):
         field_mappings=[FieldMapping(source_field="dest", target_field="id")],
     ))
     parent = FieldMapping(source_field="link", target_field="parent")
-    if case == "constant":
+    if case == "destination_constant":
+        parent = FieldMapping(mapping_kind="constant", target_field="parent", constant_value="ACME")
+    elif case == "constant":
         parent = FieldMapping(mapping_kind="constant", target_field="parent", constant_value="7")
     mapping.by_target("A").field_mappings.append(parent)
     with sqlite3.connect(files / "source.db") as db:
@@ -197,10 +224,58 @@ def related_mapping(files, case):
         if case == "internal":
             db.execute("UPDATE A SET ref='unknown'")
     with sqlite3.connect(files / "destination.db") as db:
+        if case in {"collision", "no_evidence", "destination_constant", "composite", "flags_only"}:
+            mapping.by_target("P").field_mappings.append(
+                FieldMapping(source_field="code", target_field="code")
+            )
+            with sqlite3.connect(files / "source.db") as source:
+                source.execute("UPDATE Parents SET code='ACME'")
+            if case in {"composite", "flags_only"}:
+                db.execute("CREATE TABLE P(id TEXT UNIQUE, code TEXT, PRIMARY KEY(id,code))")
+                key = "id"
+            else:
+                db.execute("CREATE TABLE P(id TEXT PRIMARY KEY, code TEXT UNIQUE)")
+                key = "code"
+            other = "OTHER" if case == "no_evidence" else "P900"
+            unrelated = "id=P900|code=ACME" if key == "id" else "7"
+            db.execute("INSERT INTO P VALUES (?,?)", (unrelated, other))
+            db.execute(f"ALTER TABLE A ADD COLUMN parent TEXT REFERENCES P({key})")
+            return mapping
         db.execute("CREATE TABLE P(id TEXT PRIMARY KEY)")
         db.execute("INSERT INTO P VALUES ('7'),('missing')")
         db.execute("ALTER TABLE A ADD COLUMN parent TEXT REFERENCES P(id)")
     return mapping
+
+
+@pytest.mark.parametrize("case", [
+    "collision", "no_evidence", "composite", "flags_only", "destination_constant",
+])
+async def test_graph_destination_field(files, case):
+    mapping = related_mapping(files, case)
+    composite = case in {"composite", "flags_only"}
+    target = CompositeParentGraph(files, case) if composite else RelatedGraph(files)
+    expected = "id=P900|code=ACME" if composite else "P900"
+    key = "id" if composite else "code"
+    for _ in range(2):
+        with closing(StateStore(files / "state.db")) as store:
+            await transfer(store, target, mapping)
+            assert store.lookup_target_id("r", "Parents", "7") == expected
+            with sqlite3.connect(files / "destination.db") as db:
+                assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+                assert db.execute("SELECT code FROM P WHERE id='P900'").fetchone() == ("ACME",)
+                links = db.execute(
+                    f"SELECT A.parent, P.id FROM A JOIN P ON A.parent=P.{key}"
+                ).fetchall()
+            if case == "destination_constant":
+                assert links == [("ACME", "P900")]
+                assert target.calls == ["P", "graph", "Child"]
+                continue
+            assert links == []
+            assert target.rows() == [[], [], []]
+            assert target.calls == ["P"]
+            for entity in ("A", "B", "Child"):
+                (record,) = store.list_record_states("r", entity)
+                assert record["status"] == "BLOCKED_ON_PARENT"
 
 
 @pytest.mark.parametrize("case", [
