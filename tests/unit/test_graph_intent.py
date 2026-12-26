@@ -22,7 +22,15 @@ from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import StateStore, WriteBatch, WriteGroup, WriteIntent
 from gtadx.hitl.gates import GateName, RunState
-from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, MappingSpec
+from gtadx.schema.ir import (
+    EntityMapping,
+    EntitySchema,
+    FieldMapping,
+    FieldSchema,
+    FieldType,
+    MappingSpec,
+    identity_converter,
+)
 
 SPEC = MappingSpec(
     entities=[
@@ -194,7 +202,7 @@ class CompositeParentGraph(RelatedGraph):
         )]
 
 
-def related_mapping(files, case):
+def related_mapping(files, case, *, identity="P900", receiver="TEXT", collision=True):
     mapping = SPEC.model_copy(deep=True)
     mapping.entities.append(EntityMapping(
         source_entity="Parents", target_entity="P",
@@ -208,7 +216,7 @@ def related_mapping(files, case):
     mapping.by_target("A").field_mappings.append(parent)
     with sqlite3.connect(files / "source.db") as db:
         db.execute("CREATE TABLE Parents(id TEXT PRIMARY KEY, code TEXT, dest TEXT)")
-        db.execute("INSERT INTO Parents VALUES ('7','other','P900')")
+        db.execute("INSERT INTO Parents VALUES ('7','other',?)", (identity,))
         if case == "merged":
             mapping.by_target("P").fuzzy_match_fields = ["name"]
             db.execute("INSERT INTO Parents VALUES ('8','other','P900')")
@@ -242,9 +250,98 @@ def related_mapping(files, case):
             db.execute(f"ALTER TABLE A ADD COLUMN parent TEXT REFERENCES P({key})")
             return mapping
         db.execute("CREATE TABLE P(id TEXT PRIMARY KEY)")
-        db.execute("INSERT INTO P VALUES ('7'),('missing')")
-        db.execute("ALTER TABLE A ADD COLUMN parent TEXT REFERENCES P(id)")
+        if collision:
+            db.execute("INSERT INTO P VALUES ('7'),('missing')")
+        db.execute(f"ALTER TABLE A ADD COLUMN parent {receiver} REFERENCES P(id)")
     return mapping
+
+
+@pytest.mark.parametrize("value", [
+    "+7", "-0", "-007", " 7", "7 ", "7\n", "\uff17", "7.0", "7e0", "7_0", "0x7",
+    "1" * 100, "-9223372036854775809", "9223372036854775808",
+])
+def test_ambiguous_integer_identity(value):
+    integer = FieldSchema(name="n", field_type=FieldType.INT64)
+    text = FieldSchema(name="s", field_type=FieldType.STRING)
+    assert identity_converter(text, integer)(value) is None
+    assert identity_converter(integer, text)(value) is None
+    assert identity_converter(text, text)(value) == value
+
+
+def test_destination_identity_metadata():
+    integer = FieldSchema(name="n", field_type=FieldType.INT64)
+    text = FieldSchema(name="s", field_type=FieldType.STRING, max_length=2)
+    unsupported = FieldSchema(name="f", field_type=FieldType.FLOAT64)
+    assert identity_converter(integer, text)("007") is None
+    assert identity_converter(integer, text)("-7") == "-7"
+    assert identity_converter(text, text)("abc") is None
+    for invalid in (None, unsupported):
+        assert identity_converter(invalid, text) is None
+        assert identity_converter(text, invalid) is None
+    for n in (-(2**63), -7, 0, 2**63 - 1):
+        assert identity_converter(integer, integer)(str(n)) == n
+
+
+@pytest.mark.parametrize("identity,receiver,collision,expected", [
+    ("007", "INTEGER", True, None),
+    ("007", "INTEGER", False, None),
+    ("7", "INTEGER", False, 7),
+    ("007", "TEXT", True, "007"),
+    ("9223372036854775808", "INTEGER", False, None),
+    ("bad", "INTEGER", False, None),
+    ("007", "REAL", True, None),
+])
+async def test_graph_identity(files, identity, receiver, collision, expected):
+    mapping = related_mapping(
+        files, "direct", identity=identity, receiver=receiver, collision=collision,
+    )
+    target = RelatedGraph(files)
+    for _ in range(2):
+        with closing(StateStore(files / "state.db")) as store:
+            await transfer(store, target, mapping)
+            assert store.lookup_target_id("r", "Parents", "7") == identity
+            with sqlite3.connect(files / "destination.db") as db:
+                assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+                # Apply the parent affinity as SQLite does for FK enforcement.
+                links = db.execute(
+                    "SELECT A.parent,P.id FROM A JOIN P ON P.id=+A.parent"
+                ).fetchall()
+            states = {
+                e: store.list_record_states("r", e)[0]["status"] for e in ("A", "B", "Child")
+            }
+            if expected is None:
+                assert links == [], (target.calls, states, links)
+                assert target.calls == ["P"]
+                assert target.rows() == [[], [], []]
+                assert set(states.values()) == {"BLOCKED_ON_PARENT"}
+                assert not store.conn.execute(
+                    "SELECT 1 FROM write_intents WHERE group_id IS NOT NULL"
+                ).fetchall()
+            else:
+                assert links == [(expected, identity)]
+                assert target.calls == ["P", "graph", "Child"]
+                assert set(states.values()) == {"SUCCEEDED"}
+
+
+async def test_mixed_external_graph_fields(files):
+    mapping = related_mapping(files, "direct", identity="007")
+    mapping.by_target("B").field_mappings.append(FieldMapping(
+        source_field="link", target_field="other",
+    ))
+    with sqlite3.connect(files / "source.db") as db:
+        db.execute("ALTER TABLE B ADD COLUMN link TEXT REFERENCES Parents(id)")
+        db.execute("UPDATE B SET link='7'")
+    with sqlite3.connect(files / "destination.db") as db:
+        db.execute("ALTER TABLE B ADD COLUMN other INTEGER REFERENCES P(id)")
+    target = RelatedGraph(files)
+    with closing(StateStore(files / "state.db")) as store:
+        await transfer(store, target, mapping)
+        assert target.calls == ["P"]
+        assert target.rows() == [[], [], []]
+        for e in ("A", "B"):
+            (record,) = store.list_record_states("r", e)
+            assert record["status"] == "BLOCKED_ON_PARENT"
+            assert "B.other" in record["error_message"]
 
 
 @pytest.mark.parametrize("case", [
@@ -303,15 +400,19 @@ async def test_graph_relationship(files, case):
                 assert target.calls == ["P", "graph", "Child"]
 
 
-@pytest.mark.parametrize("change", ["key", "lost", "scope"])
+@pytest.mark.parametrize("change", ["key", "lost", "scope", "type"])
 async def test_graph_relationship_restart(files, change):
-    mapping = related_mapping(files, "direct")
+    mapping = related_mapping(files, "direct", identity="007" if change == "type" else "P900")
     target = RelatedGraph(files, "refusal")
     with closing(StateStore(files / "state.db")) as store:
         await transfer(store, target, mapping)
         assert target.calls == ["P", "graph"]
         with store.conn as db:
-            if change == "lost":
+            if change == "type":
+                with sqlite3.connect(files / "destination.db") as dest:
+                    dest.execute("ALTER TABLE A DROP COLUMN parent")
+                    dest.execute("ALTER TABLE A ADD COLUMN parent INTEGER REFERENCES P(id)")
+            elif change == "lost":
                 db.execute("DELETE FROM key_map WHERE source_entity='Parents'")
             elif change == "scope":
                 db.execute("UPDATE key_map SET target_entity='Other' WHERE source_entity='Parents'")
@@ -326,12 +427,20 @@ async def test_graph_relationship_restart(files, change):
             await transfer(store, target, mapping)
         assert target.calls == ["P", "graph"]
         assert store.rollback_preflight("r")[1]
+        if change == "type":
+            assert store.unresolved_writes("r") == {("A", "1"), ("B", "1")}
 
 
-@pytest.mark.parametrize("case", ["yaml", "odata", "identity", "refusal", "envelope"])
-async def test_graph_wire_and_review(files, case):
+@pytest.mark.parametrize("case,receiver,identity", [
+    *((case, None, None) for case in ("yaml", "odata", "identity", "refusal", "envelope")),
+    *((case, receiver, identity) for case in ("yaml", "odata")
+      for receiver, identity in (("INTEGER", "007"), ("INTEGER", "7"), ("TEXT", "007"))),
+])
+async def test_graph_wire_and_review(files, case, receiver, identity):
     target = Graph(files)
-    mapping = SPEC.model_copy(deep=True)
+    mapping = related_mapping(
+        files, "direct", identity=identity, receiver=receiver, collision=False,
+    ) if receiver else SPEC.model_copy(deep=True)
     mapping.by_target("B").fuzzy_match_fields = ["name"]
     mapping.by_target("B").field_mappings[1] = FieldMapping(
         target_field="ref", mapping_kind="constant", constant_value="1",
@@ -381,6 +490,12 @@ entities:
         with closing(StateStore(files / "state.db")) as store:
             await transfer(store, target, mapping)
             assert store.get_hygiene_lineage_map("r", "B")["2"] == "1"
+            if receiver:
+                assert store.lookup_target_id("r", "Parents", "7") == identity
+                if receiver == "INTEGER" and identity == "007":
+                    assert not requests
+                    assert target.calls == ["P"]
+                    return
             (wire,) = requests
             if case == "yaml":
                 a, b = wire["graphs"][0]["compositeRequest"]
@@ -389,6 +504,9 @@ entities:
             elif case == "odata":
                 assert wire["requests"][0]["body"]["ref"] == "$2"
                 assert wire["requests"][1]["body"]["ref"] == "1"
+            if receiver:
+                ops = wire["graphs"][0]["compositeRequest"] if case == "yaml" else wire["requests"]
+                assert ops[0]["body"]["parent"] == (7 if receiver == "INTEGER" else "007")
         if case in {"identity", "refusal", "envelope"}:
             with closing(StateStore(files / "state.db")) as store:
                 await transfer(store, target, mapping)

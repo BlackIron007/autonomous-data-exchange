@@ -77,7 +77,7 @@ from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
-from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog
+from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog, identity_converter
 from gtadx.security.redactor import redact_text
 
 
@@ -1988,13 +1988,15 @@ class MigrationRunner:
                         src = parent_map.source_entity
                         if src not in lineage:
                             lineage[src] = self.state.get_hygiene_lineage_map(active_run_id, src)
-                        use_parent_id = (
-                            parent not in internal
-                            and target_catalog.entities[parent].scalar_id_represents(
-                                fk.target_field
+                        parent_schema = target_catalog.entities[parent]
+                        convert = None
+                        if parent not in internal and parent_schema.scalar_id_represents(
+                            fk.target_field
+                        ):
+                            convert = identity_converter(
+                                parent_schema.get_field(fk.target_field), schema.get_field(field),
                             )
-                        )
-                        if use_parent_id and parent not in parents:
+                        if convert is not None and parent not in parents:
                             parents[parent] = self.state.verified_parent_keys(
                                 active_run_id, src, parent,
                             )
@@ -2024,7 +2026,7 @@ class MigrationRunner:
                             )
                             if parent in internal:
                                 value = golden if golden in internal[parent] else None
-                            elif not use_parent_id:
+                            elif convert is None:
                                 return (
                                     f"{edge}.{fk.target_field}. The published parent ID cannot "
                                     "verify this destination field."
@@ -2039,8 +2041,13 @@ class MigrationRunner:
                             bindings.append((
                                 ent, sid, field, src, parent, fk.target_field, ref, golden, value,
                             ))
-                            if parent not in internal:
-                                value = _coerce_fk_value(value, schema, field)
+                            if convert is not None:
+                                value = convert(value)
+                                if value is None:
+                                    return (
+                                        f"{edge}.{fk.target_field}. The relationship field "
+                                        "cannot preserve the published parent identity."
+                                    )
                             row[field] = value
                             values.append(row[field])
                         table = tables[ent]

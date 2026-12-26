@@ -1,5 +1,21 @@
 # GT-ADX engineering log
 
+## 2026-12-26 | M8.1 Slice 3C.1 Final | Lossless external graph identity
+
+At `067922c`, the full runner confirmed the reported collision. The verified parent was text `007`. With foreign keys enforced, SQLite joined integer A.parent to text P.id `7` and reported zero violations. A, B and Child all succeeded. Without the second parent the commit failed. Malformed text reached SQLite and overflow raised during Arrow conversion. Both HTTP adapters dispatched the unsafe case. Four of six initial runner cases and three of fifteen wire and restart cases failed before the fix.
+
+`src/gtadx/schema/ir.py` checks text lengths and exact signed INT64 round trips against both destination fields. `src/gtadx/engine/runner.py` selects the converter per external graph edge and checks cached IDs before registration. Unsafe values use the existing durable local hold. Prior intents remain subject to review and Undo checks. No new queries, schema discovery, state migrations or deployment changes are required.
+
+`tests/unit/test_graph_intent.py` covers enforced joins, both HTTP request bodies, conversion boundaries, mixed fields, restart and a changed SQLite column after registration. The focused graph and receipt suite passed 103 tests. A final 26-case subset passed with the physical schema change. `docs/ARCHITECTURE.md` and `docs/FRD.md` v3.24 describe the contract. The v3.23 archive matches baseline blob `a7845795467a6cc332b14819198f637694f23dff`.
+
+Full Windows verification passed with 528 backend tests in 467.19 seconds, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks.
+
+Remaining exposure from inspection only
+
+- Standard inserts in `runner.py` still use permissive `_coerce_fk_value` on parent-map IDs. Cyclic patches use it for the row primary key and deferred reference-map IDs.
+- In `engine/self_heal.py`, dependent writes coerce the published parent ID. Deferred repair patches coerce both their primary key selector and referenced crosswalk IDs.
+- Both helpers accept noncanonical integer spelling and return unparseable strings unchanged. These paths still lack parent field verification. This slice does not repair historical writes or infer narrower native integer widths absent from the canonical catalog.
+
 ## 2026-12-26 | M8.1 Slice 3C.1 Closing | External graph destination keys
 
 At `d52fd55`, the real runner published P900 for source parent 7. The enforced SQLite join in `tests/unit/test_graph_intent.py` found A linked through code P900 to unrelated ID 7, with zero foreign key violations. Without a collision the same dispatch failed at commit. A test adapter publishing an encoded composite ID also linked to an unrelated row through one component.

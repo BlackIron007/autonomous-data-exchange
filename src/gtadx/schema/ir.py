@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -186,6 +187,46 @@ class FieldSchema(BaseModel):
         elif read_only is True:
             out["writable"] = False
         return out
+
+
+def identity_converter(
+    key: FieldSchema | None, receiver: FieldSchema | None,
+) -> Callable[[str], str | int | None] | None:
+    """Compile a lossless binding for a published scalar ID. None means unverifiable."""
+    if key is None or receiver is None:
+        return None
+    limits = []
+    numeric = False
+    for field in (key, receiver):
+        if field.field_type == FieldType.INT64:
+            numeric = True
+        elif field.field_type == FieldType.STRING:
+            if field.max_length is not None:
+                limits.append(field.max_length)
+        else:
+            return None
+    limit = min(limits, default=None)
+    as_integer = receiver.field_type == FieldType.INT64
+
+    def convert(value: str) -> str | int | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        if limit is not None and len(value) > limit:
+            return None
+        if not numeric:
+            return value
+        # Bound parsing and require the exact signed decimal spelling in both directions.
+        if len(value) > 20:
+            return None
+        try:
+            number = int(value)
+        except ValueError:
+            return None
+        if not -(1 << 63) <= number < (1 << 63) or str(number) != value:
+            return None
+        return number if as_integer else value
+
+    return convert
 
 
 class ForeignKeyEdge(BaseModel):
