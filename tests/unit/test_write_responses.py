@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import aclosing, closing
 
 import httpx
 import pyarrow as pa
@@ -13,6 +13,7 @@ from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
+from gtadx.engine.bulk_resilience import BulkDispatcher, BulkRetryPolicy
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.hitl.gates import RunState
@@ -154,7 +155,8 @@ async def test_yaml_upsert_identity(code, key, client, expected):
             external_id_field="key",
         )
         assert result.target_id == expected
-        assert result.status == ("UNCERTAIN" if code == 202 else "SUCCEEDED")
+        disputed = code == 202 or (key is not None and expected is None)
+        assert result.status == ("UNCERTAIN" if disputed else "SUCCEEDED")
     finally:
         await conn.aclose()
 
@@ -194,3 +196,156 @@ async def test_odata_changeset_identity_and_ambiguity(tmp_path, code):
         assert [(r.status, r.target_id) for r in results] == [(expected, None)] * 2
     finally:
         await conn.aclose()
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert"])
+@pytest.mark.parametrize("code,body,expected", [
+    (201, '{"result":{"key":8,"made":true}}', "CREATED"),
+    (201, '{"id":7,"result":{"key":8,"made":true}}', None),
+    (201, '{"created":false,"result":{"key":8,"made":true}}', None),
+    (201, '{"result":{"key":8,"key":7,"made":true}}', None),
+    (201, '{"result":{"key":8,"made":false,"made":true}}', None),
+    (201, '{"result":{"key":8,"made":true},"success":false}', None),
+    (201, '{"result":{"key":8,"made":true,"success":false}}', None),
+    (201, '{"result":{"key":8,"made":true},"errors":["failed"]}', None),
+    (201, '{"result":{"key":8,"made":true},"applied":false}', None),
+    (201, '{"result":{"key":8,"made":"unknown"}}', None),
+    (201, '{"result":{"key":8,"made":true},"x":1e999}', None),
+    (201, '{"result":{"key":8,"made":true},"x":NaN}', None),
+    (201, '{"result":{"key":8,"made":true},"x":{"a":1,"a":2}}', None),
+    (201, '{"result":', None),
+    (200, '{"result":{"key":8,"made":false},"created":false}', "UPDATED"),
+    (409, '{"result":{"key":8,"made":true}}', None),
+    (409, '{"success":false,"success":false}', None),
+    (409, '{"created":false,"success":false}', "REJECTED"),
+    (429, '{"result":{"made":true}}', None),
+    (429, '{"result":{"key":8}}', None),
+    (429, '{"applied":true}', None),
+    (429, '{"success":', None),
+    (401, '{"result":{"key":8,"made":true}}', None),
+    (503, '{"result":{"key":8,"made":true}}', None),
+])
+async def test_yaml_creation_evidence(mode, code, body, expected):
+    calls = []
+
+    def reply(request):
+        calls.append(request.method)
+        return httpx.Response(code, content=body)
+
+    spec = YAMLConnectorSpec.from_yaml("""
+system_name: test
+base_url: https://example.com
+allow_private_network: true
+supports_idempotency_key: true
+entities:
+  parents:
+    insert: &operation
+      method: POST
+      path: /parents
+      id_jmespath: result.key
+      created_jmespath: result.made
+      write_policy: {non_application_statuses: [401, 409, 429], guaranteed_keyed_replay: true}
+    upsert:
+      <<: *operation
+      method: PUT
+""")
+    transport = httpx.MockTransport(reply)
+    async with aclosing(YAMLSpecConnector(spec, inner_transport=transport)) as conn:
+        dispatcher = BulkDispatcher(policy=BulkRetryPolicy(base_delay_seconds=0))
+        result, = await dispatcher.dispatch_batch(
+            run_id="r", entity="parents", connector=conn, mode=mode,
+            batch=pa.table({"__source_id": ["89"], "budget": [42]}),
+        )
+    assert calls == ["POST" if mode == "insert" else "PUT"]
+    if expected in ("CREATED", "UPDATED"):
+        assert (result.status, result.target_id, result.effect) == ("SUCCEEDED", "8", expected)
+    else:
+        assert result.status == (expected or "UNCERTAIN")
+        assert result.target_id is None and result.effect == "UNKNOWN"
+
+
+@pytest.mark.parametrize("protocol", ["yaml", "openapi"])
+@pytest.mark.parametrize("body", [
+    '{"id":7,"success":false}', '{"id":7,"error":"failed"}', '{"id":7,"errors":[{}]}',
+    '{"id":7,"created":false}', '{"id":7,"success":1}', '{"id":7,"applied":false}',
+    '{"id":7,"created":null}', '{"id":7,"created":true,"created":true}', '{"id":',
+])
+async def test_negative_creation(protocol, body):
+    async with aclosing(adapter(protocol, lambda req: httpx.Response(201, content=body))) as conn:
+        if protocol == "openapi":
+            conn._catalog = await SQLConnector("sqlite:///:memory:").discover_schema()
+        result, = await conn.write_batch(
+            "parents", pa.table({"__source_id": ["89"], "budget": [42]}), mode="insert",
+        )
+        assert result.status == "UNCERTAIN" and result.target_id is None
+        assert not result.created_payload and result.effect == "UNKNOWN"
+
+
+@pytest.mark.parametrize("code,body,expected", [
+    (201, b"", "7"),
+    (204, b"", "7"),
+    (201, b'{"id":7}', "7"),
+    (201, b'{"id":8}', None),
+    (201, b'{"id":null}', None),
+    (201, b'{"id":8,"id":7}', None),
+])
+async def test_client_assigned_creation(code, body, expected):
+    conn = adapter("yaml", lambda _: httpx.Response(code, content=body), client_key=True)
+    async with aclosing(conn):
+        result, = await conn.write_batch(
+            "parents", pa.table({"__source_id": ["89"], "id": [7]}), mode="insert",
+        )
+    assert result.target_id == expected
+    assert result.status == ("SUCCEEDED" if expected else "UNCERTAIN")
+    assert result.effect == ("CREATED" if expected and code == 201 else "UNKNOWN")
+
+
+@pytest.mark.parametrize("protocol", ["odata", "yaml"])
+@pytest.mark.parametrize("echo", [8, 7, "8", None])
+async def test_nested_relationship_receipts(tmp_path, protocol, echo):
+    path = tmp_path / "destination.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE P(id INTEGER PRIMARY KEY);
+            CREATE TABLE C(id INTEGER PRIMARY KEY,p INTEGER REFERENCES P(id));
+        """)
+    catalog = await SQLConnector(f"sqlite:///{path}").discover_schema()
+    calls = []
+
+    def reply(request):
+        calls.append(request.method)
+        if protocol == "yaml":
+            return httpx.Response(201, json={"result": {
+                "key": len(calls), "p": echo if len(calls) == 1 else 8,
+            }})
+        return httpx.Response(200, json={"responses": [
+            {"id": "1", "status": 201, "body": {"p": echo, "d": {"id": 1, "p": 8}}},
+            {"id": "2", "status": 201, "body": {"d": {"id": 2, "p": 8}}},
+        ]})
+
+    transport = httpx.MockTransport(reply)
+    if protocol == "yaml":
+        spec = YAMLConnectorSpec.from_yaml("""
+system_name: test
+base_url: https://example.com
+allow_private_network: true
+entities:
+  C:
+    insert: {method: POST, path: /C, id_jmespath: result.key}
+""")
+        conn = YAMLSpecConnector(spec, inner_transport=transport)
+        conn.seed_catalog(catalog)
+    else:
+        conn = ODataConnector(
+            "https://example.com", batch_format="json", enable_csrf_handshake=False,
+            allow_private_network=True, inner_transport=transport,
+        )
+        conn._catalog = catalog
+    async with aclosing(conn):
+        results = await BulkDispatcher().dispatch_batch(
+            run_id="r", entity="C", connector=conn,
+            batch=pa.table({"__source_id": ["33", "34"], "p": [8, 8]}),
+        )
+    assert calls == ["POST"] * (1 if protocol == "odata" else 2)
+    assert results[0].status == ("SUCCEEDED" if echo == 8 else "UNCERTAIN")
+    assert results[1].status == ("SUCCEEDED" if protocol == "yaml" or echo == 8 else "UNCERTAIN")

@@ -57,6 +57,13 @@ def http_create_effect(status: int, returned_id: Any) -> WriteEffect:
     return WriteEffect.UNKNOWN
 
 
+def conflicting_echo(sent: dict[str, Any], received: dict[str, Any], field: str) -> bool:
+    """An optional echo, when present, must preserve both type and value."""
+    return field in sent and field in received and (
+        type(received[field]) is not type(sent[field]) or received[field] != sent[field]
+    )
+
+
 class WriteEvidence(StrEnum):
     UNKNOWN = "UNKNOWN"
     NOT_APPLIED = "NOT_APPLIED"

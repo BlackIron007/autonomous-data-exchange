@@ -13,6 +13,7 @@ from gtadx.connectors.base import (
     WriteEffect,
     WriteOperationResult,
     check_write_results,
+    conflicting_echo,
     destination_id,
 )
 from gtadx.engine.bulk_resilience import BulkDispatcher
@@ -222,12 +223,7 @@ async def execute_patches(
             for row, result in zip(chunk, check_write_results(table, results), strict=True):
                 sid, key = row["__source_id"], str(row[pk])
                 outcomes[sid] = _outcome(result, key)
-                if any(
-                    field in result.created_payload and (
-                        type(result.created_payload[field]) is not type(row[field])
-                        or result.created_payload[field] != row[field]
-                    ) for field in shape
-                ):
+                if any(conflicting_echo(row, result.created_payload, field) for field in shape):
                     outcomes[sid] = "UNCERTAIN"
                 if pk in result.created_payload and (
                     destination_id(result.created_payload[pk]) != key

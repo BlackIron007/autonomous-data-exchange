@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -15,8 +16,12 @@ from gtadx.strict_json import strict_json
 class HITLLedger:
     """Persists HITL gate approvals, artifact hashes, policy overrides, and audit reports."""
 
-    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock | None = None) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, lock: threading.RLock | None = None, *,
+        pending_repair: Callable[[str], bool] | None = None,
+    ) -> None:
         self._conn = conn
+        self._pending_repair = pending_repair
         self._lock = lock or threading.RLock()
         self._init_tables()
 
@@ -240,8 +245,10 @@ class HITLLedger:
             self._conn.commit()
 
     def get_reconciliation_report(self, run_id: str) -> dict[str, Any] | None:
-        """Fetch a persisted ReconciliationReport payload by run_id."""
+        """Keep the migration snapshot intact but withhold it during repair."""
         with self._lock:
+            if self._pending_repair and self._pending_repair(run_id):
+                return None
             row = self._conn.execute(
                 "SELECT report_json FROM reconciliation_reports WHERE run_id = ?",
                 (run_id,),

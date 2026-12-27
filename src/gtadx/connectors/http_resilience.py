@@ -23,8 +23,8 @@ from gtadx.connectors.base import (
     destination_id,
     uncertain_write,
 )
+from gtadx.connectors.http_receipts import CreationReceipt, consistent_refusal, receipt_body
 from gtadx.security.redactor import redact_text
-from gtadx.strict_json import strict_json
 
 if TYPE_CHECKING:
     from gtadx.auth.broker import ConnectionBroker
@@ -51,8 +51,10 @@ class HTTPWritePolicy(WriteCapabilities):
         return codes
 
     def evidence(self, response: httpx.Response) -> WriteEvidence:
-        if response.status_code in self.non_application_statuses and not response.extensions.get(
-            "write_replayed"
+        if (
+            response.status_code in self.non_application_statuses
+            and not response.extensions.get("write_replayed")
+            and consistent_refusal(response)
         ):
             return WriteEvidence.NOT_APPLIED
         return WriteEvidence.UNKNOWN
@@ -65,7 +67,7 @@ class HTTPWritePolicy(WriteCapabilities):
         payload: dict[str, Any],
         key: str | None,
         prefix: list[WriteOperationResult],
-        *, patch: bool = False,
+        *, receipt: CreationReceipt | None = None,
     ) -> httpx.Response:
         """Keep completed operations outside any retry of this row."""
         try:
@@ -75,17 +77,16 @@ class HTTPWritePolicy(WriteCapabilities):
                 json=payload,
                 read_only=False,
                 write_policy=self,
-                patch_request=patch,
+                patch_request=receipt is None,
+                accept_refusal=receipt.allows_refusal if receipt else consistent_refusal,
                 headers=write_headers(key),
             )
-        except UpstreamNetworkError as exc:
+        except (UpstreamNetworkError, CredentialExpiredError) as exc:
             if not prefix:
                 raise
             raise BatchRetryableError(
                 "Unacknowledged write", status_code=exc.status_code, completed_results=prefix
             ) from exc
-        if not patch:  # Check an addressed update for conflicting evidence first.
-            self.check_rate_limit(response, prefix)
         return response
 
     def check_rate_limit(
@@ -105,10 +106,7 @@ class HTTPWritePolicy(WriteCapabilities):
             return uncertain_write(sid)
         # Keep a diagnostic identifier for repair grouping only after proving refusal.
         # Free-form details can echo submitted values.
-        try:
-            error = response.json()
-        except ValueError:
-            error = None
+        error = receipt_body(response)
         if isinstance(error, list) and error:
             error = error[0]
         reason = "Write refused by destination"
@@ -143,10 +141,7 @@ def patch_receipt(
     extract_created: Callable[[Any], Any] | None = None,
 ) -> WriteOperationResult:
     """An addressed update can return no representation, never a conflicting one."""
-    try:
-        data = strict_json(response.content) if response.content else {}
-    except ValueError:
-        return uncertain_write(sid)
+    data = receipt_body(response)
     if not isinstance(data, dict):
         return uncertain_write(sid)
     key = extract_id(data) if extract_id else data.get(id_field)
@@ -195,19 +190,6 @@ class UpstreamNetworkError(RuntimeError):
         super().__init__(message)
 
 
-def _patch_challenge(response: httpx.Response) -> bool:
-    """Do not refresh and resend over a contradictory patch acknowledgement."""
-    if not response.content:
-        return True
-    try:
-        body = strict_json(response.content)
-    except ValueError:
-        return False
-    return isinstance(body, dict) and not body.keys() - {
-        "error", "errors", "odata.error", "error_description", "message", "code", "detail",
-    }
-
-
 async def request_with_transient_retry(
     client: httpx.AsyncClient,
     method: str,
@@ -222,6 +204,7 @@ async def request_with_transient_retry(
     idempotent: bool = False,
     write_policy: HTTPWritePolicy = DEFAULT_HTTP_WRITE,
     patch_request: bool = False,
+    accept_refusal: Callable[[httpx.Response], bool] = consistent_refusal,
     read_only: bool | None = None,
     sleep_fn: SleepFn = asyncio.sleep,
     **request_kwargs: Any,
@@ -260,7 +243,7 @@ async def request_with_transient_retry(
                 broker=broker,
                 auth_profile=auth_profile,
                 token_client=token_client,
-                accept_challenge=_patch_challenge if patch_request else None,
+                accept_challenge=None if read_only else accept_refusal,
                 headers=headers,
                 **request_kwargs,
             )
@@ -268,11 +251,10 @@ async def request_with_transient_retry(
                 return response
             if attempt:
                 response.extensions["write_replayed"] = True
-            # Let the adapter inspect any patch evidence before considering a retry.
-            if patch_request and response.content:
-                return response
             if (
                 response.status_code not in {408, 429, 500, 502, 503, 504}
+                or (patch_request and response.content)
+                or not accept_refusal(response)
                 or write_policy.evidence(response) is WriteEvidence.NOT_APPLIED
                 or attempt + 1 >= attempts
             ):

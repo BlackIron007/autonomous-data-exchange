@@ -1,16 +1,21 @@
 """Gate 4 against independent state and foreign-key enforcing destinations."""
 
 import asyncio
+import json
 import multiprocessing
 import os
 import sqlite3
-from contextlib import closing, suppress
+from contextlib import aclosing, closing, suppress
 
+import httpx
 import pytest
 import sqlalchemy as sa
 
+from gtadx.api.app import create_control_plane_app
 from gtadx.api.manager import ControlPlaneManager, RunConflictError
 from gtadx.connectors.base import WriteEffect, WriteEvidence, WriteOperationResult
+from gtadx.connectors.http_resilience import HTTPWritePolicy
+from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import RecordStatus, StateStore
@@ -753,3 +758,223 @@ async def test_undo_checks_publication(root, change):
     with pytest.raises(PermissionError):
         await apply(dest)
     assert len(dest.calls) == 1
+
+
+class RepairEndpoint:
+    """Use the reflected destination schema and commit independently of each HTTP reply."""
+
+    def __init__(self, root, case):
+        self.root = root
+        self.case = case
+        self.posts = []
+        self.deletes = []
+        self.refreshes = 0
+
+    async def get_auth_headers(self, *args):
+        return {}
+
+    async def force_refresh_auth_headers(self, *args, **kwargs):
+        self.refreshes += 1
+        return {}
+
+    def __call__(self, request):
+        entity, _, key = request.url.path.strip("/").partition("/")
+        assert entity in {"P", "C", "D"}
+        with closing(sqlite3.connect(self.root / "dst.db")) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            if request.method == "GET":
+                db.row_factory = sqlite3.Row
+                rows = [dict(r) for r in db.execute(f"SELECT * FROM {entity}")]
+                return httpx.Response(200, json=rows)
+            if request.method == "DELETE":
+                self.deletes.append(request.url.path)
+                db.execute(f"DELETE FROM {entity} WHERE id=?", (key,))
+                return httpx.Response(204)
+            assert request.method == "POST"
+            field = {"P": "budget", "C": "p", "D": "c"}[entity]
+            value = json.loads(request.content)[field]
+            self.posts.append((entity, value))
+            if len(self.posts) == 1 and self.case in ("refusal", "refresh", "second401"):
+                status = 429 if self.case == "refusal" else 401
+                return httpx.Response(status, json={"error": "busy"})
+            if entity == "C" and self.case == "relationship":
+                value = 7
+            minted = db.execute(
+                f"INSERT INTO {entity}({field}) VALUES(?)", (value,)
+            ).lastrowid
+        if self.case == "second401":
+            return httpx.Response(401, json={"id": minted, "success": True})
+        if len(self.posts) == 1:
+            if self.case == "duplicate":
+                return httpx.Response(201, content=b'{"id":8,"id":7}')
+            if self.case == "negative":
+                return httpx.Response(201, json={"id": 7, "success": False, "created": False})
+            if self.case in ("429", "401", "static", "503"):
+                return httpx.Response(
+                    401 if self.case == "static" else int(self.case),
+                    json={"id": minted, "success": True, "created": True},
+                )
+            if self.case == "cancel":
+                raise asyncio.CancelledError
+            if self.case == "lost":
+                raise httpx.ReadTimeout("lost")
+        receipt = {"id": minted}
+        if self.case != "omit":
+            receipt[field] = str(value) if entity == "C" and self.case == "type" else value
+        return httpx.Response(201, json=receipt)
+
+
+@pytest.mark.parametrize("case", [
+    "duplicate", "negative", "429", "401", "static", "503", "relationship", "type",
+    "cancel", "lost", "valid", "omit", "refusal", "refresh", "second401",
+])
+async def test_http_repair(root, case):
+    for name in ("src", "dst"):
+        with sqlite3.connect(root / f"{name}.db") as db:
+            db.executescript("""
+                CREATE TABLE C(id INTEGER PRIMARY KEY,p INTEGER NOT NULL REFERENCES P(id));
+                CREATE TABLE D(id INTEGER PRIMARY KEY,c INTEGER NOT NULL REFERENCES C(id));
+            """)
+            if name == "src":
+                db.executescript("INSERT INTO C VALUES(33,89); INSERT INTO D VALUES(51,33);")
+            else:
+                db.execute("INSERT INTO P VALUES(7,99)")
+    mapping = spec(("P", ["budget"]), ("C", ["p"]), ("D", ["c"]))
+    dest = await prepare(root, mapping)
+    endpoint = RepairEndpoint(root, case)
+    target = OpenAPIConnector(
+        "https://example.com", allow_private_network=True,
+        inner_transport=httpx.MockTransport(endpoint),
+        broker=None if case == "static" else endpoint, auth_profile="test",
+        write_policies={("P", "insert"): HTTPWritePolicy(
+            non_application_statuses={429}, guaranteed_keyed_replay=case == "503",
+        )},
+    )
+    target._catalog = await dest.discover_schema()
+    args = dict(run_id="r", mapping=mapping, target=target)
+    success = case in {"valid", "omit", "refusal", "refresh"}
+    child = case in {"relationship", "type"}
+    interrupted = case in {"lost", "cancel"}
+    async with aclosing(target):
+        with closing(StateStore(root / "state.db")) as store:
+            runner = MigrationRunner(store)
+            action = runner.apply_self_heal(**args, target_catalog=target._catalog)
+            if interrupted:
+                with pytest.raises(asyncio.CancelledError if case == "cancel" else RuntimeError):
+                    await action
+            else:
+                await action
+            report = runner.ledger.get_reconciliation_report("r")
+            parity = report and report["passed"]
+            original = store.get_run_state("r")
+            if child:
+                record = store.list_record_states("r", "C")[0]
+                assert json.loads(record["payload_json"])["p"] == 8
+                assert record["status"] == RecordStatus.QUARANTINED
+                assert not store.lookup_target_ids_map("r", "C")
+                assert store.get_record_status("r", "D", "51") == RecordStatus.BLOCKED_ON_PARENT
+        before = dest.read()
+        join = dest.read("SELECT C.id,P.id,P.budget FROM C JOIN P ON P.id=C.p")
+        descendants = dest.read("SELECT * FROM D")
+        calls = list(endpoint.posts)
+        with closing(StateStore(root / "state.db")) as store:
+            runner = MigrationRunner(store)
+            assert runner.ledger.get_reconciliation_report("r") == report
+            history = outcomes(store)
+            keys = [store.lookup_target_ids_map("r", e) for e in "PCD"]
+            wal = [(e.action, e.target_id) for e in store.get_applied_wal_reverse("r")]
+            unresolved = store.unresolved_writes("r")
+            records = store.list_record_states("r")
+            with suppress(PermissionError):
+                await runner.apply_self_heal(**args, target_catalog=target._catalog)
+            undo = await runner.rollback(**args, confirm_sequence_gaps=True)
+        assert endpoint.posts == calls
+        assert before == [(7, 99), (8, 42)]
+        assert endpoint.refreshes == int(case in {"refresh", "second401"})
+        assert history["migration", "P", "89"] == "REJECTED"
+        if success:
+            assert original == RunState.COMPLETED and parity
+            assert calls == [("P", 42)] * (1 + int(case in {"refusal", "refresh"})) + [
+                ("C", 8), ("D", 1),
+            ]
+            assert join == [(1, 8, 42)] and descendants == [(1, 1)]
+            assert keys == [{"89": "8"}, {"33": "1"}, {"51": "1"}]
+            assert undo.state == RunState.ROLLED_BACK
+            assert endpoint.deletes == ["/D/1", "/C/1", "/P/8"]
+            assert dest.read() == [(7, 99)]
+            return
+        assert calls == [("P", 42)] * (1 + int(case == "second401")) + (
+            [("C", 8)] if child else []
+        )
+        assert join == ([(1, 7, 99)] if case == "relationship" else [(1, 8, 42)] if child else [])
+        assert not descendants and not parity and original == RunState.QUARANTINE_REVIEW
+        assert keys == [{"89": "8"} if child else {}, {}, {}]
+        disputed = ("C", "33") if child else ("P", "89")
+        assert unresolved == {disputed}
+        assert history["dependent" if child else "repair", *disputed] == (
+            "DISPATCHING" if interrupted else "UNCERTAIN"
+        )
+        assert ("dependent", "D", "51") not in history
+        assert {r["entity"] for r in records if r["status"] == "SUCCEEDED"} == (
+            {"P"} if child else set()
+        )
+        assert wal == ([] if interrupted else [("UNRESOLVED", "")] + (
+            [("CREATED", "8")] if child else []
+        ))
+        assert undo.error_message and undo.state != RunState.ROLLED_BACK
+        manager = ControlPlaneManager(state_db_path=root / "state.db")
+        with closing(manager.state):
+            manager._run_configs["r"] = {"mapping": mapping, "target_conn_id": "target"}
+            manager.build_connector = lambda _: target
+            assert (await manager.rollback_run("r", confirm_sequence_gaps=True)).error_message
+            with pytest.raises(RunConflictError):
+                await manager.start_resume_background("r")
+            app = create_control_plane_app(manager)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post("/runs/r/self-heal/apply", json={})
+                assert response.status_code == 409
+            assert manager.state.unresolved_writes("r") == {disputed}
+        assert not endpoint.deletes and dest.read() == before
+
+
+async def test_http_mixed_prefix(root):
+    with sqlite3.connect(root / "src.db") as db:
+        db.execute("INSERT INTO P VALUES(90,-43),(91,-44),(92,-45)")
+    dest = await prepare(root)
+    calls = []
+
+    def reply(request):
+        value = json.loads(request.content)["budget"]
+        calls.append((value, request.headers["Idempotency-Key"]))
+        if value == 44:
+            return httpx.Response(422, json={"success": False, "error": "invalid"})
+        if value == 45 and len(calls) == 4:
+            return httpx.Response(429, json={"success": False})
+        with sqlite3.connect(root / "dst.db") as db:
+            key = db.execute("INSERT INTO P(budget) VALUES(?)", (value,)).lastrowid
+        if value == 43:
+            return httpx.Response(201, content=b'{"id":2,"id":7}')
+        return httpx.Response(201, json={"id": key})
+
+    async with aclosing(OpenAPIConnector(
+        "https://example.com", allow_private_network=True,
+        inner_transport=httpx.MockTransport(reply),
+        write_policies={("P", "insert"): HTTPWritePolicy(non_application_statuses={422, 429})},
+    )) as target:
+        target._catalog = await dest.discover_schema()
+        args = dict(run_id="r", mapping=PARENT, target=target)
+        with closing(StateStore(root / "state.db")) as store:
+            await MigrationRunner(store).apply_self_heal(**args, target_catalog=target._catalog)
+        with closing(StateStore(root / "state.db")) as store:
+            runner = MigrationRunner(store)
+            assert store.lookup_target_ids_map("r", "P") == {"89": "1", "92": "3"}
+            assert outcomes(store)["repair", "P", "90"] == "UNCERTAIN"
+            assert outcomes(store)["repair", "P", "91"] == "REJECTED"
+            with pytest.raises(PermissionError):
+                await runner.apply_self_heal(**args, target_catalog=target._catalog)
+            assert (await runner.rollback(**args, confirm_sequence_gaps=True)).error_message
+    assert [v for v, _ in calls] == [42, 43, 44, 45, 45]
+    assert calls[-1] == calls[-2] and len(set(calls)) == 4
+    assert dest.read() == [(1, 42), (2, 43), (3, 45)]

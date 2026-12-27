@@ -16,10 +16,10 @@ from gtadx.connectors.base import (
     WriteOperationResult,
     destination_id,
     filter_writable_batch_columns,
-    http_create_effect,
     is_idempotent_absent_response,
     is_idempotent_delete_error_code,
 )
+from gtadx.connectors.http_receipts import CreationReceipt
 from gtadx.connectors.http_resilience import (
     DEFAULT_HTTP_WRITE,
     OperationPolicies,
@@ -392,13 +392,14 @@ class OpenAPIConnector:
         path = self._entity_paths.get(entity, f"/{entity}")
         results: list[WriteOperationResult] = []
         policy = self._write_policies.get((entity, mode), DEFAULT_HTTP_WRITE)
+        receipt = CreationReceipt(id_field)
         for idx, row in enumerate(filtered.to_pylist(), start=resume_offset):
             src_id = str(row.pop(source_id_field, ""))
             row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
             if mode == "insert":
                 try:
                     resp = await policy.send_row(
-                        self._request, "POST", path, row, row_idem, results
+                        self._request, "POST", path, row, row_idem, results, receipt=receipt
                     )
                 except CredentialExpiredError as exc:
                     if (
@@ -410,28 +411,14 @@ class OpenAPIConnector:
                         ids = filtered.column(source_id_field).to_pylist()
                         exc.confirmed_rejected_ids = tuple(map(str, ids))
                     raise
-                if 200 <= resp.status_code < 300:
-                    data = resp.json() if resp.content and resp.status_code in {200, 201} else {}
-                    minted = data.get(id_field) if isinstance(data, dict) else None
-                    results.append(
-                        WriteOperationResult(
-                            source_id=src_id,
-                            target_id=destination_id(minted),
-                            status_code=resp.status_code,
-                            effect=http_create_effect(resp.status_code, minted),
-                            status="SUCCEEDED",
-                            created_payload=data if isinstance(data, dict) else {},
-                        )
-                    )
-                else:
-                    results.append(policy.failure(src_id, resp))
+                results.append(receipt.result(src_id, resp, row, policy, results))
             else:
                 target_id = destination_id(row.pop(id_field))
                 if target_id is None:
                     raise ValueError("Missing patch selector")
                 resp = await policy.send_row(
                     self._request, "PATCH", f"{path}/{resource_segment(target_id)}",
-                    row, row_idem, results, patch=True,
+                    row, row_idem, results,
                 )
                 results.append(patch_receipt(src_id, target_id, resp, policy, id_field, results))
         return results

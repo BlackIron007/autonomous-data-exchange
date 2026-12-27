@@ -1,5 +1,27 @@
 # GT-ADX engineering log
 
+## 2026-12-27 | M8.1 Slice 3C.3 Corrective | Creation receipts and repair relationships
+
+Clean `main`, `origin/main` and the live remote matched `4d953e6606a197824354af816fd0dd4a2ff2f5e1`. Before production edits, the new cases in `tests/unit/test_repair_intent.py` and `tests/unit/test_write_responses.py` produced 10 failures and 4 passes, then 61 failures and 6 passes. The fixture used a real migration refusal, approved `ABS("budget")` for source P=89, a separate ledger and an HTTP transport committing to SQLite with enforced foreign keys.
+
+| Baseline evidence | Observed destination and recovery |
+| --- | --- |
+| Duplicate IDs 8 and 7, or ID 7 with negative success and creation flags | P=8 committed. The runner published 7, linked C to the unrelated row and released D. Parity passed. Undo deleted D/1, C/1 and P/7, leaving only P/8. |
+| Contradictory configured 429, refreshable 401 or keyed 503 | Two parent requests committed P=8 and P=9. Only 9 was published. Undo removed D/1, C/1 and P/9 and left 7 and 8. |
+| Contradictory 401 without refresh | One commit created 8. The ledger recorded rejection and allowed empty Undo to report rollback. |
+| C received integer 8 but stored and echoed 7 | The destination join reached P=7 while the saved submission referenced 8. C and D succeeded, parity passed and Undo removed D/1, C/1 and P/8. A string echo of 8 also passed. |
+| Cancellation or response loss | Dispatch protection survived restart and blocked Undo. The earlier migration parity snapshot remained visible as passed. |
+
+Normal JSON decoding discarded earlier members. Success handling extracted a key without validating the whole acknowledgement. Authentication, keyed transport and rate-limit handling could resend before the adapter saw the evidence. Repair checked the primary key alone. YAML also accepted conflicting configured and direct values, and a bad middle key survived prefix recovery.
+
+Under `src/gtadx/`, `strict_json.py` rejects numeric overflow. `connectors/http_receipts.py`, `http_resilience.py`, `openapi.py` and `yaml_spec.py` share strict response decoding, refusal checks and operation-specific creation evidence. The existing OAuth callback guards both challenges. YAML compiles selectors outside row loops. `graphql.py` mutations and YAML graph and bulk JSON paths use strict decoding. `connectors/base.py`, `odata.py`, `engine/cycle_patch.py` and `repair.py` compare exact optional echoes, including deferred nulls and wrapped changeset fields. `engine/reconcile.py`, `runner.py` and `hitl/ledger.py` guard parity and keep the original snapshot intact.
+
+After correction each initial contradictory parent reply resulted in one POST, no mapping, no descendants and no deletes. The disputed child remained at P=7 with only P=8 verified and D absent. Reopening state blocked runner and manager Undo and API reapplication. Valid repairs with and without echoes deleted only D/1, C/1 and P/8. Genuine throttling and authentication challenges each incurred one safe retry. The mixed batch retained two verified rows and one refusal alongside the disputed row, reusing the fourth request key for the permitted retry.
+
+`docs/FRD.md` v3.28 and `docs/ARCHITECTURE.md` record the contract. The exact `docs/frd_history/FRD_v3.27.md` archive has blob `252027d57f00135bd930e8d8019b5c0650be152d`. Deployment is unchanged. Strict receipt parsing and typed comparisons add local CPU work, with response-scoped caching and bounded Arrow batches. No per-row database queries or additional destination reads were added. Unknown refusal envelopes can require manual review. Missing echoes and historically discarded evidence cannot prove actual stored joins. Standard insert resolution, source fallback and conversion remain in Slice 3C.4.
+
+The first 81 regression cases passed after the fix. Overlapping focused runs passed 526, 309 and finally 313 tests. The single full backend run passed 784 tests in 331.68 seconds. Pytest, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks exited 0. Vitest reported non-failing jsdom navigation and React `act()` warnings. Suite timing includes 96 additional tests and does not measure throughput.
+
 ## 2026-12-27 | M8.1 Slice 3C.3 | Durable repair and dependent replay
 
 On clean main at `e5a134c84bfd19437be3781e3b944b0e762ee5eb`, the first ten cases in `tests/unit/test_repair_intent.py` failed. A real migration refusal, approved DuckDB repair, committed SQLite insert and lost acknowledgement produced two destination rows after restart. Cancellation, process exits on both sides of dispatch and a failed local commit left no outstanding repair evidence. Registration failure did not prevent a write. Changed inputs, rule, run and embedded hash passed the old approval check.

@@ -15,6 +15,7 @@ from gtadx.connectors.base import (
     WriteEvidence,
     WriteOperationResult,
     check_write_results,
+    conflicting_echo,
     destination_id,
     uncertain_write,
 )
@@ -501,6 +502,7 @@ class RepairContext:
             else "insert"
         )
         inputs = {sid: self.inputs[intent.source_entity, sid] for sid in saved}
+        dispatched = table.to_pylist()
         digests = {
             sid: compute_artifact_hash(
                 [
@@ -513,7 +515,7 @@ class RepairContext:
                     sorted(aliases[sid]),
                 ]
             )
-            for sid, row in zip(saved, table.to_pylist(), strict=True)
+            for sid, row in zip(saved, dispatched, strict=True)
         }
         evidence = RepairEvidence(approval, inputs, digests, required)
         latest = self.ledger.get_latest_decision(self.run_id, _GATE)
@@ -543,7 +545,16 @@ class RepairContext:
                 for sid in intent.source_ids
             ]
         checked = check_write_results(table, results)
+        # Results are ordered by canonical source ID in submission order. Saved
+        # records can still contain source references deliberately sent as null.
+        relationships = {fk.source_field for fk in schema.foreign_keys}
         for index, result in enumerate(checked):
+            if any(
+                conflicting_echo(dispatched[index], result.created_payload, name)
+                for name in relationships
+            ):
+                checked[index] = uncertain_write(result.source_id)
+                continue
             if result.status == "SUCCEEDED" and result.target_id is None:
                 # Preserve fulfillment without a resource key as UNKNOWN in the WAL.
                 continue

@@ -25,6 +25,7 @@ from gtadx.connectors.base import (
     WriteOperationResult,
     ambiguous_write_status,
     check_atomic_results,
+    conflicting_echo,
     destination_id,
     filter_writable_batch_columns,
     graph_relationships,
@@ -537,7 +538,7 @@ def _correlate_items(
 
 def _validated_items(
     resp: httpx.Response, batch_format: str, operations: list[dict[str, Any]],
-    keys: list[list[str]],
+    keys: list[list[str]], *, relationships: tuple[str, ...] = (),
 ) -> list[dict[str, Any]] | None:
     """Check every layer before exposing an entity or authorizing changeset bisection."""
     replies = _batch_items(resp, batch_format)
@@ -587,6 +588,11 @@ def _validated_items(
                         or layer[field] != expected
                     ):
                         return None
+        elif any(
+            conflicting_echo(operation["body"], layer, field)
+            for field in relationships for layer in (outer, entity)
+        ):
+            return None
         checked.append({**item, "body": entity})
     return checked
 
@@ -949,7 +955,10 @@ class ODataConnector:
                 )
             return [uncertain_write(sid) for sid in source_ids]
 
-        items = _validated_items(resp, self.batch_format, operations, [key_fields] * len(rows))
+        items = _validated_items(
+            resp, self.batch_format, operations, [key_fields] * len(rows),
+            relationships=tuple(edge.source_field for edge in ent_schema.foreign_keys),
+        )
         if items is None:
             return [uncertain_write(sid) for sid in source_ids]
         if len(rows) > 1 and all(item["status_code"] >= 400 for item in items):

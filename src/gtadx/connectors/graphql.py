@@ -20,6 +20,7 @@ from gtadx.connectors.base import (
     destination_id,
     uncertain_write,
 )
+from gtadx.connectors.http_receipts import receipt_body
 from gtadx.connectors.http_resilience import (
     DEFAULT_HTTP_WRITE,
     OperationPolicies,
@@ -400,10 +401,7 @@ class GraphQLConnector:
                 )
                 for sid in source_ids
             ]
-        try:
-            body = resp.json()
-        except ValueError:
-            return [uncertain_write(sid) for sid in source_ids]
+        body = receipt_body(resp)
         if not isinstance(body, dict):
             return [uncertain_write(sid) for sid in source_ids]
         await self._maybe_throttle(body)

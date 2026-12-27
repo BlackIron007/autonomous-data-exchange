@@ -484,7 +484,13 @@ class MigrationRunner:
         on_progress: Callable[[RunEvent], None] | None = None,
     ) -> None:
         self.state = state_store
-        self.ledger = HITLLedger(state_store.conn, lock=state_store._lock)
+        self.ledger = HITLLedger(
+            state_store.conn, lock=state_store._lock,
+            pending_repair=lambda run: state_store.incomplete_repairs(run) or (
+                state_store.has_repairs(run)
+                and state_store.get_run_state(run) == RunState.QUARANTINE_REVIEW
+            ),
+        )
         self.planner = CycleBreakingPlanner()
         self.deduplicator = GoldenRecordDeduplicator()
         self.transformer = DuckDBTransformer()

@@ -40,6 +40,7 @@ from gtadx.connectors.base import (
     is_idempotent_delete_error_code,
     uncertain_write,
 )
+from gtadx.connectors.http_receipts import CreationReceipt, receipt_body
 from gtadx.connectors.http_resilience import (
     HTTPWritePolicy,
     patch_receipt,
@@ -83,6 +84,29 @@ class EndpointOpSpec(BaseModel):
     client_assigned_id: StrictBool = False
     write_policy: HTTPWritePolicy = HTTPWritePolicy()
     depends_on: list[str] = Field(default_factory=list)
+
+    def receipt(
+        self, id_field: str, schema: EntitySchema | None, *,
+        upsert: bool = False, update_only: bool = False,
+    ) -> CreationReceipt:
+        # For paths to a nested resource, inspect its envelope alongside the root.
+        containers = []
+        for path in (self.id_jmespath, self.created_jmespath):
+            if path and re.fullmatch(r"(?:[\w.\[\]-]+\.)?\w+", path):
+                parent, _, field = path.rpartition(".")
+                if parent:
+                    containers.append((jmespath.compile(parent).search, field))
+                else:
+                    containers.append((lambda body: body, field))
+        return CreationReceipt(
+            id_field=id_field, extract_id=jmespath.compile(self.id_jmespath).search,
+            extract_created=(
+                jmespath.compile(self.created_jmespath).search if self.created_jmespath else None
+            ),
+            containers=tuple(containers),
+            relationships=tuple(e.source_field for e in schema.foreign_keys) if schema else (),
+            client_assigned=self.client_assigned_id, upsert=upsert, update_only=update_only,
+        )
 
 
 class AsyncBulkJobSpec(BaseModel):
@@ -417,7 +441,7 @@ class YAMLSpecConnector:
             json={"graphs": [{"graphId": "g0", "compositeRequest": composite_reqs}]},
         )
         resp.raise_for_status()
-        payload = resp.json()
+        payload = receipt_body(resp)
         expected = {
             e: tuple(str(row["__source_id"]) for row in rows_by_ent.get(e, []))
             for e in cluster_entities
@@ -1328,13 +1352,11 @@ class YAMLSpecConnector:
         if op is None:
             raise ValueError(f"YAML spec for {entity!r} defines no {mode!r} operation")
 
-        if mode == "patch":
-            if "{id}" not in op.path or op.method not in {"PATCH", "PUT", "POST"}:
-                raise ValueError("A patch endpoint must address the destination key")
-            extract_id = jmespath.compile(op.id_jmespath).search
-            extract_created = (
-                jmespath.compile(op.created_jmespath).search if op.created_jmespath else None
-            )
+        if mode == "patch" and (
+            "{id}" not in op.path or op.method not in {"PATCH", "PUT", "POST"}
+        ):
+            raise ValueError("A patch endpoint must address the destination key")
+        receipt = op.receipt(id_field, ent_schema)
         results: list[WriteOperationResult] = []
         for idx, row in enumerate(filtered.to_pylist(), start=resume_offset):
             payload = dict(row)
@@ -1350,34 +1372,15 @@ class YAMLSpecConnector:
             resp = await op.write_policy.send_row(
                 self._request, op.method, path, payload,
                 row_idem if self._supports_idempotency_key else None, results,
-                patch=mode == "patch",
+                receipt=receipt if mode == "insert" else None,
             )
             if mode == "patch":
                 results.append(patch_receipt(
                     src_id, target_id, resp, op.write_policy, id_field, results,
-                    extract_id=extract_id, extract_created=extract_created,
+                    extract_id=receipt.extract_id, extract_created=receipt.extract_created,
                 ))
-            elif 200 <= resp.status_code < 300:
-                data = resp.json() if resp.content and resp.status_code not in {202, 204} else {}
-                minted = jmespath.search(op.id_jmespath, data) if data else None
-                if minted is None and op.client_assigned_id:
-                    minted = payload.get(id_field)
-                if op.created_jmespath:
-                    effect = _reported_effect(jmespath.search(op.created_jmespath, data), minted)
-                else:
-                    effect = http_create_effect(resp.status_code, minted)
-                results.append(
-                    WriteOperationResult(
-                        source_id=src_id,
-                        target_id=destination_id(minted),
-                        effect=effect,
-                        status="SUCCEEDED",
-                        status_code=resp.status_code,
-                        created_payload=data if isinstance(data, dict) else {},
-                    )
-                )
             else:
-                results.append(op.write_policy.failure(src_id, resp))
+                results.append(receipt.result(src_id, resp, payload, op.write_policy, results))
         return results
 
     async def upsert_batch(
@@ -1437,6 +1440,7 @@ class YAMLSpecConnector:
                 idempotency_key=idempotency_key,
                 resume_offset=resume_offset,
             )
+        receipt = op.receipt(id_field, ent_schema, upsert=True, update_only=ent_spec.upsert is None)
         results: list[WriteOperationResult] = []
         for idx, row in enumerate(batch.to_pylist(), start=resume_offset):
             payload = dict(row)
@@ -1449,30 +1453,9 @@ class YAMLSpecConnector:
             row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None
             resp = await op.write_policy.send_row(
                 self._request, op.method, path, payload,
-                row_idem if self._supports_idempotency_key else None, results,
+                row_idem if self._supports_idempotency_key else None, results, receipt=receipt,
             )
-            if 200 <= resp.status_code < 300:
-                data = resp.json() if resp.content and resp.status_code not in {202, 204} else {}
-                minted = jmespath.search(op.id_jmespath, data) if data else None
-                if minted is None and op.client_assigned_id:
-                    minted = payload.get(id_field)
-                effect = WriteEffect.UNKNOWN
-                if op.created_jmespath:
-                    effect = _reported_effect(jmespath.search(op.created_jmespath, data), minted)
-                elif ent_spec.upsert is None:
-                    effect = WriteEffect.UPDATED
-                results.append(
-                    WriteOperationResult(
-                        source_id=src_id,
-                        target_id=destination_id(minted),
-                        effect=effect,
-                        status="SUCCEEDED",
-                        status_code=resp.status_code,
-                        created_payload=data if isinstance(data, dict) else {},
-                    )
-                )
-            else:
-                results.append(op.write_policy.failure(src_id, resp))
+            results.append(receipt.result(src_id, resp, payload, op.write_policy, results))
         return results
 
     async def _execute_async_bulk_job(
@@ -1637,17 +1620,29 @@ class YAMLSpecConnector:
         # 1. Create async bulk job (with idempotency header only when supported)
         key = idempotency_key if self._supports_idempotency_key else None
         base_extra = write_headers(key)
+        extract_job = jmespath.compile(job_spec.job_id_jmespath).search
+        job_receipt = CreationReceipt("id", extract_id=extract_job)
         create_resp = await self._request(
             job_spec.create_job_method,
             job_spec.create_job_path.format(entity=entity),
             json=job_body, headers=base_extra, write_policy=job_spec.create_write_policy,
+            read_only=False, accept_refusal=job_receipt.allows_refusal,
         )
-        job_spec.create_write_policy.check_rate_limit(create_resp)
         if not create_resp.is_success:
+            if not job_receipt.allows_refusal(create_resp):
+                return [uncertain_write(sid) for sid in source_ids]
+            job_spec.create_write_policy.check_rate_limit(create_resp)
             return [job_spec.create_write_policy.failure(sid, create_resp) for sid in source_ids]
         try:
-            job_id = destination_id(jmespath.search(job_spec.job_id_jmespath, create_resp.json()))
-        except ValueError:
+            body = receipt_body(create_resp)
+            job_id = destination_id(extract_job(body))
+            if isinstance(body, dict) and (
+                body.get("success", True) is not True or body.get("applied", True) is not True
+                or body.get("errors") or body.get("error")
+                or ("id" in body and destination_id(body["id"]) != job_id)
+            ):
+                job_id = None
+        except (ValueError, TypeError):
             job_id = None
         # Templates interpolate one opaque path segment. Never follow a malformed receipt.
         if job_id is None or job_id in {".", ".."} or not re.fullmatch(
@@ -1717,7 +1712,9 @@ class YAMLSpecConnector:
                 await self._sleep(min(5.0, job_spec.poll_interval_seconds * (1.5**attempt)))
                 continue
             poll_resp.raise_for_status()
-            poll_json = poll_resp.json() if poll_resp.content else {}
+            poll_json = receipt_body(poll_resp)
+            if not isinstance(poll_json, dict):
+                return [uncertain_write(sid) for sid in source_ids]
             final_status = str(jmespath.search(job_spec.status_jmespath, poll_json))
             if final_status in job_spec.complete_statuses:
                 break
@@ -1811,14 +1808,16 @@ class YAMLSpecConnector:
                 if ignore_errors and resp.status_code >= 400:
                     continue
                 resp.raise_for_status()
-                parsed = _parse_bulk_result_stream(resp, job_spec.result_format)
-                if is_fail:
-                    fail_rows = parsed
-                else:
-                    succ_rows = parsed
             except Exception:
                 if not ignore_errors:
                     raise
+                continue
+            # A malformed result stream cannot prove an empty failed job.
+            parsed = _parse_bulk_result_stream(resp, job_spec.result_format)
+            if is_fail:
+                fail_rows = parsed
+            else:
+                succ_rows = parsed
         return succ_rows, fail_rows
 
     @staticmethod
@@ -2319,8 +2318,11 @@ def _parse_bulk_result_stream(resp: httpx.Response, fmt: str) -> list[dict[str, 
     if not text:
         return []
     if fmt == "json":
-        parsed = resp.json()
-        return list(parsed) if isinstance(parsed, list) else list(parsed.get("items", []))
+        parsed = receipt_body(resp)
+        rows = parsed.get("items") if isinstance(parsed, dict) else parsed
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("Invalid bulk result evidence")
+        return rows
     reader = csv.DictReader(io.StringIO(text))
     return [dict(row) for row in reader]
 
