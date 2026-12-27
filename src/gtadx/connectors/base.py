@@ -99,6 +99,20 @@ class WriteOperationResult(BaseModel):
     retry_after: str | None = None
     created_payload: dict[str, Any] = Field(default_factory=dict)
 
+    def consistent_receipt(self) -> bool:
+        """A correlated response must still agree with its claimed outcome."""
+        code = self.status_code
+        if code is not None and type(code) is not int:
+            return False
+        if self.status == "REJECTED":
+            return self.patch_refused()
+        return (
+            self.status == "SUCCEEDED" and isinstance(self.target_id, str)
+            and not self.error and not self.retryable and self.evidence == WriteEvidence.UNKNOWN
+            and isinstance(self.effect, WriteEffect)
+            and (code is None or 200 <= code < 300)
+        )
+
     def patch_refused(self) -> bool:
         """Only consistent refusal evidence can release the same update for retry."""
         return (
@@ -161,20 +175,7 @@ def check_atomic_results(
             if code is not None and type(code) is not int:
                 return unresolved()
             row = row.classify()
-            if row.status == "SUCCEEDED":
-                if (
-                    not isinstance(row.target_id, str) or row.error or row.retryable
-                    or row.evidence != WriteEvidence.UNKNOWN
-                    or (code is not None and not 200 <= code < 300)
-                ):
-                    return unresolved()
-            elif row.status == "REJECTED":
-                if (
-                    row.target_id is not None or row.effect != WriteEffect.UNKNOWN
-                    or row.created_payload or (code is not None and not 400 <= code < 500)
-                ):
-                    return unresolved()
-            else:
+            if not row.consistent_receipt():
                 return unresolved()
             outcomes.add(row.status)
             by_id[row.source_id] = row

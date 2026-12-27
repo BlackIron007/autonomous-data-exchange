@@ -1,4 +1,4 @@
-"""Ordinary Pass 2. Resolve published relationships before releasing exact updates."""
+"""Shared relationship binding and verified Pass 2 updates."""
 
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
@@ -11,7 +11,6 @@ import pyarrow as pa
 from gtadx.connectors.base import (
     ProtocolConnector,
     WriteEffect,
-    WriteEvidence,
     WriteOperationResult,
     check_write_results,
     destination_id,
@@ -19,7 +18,13 @@ from gtadx.connectors.base import (
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.state import RecordStatus, StateStore, WriteIntent
 from gtadx.hitl.gates import compute_artifact_hash
-from gtadx.schema.ir import MappingSpec, SchemaCatalog, identity_converter
+from gtadx.schema.ir import (
+    EntityMapping,
+    EntitySchema,
+    MappingSpec,
+    SchemaCatalog,
+    identity_converter,
+)
 
 
 def alternate_index(
@@ -36,12 +41,26 @@ def alternate_index(
     return index
 
 
+def source_keys(
+    child: EntitySchema, mapping: EntityMapping, field: str, parent: str,
+) -> list[str]:
+    columns = {
+        name for fm in mapping.field_mappings if fm.target_field == field
+        for name in fm.effective_source_fields()
+    }
+    return [
+        edge.target_field for edge in child.foreign_keys
+        if edge.target_entity == parent and (not columns or edge.source_field in columns)
+    ]
+
+
 @dataclass(frozen=True)
 class Binding:
     convert: Callable[[str], str | int | None] | None
     lineage: dict[str, str]
     alternate: dict[str, str | None] | None
     published: dict[str, str] | None
+    hashed: bool = False
 
     def resolve(self, raw: Any) -> tuple[str | None, str | int | None]:
         ref = destination_id(raw)
@@ -49,49 +68,38 @@ class Binding:
             return None, None
         if self.published is None:  # destination-native constant or external relationship
             return None, self.convert(ref)
+        if self.hashed and self.alternate is not None:
+            ref = compute_artifact_hash([ref])
         sid = self.alternate.get(ref) if self.alternate is not None else self.lineage.get(ref, ref)
         key = self.published.get(sid) if sid else None
         return sid, self.convert(key) if key is not None else None
 
 
 def _outcome(result: WriteOperationResult, selector: str) -> str:
-    code = result.status_code
-    if code is not None and type(code) is not int:
+    if not result.consistent_receipt():
         return "UNCERTAIN"
-    if result.status == "SUCCEEDED" and (
+    if result.status == "REJECTED":
+        return "REJECTED"
+    if (
         result.effect == WriteEffect.UPDATED and result.target_id == selector
-        and not result.error and not result.retryable and result.evidence == WriteEvidence.UNKNOWN
-        and (code is None or code in (200, 204))
+        and result.status_code in (None, 200, 204)
     ):
         return "SUCCEEDED"
-    if result.patch_refused():
-        return "REJECTED"
     return "UNCERTAIN"
 
 
-async def execute_patches(
-    *, state: StateStore, run_id: str, entity: str, deferred: list[str],
-    rows: dict[str, dict[str, Any]], mapping: MappingSpec, source: SchemaCatalog,
-    destination: SchemaCatalog,
+async def relationship_bindings(
+    *, state: StateStore, run_id: str, entity: str, fields: list[str],
+    mapping: MappingSpec, source: SchemaCatalog, destination: SchemaCatalog,
     parent_pairs: Callable[..., Awaitable[list[tuple[Any, Any]] | None]],
-    held: set[str], dispatcher: BulkDispatcher, target: ProtocolConnector, chunk_size: int,
-) -> int:
+    held: set[str], published: dict[str, dict[str, str]], patch: bool, repair: bool,
+) -> tuple[dict[str, Binding], list[Any]]:
     em = mapping.by_target(entity)
     assert em is not None
     src = em.source_entity
     schema = destination.entities[entity]
     pk = schema.primary_key
-    key_field = schema.get_field(pk)
-    selector = identity_converter(key_field, key_field) if (
-        schema.writable and schema.supports_patch and schema.scalar_id_represents(pk)
-        and pk != "__source_id"
-        and source.entities[src].scalar_id_represents(source.entities[src].primary_key)
-    ) else None
-    statuses = state.get_record_statuses_map(run_id, src)
-    published = {entity: state.verified_parent_keys(run_id, src, entity)}
-    selectors = Counter(published[entity].values())
     lineage: dict[str, dict[str, str]] = {}
-    fields = sorted(set(deferred))
     bindings: dict[str, Binding] = {}
     plan = []
     for field in fields:
@@ -99,7 +107,7 @@ async def execute_patches(
         receiver = schema.get_field(field)
         if (
             len(edges) != 1 or field in (pk, "__source_id") or receiver is None
-            or not receiver.writable or receiver.read_only or not receiver.updateable
+            or not receiver.writable or receiver.read_only or (patch and not receiver.updateable)
         ):
             continue
         edge = edges[0]
@@ -111,12 +119,12 @@ async def execute_patches(
         if native:
             bindings[field] = Binding(identity_converter(receiver, receiver), {}, None, None)
             continue
-        if parent in held or pm is None:
+        if parent in held or pm is None or src not in source.entities:
             continue
         ps = pm.source_entity
         parent_schema = destination.entities[parent]
         if (
-            not parent_schema.scalar_id_represents(edge.target_field)
+            ps not in source.entities or not parent_schema.scalar_id_represents(edge.target_field)
             or not source.entities[ps].scalar_id_represents(source.entities[ps].primary_key)
         ):
             continue
@@ -134,11 +142,46 @@ async def execute_patches(
         )])
         bindings[field] = Binding(
             identity_converter(parent_schema.get_field(edge.target_field), receiver),
-            lineage[ps], alternate_index(pairs, lineage[ps]), published[parent],
+            lineage[ps], alternate_index(pairs, lineage[ps]), published[parent], hashed=repair,
         )
+    return bindings, plan
 
-    scope = WriteIntent(run_id, src, entity, "cycle_patch", ())
+
+async def execute_patches(
+    *, state: StateStore, run_id: str, entity: str, deferred: list[str],
+    rows: dict[str, dict[str, Any]], mapping: MappingSpec, source: SchemaCatalog,
+    destination: SchemaCatalog,
+    parent_pairs: Callable[..., Awaitable[list[tuple[Any, Any]] | None]],
+    held: set[str], dispatcher: BulkDispatcher, target: ProtocolConnector, chunk_size: int,
+    approval: str | None = None,
+) -> int:
+    em = mapping.by_target(entity)
+    assert em is not None
+    src = em.source_entity
+    schema = destination.entities[entity]
+    pk = schema.primary_key
+    key_field = schema.get_field(pk)
+    selector = identity_converter(key_field, key_field) if (
+        schema.writable and schema.supports_patch and schema.scalar_id_represents(pk)
+        and pk != "__source_id"
+        and src in source.entities
+        and source.entities[src].scalar_id_represents(source.entities[src].primary_key)
+    ) else None
+    statuses = state.get_record_statuses_map(run_id, src)
+    published = {entity: state.verified_parent_keys(run_id, src, entity)}
+    selectors = Counter(published[entity].values())
+    fields = sorted(set(deferred))
+    bindings, plan = await relationship_bindings(
+        state=state, run_id=run_id, entity=entity, fields=fields, mapping=mapping,
+        source=source, destination=destination, parent_pairs=parent_pairs,
+        held=held, published=published, patch=True, repair=bool(approval),
+    )
+
+    operation = "repair_patch" if approval else "cycle_patch"
+    scope = WriteIntent(run_id, src, entity, operation, ())
     contract = compute_artifact_hash([scope.scope, pk, fields, plan])
+    if approval:
+        contract = compute_artifact_hash([contract, approval])
     issues: dict[str, str] = {}
     digests: dict[str, str] = {}
     groups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
@@ -170,7 +213,8 @@ async def execute_patches(
         for chunk in batched(eligible, chunk_size):
             table = pa.Table.from_pylist(list(chunk))
             results = await dispatcher.dispatch_batch(
-                run_id=run_id, connector=target, entity=entity, batch=table,
+                run_id=f"{run_id}-repair-patch" if approval else run_id,
+                connector=target, entity=entity, batch=table,
                 mode="patch", id_field=pk,
             )
             outcomes = {}

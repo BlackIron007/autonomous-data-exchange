@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision
+from gtadx.strict_json import strict_json
 
 
 class HITLLedger:
@@ -91,7 +92,8 @@ class HITLLedger:
             return None
         return {
             "artifact_hash": row[0],
-            "payload": json.loads(row[1]),
+            "payload": strict_json(row[1]) if gate == GateName.QUARANTINE_RESOLUTION
+            else json.loads(row[1]),
         }
 
     def record_decision(

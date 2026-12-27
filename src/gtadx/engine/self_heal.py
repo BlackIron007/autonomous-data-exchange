@@ -7,15 +7,13 @@ import re
 from difflib import SequenceMatcher
 from typing import Any, Literal
 
-import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gtadx.connectors.base import ProtocolConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher
-from gtadx.engine.duckdb_config import open_duckdb
-from gtadx.engine.planner import CycleBreakingPlanner
-from gtadx.engine.state import RecordStatus, StateStore, WALAction
-from gtadx.hitl.gates import GateDecisionType, GateName, compute_artifact_hash
+from gtadx.engine.repair import RepairContext, transform_repair
+from gtadx.engine.state import StateStore
+from gtadx.hitl.gates import GateName, compute_artifact_hash
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.schema.ai_mapper import AIMetadataCompiler, validate_safe_scalar_sql
 from gtadx.schema.ir import MappingSpec, SchemaCatalog, normalize_confidence
@@ -228,6 +226,7 @@ class SelfHealProposal(BaseModel):
     target_entity: str
     error_signature: str
     affected_source_ids: list[str]
+    output_digests: dict[str, str] = Field(default_factory=dict)
     target_field: str
     repair_sql: str
     confidence: float = Field(default=0.85, ge=0.0, le=1.0)
@@ -254,6 +253,7 @@ class SelfHealPlan(BaseModel):
     run_id: str
     proposals: list[SelfHealProposal] = Field(default_factory=list)
     unrepairable_reasons: list[str] = Field(default_factory=list)
+    context_digest: str = ""
     artifact_hash: str = ""
 
 
@@ -488,6 +488,12 @@ class QuarantineSelfHealer:
         ledger: HITLLedger,
     ) -> SelfHealPlan:
         """Group eligible quarantined rows (heal_attempt == 0) and synthesize repair SQL."""
+        if state_store.has_repairs(run_id):
+            artifact = ledger.get_gate_artifact(run_id, GateName.QUARANTINE_RESOLUTION)
+            if not artifact:
+                raise PermissionError("Restore the approved Gate 4 plan.")
+            return SelfHealPlan.model_validate(artifact["payload"])
+        context = RepairContext(run_id, state_store, ledger, mapping, target_catalog)
         quarantined = [
             r for r in state_store.list_quarantined_records(run_id) if int(r["heal_attempt"]) < 1
         ]
@@ -550,28 +556,40 @@ class QuarantineSelfHealer:
             except ValueError as exc:
                 unrepairable_reasons.append(f"{emap.target_entity}.{target_field}: {exc}")
                 continue
-            proposals.append(
-                SelfHealProposal(
-                    source_entity=src_entity,
-                    target_entity=emap.target_entity,
-                    error_signature=sig,
-                    affected_source_ids=[str(r["source_id"]) for r in recs],
-                    target_field=target_field,
-                    repair_sql=repair_sql,
-                    confidence=normalize_confidence(raw_fix.get("confidence"), default=0.85),
-                    rationale=str(raw_fix.get("rationale") or ""),
-                    human_summary=humanize_quarantine_error(
-                        str(recs[0].get("error_message") or "")
-                    ),
-                    human_fix_summary=humanize_repair_summary(
-                        target_field, repair_sql, str(raw_fix.get("rationale") or "")
-                    ),
-                )
+            proposal = SelfHealProposal(
+                source_entity=src_entity,
+                target_entity=emap.target_entity,
+                error_signature=sig,
+                affected_source_ids=[str(r["source_id"]) for r in recs],
+                target_field=target_field,
+                repair_sql=repair_sql,
+                confidence=normalize_confidence(raw_fix.get("confidence"), default=0.85),
+                rationale=str(raw_fix.get("rationale") or ""),
+                human_summary=humanize_quarantine_error(
+                    str(recs[0].get("error_message") or "")
+                ),
+                human_fix_summary=humanize_repair_summary(
+                    target_field, repair_sql, str(raw_fix.get("rationale") or "")
+                ),
             )
+            preview = [{**r["payload"], "__source_id": str(r["source_id"])} for r in recs]
+            try:
+                transform_repair(proposal, preview)
+            except Exception:
+                unrepairable_reasons.append(
+                    f"{emap.target_entity}.{target_field}: verify scalar repair expression"
+                )
+                continue
+            proposal.output_digests = {
+                row["__source_id"]: compute_artifact_hash(row) for row in preview
+            }
+
+            proposals.append(proposal)
 
         plan = SelfHealPlan(
             run_id=run_id,
             proposals=proposals,
+            context_digest=context.digest,
             unrepairable_reasons=unrepairable_reasons,
         )
         artifact_hash = compute_artifact_hash(plan)
@@ -598,394 +616,23 @@ class QuarantineSelfHealer:
         """Apply approved DuckDB scalar repair rules and replay once (max 1 attempt/row)."""
         if state_store.dispatching_count(run_id) or state_store.incomplete_patches(run_id):
             raise PermissionError("Unsettled writes require review against destination history.")
-        artifact = ledger.get_gate_artifact(run_id, GateName.QUARANTINE_RESOLUTION)
+        try:
+            artifact = ledger.get_gate_artifact(run_id, GateName.QUARANTINE_RESOLUTION)
+        except ValueError:
+            raise PermissionError("Invalid Gate 4 artifact.") from None
         if artifact is None:
             raise KeyError(f"No pending self-heal artifact for run={run_id!r}")
-        plan = SelfHealPlan.model_validate(artifact["payload"])
-        expected_hash = artifact["artifact_hash"]
-
-        approval = ledger.has_valid_approval(
-            run_id=run_id,
-            gate=GateName.QUARANTINE_RESOLUTION,
-            expected_hash=expected_hash,
-        )
-        if approval is None:
-            if not auto_approve:
-                raise PermissionError(
-                    f"Gate {GateName.QUARANTINE_RESOLUTION.value} requires HITL approval"
-                )
-            ledger.record_decision(
-                run_id=run_id,
-                gate=GateName.QUARANTINE_RESOLUTION,
-                decision=GateDecisionType.APPROVED,
-                approver="auto-approve-policy",
-                artifact_hash=expected_hash,
-                notes="Self-heal approved via --auto-approve policy",
-            )
-
-        q_rows = {
-            (r["entity"], str(r["source_id"])): r
-            for r in state_store.list_quarantined_records(run_id)
-        }
-        repaired_ok = 0
-
-        for prop in plan.proposals:
-            tgt_schema = target_catalog.entities[prop.target_entity]
-            unresolved = state_store.unresolved_writes(run_id, for_repair=True)
-            rows_to_fix: list[dict[str, Any]] = []
-            for sid in prop.affected_source_ids:
-                if (prop.target_entity, sid) in unresolved:
-                    continue
-                rec = q_rows.get((prop.source_entity, sid))
-                if rec is None or int(rec["heal_attempt"]) >= 1:
-                    continue
-                payload = dict(rec["payload"])
-                payload["__source_id"] = sid
-                rows_to_fix.append(payload)
-
-            if not rows_to_fix:
-                continue
-
-            validate_safe_scalar_sql(prop.repair_sql)
-            repaired_tbl = _apply_duckdb_repair_sql(
-                rows=rows_to_fix,
-                target_field=prop.target_field,
-                repair_sql=prop.repair_sql,
-            )
-
-            results = await self.dispatcher.dispatch_batch(
-                run_id=f"{run_id}-heal",
-                connector=target,
-                entity=prop.target_entity,
-                batch=repaired_tbl,
-                mode="insert",
-                id_field=tgt_schema.primary_key,
-                external_id_field=tgt_schema.external_id_field,
-            )
-            results = state_store.append_write_results(run_id, prop.target_entity, results)
-            repaired_lookup = {str(r["__source_id"]): r for r in repaired_tbl.to_pylist()}
-            for res in results:
-                if res.status == "SUCCEEDED" and res.target_id is not None:
-                    merged_ids = state_store.get_merged_source_ids(
-                        run_id, prop.source_entity, res.source_id
-                    )
-                    state_store.put_key_mapping(
-                        run_id=run_id,
-                        source_entity=prop.source_entity,
-                        source_ids=merged_ids,
-                        golden_source_id=res.source_id,
-                        target_entity=prop.target_entity,
-                        target_id=res.target_id,
-                    )
-                    state_store.set_record_state(
-                        run_id=run_id,
-                        entity=prop.source_entity,
-                        source_id=res.source_id,
-                        status=RecordStatus.SUCCEEDED,
-                        target_id=res.target_id,
-                        payload=repaired_lookup.get(res.source_id),
-                        heal_attempt=1,
-                    )
-                    repaired_ok += 1
-                else:
-                    state_store.set_record_state(
-                        run_id=run_id,
-                        entity=prop.source_entity,
-                        source_id=res.source_id,
-                        status=RecordStatus.QUARANTINED,
-                        error_message=res.error,
-                        payload=repaired_lookup.get(res.source_id),
-                        heal_attempt=1,
-                    )
-
-        unblocked_ok = 0
-        all_states = state_store.list_record_states(run_id)
-        blocked_by_entity: dict[str, list[dict[str, Any]]] = {}
-        for rec in all_states:
-            if rec.get("status") == RecordStatus.BLOCKED_ON_PARENT.value:
-                blocked_by_entity.setdefault(str(rec["entity"]), []).append(rec)
-
-        if blocked_by_entity and mapping.entities:
-            unresolved_parents = state_store.unresolved_writes(run_id)
-            topo_plan = CycleBreakingPlanner().build_plan(
-                target_catalog,
-                [em.target_entity for em in mapping.entities],
-                supports_atomic_graph=bool(getattr(target, "supports_atomic_graph", False)),
-            )
-            orig_deferred_by_target: dict[str, dict[str, dict[str, Any]]] = {}
-            unblocked_payloads: dict[str, dict[str, dict[str, Any]]] = {}
-
-            for phase in topo_plan.phases:
-                if phase.mode in {"insert", "atomic_graph"}:
-                    target_ents = (
-                        list(phase.cluster_entities)
-                        if phase.mode == "atomic_graph"
-                        else [phase.entity]
-                    )
-                    deferred_set = set(phase.deferred_fk_fields)
-                    for tgt_ent in target_ents:
-                        emap = mapping.by_target(tgt_ent)
-                        if emap is None:
-                            continue
-                        tgt_schema = target_catalog.entities.get(tgt_ent)
-                        if tgt_schema is None:
-                            continue
-                        blocked_recs = blocked_by_entity.get(emap.source_entity, [])
-                        if not blocked_recs:
-                            continue
-
-                        ready_rows: list[dict[str, Any]] = []
-                        for rec in blocked_recs:
-                            sid = str(rec["source_id"])
-                            raw_payload = rec.get("payload_json")
-                            if isinstance(raw_payload, str):
-                                row_data = json.loads(raw_payload or "{}")
-                            elif isinstance(raw_payload, dict):
-                                row_data = dict(raw_payload)
-                            else:
-                                row_data = {}
-                            if not row_data:
-                                continue
-                            row_data["__source_id"] = sid
-
-                            still_blocked = False
-                            for fk in tgt_schema.foreign_keys:
-                                if fk.source_field in deferred_set:
-                                    continue
-                                raw_parent_ref = row_data.get(fk.source_field)
-                                if raw_parent_ref is None:
-                                    continue
-                                parent_map = mapping.by_target(fk.target_entity)
-                                if parent_map is None:
-                                    continue
-                                parent_src_entity = parent_map.source_entity
-                                resolved_parent_golden = state_store.resolve_golden_source_id(
-                                    run_id, parent_src_entity, str(raw_parent_ref)
-                                )
-                                parent_status = state_store.get_record_status(
-                                    run_id, parent_src_entity, resolved_parent_golden
-                                )
-                                target_parent_id = state_store.lookup_target_id(
-                                    run_id, parent_src_entity, str(raw_parent_ref)
-                                )
-                                if (
-                                    parent_status != RecordStatus.SUCCEEDED
-                                    or target_parent_id is None
-                                    or (fk.target_entity, resolved_parent_golden)
-                                    in unresolved_parents
-                                ):
-                                    still_blocked = True
-                                    break
-                                row_data[fk.source_field] = _coerce_fk_value(
-                                    target_parent_id, tgt_schema, fk.source_field
-                                )
-
-                            if still_blocked:
-                                continue
-                            if phase.deferred_fk_fields:
-                                orig_deferred_by_target.setdefault(tgt_ent, {})[sid] = dict(
-                                    row_data
-                                )
-                            for df in phase.deferred_fk_fields:
-                                if df in row_data:
-                                    row_data[df] = None
-                            ready_rows.append(row_data)
-
-                        if not ready_rows:
-                            continue
-
-                        unblock_tbl = pa.Table.from_pylist(ready_rows)
-                        write_mode = (
-                            "upsert"
-                            if tgt_schema.supports_upsert and tgt_schema.external_id_field
-                            else "insert"
-                        )
-                        unblock_results = await self.dispatcher.dispatch_batch(
-                            run_id=f"{run_id}-unblock",
-                            connector=target,
-                            entity=tgt_ent,
-                            batch=unblock_tbl,
-                            mode=write_mode,
-                            id_field=tgt_schema.primary_key,
-                            external_id_field=tgt_schema.external_id_field,
-                        )
-                        unblock_results = state_store.append_write_results(
-                            run_id, tgt_ent, unblock_results
-                        )
-                        replayed_lookup = {str(r["__source_id"]): r for r in ready_rows}
-                        for res in unblock_results:
-                            replayed_row = replayed_lookup.get(res.source_id)
-                            if res.status == "SUCCEEDED" and res.target_id is not None:
-                                merged_ids = state_store.get_merged_source_ids(
-                                    run_id, emap.source_entity, res.source_id
-                                )
-                                state_store.put_key_mapping(
-                                    run_id=run_id,
-                                    source_entity=emap.source_entity,
-                                    source_ids=merged_ids,
-                                    golden_source_id=res.source_id,
-                                    target_entity=tgt_ent,
-                                    target_id=res.target_id,
-                                )
-                                state_store.set_record_state(
-                                    run_id=run_id,
-                                    entity=emap.source_entity,
-                                    source_id=res.source_id,
-                                    status=RecordStatus.SUCCEEDED,
-                                    target_id=res.target_id,
-                                    payload=replayed_row,
-                                )
-                                if replayed_row is not None:
-                                    unblocked_payloads.setdefault(emap.source_entity, {})[
-                                        res.source_id
-                                    ] = dict(replayed_row)
-                                unblocked_ok += 1
-                            else:
-                                state_store.set_record_state(
-                                    run_id=run_id,
-                                    entity=emap.source_entity,
-                                    source_id=res.source_id,
-                                    status=RecordStatus.QUARANTINED,
-                                    error_message=res.error,
-                                    payload=replayed_row,
-                                    heal_attempt=1,
-                                )
-
-                elif phase.mode == "patch":
-                    tgt_ent = phase.entity
-                    emap = mapping.by_target(tgt_ent)
-                    if emap is None:
-                        continue
-                    tgt_schema = target_catalog.entities.get(tgt_ent)
-                    if tgt_schema is None:
-                        continue
-                    orig_rows = orig_deferred_by_target.get(tgt_ent, {})
-                    if not orig_rows:
-                        continue
-
-                    patch_rows: list[dict[str, Any]] = []
-                    for sid, orig_row in orig_rows.items():
-                        if (
-                            state_store.get_record_status(run_id, emap.source_entity, sid)
-                            != RecordStatus.SUCCEEDED
-                        ):
-                            continue
-                        target_id = state_store.lookup_target_id(run_id, emap.source_entity, sid)
-                        if target_id is None:
-                            continue
-                        patch_payload: dict[str, Any] = {
-                            "__source_id": sid,
-                            tgt_schema.primary_key: _coerce_fk_value(
-                                target_id, tgt_schema, tgt_schema.primary_key
-                            ),
-                        }
-                        has_any_patch = False
-                        for df in phase.deferred_fk_fields:
-                            raw_ref = orig_row.get(df)
-                            if raw_ref is None:
-                                continue
-                            fk_edge = next(
-                                (fk for fk in tgt_schema.foreign_keys if fk.source_field == df),
-                                None,
-                            )
-                            if fk_edge is None:
-                                continue
-                            ref_map = mapping.by_target(fk_edge.target_entity)
-                            if ref_map is None:
-                                continue
-                            resolved_target_id = state_store.lookup_target_id(
-                                run_id, ref_map.source_entity, str(raw_ref)
-                            )
-                            if resolved_target_id is not None:
-                                patch_payload[df] = _coerce_fk_value(
-                                    resolved_target_id, tgt_schema, df
-                                )
-                                has_any_patch = True
-                        if has_any_patch:
-                            patch_rows.append(patch_payload)
-
-                    if patch_rows:
-                        patch_table = pa.Table.from_pylist(patch_rows)
-                        patch_results = await self.dispatcher.dispatch_batch(
-                            run_id=f"{run_id}-unblock-patch",
-                            connector=target,
-                            entity=tgt_ent,
-                            batch=patch_table,
-                            mode="patch",
-                            id_field=tgt_schema.primary_key,
-                        )
-                        patch_lookup = {str(r["__source_id"]): r for r in patch_rows}
-                        for res in patch_results:
-                            if res.status == "UNCERTAIN" or (
-                                res.status == "SUCCEEDED" and res.target_id is None
-                            ):
-                                state_store.append_write_results(run_id, tgt_ent, [res])
-                            if res.status == "SUCCEEDED" and res.target_id is not None:
-                                patched_cols = {
-                                    k: v
-                                    for k, v in patch_lookup[res.source_id].items()
-                                    if k not in {"__source_id", tgt_schema.primary_key}
-                                }
-                                base_payload = unblocked_payloads.get(
-                                    emap.source_entity, {}
-                                ).get(res.source_id)
-                                updated_payload = (
-                                    {**base_payload, **patched_cols}
-                                    if base_payload is not None
-                                    else None
-                                )
-                                if updated_payload is not None:
-                                    state_store.set_record_state(
-                                        run_id=run_id,
-                                        entity=emap.source_entity,
-                                        source_id=res.source_id,
-                                        status=RecordStatus.SUCCEEDED,
-                                        target_id=res.target_id,
-                                        payload=updated_payload,
-                                    )
-                                state_store.append_wal(
-                                    run_id=run_id,
-                                    action=WALAction.PATCH_CYCLE_FK,
-                                    repair_patch=True,
-                                    target_entity=tgt_ent,
-                                    target_id=res.target_id,
-                                    source_id=res.source_id,
-                                    patch_fields=patched_cols,
-                                )
-
-        summary: dict[str, int] = {
-            "repaired_succeeded": repaired_ok,
-            "still_quarantined": state_store.count_record_statuses(run_id).get(
-                RecordStatus.QUARANTINED.value, 0
-            ),
-        }
-        if unblocked_ok > 0:
-            summary["unblocked_succeeded"] = unblocked_ok
-        return summary
-
-
-def _coerce_fk_value(raw_val: str, schema: Any, field_name: str) -> Any:
-    fld = schema.get_field(field_name)
-    if fld is not None and fld.field_type.value == "int64":
         try:
-            return int(raw_val)
+            plan = SelfHealPlan.model_validate(artifact["payload"])
         except ValueError:
-            return raw_val
-    return raw_val
-
-
-def _apply_duckdb_repair_sql(
-    *,
-    rows: list[dict[str, Any]],
-    target_field: str,
-    repair_sql: str,
-) -> pa.Table:
-    tbl = pa.Table.from_pylist(rows)
-    other_cols = [f'"{c}"' for c in tbl.column_names if c != target_field]
-    select_parts = [*other_cols, f'({repair_sql}) AS "{target_field}"']
-    con = open_duckdb(":memory:")
-    try:
-        con.register("q_rows", tbl)
-        return con.sql(f"SELECT {', '.join(select_parts)} FROM q_rows").to_arrow_table()
-    finally:
-        con.close()
+            raise PermissionError("Review invalid Gate 4 plan.") from None
+        if not plan.context_digest:
+            # Historical plans have no input binding and cannot authorize any new writes.
+            return {
+                "repaired_succeeded": 0,
+                "still_quarantined": state_store.count_record_statuses(run_id).get(
+                    "QUARANTINED", 0,
+                ),
+            }
+        context = RepairContext(run_id, state_store, ledger, mapping, target_catalog)
+        return await context.execute(plan, artifact, auto_approve, target, self.dispatcher)

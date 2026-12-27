@@ -1,5 +1,19 @@
 # GT-ADX engineering log
 
+## 2026-12-27 | M8.1 Slice 3C.3 | Durable repair and dependent replay
+
+On clean main at `e5a134c84bfd19437be3781e3b944b0e762ee5eb`, the first ten cases in `tests/unit/test_repair_intent.py` failed. A real migration refusal, approved DuckDB repair, committed SQLite insert and lost acknowledgement produced two destination rows after restart. Cancellation, process exits on both sides of dispatch and a failed local commit left no outstanding repair evidence. Registration failure did not prevent a write. Changed inputs, rule, run and embedded hash passed the old approval check.
+
+Under `src/gtadx/`, `engine/self_heal.py` previews sparse transformations and seals the input and output digests. `hitl/ledger.py` reads Gate 4 evidence strictly. `engine/repair.py` validates the decision, membership and payload, then executes the stored plan in dependency order. `engine/runner.py` retains untranslated refused inputs and alternate namespaces and gates parity on settled work. `engine/cycle_patch.py` shares relationship checks and dispatch with a separate repair origin. `connectors/base.py` and `engine/bulk_resilience.py` check receipt consistency before accepting outcomes or retrying a refusal.
+
+`engine/state.py` adds nullable evidence columns, a repair index and source alternate lookup storage. Registration commits the attempt and dispatch evidence before I/O. Settlement uses the existing claim, dispute and publication transaction. Restart and Undo compare the resulting records, aliases and compensation entries in bulk. `api/manager.py` and `api/app.py` guard execution, approval and resume conflicts. Ordinary resume cannot reopen a migration refusal after Gate 4 starts.
+
+The final focused run passed 197 tests. The single full Windows run passed 688 backend tests in 324.13 seconds. Backend tests, Ruff, frontend typecheck, 41 frontend tests, the production build and Git whitespace checks all exited 0. Coverage includes real process termination, mixed receipts, attempt limits, registration and settlement faults, enforced joins, sparse defaults, approved aliases, ambiguous keys, required cycles, parent and patch restart, compensation integrity, completion and Undo.
+
+`docs/FRD.md` v3.27 and `docs/ARCHITECTURE.md` describe the contracts. The exact v3.26 archive in `docs/frd_history/FRD_v3.26.md` matches baseline blob `9ed50ff15eb3df438aa85c20b32fd8eb57188fdc`. Deployment is unchanged.
+
+The local preview adds transformation work. Arrow batches are bounded at 1,000 rows, and field and type combinations can increase request counts. Bulk evidence and parent indexes scale with run size. Keep one active owner and retain the state database. Interrupted registrations may include unsent rows. Uncertain effects, incomplete atomic groups and historical writes without evidence require review. Slice 3C.4 still needs to address permissive standard insert conversion, raw reference fallback and alternate-key collisions.
+
 ## 2026-12-27 | M8.1 Slice 3C.2 Corrective | Cyclic receipt and recovery evidence
 
 On clean main at `d9f49079d32029b22916831b4b3d82e68ba2a70b`, the initial regression set in `tests/unit/test_cycle_patch.py` and `tests/unit/test_graph_receipts.py` had 38 failures and 11 passes. OpenAPI and YAML accepted duplicate identity, relationship and error fields. A contradictory 409 reopened after rejection. Repeated contradictory responses produced five requests for a configured 429 and three for a keyed 503. JSON and multipart OData could discard an outer relationship and publish an inconsistent changeset. Altered compensation fields, values and additional entries survived restart and direct Undo preflight. A changed selector survived restart. Further tests caught duplicate 401 evidence before authentication handling and a conflicting outer OData 429 before rate-limit retry.

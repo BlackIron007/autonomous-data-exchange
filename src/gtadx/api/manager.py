@@ -1826,6 +1826,8 @@ class ControlPlaneManager:
         bg_task = self._background_tasks.get(run_id)
         if run_id in self._active_runs or (bg_task is not None and not bg_task.done()):
             raise RunConflictError(f"Run {run_id!r} is already executing")
+        if self.state.has_repairs(run_id):
+            raise RunConflictError("Resume the approved Gate 4 plan to finish repair work.")
         if self.state.unresolved_writes(run_id):
             raise RunConflictError("Review unresolved writes against destination history.")
         self._run_errors.pop(run_id, None)
@@ -1861,6 +1863,8 @@ class ControlPlaneManager:
     ) -> dict[str, Any]:
         """Launch run resume in a tracked asyncio.Task and return HTTP 202 payload immediately."""
         sid = self._assert_run_access(run_id, session_id)
+        if self.state.has_repairs(run_id):
+            raise RunConflictError("Resume the approved Gate 4 plan to finish repair work.")
         if self.state.unresolved_writes(run_id):
             raise RunConflictError("Review unresolved writes against destination history.")
         cfg = self._run_configs.get(run_id)
@@ -1955,6 +1959,8 @@ class ControlPlaneManager:
         session_id: str = "default",
     ) -> None:
         self._assert_run_access(run_id, session_id)
+        if gate == GateName.QUARANTINE_RESOLUTION and self._lock_for_run(run_id).locked():
+            raise RunConflictError("Gate 4 execution is active.")
         if expected_artifact_hash is not None:
             artifact = self.runner.ledger.get_gate_artifact(run_id, gate)
             if artifact is None:
@@ -2187,18 +2193,31 @@ class ControlPlaneManager:
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
-        self._require_ai_configured()
-        target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
-        return await self.runner.propose_self_heal(
-            run_id=run_id,
-            target_catalog=target_catalog,
-            mapping=cfg["mapping"],
-        )
+        lock = self._lock_for_run(run_id)
+        if (
+            lock.locked() or self.state.dispatching_count(run_id)
+            or self.state.repair_conflicts(run_id)
+        ):
+            raise RunConflictError("Review outstanding writes before proposing repairs.")
+        async with lock:
+            if not self.state.has_repairs(run_id):
+                self._require_ai_configured()
+            target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
+            return await self.runner.propose_self_heal(
+                run_id=run_id,
+                target_catalog=target_catalog,
+                mapping=cfg["mapping"],
+            )
 
     async def apply_self_heal(
         self, run_id: str, *, auto_approve: bool = False, session_id: str = "default"
     ) -> dict[str, int]:
         sid = self._assert_run_access(run_id, session_id)
+        if (
+            self.state.dispatching_count(run_id) or self.state.incomplete_patches(run_id)
+            or self.state.repair_conflicts(run_id)
+        ):
+            raise RunConflictError("Review outstanding writes against destination history.")
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")

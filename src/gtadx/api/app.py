@@ -1243,6 +1243,8 @@ def create_control_plane_app(
                 session_id=session_id,
             )
             return {"run_id": run_id, "gate": req.gate.value, "status": "APPROVED"}
+        except RunConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except StaleArtifactHashError as exc:
             raise HTTPException(
                 status_code=409,
@@ -1294,6 +1296,8 @@ def create_control_plane_app(
         try:
             plan = await mgr.propose_self_heal(run_id, session_id=session_id)
             return plan.model_dump(mode="json")
+        except (RunConflictError, PermissionError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (AIProviderError, ValueError) as exc:

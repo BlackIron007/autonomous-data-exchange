@@ -120,6 +120,26 @@ Settlement stores a nullable `patch_binding` digest on the intent in the same tr
 
 Matching successes skip dispatch. An identical confirmed refusal can reopen on resume. Incomplete phases stop subsequent waves and prevent completion or repair. Outstanding dispatches and uncertain evidence block resume and automatic Undo. A process exit or failed settlement can conservatively hold every unsettled row in the registered phase, including batches that had not yet reached the connector. Reconcile those rows against destination history before further action. Keep the upgraded reader with the ledger.
 
+#### Gate 4 repair and dependent replay
+
+For rejected inserts the runner retains the untranslated row, including deferred references, in the existing record payload. When a phase has quarantined or blocked inputs it also saves source alternate-key pairs by child entity and field. The SQLite index retains the source primary ID and a digest of the alternate value. This preserves collisions and aliases even after the staging database closes.
+
+At proposal time the healer runs each validated scalar expression locally. The plan binds the input snapshot, mapping, catalog, lineage, alternate namespaces and per-source output digests. Its canonical hash uses an empty embedded `artifact_hash`. Application verifies both hash copies, run and latest decision. The decision digest includes the operator and policy. Explicit automatic approval is available for a new plan. Older artifacts without input evidence cannot authorize writes. Once execution begins, reopening the proposal returns the persisted plan.
+
+`engine/repair.py` validates membership before dispatch, repeats the approved deterministic transformation on remaining inputs and compares its results. It uses the planner and the same bindings as cyclic updates. Published canonical keys require a matching destination, successful intent, record and crosswalk. New repair and dependent publications also require settlement evidence. An alternate namespace with no unique match cannot fall back to a primary ID. The record's `repair_issue` identifies unsafe references and required atomic groups. Gate 4 cannot reconstruct a complete atomic request from individual quarantined rows, so it holds the group and its dependents for review.
+
+| Operation | Durable boundary | Recovery |
+| --- | --- | --- |
+| `repair` | Register the original input digest, approval, execution digest and patch requirement. Reserve `heal_attempt=1` in the same commit. | Keep the original migration refusal. Never reopen the logical repair, including after a second refusal. |
+| `dependent` | Register each newly eligible child using its canonical identity and resolved payload. Use the same settlement and ownership checks as repairs. | Continue from verified parents in planner order. Leave children blocked until every required reference resolves. |
+| `repair_patch` | Use the cyclic update ledger with a distinct operation, approval-bound digest and matching compensation origin. | Rebuild deferred references from the published record payload. Skip verified updates. Only an identical proven refusal may reopen. |
+
+Dispatch occurs outside SQLite transactions. Each batch settles claims, disputes, record states, aliases, compensation and intent outcomes together. Repair bindings cover the log sequence, effect, target ID and published payload. Deferred values stay available in the record payload until the verified patch log supplies their destination values for reconciliation. The patch requirement survives an exit between insertion and patch registration.
+
+Resume through Gate 4 after the first repair registration. Ordinary resume cannot redispatch an earlier migration refusal. Outstanding dispatches, uncertain receipts and inconsistent publication or patch evidence require destination review before replay or automatic Undo. Undo accepts verified compensation checkpoints. A known refusal consumes the logical repair attempt but creates no ownership claim. Incomplete operations prevent final parity and completion.
+
+Arrow batches contain up to 1,000 inputs with the same supplied fields and scalar types. Sparse shapes may require more requests. Snapshot, relationship and evidence checks use bulk reads and memory proportional to the relevant run records and parent indexes. Proposal preview adds one local transformation pass. No additional destination probes or services are required.
+
 **Atomic graph execution**
 
 The planner emits one atomic phase per required cycle. `WriteGroup` binds its entity batches to the existing migration intents. The run and a hash of sorted destination entity names identify the group. A second hash covers sorted scopes, canonical IDs, alias sets, transformed rows and resolved relationships. Each relationship binds the child field and input to the parent scope, key field, canonical source ID and value sent for binding. Both columns are nullable for existing ledgers. The partial group index supports lookup on restart. Intent storage contains no row bodies.
@@ -132,7 +152,7 @@ For each eligible external edge, the runner compiles `schema.ir.identity_convert
 
 An unresolved relationship blocks all members locally with the field and parent in the diagnostic. The runner supplies no individual repair payload or remote refusal for that hold. Dependent writes wait for successful publication. If a previously registered group loses its parent evidence, the ledger preserves the prior results and marks its intents uncertain. A digest from an earlier version that cannot prove identical relationships also requires review.
 
-Ordinary cyclic patches check scalar destination keys and lossless conversion for selectors and supplied relationships. Standard inserts and dependent self-heal writes still coerce parent IDs using only the receiving field. Self-heal deferred patches do the same for both the row selector and deferred references. These remaining paths can collapse distinct spellings, pass malformed strings through or overflow Arrow. They also lack the external graph destination key guard.
+Slice 3C.4 still needs to address standard inserts. Their parent lookup can pass through a raw reference or select the wrong key namespace. The permissive conversion in `runner.py` can collapse distinct integer spellings, retain malformed text or overflow Arrow. Gate 4, cyclic updates and external graph bindings use the stricter scalar and lossless conversion contract.
 
 Before execution the runner checks that prior groups still occur in the plan. `begin_group` compares all persisted members and their common digest in one SQLite write transaction. A matching success with published canonical keys and record states skips the connector and contributes to reconciliation. A proven refusal permits only the identical group to reopen. A changed group enters review, even after a refusal with an empty compensation log. Individual dispatch, settlement and repair cannot split grouped intents.
 
@@ -212,7 +232,7 @@ The API and runner use the same preflight over pending entries. Each cycle patch
 
 Recovery still requires the correct destination and connector. The ledger cannot detect later key reuse, restore prior field values or make a remote commit and a local checkpoint atomic. Review external side effects and uncertain acknowledgements using the destination's audit history or backups.
 
-The intent ledger assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Earlier graph submissions without durable evidence cannot be reconstructed. Standard inserts still use permissive parent ID conversion and lack the full relationship checks used by cyclic updates. Self-heal repairs, dependent replay and repair patches lack their own pre-dispatch intents. Those paths still use permissive key conversion and repair patches can lose sparse field presence. Historical mutations without receipts cannot be verified retroactively. Inaccurate refusal or replay declarations, expired key retention and interrupted subrequests remain risks. Additional execution paths and a manual resolution interface are separate work.
+The intent ledger assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Earlier graph submissions without durable evidence cannot be reconstructed. Standard inserts still use permissive parent ID conversion and lack the full relationship checks used by cyclic updates. Historical mutations without receipts cannot be verified retroactively. Inaccurate refusal or replay declarations, expired key retention and interrupted subrequests remain risks. Additional execution paths and a manual resolution interface are separate work.
 
 ## 4. Security, Multi-Session Isolation & Zero-Data-Retention Posture
 

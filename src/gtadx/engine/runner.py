@@ -34,7 +34,7 @@ from gtadx.connectors.base import (
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
-from gtadx.engine.cycle_patch import alternate_index, execute_patches
+from gtadx.engine.cycle_patch import alternate_index, execute_patches, source_keys
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
@@ -656,6 +656,12 @@ class MigrationRunner:
     ) -> MigrationResult:
         """Execute or resume a migration pipeline through all HITL gates and parity checks."""
         active_run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
+        if self.state.has_repairs(active_run_id):
+            return MigrationResult(
+                run_id=active_run_id,
+                state=self.state.get_run_state(active_run_id) or RunState.QUARANTINE_REVIEW,
+                error_message="Use the approved Gate 4 plan to resume repair work.",
+            )
         if self.state.unresolved_writes(active_run_id):
             counts = self.state.count_record_statuses(active_run_id)
             return MigrationResult(
@@ -1672,17 +1678,9 @@ class MigrationRunner:
                 parent_src_schema = source_catalog.entities.get(parent_src_name)
                 if parent_src_schema is None:
                     return []
-                mapped_src_cols = {
-                    sf
-                    for fm in child_entity_map.field_mappings
-                    if fm.target_field == tgt_fk_field
-                    for sf in fm.effective_source_fields()
-                }
-                columns = [
-                    sfk.target_field for sfk in child_src_schema.foreign_keys
-                    if sfk.target_entity == parent_src_name
-                    and (not mapped_src_cols or sfk.source_field in mapped_src_cols)
-                ]
+                columns = source_keys(
+                    child_src_schema, child_entity_map, tgt_fk_field, parent_src_name,
+                )
                 if graph and len(set(columns)) > 1:
                     return []
                 alt_col = columns[0] if columns else None
@@ -1813,6 +1811,7 @@ class MigrationRunner:
 
                     rows = transformed.to_pylist()
                     sendable_rows: list[dict[str, Any]] = []
+                    original_rows: dict[str, dict[str, Any]] = {}
                     blocked_entries: list[dict[str, Any]] = []
 
                     for row in rows:
@@ -1882,6 +1881,7 @@ class MigrationRunner:
                         for df in deferred_set:
                             if df in row:
                                 row[df] = None
+                        original_rows[golden_sid] = raw_row
                         sendable_rows.append(row)
 
                     if blocked_entries:
@@ -1915,7 +1915,10 @@ class MigrationRunner:
                         results = self.state.settle_write(
                             intent,
                             results,
-                            payloads=row_lookup,
+                            payloads={
+                                r.source_id: row_lookup[r.source_id] if r.status == "SUCCEEDED"
+                                else original_rows[r.source_id] for r in results
+                            },
                             aliases=g_to_m,
                             compact_fields=num_fields if len(rows) > 5_000 else None,
                         )
@@ -1953,6 +1956,20 @@ class MigrationRunner:
                         )
                     entity_rows_processed += len(rows)
 
+                if quarantined_or_blocked_counts[src_name]:
+                    for fk in tgt_schema.foreign_keys:
+                        parent = mapping.by_target(fk.target_entity)
+                        if parent is None:
+                            continue
+                        pairs = await _parent_alt_pairs(
+                            child_src_schema=src_schema, child_entity_map=entity_map,
+                            tgt_fk_field=fk.source_field, parent_src_name=parent.source_entity,
+                            graph=True,
+                        )
+                        if pairs is not None:
+                            self.state.save_repair_alternates(
+                                active_run_id, src_name, fk.source_field, pairs,
+                            )
                 if needs_patch_cache and patch_cache:
                     cached_rows_by_target[phase.entity] = patch_cache
                 async with exec_done_lock:
@@ -2220,6 +2237,7 @@ class MigrationRunner:
         if (
             quarantined_cnt > 0 or blocked_cnt > 0 or self.state.unresolved_writes(active_run_id)
             or self.state.incomplete_patches(active_run_id)
+            or self.state.incomplete_repairs(active_run_id)
         ):
             final_state = RunState.QUARANTINE_REVIEW
         elif reconcile_report.passed:
@@ -2620,6 +2638,13 @@ class MigrationRunner:
             auto_approve=auto_approve,
         )
 
+        if (
+            self.state.unresolved_writes(run_id) or self.state.incomplete_repairs(run_id)
+            or self.state.incomplete_patches(run_id) or self.state.repair_conflicts(run_id)
+            or self.state.count_record_statuses(run_id).keys() - {RecordStatus.SUCCEEDED}
+        ):
+            return summary
+
         # Refresh ParityReconciler telemetry from Gate 2 artifact + persisted record states.
         records = self.state.list_record_states(run_id)
         hygiene_art = self.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
@@ -2640,37 +2665,27 @@ class MigrationRunner:
             excluded_by_rule_counts = {em.source_entity: 0 for em in mapping.entities}
             merged_duplicate_counts = {em.source_entity: 0 for em in mapping.entities}
 
-        quarantined_or_blocked_counts: dict[str, int] = {
-            em.source_entity: 0 for em in mapping.entities
+        expected_sums = {
+            em.source_entity: dict.fromkeys(em.numeric_reconcile_fields, 0.0)
+            for em in mapping.entities if em.numeric_reconcile_fields
         }
-        succeeded_payloads: dict[str, list[dict[str, Any]]] = {}
         for rec in records:
-            ent = str(rec["entity"])
-            st = str(rec["status"])
-            if st in {
-                RecordStatus.QUARANTINED.value,
-                RecordStatus.BLOCKED_ON_PARENT.value,
-                RecordStatus.REJECTED.value,
-            }:
-                quarantined_or_blocked_counts[ent] = quarantined_or_blocked_counts.get(ent, 0) + 1
-            elif st == RecordStatus.SUCCEEDED.value:
-                raw_p = rec.get("payload_json")
-                parsed_p = json.loads(raw_p) if isinstance(raw_p, str) and raw_p else {}
-                if isinstance(parsed_p, dict) and parsed_p:
-                    succeeded_payloads.setdefault(ent, []).append(parsed_p)
-
-        expected_source_tables: dict[str, pa.Table] = {
-            ent: pa.Table.from_pylist(rows) for ent, rows in succeeded_payloads.items() if rows
-        }
+            sums = expected_sums.get(rec["entity"])
+            if sums:
+                payload = json.loads(rec["payload_json"])
+                for field in sums:
+                    if payload.get(field) is not None:
+                        sums[field] += float(payload[field])
         reconcile_report = await self.reconciler.reconcile(
             run_id=run_id,
             mapping=mapping,
             target_catalog=target_catalog,
             target_connector=target,
-            expected_source_tables=expected_source_tables,
+            expected_source_tables={},
+            expected_numeric_sums=expected_sums,
             raw_source_counts=raw_source_counts,
             merged_duplicate_counts=merged_duplicate_counts,
-            quarantined_or_blocked_counts=quarantined_or_blocked_counts,
+            quarantined_or_blocked_counts={},
             excluded_by_rule_counts=excluded_by_rule_counts,
             ledger=self.ledger,
             state_store=self.state,

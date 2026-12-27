@@ -52,6 +52,22 @@ class WriteBatch:
 
 
 @dataclass(frozen=True)
+class RepairEvidence:
+    """Registration and settlement must agree on the exact approved operation."""
+
+    approval: str
+    inputs: dict[str, str]
+    digests: dict[str, str]
+    patches: set[str]
+
+    def fields(self, sid: str) -> tuple[str, str, str, str]:
+        return (
+            self.approval, self.inputs[sid], self.digests[sid],
+            "yes" if sid in self.patches else "no",
+        )
+
+
+@dataclass(frozen=True)
 class WriteGroup:
     """One atomic operation, independent of traversal, chunk and response order."""
 
@@ -329,6 +345,12 @@ class StateStore:
                     PRIMARY KEY (run_id, entity, merged_source_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS repair_alternates (
+                    run_id TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL,
+                    reference TEXT NOT NULL, source_id TEXT NOT NULL,
+                    PRIMARY KEY(run_id,entity,field,reference,source_id)
+                ) WITHOUT ROWID;
+
                 CREATE TABLE IF NOT EXISTS checkpoints (
                     run_id TEXT NOT NULL,
                     entity TEXT NOT NULL,
@@ -351,9 +373,15 @@ class StateStore:
                 self.conn.execute(
                     "ALTER TABLE pipeline_runs ADD COLUMN error_detail_json TEXT"
                 )
+            if "repair_issue" not in {
+                r["name"] for r in self.conn.execute("PRAGMA table_info(record_states)")
+            }:
+                self.conn.execute("ALTER TABLE record_states ADD COLUMN repair_issue TEXT")
             columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(write_intents)")}
             for column in (
                 "group_id", "group_digest", "patch_digest", "patch_issue", "patch_binding",
+                "repair_approval", "repair_input", "repair_digest", "repair_binding",
+                "patch_required",
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
@@ -368,6 +396,10 @@ class StateStore:
             self.conn.execute(
                 """CREATE INDEX IF NOT EXISTS idx_cycle_patch ON write_intents(run_id,target_entity)
                    WHERE operation='cycle_patch'"""
+            )
+            self.conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_repair ON write_intents(run_id)
+                   WHERE operation IN ('repair','dependent','repair_patch')"""
             )
             self.conn.commit()
             self._upgrade_creation_claims()
@@ -686,7 +718,10 @@ class StateStore:
                    WHERE k.run_id=? AND k.source_entity=? AND k.target_entity=?
                      AND k.is_canonical=1 AND k.merged_into_source_id=k.source_id
                      AND r.status='SUCCEEDED' AND i.status='SUCCEEDED'
-                     AND i.operation='migration'""",
+                     AND (i.operation='migration' OR
+                         (i.operation IN ('repair','dependent')
+                          AND i.repair_binding IS NOT NULL AND i.repair_digest IS NOT NULL
+                          AND i.repair_approval IS NOT NULL AND r.heal_attempt=1))""",
                 (run_id, source_entity, target_entity),
             )
             return {sid: key for sid, key in rows if key.strip()}
@@ -1069,9 +1104,202 @@ class StateStore:
         end = start + max(1, int(limit))
         return total, filtered[start:end]
 
+    def save_repair_alternates(
+        self, run_id: str, entity: str, field: str, pairs: list[tuple[Any, Any]],
+    ) -> None:
+        """Keep the source namespace across stage cleanup, without storing alternate values."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM repair_alternates WHERE run_id=? AND entity=? AND field=?",
+                (run_id, entity, field),
+            )
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO repair_alternates VALUES (?,?,?,?,?)",
+                ((run_id, entity, field, compute_artifact_hash([str(alt)]), str(pk))
+                 for pk, alt in pairs if pk is not None and alt is not None),
+            )
+
+    def repair_alternates(self, run_id: str) -> list[tuple[str, str, str, str]]:
+        with self._lock:
+            return [tuple(r) for r in self.conn.execute(
+                """SELECT entity,field,reference,source_id FROM repair_alternates
+                   WHERE run_id=? ORDER BY entity,field,reference,source_id""", (run_id,),
+            )]
+
+    def has_repairs(self, run_id: str) -> bool:
+        """Once Gate 4 starts, ordinary resume must never reopen earlier migration refusals."""
+        with self._lock:
+            return self.conn.execute(
+                """SELECT 1 FROM write_intents WHERE run_id=?
+                   AND operation IN ('repair','dependent','repair_patch') LIMIT 1""", (run_id,),
+            ).fetchone() is not None
+
+    def incomplete_repair_patch(self, run_id: str, target: str) -> bool:
+        with self._lock:
+            return self.conn.execute(
+                """SELECT 1 FROM write_intents WHERE run_id=? AND target_entity=?
+                   AND operation='repair_patch' AND status!='SUCCEEDED' LIMIT 1""",
+                (run_id, target),
+            ).fetchone() is not None
+
+    def incomplete_repairs(self, run_id: str) -> bool:
+        """Include the crash window after publication but before patch registration."""
+        with self._lock:
+            return self.conn.execute(
+                """SELECT 1 FROM write_intents i WHERE i.run_id=?
+                   AND i.operation IN ('repair','dependent','repair_patch')
+                   AND (i.status!='SUCCEEDED' OR (i.patch_required='yes' AND NOT EXISTS (
+                       SELECT 1 FROM write_intents p WHERE p.run_id=i.run_id
+                       AND p.source_entity=i.source_entity AND p.target_entity=i.target_entity
+                       AND p.source_id=i.source_id AND p.operation='repair_patch'
+                       AND p.status='SUCCEEDED'))) LIMIT 1""", (run_id,),
+            ).fetchone() is not None
+
+    def hold_repairs(self, run_id: str, issues: list[tuple[str, str, str]]) -> None:
+        with self._lock, self.conn:
+            self.conn.executemany(
+                """UPDATE record_states SET repair_issue=? WHERE entity=? AND source_id=?
+                   AND run_id=? AND status IN ('QUARANTINED','BLOCKED_ON_PARENT')""",
+                ((*issue, run_id) for issue in issues),
+            )
+
+    def repair_records(self, run_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(
+                """SELECT * FROM record_states WHERE run_id=? AND
+                   (status IN ('QUARANTINED','BLOCKED_ON_PARENT') OR heal_attempt>0)
+                   ORDER BY entity,source_id""", (run_id,),
+            )]
+
+    def repair_history(self, run_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(
+                """SELECT * FROM write_intents WHERE run_id=?
+                   AND (operation IN ('repair','dependent') OR (operation='migration'
+                   AND (status!='SUCCEEDED' OR group_id IS NOT NULL OR (source_entity,source_id)
+                        IN (SELECT entity,source_id FROM record_states WHERE run_id=?
+                            AND status IN ('QUARANTINED','BLOCKED_ON_PARENT')))))""",
+                (run_id, run_id),
+            )]
+
+    def begin_repair(
+        self, intent: WriteIntent, evidence: RepairEvidence,
+        records: dict[tuple[str, str], dict[str, Any]],
+    ) -> None:
+        """Reserve the one logical attempt even if the process dies before sending."""
+        if intent.operation not in ("repair", "dependent"):
+            raise ValueError("Invalid repair operation")
+        expected = "QUARANTINED" if intent.operation == "repair" else "BLOCKED_ON_PARENT"
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute(
+                "UPDATE pipeline_runs SET state='QUARANTINE_REVIEW' WHERE run_id=?",
+                (intent.run_id,),
+            )
+            cursor = self.conn.executemany(
+                """UPDATE record_states SET heal_attempt=1, repair_issue=NULL
+                   WHERE run_id=? AND entity=? AND source_id=? AND status=? AND heal_attempt=0
+                   AND payload_json=? AND error_message IS ? AND target_id IS NULL""",
+                ((intent.run_id, intent.source_entity, sid, expected,
+                  records[intent.source_entity, sid]["payload_json"],
+                  records[intent.source_entity, sid]["error_message"])
+                 for sid in intent.source_ids),
+            )
+            if cursor.rowcount != len(intent.source_ids):
+                raise PermissionError("Repair input no longer eligible.")
+            cursor = self.conn.executemany(
+                """INSERT INTO write_intents
+                   (run_id,source_entity,target_entity,operation,source_id,status,
+                    repair_approval,repair_input,repair_digest,patch_required)
+                   VALUES (?,?,?,?,?,'DISPATCHING',?,?,?,?)""",
+                ((*intent.scope, sid, *evidence.fields(sid)) for sid in intent.source_ids),
+            )
+            if cursor.rowcount != len(intent.source_ids):
+                raise RuntimeError("Incomplete repair registration")
+
+    def _bind_repair(
+        self, batch: WriteBatch, checked: list[WriteOperationResult], evidence: RepairEvidence,
+    ) -> None:
+        intent = batch.intent
+        seq = self.conn.execute(
+            "SELECT COALESCE(MAX(seq_no),0) FROM wal_entries WHERE run_id=?", (intent.run_id,),
+        ).fetchone()[0] - sum(r.status != "REJECTED" for r in checked)
+        bindings = []
+        for result in checked:
+            sid = result.source_id
+            receipt = None
+            if result.status != "REJECTED":
+                seq += 1
+                receipt = [seq, WALAction.from_write(result), result.target_id or ""]
+            binding = compute_artifact_hash([
+                intent.scope, sid, evidence.fields(sid), result.status, receipt,
+                batch.payloads[sid], sorted(batch.aliases.get(sid, [sid])) if receipt else [],
+            ])
+            bindings.append((binding, *intent.scope, sid, *evidence.fields(sid)))
+        cursor = self.conn.executemany(
+            """UPDATE write_intents SET repair_binding=?
+               WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
+               AND source_id=? AND repair_approval=? AND repair_input=? AND repair_digest=?
+               AND patch_required=? AND repair_binding IS NULL""", bindings,
+        )
+        if cursor.rowcount != len(checked):
+            raise RuntimeError("Repair settlement changed. Review destination history.")
+
+    def repair_conflicts(self, run_id: str, *, undo: bool = False) -> set[tuple[str, str]]:
+        """Check receipts and publication in bulk. Undo may include earlier checkpoints."""
+        with self._lock:
+            conflicts = self._patch_conflicts(run_id, operation="repair_patch", undo=undo)
+            if not self.has_repairs(run_id):
+                return conflicts
+            receipts: dict[tuple[str, str], list[Any]] = {}
+            for entity, sid, seq, action, key, status in self.conn.execute(
+                """SELECT target_entity,source_id,seq_no,action,target_id,status
+                   FROM wal_entries WHERE run_id=? AND action!='PATCH_CYCLE_FK'""", (run_id,),
+            ):
+                if (entity, sid) in receipts or (
+                    status != "APPLIED" and not (undo and status == "COMPENSATED")
+                ):
+                    conflicts.add((entity, sid))
+                receipts[entity, sid] = [seq, action, key]
+            aliases: dict[tuple[str, str, str, str], list[str]] = {}
+            for src, entity, sid, canonical, key, flag in self.conn.execute(
+                """SELECT source_entity,target_entity,source_id,merged_into_source_id,
+                          target_id,is_canonical FROM key_map WHERE run_id=?""", (run_id,),
+            ):
+                if flag == int(sid == canonical):
+                    aliases.setdefault((src, entity, canonical, key), []).append(sid)
+            for row in self.conn.execute(
+                """SELECT i.*,r.payload_json,r.target_id,r.status AS record_status,r.heal_attempt
+                   FROM write_intents i LEFT JOIN record_states r ON r.run_id=i.run_id
+                   AND r.entity=i.source_entity AND r.source_id=i.source_id
+                   WHERE i.run_id=? AND i.operation IN ('repair','dependent')""", (run_id,),
+            ):
+                src, entity, sid = row["source_entity"], row["target_entity"], row["source_id"]
+                scope = run_id, src, entity, row["operation"]
+                receipt = receipts.get((entity, sid))
+                key = row["target_id"]
+                success = row["status"] == "SUCCEEDED"
+                if (
+                    row["heal_attempt"] != 1 or row["status"] not in ("SUCCEEDED", "REJECTED")
+                    or (row["record_status"] != ("SUCCEEDED" if success else "QUARANTINED")
+                        and not (undo and success and row["record_status"] == "COMPENSATED"))
+                    or (success and (not receipt or not key or key != receipt[2]))
+                    or row["repair_binding"] != compute_artifact_hash([
+                        scope, sid, (row["repair_approval"], row["repair_input"],
+                                     row["repair_digest"], row["patch_required"]),
+                        row["status"], receipt,
+                        _patch_fields(row["payload_json"]),
+                        sorted(aliases.get((src, entity, sid, key), [])),
+                    ])
+                ):
+                    conflicts.add((entity, sid))
+            return conflicts
+
     def begin_write(self, intent: WriteIntent) -> None:
         """Commit eligibility before I/O. Only a confirmed rejection can be reopened."""
         with self._lock, self.conn:
+            if intent.operation == "migration" and self.has_repairs(intent.run_id):
+                raise RuntimeError("Gate 4 already started. Review the repair plan.")
             self._begin_write(intent)
 
     def _begin_write(
@@ -1083,7 +1311,8 @@ class StateStore:
                 group_id, group_digest)
                VALUES (?, ?, ?, ?, ?, 'DISPATCHING', ?, ?)
                ON CONFLICT DO UPDATE SET status='DISPATCHING' WHERE status='REJECTED'
-                 AND group_id IS excluded.group_id AND group_digest IS excluded.group_digest""",
+                 AND excluded.operation='migration' AND group_id IS excluded.group_id
+                 AND group_digest IS excluded.group_digest""",
             ((*intent.scope, sid, group_id, digest) for sid in intent.source_ids),
         )
         if cursor.rowcount != len(intent.source_ids):
@@ -1211,6 +1440,7 @@ class StateStore:
         payloads: dict[str, dict[str, Any]],
         aliases: dict[str, list[str]],
         compact_fields: list[str] | None = None,
+        repair: RepairEvidence | None = None,
     ) -> list[WriteOperationResult]:
         """Publish checked claims, mappings, record states and outcomes in one commit."""
         if len(results) != len(intent.source_ids) or {r.source_id for r in results} != set(
@@ -1220,7 +1450,12 @@ class StateStore:
         with self._lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             checked = self._append_write_results(intent.run_id, intent.target_entity, results)
-            self._publish_write(WriteBatch(intent, payloads, aliases), checked, compact_fields)
+            batch = WriteBatch(intent, payloads, aliases)
+            self._publish_write(batch, checked, compact_fields)
+            if intent.operation in ("repair", "dependent"):
+                if repair is None:
+                    raise ValueError("Missing repair execution evidence")
+                self._bind_repair(batch, checked, repair)
         return checked
 
     def _publish_write(
@@ -1237,6 +1472,8 @@ class StateStore:
             record: dict[str, Any] = {
                 "run_id": intent.run_id, "entity": intent.source_entity, "source_id": sid,
             }
+            if intent.operation in ("repair", "dependent"):
+                record["heal_attempt"] = 1
             if result.status == "SUCCEEDED" and result.target_id is not None:
                 source_ids = aliases.get(sid, [sid])
                 if group_id is not None and sid not in source_ids:
@@ -1301,9 +1538,10 @@ class StateStore:
             raise RuntimeError("Patch phase removed. Review destination history.")
 
     def _patch_conflicts(
-        self, run_id: str, target: str | None = None,
+        self, run_id: str, target: str | None = None, operation: str = "cycle_patch",
+        *, undo: bool = False,
     ) -> set[tuple[str, str]]:
-        """Compare ordinary intents and compensation in the caller's ledger snapshot.
+        """Compare patch intents and compensation in the caller's ledger snapshot.
 
         Undo includes checkpointed history. Restart requires a still-applied update.
         Unmarked history cannot substitute for an ordinary receipt.
@@ -1312,11 +1550,13 @@ class StateStore:
         conflicts = set()
         for src, entity, sid, status, digest, binding in self.conn.execute(
             """SELECT source_entity,target_entity,source_id,status,patch_digest,patch_binding
-               FROM write_intents WHERE run_id=? AND operation='cycle_patch'
-               AND (? IS NULL OR target_entity=?)""", (run_id, target, target),
+               FROM write_intents WHERE run_id=? AND operation=?
+               AND (? IS NULL OR target_entity=?)""", (run_id, operation, target, target),
         ):
             key = entity, sid
-            if key in expected or (status == "SUCCEEDED") != bool(binding):
+            if key in expected or (status == "SUCCEEDED") != bool(binding) or (
+                operation == "repair_patch" and status in ("DISPATCHING", "UNCERTAIN")
+            ):
                 conflicts.add(key)
             expected[key] = (src, digest, binding)
         seen = set()
@@ -1326,7 +1566,11 @@ class StateStore:
                AND (? IS NULL OR target_entity=?)""", (run_id, target, target),
         ):
             key = entity, sid
-            if origin == "repair":
+            if operation == "repair_patch" and origin != operation:
+                if key in expected:
+                    conflicts.add(key)
+                continue
+            if operation == "cycle_patch" and origin in ("repair", "repair_patch"):
                 continue
             if key not in expected:
                 if origin is not None or target is not None:
@@ -1335,10 +1579,10 @@ class StateStore:
             src, digest, binding = expected[key]
             fields = _patch_fields(raw)
             if (
-                key in seen or origin != "cycle_patch" or not fields or not digest
-                or (status != "APPLIED" and (target is not None or status != "COMPENSATED"))
+                key in seen or origin != operation or not fields or not digest
+                or (status != "APPLIED" and (not undo or status != "COMPENSATED"))
                 or binding != _patch_binding(
-                    (run_id, src, entity, "cycle_patch"), sid, digest, seq, selector, fields,
+                    (run_id, src, entity, operation), sid, digest, seq, selector, fields,
                 )
             ):
                 conflicts.add(key)
@@ -1352,7 +1596,10 @@ class StateStore:
         self, intent: WriteIntent, digests: dict[str, str], issues: dict[str, str],
     ) -> set[str]:
         """Compare the whole phase before releasing any batch. Never republish insertions."""
-        if intent.operation != "cycle_patch" or set(intent.source_ids) != digests.keys():
+        if (
+            intent.operation not in ("cycle_patch", "repair_patch")
+            or set(intent.source_ids) != digests.keys()
+        ):
             raise ValueError("Invalid patch membership")
         with self._lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -1361,7 +1608,9 @@ class StateStore:
                    WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?""",
                 intent.scope,
             )}
-            for _, sid in self._patch_conflicts(intent.run_id, intent.target_entity):
+            for _, sid in self._patch_conflicts(
+                intent.run_id, intent.target_entity, intent.operation,
+            ):
                 issues[sid] = "Patch compensation unverifiable. Review destination history."
             conflicts = [
                 sid for sid, (status, digest) in prior.items()
@@ -1396,7 +1645,8 @@ class StateStore:
     ) -> None:
         """Consume only the registered operations and append compensation in the same commit."""
         if (
-            intent.operation != "cycle_patch" or set(intent.source_ids) != outcomes.keys()
+            intent.operation not in ("cycle_patch", "repair_patch")
+            or set(intent.source_ids) != outcomes.keys()
             or verified.keys() != {sid for sid, status in outcomes.items() if status == "SUCCEEDED"}
         ):
             raise ValueError("Incomplete patch settlement")
@@ -1405,7 +1655,7 @@ class StateStore:
             last = self._insert_wal_bulk(run_id=intent.run_id, entries=[
                 (WALAction.PATCH_CYCLE_FK, intent.target_entity, key, sid, fields)
                 for sid, (key, fields) in verified.items()
-            ], patch_origin="cycle_patch")
+            ], patch_origin=intent.operation)
             bindings = {
                 sid: _patch_binding(intent.scope, sid, digests[sid], seq, key, fields)
                 for seq, (sid, (key, fields)) in enumerate(
@@ -1441,10 +1691,14 @@ class StateStore:
                 # A membership conflict can survive even a previously empty refusal.
                 uncertain = self.conn.execute(
                     """SELECT COUNT(*) FROM write_intents WHERE run_id=?
-                       AND (group_id IS NOT NULL OR operation='cycle_patch')
+                       AND (group_id IS NOT NULL OR operation IN
+                            ('cycle_patch','repair','dependent','repair_patch'))
                        AND status='UNCERTAIN'""", (run_id,),
                 ).fetchone()[0]
-                blocker = rollback_blocker(entries, uncertain + len(self._patch_conflicts(run_id)))
+                blocker = rollback_blocker(
+                    entries, uncertain + len(self._patch_conflicts(run_id, undo=True))
+                    + len(self.repair_conflicts(run_id, undo=True)),
+                )
             return entries, blocker
 
     def unresolved_writes(
@@ -1465,9 +1719,13 @@ class StateStore:
                        WHERE run_id=? AND status='DISPATCHING'
                        UNION ALL
                        SELECT target_entity, source_id FROM write_intents
-                       WHERE run_id=? AND (group_id IS NOT NULL OR operation='cycle_patch')
-                         AND (status='UNCERTAIN' OR ?)""",
-                    (run_id, run_id, run_id, run_id, for_repair),
+                       WHERE run_id=? AND (group_id IS NOT NULL OR operation IN
+                            ('cycle_patch','repair','dependent','repair_patch'))
+                         AND (status='UNCERTAIN' OR ?)
+                       UNION ALL
+                       SELECT target_entity,source_id FROM wal_entries
+                       WHERE run_id=? AND ? AND status='APPLIED'""",
+                    (run_id, run_id, run_id, run_id, for_repair, run_id, for_repair),
                 )
             }
 
