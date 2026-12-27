@@ -1,5 +1,7 @@
 """Only verified graph-level rollback or complete subresponses resolve an atomic write."""
 
+import json
+
 import httpx
 import pyarrow as pa
 import pytest
@@ -8,7 +10,66 @@ from gtadx.connectors.base import BatchAtomicFailureError, WriteEffect, WriteEvi
 from gtadx.connectors.http_resilience import HTTPWritePolicy
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
+from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.schema.ir import EntityMapping, MappingSpec
+
+
+@pytest.mark.parametrize("fmt", ["json", "multipart"])
+@pytest.mark.parametrize(
+    "case", ["outer", "omitted", "inner", "type", "selector", "refusal", "rate", "valid"],
+)
+async def test_atomic_patch_layers(fmt, case):
+    calls = []
+    body = {"id": "A1", "x": "007", "d": {"id": "A1", "x": "007"}}
+    if case in {"outer", "omitted"}:
+        body["x"] = "7"
+    if case == "omitted":
+        del body["d"]["x"]
+    if case == "inner":
+        body["d"]["x"] = "7"
+    if case == "type":
+        body["x"] = 7
+    if case == "selector":
+        body = {"d": {"id": "A2"}}
+    if case == "refusal":
+        body = {"x": "7", "d": {"error": "bad"}}
+
+    def reply(request):
+        calls.append(request.method)
+        if case == "rate":
+            return httpx.Response(429, json={"x": "7", "d": {"error": "bad"}})
+        parts = [
+            {"id": "2", "status": 409 if case == "refusal" else 204},
+            {"id": "1", "status": 409 if case == "refusal" else 200, "body": body},
+        ]
+        if fmt == "json":
+            return httpx.Response(200, json={"responses": parts})
+        content = "".join(
+            f"--b\r\nContent-Type: application/http\r\nContent-ID: {p['id']}\r\n\r\n"
+            f"HTTP/1.1 {p['status']} Response\r\n\r\n"
+            + (json.dumps(p["body"]) if "body" in p else "") + "\r\n"
+            for p in parts
+        )
+        return httpx.Response(200, content=content + "--b--\r\n",
+                              headers={"Content-Type": "multipart/mixed; boundary=b"})
+
+    conn = ODataConnector(
+        "https://example.com", batch_format=fmt, allow_private_network=True,
+        enable_csrf_handshake=False, inner_transport=httpx.MockTransport(reply),
+        write_policies={("A", "patch"): HTTPWritePolicy(non_application_statuses={429})},
+    )
+    seed = YAMLSpecConnector(spec())
+    conn._catalog = await seed.discover_schema()
+    await seed.aclose()
+    try:
+        results = await BulkDispatcher().dispatch_batch(
+            run_id="r", connector=conn, entity="A", mode="patch", id_field="id",
+            batch=pa.table({"__source_id": ["1", "2"], "id": ["A1", "A2"], "x": ["007", "007"]}),
+        )
+        assert calls == ["POST"]
+        assert [r.status for r in results] == ["SUCCEEDED" if case == "valid" else "UNCERTAIN"] * 2
+    finally:
+        await conn.aclose()
 
 
 async def submit(conn):

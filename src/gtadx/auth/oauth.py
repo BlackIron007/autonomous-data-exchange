@@ -7,6 +7,7 @@ import base64
 import hashlib
 import secrets
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -281,6 +282,7 @@ async def execute_with_auth_refresh(
     auth_profile: str | None = None,
     token_client: httpx.AsyncClient | None = None,
     headers: dict[str, str] | None = None,
+    accept_challenge: Callable[[httpx.Response], bool] | None = None,
     **request_kwargs: Any,
 ) -> httpx.Response:
     """Execute an HTTP request, transparently refreshing OAuth tokens once on HTTP 401."""
@@ -292,7 +294,7 @@ async def execute_with_auth_refresh(
     )
     merged_headers = {**auth_headers, **(headers or {})}
     resp = await client.request(method, url, headers=merged_headers, **request_kwargs)
-    if resp.status_code != 401:
+    if resp.status_code != 401 or (accept_challenge and not accept_challenge(resp)):
         return resp
 
     if broker is None or not auth_profile:
@@ -310,6 +312,8 @@ async def execute_with_auth_refresh(
     retry_headers = {**fresh_auth_headers, **(headers or {})}
     retry_resp = await client.request(method, url, headers=retry_headers, **request_kwargs)
     if retry_resp.status_code == 401:
+        if accept_challenge and not accept_challenge(retry_resp):
+            return retry_resp
         raise CredentialExpiredError(
             "Remote endpoint still rejected refreshed credentials (HTTP 401). "
             "Please sign in again and resume.",

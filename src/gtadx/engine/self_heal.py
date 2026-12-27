@@ -946,6 +946,7 @@ class QuarantineSelfHealer:
                                 state_store.append_wal(
                                     run_id=run_id,
                                     action=WALAction.PATCH_CYCLE_FK,
+                                    repair_patch=True,
                                     target_entity=tgt_ent,
                                     target_id=res.target_id,
                                     source_id=res.source_id,

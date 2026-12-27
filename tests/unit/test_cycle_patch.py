@@ -14,12 +14,14 @@ import sqlalchemy as sa
 
 from gtadx.api.manager import ControlPlaneManager, RunConflictError
 from gtadx.connectors.base import WriteEffect, WriteEvidence, WriteOperationResult
+from gtadx.connectors.http_resilience import HTTPWritePolicy
 from gtadx.connectors.odata import ODataConnector
+from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine import runner
 from gtadx.engine.runner import MigrationRunner
-from gtadx.engine.state import StateStore
+from gtadx.engine.state import StateStore, WALAction
 from gtadx.hitl.gates import RunState
 from gtadx.schema.ir import EntityMapping, FieldMapping, FieldType, MappingSpec
 
@@ -153,6 +155,142 @@ def statuses(store):
             "SELECT source_id,status FROM write_intents WHERE operation='cycle_patch'"
         )
     )
+
+
+@pytest.mark.parametrize("protocol", ["openapi", "yaml"])
+@pytest.mark.parametrize("code,body,status", [
+    (200, '{"id":"A2","id":"A1"}', "UNCERTAIN"),
+    (200, '{"x":"7","x":"007"}', "UNCERTAIN"),
+    (200, '{"error":"failed","error":null}', "UNCERTAIN"),
+    (409, '{"created":true,"created":false}', "UNCERTAIN"),
+    (429, '{"success":true,"success":false}', "UNCERTAIN"),
+    (401, '{"error":"failed","error":null}', "UNCERTAIN"),
+    (200, '{"meta":{"key":"A2","key":"A1"}}', "UNCERTAIN"),
+    (200, '{"meta":{"made":true,"made":false}}', "UNCERTAIN"),
+    (503, '{"success":true,"success":false}', "UNCERTAIN"),
+    (204, '', "SUCCEEDED"),
+    (200, '{"id":"A1","x":"007","meta":{"key":"A1","made":false}}', "SUCCEEDED"),
+    (409, '{"created":false}', "REJECTED"),
+    (429, '{"success":false}', "SUCCEEDED"),
+])
+async def test_http_patch_evidence(tmp_path, monkeypatch, protocol, code, body, status):
+    dest = setup(tmp_path, [("A1", "007", None), ("007", None, None)])
+    calls = []
+
+    def reply(req):
+        calls.append((req.method, req.url.path, json.loads(req.content)))
+        if code == 429 and len(calls) > 1:
+            return httpx.Response(204)
+        return httpx.Response(code, content=body, headers={"Retry-After": "0"})
+
+    transport = httpx.MockTransport(reply)
+    if protocol == "openapi":
+        wire = OpenAPIConnector(
+            "https://example.com", allow_private_network=True, inner_transport=transport,
+            write_policies={("A", "patch"): HTTPWritePolicy(
+                non_application_statuses={409, 429}, guaranteed_keyed_replay=True,
+            )},
+        )
+        wire._catalog = await dest.discover_schema()
+    else:
+        spec = YAMLConnectorSpec.from_yaml("""
+system_name: test
+base_url: https://example.com
+allow_private_network: true
+supports_idempotency_key: true
+entities:
+  A:
+    fields: [{name: id, field_type: string}, {name: x, field_type: string}]
+    patch:
+      method: PATCH
+      path: "/A/{id}"
+      id_jmespath: meta.key
+      created_jmespath: meta.made
+      write_policy: {non_application_statuses: [409, 429], guaranteed_keyed_replay: true}
+""")
+        wire = YAMLSpecConnector(spec, inner_transport=transport)
+    execute = runner.execute_patches
+
+    async def patch(**kwargs):
+        kwargs["target"] = wire
+        return await execute(**kwargs)
+
+    monkeypatch.setattr(runner, "execute_patches", patch)
+    attempts = []
+    try:
+        for _ in range(2):
+            with closing(StateStore(tmp_path / "state.db")) as store:
+                await run(store, dest)
+                attempts.append((
+                    len(calls), statuses(store), store.list_patched_cycle_fk_map("r", "A"),
+                    bool(store.rollback_preflight("r")[1]),
+                ))
+    finally:
+        await wire.aclose()
+    wal = {"A1": {"x": "007"}} if status == "SUCCEEDED" else {}
+    counts = (2, 2) if code == 429 and wal else (1, 2) if status == "REJECTED" else (1, 1)
+    assert attempts == [(n, {"A1": status}, wal, status == "UNCERTAIN") for n in counts]
+    assert calls == [("PATCH", "/A/A1", {"x": "007"})] * len(calls)
+
+
+@pytest.mark.parametrize("fault", [
+    "field", "value", "type", "duplicate", "extra", "selector", "source", "entity",
+    "missing", "orphan", "malformed", "duplicate_key", "unbound", "repair", "valid",
+])
+async def test_patch_correspondence(tmp_path, fault):
+    dest = setup(tmp_path, [("A1", "007", None), ("007", None, None)])
+    path = tmp_path / "state.db"
+    with closing(StateStore(path)) as store:
+        assert (await run(store, dest)).state == RunState.COMPLETED
+        if fault in {"duplicate", "extra", "repair"}:
+            store.append_wal(
+                run_id="r", action=WALAction.PATCH_CYCLE_FK, source_id="A1",
+                target_entity="A", target_id="A1",
+                patch_fields={"y": "007"} if fault == "repair" else {
+                    "x": "007" if fault == "duplicate" else "7"
+                },
+                repair_patch=fault == "repair",
+            )
+        elif fault == "unbound":
+            store.conn.execute("UPDATE write_intents SET patch_binding=NULL")
+            store.conn.execute("UPDATE wal_entries SET patch_origin=NULL")
+        elif fault == "missing":
+            store.conn.execute("DELETE FROM wal_entries WHERE action='PATCH_CYCLE_FK'")
+        elif fault == "orphan":
+            store.conn.execute("DELETE FROM write_intents WHERE operation='cycle_patch'")
+        elif fault != "valid":
+            column, value = {
+                "field": ("patch_fields_json", '{"y":"007"}'),
+                "value": ("patch_fields_json", '{"x":"7"}'),
+                "type": ("patch_fields_json", '{"x":7}'),
+                "duplicate_key": ("patch_fields_json", '{"x":"7","x":"007"}'),
+                "malformed": ("patch_fields_json", '{'),
+                "selector": ("target_id", "007"),
+                "source": ("source_id", "007"),
+                "entity": ("target_entity", "Other"),
+            }[fault]
+            store.conn.execute(
+                f"UPDATE wal_entries SET {column}=? WHERE action='PATCH_CYCLE_FK'", (value,)
+            )
+        store.conn.commit()
+    with closing(StateStore(path)) as store:
+        blocked = bool(store.rollback_preflight("r")[1])
+        mapping = MappingSpec(entities=[
+            EntityMapping(source_entity="A", target_entity="A", field_mappings=[])
+        ])
+        if blocked:
+            undo = await MigrationRunner(store).rollback(run_id="r", target=dest, mapping=mapping)
+            assert undo.error_message and dest.joins()[-1] == ("A1", "007", None)
+        result = await run(store, dest)
+        assert len(dest.calls) == 1
+        if fault in {"valid", "repair"}:
+            assert not blocked and result.state == RunState.COMPLETED
+            await MigrationRunner(store).rollback(run_id="r", target=dest, mapping=mapping)
+            assert dest.joins() == []
+            assert store.rollback_preflight("r") == ([], None)
+        else:
+            assert (blocked, statuses(store)) == (True, {"A1": "UNCERTAIN"})
+            assert result.state == RunState.QUARANTINE_REVIEW
 
 
 async def test_sparse(tmp_path):

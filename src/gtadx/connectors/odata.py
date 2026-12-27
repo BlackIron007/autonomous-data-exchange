@@ -49,6 +49,7 @@ from gtadx.schema.ir import (
     SideEffectDescriptor,
 )
 from gtadx.security.ssrf import create_guarded_async_client
+from gtadx.strict_json import strict_json
 
 _ODATA_DATE_RE = re.compile(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$")
 
@@ -427,13 +428,6 @@ def parse_multipart_batch_response(
     return items
 
 
-def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate OData response field")
-    return fields
-
-
 def _parse_single_http_part(part_text: str, content_id: str | None) -> dict[str, Any]:
     http_block, _, body_block = part_text.replace("\r\n", "\n").partition("\n\n")
     embedded_ids = [
@@ -450,7 +444,7 @@ def _parse_single_http_part(part_text: str, content_id: str | None) -> dict[str,
     body_str = body_block.strip()
     if body_str:
         try:
-            parsed_body = json.loads(body_str, object_pairs_hook=_unique_fields)
+            parsed_body = strict_json(body_str)
         except ValueError:
             # Preserve non-JSON HTTP errors, but never discard conflicting JSON.
             if body_str.startswith(("{", "[")):
@@ -470,7 +464,7 @@ def _contradicts_refusal(resp: httpx.Response, keys: list[str] | None = None) ->
     if not resp.content.lstrip().startswith((b"{", b"[")):
         return False
     try:
-        body = resp.json(object_pairs_hook=_unique_fields)
+        body = strict_json(resp.content)
     except ValueError:
         return True
     if not isinstance(body, dict):
@@ -491,7 +485,7 @@ def _batch_items(resp: httpx.Response, batch_format: str) -> list[dict[str, Any]
     if batch_format != "json":
         return parse_multipart_batch_response(resp.headers.get("content-type", ""), resp.content)
     try:
-        body = resp.json(object_pairs_hook=_unique_fields)
+        body = strict_json(resp.content)
     except ValueError:
         return []
     rows = body.get("responses") if isinstance(body, dict) else None
@@ -560,7 +554,7 @@ def _validated_items(
     if items is None:
         return None
     checked = []
-    for item, key_fields in zip(items, keys, strict=True):
+    for item, key_fields, operation in zip(items, keys, operations, strict=True):
         code = item["status_code"]
         if code == 429 or (resp.extensions.get("write_replayed") and code not in (200, 201, 204)):
             return None
@@ -583,6 +577,16 @@ def _validated_items(
                 return None
             if key in outer and destination_id(outer[key]) != destination_id(entity.get(key)):
                 return None
+        if operation["method"] == "PATCH":
+            if code < 400 and code not in (200, 204):
+                return None
+            for layer in (outer, entity):
+                for field, expected in operation["body"].items():
+                    if field in layer and (
+                        code >= 400 or type(layer[field]) is not type(expected)
+                        or layer[field] != expected
+                    ):
+                        return None
         checked.append({**item, "body": entity})
     return checked
 
@@ -929,7 +933,9 @@ class ODataConnector:
         )
         if (
             policy.evidence(resp) is WriteEvidence.NOT_APPLIED
-            and _contradicts_refusal(resp, key_fields)
+            and _contradicts_refusal(
+                resp, [*key_fields, *operations[0]["body"]] if mode == "patch" else key_fields,
+            )
         ):
             return [uncertain_write(sid) for sid in source_ids]
         policy.check_rate_limit(resp)
@@ -963,8 +969,7 @@ class ODataConnector:
                     sc not in (200, 204) or minted_id is None
                     or (id_field in unwrapped and destination_id(unwrapped[id_field]) != minted_id)
                 ):
-                    results.append(uncertain_write(src_id))
-                    continue
+                    return [uncertain_write(sid) for sid in source_ids]
                 if (
                     key_fields
                     and all(destination_id(unwrapped.get(k)) is not None for k in key_fields)
@@ -1029,7 +1034,8 @@ class ODataConnector:
 
         async def send() -> httpx.Response:
             return await self._request(
-                "POST", "/$batch", content=body, headers=extra_headers, write_policy=policy
+                "POST", "/$batch", content=body, headers=extra_headers, write_policy=policy,
+                patch_request=any(op["method"] == "PATCH" for op in operations),
             )
 
         resp = await send()

@@ -23,7 +23,8 @@ from gtadx.connectors.base import (
     uncertain_write,
 )
 from gtadx.engine.events import RunEvent, RunEventType
-from gtadx.hitl.gates import RunState
+from gtadx.hitl.gates import RunState, compute_artifact_hash
+from gtadx.strict_json import strict_json
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,22 @@ class WALEntry(BaseModel):
     source_id: str
     patch_fields: dict[str, Any]
     status: str
+
+
+def _patch_fields(raw: str) -> dict[str, Any]:
+    """Invalid evidence must block Undo without modifying the stored bytes."""
+    try:
+        fields = strict_json(raw)
+    except (TypeError, ValueError):
+        return {}
+    return fields if isinstance(fields, dict) else {}
+
+
+def _patch_binding(
+    scope: tuple[str, str, str, str], sid: str, digest: str,
+    seq: int, selector: str, fields: dict[str, Any],
+) -> str:
+    return compute_artifact_hash([scope, sid, digest, seq, selector, fields])
 
 
 def rollback_blocker(entries: list[WALEntry], dispatching: int = 0) -> dict[str, str] | None:
@@ -335,9 +352,15 @@ class StateStore:
                     "ALTER TABLE pipeline_runs ADD COLUMN error_detail_json TEXT"
                 )
             columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(write_intents)")}
-            for column in ("group_id", "group_digest", "patch_digest", "patch_issue"):
+            for column in (
+                "group_id", "group_digest", "patch_digest", "patch_issue", "patch_binding",
+            ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
+            if "patch_origin" not in {
+                r["name"] for r in self.conn.execute("PRAGMA table_info(wal_entries)")
+            }:
+                self.conn.execute("ALTER TABLE wal_entries ADD COLUMN patch_origin TEXT")
             self.conn.execute(
                 """CREATE INDEX IF NOT EXISTS idx_write_group ON write_intents(run_id, group_id)
                    WHERE group_id IS NOT NULL"""
@@ -968,12 +991,8 @@ class StateStore:
         merged: dict[str, dict[str, Any]] = {}
         for r in rows:
             sid = str(r["source_id"])
-            raw = str(r["patch_fields_json"] or "{}")
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
-                parsed = {}
-            if isinstance(parsed, dict) and parsed:
+            parsed = _patch_fields(r["patch_fields_json"])
+            if parsed:
                 merged.setdefault(sid, {}).update(parsed)
         return merged
 
@@ -1281,6 +1300,54 @@ class StateStore:
         if missing:
             raise RuntimeError("Patch phase removed. Review destination history.")
 
+    def _patch_conflicts(
+        self, run_id: str, target: str | None = None,
+    ) -> set[tuple[str, str]]:
+        """Compare ordinary intents and compensation in the caller's ledger snapshot.
+
+        Undo includes checkpointed history. Restart requires a still-applied update.
+        Unmarked history cannot substitute for an ordinary receipt.
+        """
+        expected = {}
+        conflicts = set()
+        for src, entity, sid, status, digest, binding in self.conn.execute(
+            """SELECT source_entity,target_entity,source_id,status,patch_digest,patch_binding
+               FROM write_intents WHERE run_id=? AND operation='cycle_patch'
+               AND (? IS NULL OR target_entity=?)""", (run_id, target, target),
+        ):
+            key = entity, sid
+            if key in expected or (status == "SUCCEEDED") != bool(binding):
+                conflicts.add(key)
+            expected[key] = (src, digest, binding)
+        seen = set()
+        for entity, sid, selector, seq, raw, status, origin in self.conn.execute(
+            """SELECT target_entity,source_id,target_id,seq_no,patch_fields_json,status,patch_origin
+               FROM wal_entries WHERE run_id=? AND action='PATCH_CYCLE_FK'
+               AND (? IS NULL OR target_entity=?)""", (run_id, target, target),
+        ):
+            key = entity, sid
+            if origin == "repair":
+                continue
+            if key not in expected:
+                if origin is not None or target is not None:
+                    conflicts.add(key)
+                continue
+            src, digest, binding = expected[key]
+            fields = _patch_fields(raw)
+            if (
+                key in seen or origin != "cycle_patch" or not fields or not digest
+                or (status != "APPLIED" and (target is not None or status != "COMPENSATED"))
+                or binding != _patch_binding(
+                    (run_id, src, entity, "cycle_patch"), sid, digest, seq, selector, fields,
+                )
+            ):
+                conflicts.add(key)
+            seen.add(key)
+        conflicts.update(
+            key for key, (_, _, binding) in expected.items() if binding and key not in seen
+        )
+        return conflicts
+
     def begin_patches(
         self, intent: WriteIntent, digests: dict[str, str], issues: dict[str, str],
     ) -> set[str]:
@@ -1294,18 +1361,12 @@ class StateStore:
                    WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?""",
                 intent.scope,
             )}
-            applied = {r[0] for r in self.conn.execute(
-                """SELECT source_id FROM wal_entries WHERE run_id=? AND target_entity=?
-                   AND action='PATCH_CYCLE_FK' AND status='APPLIED'""",
-                (intent.run_id, intent.target_entity),
-            )}
-            for sid in applied.intersection(digests).difference(prior):
-                issues[sid] = "Earlier patch lacks a durable intent. Review destination history."
+            for _, sid in self._patch_conflicts(intent.run_id, intent.target_entity):
+                issues[sid] = "Patch compensation unverifiable. Review destination history."
             conflicts = [
                 sid for sid, (status, digest) in prior.items()
                 if status not in ("SUCCEEDED", "REJECTED") or sid in issues
                 or sid not in digests or digests[sid] != digest
-                or (status == 'SUCCEEDED') != (sid in applied)
             ]
             if conflicts:
                 self.conn.executemany(
@@ -1340,21 +1401,28 @@ class StateStore:
         ):
             raise ValueError("Incomplete patch settlement")
         with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            last = self._insert_wal_bulk(run_id=intent.run_id, entries=[
+                (WALAction.PATCH_CYCLE_FK, intent.target_entity, key, sid, fields)
+                for sid, (key, fields) in verified.items()
+            ], patch_origin="cycle_patch")
+            bindings = {
+                sid: _patch_binding(intent.scope, sid, digests[sid], seq, key, fields)
+                for seq, (sid, (key, fields)) in enumerate(
+                    verified.items(), start=last - len(verified) + 1,
+                )
+            }
             cursor = self.conn.executemany(
-                """UPDATE write_intents SET status=?,patch_issue=?
+                """UPDATE write_intents SET status=?,patch_binding=?,patch_issue=?
                    WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
                      AND source_id=? AND patch_digest=? AND status='DISPATCHING'""",
-                ((status, None if status == "SUCCEEDED" else
+                ((status, bindings.get(sid), None if status == "SUCCEEDED" else
                   "Patch refused." if status == "REJECTED" else
                   "Unverified patch receipt. Review destination history.",
                   *intent.scope, sid, digests[sid]) for sid, status in outcomes.items()),
             )
             if cursor.rowcount != len(intent.source_ids):
                 raise RuntimeError("Patch no longer eligible for settlement")
-            self._insert_wal_bulk(run_id=intent.run_id, entries=[
-                (WALAction.PATCH_CYCLE_FK, intent.target_entity, key, sid, fields)
-                for sid, (key, fields) in verified.items()
-            ])
 
     def dispatching_count(self, run_id: str) -> int:
         with self._lock:
@@ -1376,7 +1444,7 @@ class StateStore:
                        AND (group_id IS NOT NULL OR operation='cycle_patch')
                        AND status='UNCERTAIN'""", (run_id,),
                 ).fetchone()[0]
-                blocker = rollback_blocker(entries, uncertain)
+                blocker = rollback_blocker(entries, uncertain + len(self._patch_conflicts(run_id)))
             return entries, blocker
 
     def unresolved_writes(
@@ -1479,6 +1547,7 @@ class StateStore:
         target_id: str,
         source_id: str,
         patch_fields: dict[str, Any] | None = None,
+        repair_patch: bool = False,
     ) -> int:
         with self._lock:
             row = self.conn.execute(
@@ -1490,8 +1559,8 @@ class StateStore:
                 """
                 INSERT INTO wal_entries
                     (run_id, seq_no, action, target_entity, target_id,
-                     source_id, patch_fields_json, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED')
+                     source_id, patch_fields_json, status, patch_origin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?)
                 """,
                 (
                     run_id,
@@ -1501,6 +1570,7 @@ class StateStore:
                     str(target_id),
                     str(source_id),
                     json.dumps(patch_fields or {}, default=str),
+                    "repair" if repair_patch else None,
                 ),
             )
             self.conn.commit()
@@ -1527,7 +1597,7 @@ class StateStore:
                 target_entity=str(r["target_entity"]),
                 target_id=str(r["target_id"]),
                 source_id=str(r["source_id"]),
-                patch_fields=json.loads(r["patch_fields_json"]),
+                patch_fields=_patch_fields(r["patch_fields_json"]),
                 status=str(r["status"]),
             )
             for r in rows
@@ -1547,6 +1617,7 @@ class StateStore:
         *,
         run_id: str,
         entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]],
+        patch_origin: str | None = None,
     ) -> int:
         """Append within the caller's transaction."""
         if not entries:
@@ -1566,6 +1637,7 @@ class StateStore:
                     str(tgt_id),
                     str(src_id),
                     json.dumps(patch_fields or {}, default=str),
+                    patch_origin,
                 )
                 for idx, (action, tgt_entity, tgt_id, src_id, patch_fields) in enumerate(
                     entries, start=1
@@ -1575,8 +1647,8 @@ class StateStore:
                 """
                 INSERT INTO wal_entries
                     (run_id, seq_no, action, target_entity, target_id,
-                     source_id, patch_fields_json, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED')
+                     source_id, patch_fields_json, status, patch_origin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?)
                 """,
                 rows_to_insert,
             )

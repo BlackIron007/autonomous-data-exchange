@@ -1,5 +1,17 @@
 # GT-ADX engineering log
 
+## 2026-12-27 | M8.1 Slice 3C.2 Corrective | Cyclic receipt and recovery evidence
+
+On clean main at `d9f49079d32029b22916831b4b3d82e68ba2a70b`, the initial regression set in `tests/unit/test_cycle_patch.py` and `tests/unit/test_graph_receipts.py` had 38 failures and 11 passes. OpenAPI and YAML accepted duplicate identity, relationship and error fields. A contradictory 409 reopened after rejection. Repeated contradictory responses produced five requests for a configured 429 and three for a keyed 503. JSON and multipart OData could discard an outer relationship and publish an inconsistent changeset. Altered compensation fields, values and additional entries survived restart and direct Undo preflight. A changed selector survived restart. Further tests caught duplicate 401 evidence before authentication handling and a conflicting outer OData 429 before rate-limit retry.
+
+`src/gtadx/strict_json.py` shares duplicate detection across HTTP, OData and ledger reads. In `connectors/http_resilience.py` the shared OpenAPI and YAML patch path checks the complete receipt before extraction or retry. An optional challenge check in `auth/oauth.py` lets the adapter withhold authentication replay. `connectors/odata.py` validates direct and wrapped fields against each correlated operation and holds the entire changeset on conflict.
+
+`engine/state.py` commits a compensation digest and ordinary patch origin with each verified settlement. Restart and Undo compare both ledgers in bulk, including exact field presence and types. Direct Undo accepts already compensated checkpoints. `engine/self_heal.py` marks independent repair entries without adding repair intents. The additive upgrade leaves older evidence intact. Unbound ordinary successes require manual review. The digest checks correspondence within retained state and assumes one active owner. Reads and comparison memory scale with the relevant ledger entries. No per-row reads, remote verification or deployment changes were added. Standard insert conversion and self-heal intent, conversion and sparse update limitations remain.
+
+`docs/FRD.md` v3.26 and `docs/ARCHITECTURE.md` describe the correction. `docs/frd_history/FRD_v3.25.md` matches baseline blob `7f368452d604ecc90aefeade4e55cf05d3099bd5`.
+
+The focused suite passed 351 tests. The final corrective set passed all 57 cases. The single full Windows run passed 638 backend tests in 304.77 seconds. Ruff, frontend typecheck, 41 frontend tests, production build and whitespace checks all exited 0.
+
 ## 2026-12-26 | M8.1 Slice 3C.2 | Durable cyclic relationship patches
 
 On main at `77ce01e81b4aa450b1bb8e6e564d2f903597028b`, eight full-runner cases in `tests/unit/test_cycle_patch.py` failed before production changes. SQLite with FK enforcement lost one sparse relationship. A text reference `007` reached the integer receiver as `7`. Reopening state repeated a successful mutation. A missing parent and a lost response left no patch intent. A verified refusal, a conflicting destination ID and an unknown effect all allowed completion.

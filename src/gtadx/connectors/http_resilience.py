@@ -24,6 +24,7 @@ from gtadx.connectors.base import (
     uncertain_write,
 )
 from gtadx.security.redactor import redact_text
+from gtadx.strict_json import strict_json
 
 if TYPE_CHECKING:
     from gtadx.auth.broker import ConnectionBroker
@@ -74,6 +75,7 @@ class HTTPWritePolicy(WriteCapabilities):
                 json=payload,
                 read_only=False,
                 write_policy=self,
+                patch_request=patch,
                 headers=write_headers(key),
             )
         except UpstreamNetworkError as exc:
@@ -142,16 +144,18 @@ def patch_receipt(
 ) -> WriteOperationResult:
     """An addressed update can return no representation, never a conflicting one."""
     try:
-        data = response.json() if response.content else {}
+        data = strict_json(response.content) if response.content else {}
     except ValueError:
         return uncertain_write(sid)
     if not isinstance(data, dict):
         return uncertain_write(sid)
     key = extract_id(data) if extract_id else data.get(id_field)
-    created = extract_created(data) if extract_created else data.get("created")
+    created = extract_created(data) if extract_created else None
+    if any(flag is not None and flag is not False for flag in (created, data.get("created"))):
+        return uncertain_write(sid)
     code = response.status_code
     if code not in (200, 204):
-        if key is not None or id_field in data or data.get("success") or created:
+        if key is not None or id_field in data or data.get("success", False) is not False:
             return uncertain_write(sid)
         policy.check_rate_limit(response, prefix)
         return policy.failure(sid, response)
@@ -159,7 +163,6 @@ def patch_receipt(
         (key is not None and destination_id(key) != selector)
         or (id_field in data and destination_id(data[id_field]) != selector)
         or data.get("success", True) is not True or data.get("errors") or data.get("error")
-        or (created is not None and created is not False)
     ):
         return uncertain_write(sid)
     return WriteOperationResult(
@@ -192,6 +195,19 @@ class UpstreamNetworkError(RuntimeError):
         super().__init__(message)
 
 
+def _patch_challenge(response: httpx.Response) -> bool:
+    """Do not refresh and resend over a contradictory patch acknowledgement."""
+    if not response.content:
+        return True
+    try:
+        body = strict_json(response.content)
+    except ValueError:
+        return False
+    return isinstance(body, dict) and not body.keys() - {
+        "error", "errors", "odata.error", "error_description", "message", "code", "detail",
+    }
+
+
 async def request_with_transient_retry(
     client: httpx.AsyncClient,
     method: str,
@@ -205,6 +221,7 @@ async def request_with_transient_retry(
     backoff_delays: tuple[float, ...] = DEFAULT_TRANSIENT_BACKOFF,
     idempotent: bool = False,
     write_policy: HTTPWritePolicy = DEFAULT_HTTP_WRITE,
+    patch_request: bool = False,
     read_only: bool | None = None,
     sleep_fn: SleepFn = asyncio.sleep,
     **request_kwargs: Any,
@@ -243,6 +260,7 @@ async def request_with_transient_retry(
                 broker=broker,
                 auth_profile=auth_profile,
                 token_client=token_client,
+                accept_challenge=_patch_challenge if patch_request else None,
                 headers=headers,
                 **request_kwargs,
             )
@@ -250,6 +268,9 @@ async def request_with_transient_retry(
                 return response
             if attempt:
                 response.extensions["write_replayed"] = True
+            # Let the adapter inspect any patch evidence before considering a retry.
+            if patch_request and response.content:
+                return response
             if (
                 response.status_code not in {408, 429, 500, 502, 503, 504}
                 or write_policy.evidence(response) is WriteEvidence.NOT_APPLIED
