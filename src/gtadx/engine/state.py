@@ -36,6 +36,7 @@ class WriteIntent:
     target_entity: str
     operation: str
     source_ids: tuple[str, ...]
+    migration_digests: dict[str, str] | None = None
 
     @property
     def scope(self) -> tuple[str, str, str, str]:
@@ -381,7 +382,7 @@ class StateStore:
             for column in (
                 "group_id", "group_digest", "patch_digest", "patch_issue", "patch_binding",
                 "repair_approval", "repair_input", "repair_digest", "repair_binding",
-                "patch_required",
+                "patch_required", "migration_digest",
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
@@ -724,21 +725,42 @@ class StateStore:
                           AND i.repair_approval IS NOT NULL AND r.heal_attempt=1))""",
                 (run_id, source_entity, target_entity),
             )
-            return {sid: key for sid, key in rows if key.strip()}
+            return {sid: key for sid, key in rows if sid.strip() and key.strip()}
 
     def published_lineage(
         self, run_id: str, source: str, target: str, keys: dict[str, str],
+        *, merges: dict[str, list[str]] | None = None,
     ) -> dict[str, str]:
         """Corroborate merged aliases, including runs restored from a staged approval."""
-        lineage = self.get_hygiene_lineage_map(run_id, source)
+        approved = self.get_hygiene_lineage_map(run_id, source)
+        if merges is not None:
+            current = {sid: owner for owner, aliases in merges.items() for sid in aliases}
+            for sid in approved.keys() | current.keys():
+                owner = current.get(sid, sid)
+                approved[sid] = owner if approved.get(sid, owner) == owner else ""
+        # A compensation checkpoint can precede the record status change. Require
+        # exactly one applied publication for the canonical row behind every alias.
+        lineage = dict.fromkeys(approved, "")
         with self._lock:
-            for sid, canonical, key in self.conn.execute(
-                """SELECT source_id,merged_into_source_id,target_id FROM key_map
-                   WHERE run_id=? AND source_entity=? AND target_entity=?""",
-                (run_id, source, target),
+            for sid, canonical, key, flag, receipt in self.conn.execute(
+                """WITH receipts AS (
+                       SELECT source_id, target_id FROM wal_entries
+                       WHERE run_id=? AND target_entity=? AND action!='PATCH_CYCLE_FK'
+                       GROUP BY source_id
+                       HAVING COUNT(*)=1 AND status='APPLIED'
+                         AND action IN ('CREATED','UPDATED','UNKNOWN')
+                   )
+                   SELECT k.source_id,k.merged_into_source_id,k.target_id,k.is_canonical,w.target_id
+                   FROM key_map k LEFT JOIN receipts w ON w.source_id=k.merged_into_source_id
+                   WHERE k.run_id=? AND k.source_entity=? AND k.target_entity=?""",
+                (run_id, target, run_id, source, target),
             ):
-                if lineage.setdefault(sid, canonical) != canonical or keys.get(canonical) != key:
-                    lineage[sid] = ""
+                valid = (
+                    flag == int(sid == canonical) and keys.get(canonical) == key == receipt
+                    and approved.get(sid, sid) == canonical
+                    and approved.get(canonical, canonical) == canonical
+                )
+                lineage[sid] = canonical if valid else ""
         return lineage
 
     def lookup_target_ids_map(self, run_id: str, source_entity: str) -> dict[str, str]:
@@ -1295,6 +1317,49 @@ class StateStore:
                     conflicts.add((entity, sid))
             return conflicts
 
+    def check_migration_scopes(self, run_id: str, planned: set[tuple[str, str]]) -> None:
+        """An omitted parent must not turn an attempted relationship into a native one."""
+        with self._lock, self.conn:
+            previous = {tuple(r) for r in self.conn.execute(
+                """SELECT DISTINCT source_entity,target_entity FROM write_intents
+                   WHERE run_id=? AND operation='migration' AND group_id IS NULL""", (run_id,),
+            )}
+            missing = previous - planned
+            if missing:
+                self.conn.executemany(
+                    """UPDATE write_intents SET status='UNCERTAIN'
+                       WHERE run_id=? AND source_entity=? AND target_entity=?
+                       AND operation='migration' AND group_id IS NULL""",
+                    ((run_id, *pair) for pair in missing),
+                )
+        if missing:
+            raise RuntimeError("Migration scope changed. Review destination history.")
+
+    def migration_history(
+        self, run_id: str, source: str,
+    ) -> dict[str, tuple[str, str, str | None]]:
+        """Read previous standard submissions once, independent of chunk boundaries."""
+        with self._lock:
+            return {
+                sid: (target, status, digest)
+                for sid, target, status, digest in self.conn.execute(
+                    """SELECT source_id,target_entity,status,migration_digest FROM write_intents
+                       WHERE run_id=? AND source_entity=? AND operation='migration'
+                       AND group_id IS NULL""",
+                    (run_id, source),
+                )
+            }
+
+    def dispute_migrations(self, run_id: str, source: str, ids: Iterable[str]) -> None:
+        """Preserve publications for review but withdraw authorization to reuse or undo."""
+        with self._lock, self.conn:
+            self.conn.executemany(
+                """UPDATE write_intents SET status='UNCERTAIN'
+                   WHERE run_id=? AND source_entity=? AND source_id=?
+                   AND operation='migration' AND group_id IS NULL""",
+                ((run_id, source, sid) for sid in ids),
+            )
+
     def begin_write(self, intent: WriteIntent) -> None:
         """Commit eligibility before I/O. Only a confirmed rejection can be reopened."""
         with self._lock, self.conn:
@@ -1308,12 +1373,15 @@ class StateStore:
         cursor = self.conn.executemany(
             """INSERT INTO write_intents
                (run_id, source_entity, target_entity, operation, source_id, status,
-                group_id, group_digest)
-               VALUES (?, ?, ?, ?, ?, 'DISPATCHING', ?, ?)
+                group_id, group_digest, migration_digest)
+               VALUES (?, ?, ?, ?, ?, 'DISPATCHING', ?, ?, ?)
                ON CONFLICT DO UPDATE SET status='DISPATCHING' WHERE status='REJECTED'
                  AND excluded.operation='migration' AND group_id IS excluded.group_id
-                 AND group_digest IS excluded.group_digest""",
-            ((*intent.scope, sid, group_id, digest) for sid in intent.source_ids),
+                 AND group_digest IS excluded.group_digest
+                 AND migration_digest IS excluded.migration_digest""",
+            ((*intent.scope, sid, group_id, digest,
+              intent.migration_digests[sid] if intent.migration_digests is not None else None)
+             for sid in intent.source_ids),
         )
         if cursor.rowcount != len(intent.source_ids):
             raise RuntimeError("Existing write evidence prevents dispatch. Review history.")
@@ -1505,8 +1573,10 @@ class StateStore:
             """UPDATE write_intents SET status=?
                WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
                  AND source_id=? AND status='DISPATCHING'
-                 AND group_id IS ? AND group_digest IS ?""",
-            ((status, *intent.scope, sid, group_id, digest) for status, sid in outcomes),
+                 AND group_id IS ? AND group_digest IS ? AND migration_digest IS ?""",
+            ((status, *intent.scope, sid, group_id, digest,
+              intent.migration_digests[sid] if intent.migration_digests is not None else None)
+             for status, sid in outcomes),
         )
         if cursor.rowcount != len(intent.source_ids):
             raise RuntimeError("Write intent no longer eligible for settlement")
@@ -1691,8 +1761,6 @@ class StateStore:
                 # A membership conflict can survive even a previously empty refusal.
                 uncertain = self.conn.execute(
                     """SELECT COUNT(*) FROM write_intents WHERE run_id=?
-                       AND (group_id IS NOT NULL OR operation IN
-                            ('cycle_patch','repair','dependent','repair_patch'))
                        AND status='UNCERTAIN'""", (run_id,),
                 ).fetchone()[0]
                 blocker = rollback_blocker(
@@ -1719,9 +1787,8 @@ class StateStore:
                        WHERE run_id=? AND status='DISPATCHING'
                        UNION ALL
                        SELECT target_entity, source_id FROM write_intents
-                       WHERE run_id=? AND (group_id IS NOT NULL OR operation IN
-                            ('cycle_patch','repair','dependent','repair_patch'))
-                         AND (status='UNCERTAIN' OR ?)
+                       WHERE run_id=? AND (status='UNCERTAIN' OR
+                         (? AND (group_id IS NOT NULL OR operation!='migration')))
                        UNION ALL
                        SELECT target_entity,source_id FROM wal_entries
                        WHERE run_id=? AND ? AND status='APPLIED'""",

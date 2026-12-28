@@ -27,7 +27,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     resource_segment,
 )
-from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -360,12 +360,8 @@ class OpenAPIConnector:
         if max_rows is not None:
             records = records[: max(1, int(max_rows))]
         arrow_schema = entity_to_arrow_schema(catalog.entities[entity])
-        col_names = set(arrow_schema.names)
         for i in range(0, len(records), batch_size):
-            chunk = records[i : i + batch_size]
-            # Restrict keys to known schema fields to build clean Arrow table.
-            normalized_chunk = [{k: row.get(k) for k in col_names} for row in chunk]
-            yield pa.Table.from_pylist(normalized_chunk, schema=arrow_schema)
+            yield source_records(records[i : i + batch_size], arrow_schema)
 
     async def write_batch(
         self,
@@ -392,7 +388,11 @@ class OpenAPIConnector:
         path = self._entity_paths.get(entity, f"/{entity}")
         results: list[WriteOperationResult] = []
         policy = self._write_policies.get((entity, mode), DEFAULT_HTTP_WRITE)
-        receipt = CreationReceipt(id_field)
+        receipt = CreationReceipt(
+            id_field,
+            relationships=tuple(e.source_field for e in ent_schema.foreign_keys)
+            if ent_schema else (),
+        )
         for idx, row in enumerate(filtered.to_pylist(), start=resume_offset):
             src_id = str(row.pop(source_id_field, ""))
             row_idem = f"{idempotency_key}:{idx}" if idempotency_key else None

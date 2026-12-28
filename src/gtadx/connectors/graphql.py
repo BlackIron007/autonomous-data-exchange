@@ -27,7 +27,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     write_headers,
 )
-from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -338,9 +338,8 @@ class GraphQLConnector:
             if nodes:
                 if cap is not None:
                     nodes = nodes[: max(0, cap - yielded)]
-                normalized = [{col: n.get(col) for col in arrow_schema.names} for n in nodes]
-                yield pa.Table.from_pylist(normalized, schema=arrow_schema)
-                yielded += len(normalized)
+                yield source_records(nodes, arrow_schema)
+                yielded += len(nodes)
             if cap is not None and yielded >= cap:
                 break
             page_info = conn.get("pageInfo") or {}
@@ -423,7 +422,9 @@ class GraphQLConnector:
         ):
             return [
                 WriteOperationResult(
-                    source_id=sid, status="REJECTED", status_code=resp.status_code,
+                    # HTTP 200 describes the envelope, not an executed mutation.
+                    source_id=sid, status="REJECTED",
+                    status_code=400 if resp.status_code == 400 else None,
                     evidence=WriteEvidence.NOT_APPLIED,
                     error="Mutation request failed validation before execution.",
                 )
@@ -470,7 +471,6 @@ class GraphQLConnector:
                         source_id=src_id,
                         status="REJECTED",
                         evidence=WriteEvidence.NOT_APPLIED,
-                        status_code=200,
                         error=msg,
                     )
                 )

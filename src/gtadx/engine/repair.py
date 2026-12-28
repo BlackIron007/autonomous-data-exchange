@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from itertools import batched
 from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
@@ -14,15 +13,19 @@ from gtadx.connectors.base import (
     WriteDispatchError,
     WriteEvidence,
     WriteOperationResult,
-    check_write_results,
-    conflicting_echo,
-    destination_id,
-    uncertain_write,
 )
 from gtadx.engine.bulk_resilience import BulkDispatcher
-from gtadx.engine.cycle_patch import execute_patches, relationship_bindings, source_keys
+from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.planner import CycleBreakingPlanner, WritePhase
+from gtadx.engine.relationships import (
+    ParentIndexes,
+    checked_insert_results,
+    homogeneous_batches,
+    relationship_bindings,
+    resolve_insert,
+    source_keys,
+)
 from gtadx.engine.state import RecordStatus, RepairEvidence, StateStore, WriteIntent
 from gtadx.hitl.gates import GateDecisionType, GateName, RunState, compute_artifact_hash
 from gtadx.hitl.ledger import HITLLedger
@@ -38,16 +41,6 @@ _LIMIT = 1000
 Row = dict[str, Any]
 
 
-def _groups(rows: list[Row]):
-    """Never let Arrow infer the set of fields or coerce an identity from another row."""
-    groups = defaultdict(list)
-    for row in rows:
-        shape = tuple(sorted((key, type(value).__name__) for key, value in row.items()))
-        groups[shape].append(row)
-    for shape in sorted(groups):
-        yield from batched(groups[shape], _LIMIT)
-
-
 def transform_repair(rule: SelfHealProposal, rows: list[Row]) -> None:
     sql = rule.repair_sql
     validate_safe_scalar_sql(sql)
@@ -59,7 +52,7 @@ def transform_repair(rule: SelfHealProposal, rows: list[Row]) -> None:
     ):
         raise PermissionError("Repair requires a deterministic scalar expression.")
     with open_duckdb() as con:
-        for chunk in _groups(rows):
+        for chunk in homogeneous_batches(rows, _LIMIT):
             table = pa.Table.from_pylist([{rule.target_field: None, **row} for row in chunk])
             con.register("q_rows", table)
             result = con.sql(f'SELECT "__source_id", ({sql}) AS repaired FROM q_rows').fetchall()
@@ -157,7 +150,6 @@ class RepairContext:
         child_entity_map,
         tgt_fk_field,
         parent_src_name,
-        graph,
     ):
         columns = set(
             source_keys(
@@ -416,31 +408,16 @@ class RepairContext:
             destination=self.destination,
             parent_pairs=self.parent_pairs,
             held=held,
-            published={},
+            indexes=ParentIndexes(),
             patch=False,
             repair=True,
         )
         ready = defaultdict(list)
         for sid, row in rows.items():
             payload = dict(row)
-            for edge in active:
-                name = edge.source_field
-                raw = row.get(name)
-                if raw is None and edge.nullable:
-                    continue
-                binding = bindings.get(name)
-                _, value = binding.resolve(raw) if binding else (None, None)
-                if value is None:
-                    issues.append(
-                        (
-                            f"Verify parent publication and identity for {entity}.{name} "
-                            f"referencing {edge.target_entity}.{edge.target_field}.",
-                            src,
-                            sid,
-                        )
-                    )
-                    break
-                payload[name] = value
+            issue, _ = resolve_insert(payload, schema, active, bindings)
+            if issue:
+                issues.append((issue, src, sid))
             else:
                 for field in deferred.intersection(payload):
                     payload[field] = None
@@ -455,7 +432,7 @@ class RepairContext:
             if alias != canonical:
                 aliases[canonical].append(alias)
         for operation, group in ready.items():
-            for chunk in _groups(group):
+            for chunk in homogeneous_batches(group, _LIMIT):
                 saved = {
                     r["__source_id"]: {
                         **r,
@@ -544,27 +521,7 @@ class RepairContext:
                 )
                 for sid in intent.source_ids
             ]
-        checked = check_write_results(table, results)
-        # Results are ordered by canonical source ID in submission order. Saved
-        # records can still contain source references deliberately sent as null.
-        relationships = {fk.source_field for fk in schema.foreign_keys}
-        for index, result in enumerate(checked):
-            if any(
-                conflicting_echo(dispatched[index], result.created_payload, name)
-                for name in relationships
-            ):
-                checked[index] = uncertain_write(result.source_id)
-                continue
-            if result.status == "SUCCEEDED" and result.target_id is None:
-                # Preserve fulfillment without a resource key as UNKNOWN in the WAL.
-                continue
-            pk = schema.primary_key
-            if not result.consistent_receipt() or (
-                result.status == "SUCCEEDED"
-                and pk in result.created_payload
-                and destination_id(result.created_payload[pk]) != result.target_id
-            ):
-                checked[index] = uncertain_write(result.source_id)
+        checked = checked_insert_results(table, results, schema, dispatched)
         outcomes = self.state.settle_write(
             intent,
             checked,

@@ -1,8 +1,8 @@
-"""Shared relationship binding and verified Pass 2 updates."""
+"""Verified Pass 2 updates."""
 
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from itertools import batched
 from typing import Any
 
@@ -17,63 +17,14 @@ from gtadx.connectors.base import (
     destination_id,
 )
 from gtadx.engine.bulk_resilience import BulkDispatcher
+from gtadx.engine.relationships import ParentIndexes, relationship_bindings
 from gtadx.engine.state import RecordStatus, StateStore, WriteIntent
 from gtadx.hitl.gates import compute_artifact_hash
 from gtadx.schema.ir import (
-    EntityMapping,
-    EntitySchema,
     MappingSpec,
     SchemaCatalog,
     identity_converter,
 )
-
-
-def alternate_index(
-    pairs: list[tuple[Any, Any]] | None, lineage: dict[str, str],
-) -> dict[str, str | None] | None:
-    """None means primary namespace. An empty alternate index permits no fallback."""
-    if pairs is None:
-        return None
-    index: dict[str, str | None] = {}
-    for pk, alt in pairs:
-        canonical = lineage.get(str(pk), str(pk))
-        if index.setdefault(str(alt), canonical) != canonical:
-            index[str(alt)] = None
-    return index
-
-
-def source_keys(
-    child: EntitySchema, mapping: EntityMapping, field: str, parent: str,
-) -> list[str]:
-    columns = {
-        name for fm in mapping.field_mappings if fm.target_field == field
-        for name in fm.effective_source_fields()
-    }
-    return [
-        edge.target_field for edge in child.foreign_keys
-        if edge.target_entity == parent and (not columns or edge.source_field in columns)
-    ]
-
-
-@dataclass(frozen=True)
-class Binding:
-    convert: Callable[[str], str | int | None] | None
-    lineage: dict[str, str]
-    alternate: dict[str, str | None] | None
-    published: dict[str, str] | None
-    hashed: bool = False
-
-    def resolve(self, raw: Any) -> tuple[str | None, str | int | None]:
-        ref = destination_id(raw)
-        if ref is None or self.convert is None:
-            return None, None
-        if self.published is None:  # destination-native constant or external relationship
-            return None, self.convert(ref)
-        if self.hashed and self.alternate is not None:
-            ref = compute_artifact_hash([ref])
-        sid = self.alternate.get(ref) if self.alternate is not None else self.lineage.get(ref, ref)
-        key = self.published.get(sid) if sid else None
-        return sid, self.convert(key) if key is not None else None
 
 
 def _outcome(result: WriteOperationResult, selector: str) -> str:
@@ -89,65 +40,6 @@ def _outcome(result: WriteOperationResult, selector: str) -> str:
     return "UNCERTAIN"
 
 
-async def relationship_bindings(
-    *, state: StateStore, run_id: str, entity: str, fields: list[str],
-    mapping: MappingSpec, source: SchemaCatalog, destination: SchemaCatalog,
-    parent_pairs: Callable[..., Awaitable[list[tuple[Any, Any]] | None]],
-    held: set[str], published: dict[str, dict[str, str]], patch: bool, repair: bool,
-) -> tuple[dict[str, Binding], list[Any]]:
-    em = mapping.by_target(entity)
-    assert em is not None
-    src = em.source_entity
-    schema = destination.entities[entity]
-    pk = schema.primary_key
-    lineage: dict[str, dict[str, str]] = {}
-    bindings: dict[str, Binding] = {}
-    plan = []
-    for field in fields:
-        edges = [fk for fk in schema.foreign_keys if fk.source_field == field]
-        receiver = schema.get_field(field)
-        if (
-            len(edges) != 1 or field in (pk, "__source_id") or receiver is None
-            or not receiver.writable or receiver.read_only or (patch and not receiver.updateable)
-        ):
-            continue
-        edge = edges[0]
-        parent = edge.target_entity
-        pm = mapping.by_target(parent)
-        fm = next((f for f in em.field_mappings if f.target_field == field), None)
-        native = pm is None or (fm and fm.mapping_kind == "constant")
-        plan.append([edge.model_dump(), fm.model_dump() if fm else None])
-        if native:
-            bindings[field] = Binding(identity_converter(receiver, receiver), {}, None, None)
-            continue
-        if parent in held or pm is None or src not in source.entities:
-            continue
-        ps = pm.source_entity
-        parent_schema = destination.entities[parent]
-        if (
-            ps not in source.entities or not parent_schema.scalar_id_represents(edge.target_field)
-            or not source.entities[ps].scalar_id_represents(source.entities[ps].primary_key)
-        ):
-            continue
-        if parent not in published:
-            published[parent] = state.verified_parent_keys(run_id, ps, parent)
-        if ps not in lineage:
-            lineage[ps] = state.published_lineage(run_id, ps, parent, published[parent])
-        pairs = await parent_pairs(
-            child_src_schema=source.entities[src], child_entity_map=em,
-            tgt_fk_field=field, parent_src_name=ps, graph=True,
-        )
-        plan.append([ps, source.entities[ps].primary_key, sorted(
-            (fk.source_field, fk.target_field) for fk in source.entities[src].foreign_keys
-            if fk.target_entity == ps and fm and fk.source_field in fm.effective_source_fields()
-        )])
-        bindings[field] = Binding(
-            identity_converter(parent_schema.get_field(edge.target_field), receiver),
-            lineage[ps], alternate_index(pairs, lineage[ps]), published[parent], hashed=repair,
-        )
-    return bindings, plan
-
-
 async def execute_patches(
     *, state: StateStore, run_id: str, entity: str, deferred: list[str],
     rows: dict[str, dict[str, Any]], mapping: MappingSpec, source: SchemaCatalog,
@@ -155,6 +47,7 @@ async def execute_patches(
     parent_pairs: Callable[..., Awaitable[list[tuple[Any, Any]] | None]],
     held: set[str], dispatcher: BulkDispatcher, target: ProtocolConnector, chunk_size: int,
     approval: str | None = None,
+    approved_merges: dict[str, dict[str, list[str]]] | None = None,
 ) -> int:
     em = mapping.by_target(entity)
     assert em is not None
@@ -175,7 +68,8 @@ async def execute_patches(
     bindings, plan = await relationship_bindings(
         state=state, run_id=run_id, entity=entity, fields=fields, mapping=mapping,
         source=source, destination=destination, parent_pairs=parent_pairs,
-        held=held, published=published, patch=True, repair=bool(approval),
+        held=held, patch=True, repair=bool(approval),
+        indexes=ParentIndexes(keys=published, approved_merges=approved_merges or {}),
     )
 
     operation = "repair_patch" if approval else "cycle_patch"

@@ -40,7 +40,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     write_headers,
 )
-from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -842,12 +842,12 @@ class ODataConnector:
                 normalized_rows = [
                     {
                         col: normalize_odata_value(r.get(col), field_types[col])
-                        for col in arrow_schema.names
+                        for col in arrow_schema.names if col in r
                     }
                     for r in rows
                 ]
                 for i in range(0, len(normalized_rows), batch_size):
-                    yield pa.Table.from_pylist(
+                    yield source_records(
                         normalized_rows[i : i + batch_size],
                         schema=arrow_schema,
                     )

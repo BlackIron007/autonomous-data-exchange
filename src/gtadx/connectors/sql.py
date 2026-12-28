@@ -121,6 +121,10 @@ class SQLConnector:
                         name=col_name,
                         field_type=_sa_type_to_field_type(col_type_obj),
                         nullable=nullable,
+                        has_server_default=(
+                            col.get("default") is not None
+                            and str(col["default"]).strip(" ()").upper() != "NULL"
+                        ),
                         is_primary_key=is_pk,
                         is_auto_number=is_auto,
                         sequence_name=seq_name,

@@ -162,6 +162,7 @@ class FieldSchema(BaseModel):
     writable: bool = True
     updateable: bool = True
     default: Any = None
+    has_server_default: bool = False
     semantic_hint: str | None = None
     picklist_values: list[str] = Field(default_factory=list)
     restricted_picklist: bool = False

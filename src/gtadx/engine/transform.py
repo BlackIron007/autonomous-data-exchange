@@ -91,6 +91,18 @@ def _field_to_arrow_type(ft: FieldType) -> pa.DataType:
     }.get(ft, pa.string())
 
 
+def presence_columns(mapping: EntityMapping, schema: EntitySchema) -> dict[str, tuple[str, str]]:
+    """Track direct relationship inputs across padding, sorting and projection."""
+    fields = {e.source_field for e in schema.foreign_keys}
+    fields.update(f.name for f in schema.fields if f.has_server_default or f.default is not None)
+    return {
+        f"__gtadx_present_{i}": (fm.effective_source_fields()[0], fm.target_field)
+        for i, fm in enumerate(mapping.field_mappings)
+        if fm.target_field in fields and fm.mapping_kind == "direct"
+        and not fm.transform_sql and not fm.default_if_empty and fm.effective_source_fields()
+    }
+
+
 def pad_missing_source_fields(table: pa.Table, source_schema: EntitySchema) -> pa.Table:
     """Append user-added custom source fields missing from raw read batches using defaults."""
     existing = set(table.column_names)
@@ -302,6 +314,7 @@ class DuckDBTransformer:
         mapping: EntityMapping,
         target_schema: EntitySchema,
         parent_sort_field: str | None = None,
+        presence: dict[str, tuple[str, str]] | None = None,
     ) -> pa.Table:
         """Apply field mappings, drop read-only auto-numbers, dedup on match_keys, and sort."""
         if source_table.num_rows == 0:
@@ -318,6 +331,9 @@ class DuckDBTransformer:
         }
 
         select_exprs: list[str] = [f'CAST({_quote_ident(source_pk)} AS VARCHAR) AS "__source_id"']
+        for marker in presence or {}:
+            if marker in source_table.column_names:
+                select_exprs.append(_quote_ident(marker))
         projected_targets: list[str] = []
         seen_targets: set[str] = set()
         for fm in mapping.field_mappings:

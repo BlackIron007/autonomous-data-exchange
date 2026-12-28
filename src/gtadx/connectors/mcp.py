@@ -16,7 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, Field
 
 from gtadx.connectors.base import WriteOperationResult, destination_id, uncertain_write
-from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -311,10 +311,8 @@ class MCPBridgeConnector:
         if max_rows is not None:
             records = records[: max(1, int(max_rows))]
         arrow_schema = entity_to_arrow_schema(catalog.entities[entity])
-        cols = set(arrow_schema.names)
         for i in range(0, len(records), batch_size):
-            chunk = [{c: r.get(c) for c in cols} for r in records[i : i + batch_size]]
-            yield pa.Table.from_pylist(chunk, schema=arrow_schema)
+            yield source_records(records[i : i + batch_size], arrow_schema)
 
     async def write_batch(
         self,

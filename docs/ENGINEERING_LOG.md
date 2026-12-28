@@ -1,5 +1,41 @@
 # GT-ADX engineering log
 
+## 2026-12-28 | M8.1 Slice 3C.4 | Standard relationships
+
+Clean main, origin/main and live main matched `b6c9523224d04c60cfe30f77c9181604fa6a04e8`. Before production changes, the first SQL assertions in `tests/unit/test_standard_relationships.py` produced 28 failures and 8 passes. The expanded suite produced 50 failures and 31 passes. These runs used the real runner, staged DuckDB, persistent state, isolated HTTP transports and a separate SQLite destination with foreign keys enabled.
+
+| Baseline input | Destination and ledger evidence |
+| --- | --- |
+| Missing parent source 7 | C joined unrelated P/7. Without P/7 the runner still sent C to SQL. |
+| Three references spelled 7 | Both source orders produced (a,a,a) in place of (a,b,c). Missing and ambiguous alternates also selected a. |
+| Published text 007 and unrelated text 7 | C stored integer 7. The join using the parent key's text affinity selected only 7. Both signed overflows reached Arrow. A reference to P.code also joined unrelated P/7 through code 8. |
+| Missing intent, contradictory crosswalk, disputed or compensated log | C still reached the destination. A changed mapping after a confirmed refusal redirected C to 7 on restart. |
+| OpenAPI received 8 and stored and echoed 7 | Both children and both grandchildren committed and parity passed. String and null echoes also passed. Configured nested YAML insert and upsert checks already held these conflicts. |
+
+Under `src/gtadx/engine`, `relationships.py` shares binding, alternate indexing, lossless scalar conversion, homogeneous batching and receipt validation with `runner.py`, `cycle_patch.py` and `repair.py`. The graph path retains its independent digest and membership checks. `state.py` corroborates aliases and applied publications in bulk and adds the nullable `migration_digest` to the existing intent table. `transform.py` and `hygiene/normalize.py` protect identity inputs. `schema/ir.py` and `connectors/sql.py` distinguish server defaults without retaining expressions. `schema/arrow_codec.py` carries sparse presence from the OpenAPI, YAML, GraphQL, OData and MCP readers. OpenAPI passes relationship metadata to the shared receipt policy. GraphQL keeps proven application refusals separate from successful envelope status.
+
+The corrected SQL runs dispatched neither missing reference, preserved (a,b,c) in both orders across restart and held ambiguous or unrepresentable identities locally. The sparse HTTP source tests independently reproduced omission becoming null. Another test showed a second Arrow batch containing text 007 reaching the same row as integer 7. After correction, SQLite stored default 7, explicit null and verified 8 in separate rows. Mixed batches selected 8 and 9 respectively. Local holds retain untranslated payloads and hashed alternate evidence for Gate 4.
+
+The disputed HTTP child remained at P/7 for review. Its verified sibling joined P/8 and only the sibling released a descendant. Restart sent no additional writes, parity failed and Undo sent no deletes. Correct inserts allowed reverse deletion of only this run's creations. A confirmed update carried no delete rights. A confirmed refusal could repeat an identical submission. Cancellation, process exit, a lost response, failure after registration, failed settlement and changed retry evidence all prevented automatic replay and Undo.
+
+**Local performance check**
+
+Run `uv run python tests/unit/benchmark_relationships.py 1000 1000`, then repeat with `10001 1000` and `10001 10000`. Use the same harness and environment for each revision. For the baseline, point `PYTHONPATH` to a separate export of `b6c9523`'s `src` and verify the imported runner path. Each fresh process measures migration and reconciliation for 250 P rows, 250 Q rows and children with four references, including two uses of one alternate namespace. The harness verifies every destination join after timing. Throughput includes parents. The second argument controls extraction chunk size. Execution still uses the 10,000-row boundary.
+
+| Children / source chunk | Baseline seconds / rows per second | Corrected seconds / rows per second | Peak Python MiB before / after | Ledger reads before / after | Write batches before / after |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 / 1,000 | 1.683 / 891.2 | 1.532 / 979.1 | 4.1 / 4.2 | 35 / 39 | 3 / 3 |
+| 10,001 / 1,000 | 8.365 / 1,255.4 | 8.717 / 1,204.7 | 30.9 / 32.2 | 48 / 52 | 4 / 4 |
+| 10,001 / 10,000 | 8.312 / 1,263.3 | 8.567 / 1,225.8 | 30.9 / 32.2 | 48 / 52 | 4 / 4 |
+
+These are individual Windows runs with Python 3.12 and `tracemalloc`, which excludes native DuckDB and Arrow allocations. The two larger cases lost about 3 to 4 percent throughput. SQLite tracing counts SELECT and WITH statements touching publication, record, lineage, intent or compensation tables. The added scope read and three entity history reads stayed constant. Existing claim checks scale in bounded groups. No per-row lookup or additional destination probe was added. Parent indexes and alternate pairs scale with the relevant parent namespaces. Sparse omission, null and integer shapes required three child dispatches instead of one. Timings have no CI threshold.
+
+The v3.30 FRD, its v3.29 archive (blob `63c015fca2e3b983033e448f11e513622e29944f`) and `docs/ARCHITECTURE.md` record the change. Deployment settings and topology are unchanged. Missing echoes cannot prove actual stored joins. Historical write evidence and values discarded by upstream readers cannot be reconstructed. Destination alternate and composite keys still need independent proof. Unresolved effects require destination review. The ledger still assumes retained storage and a single active run owner.
+
+The initial cross-slice run found four graph regressions with 538 passes. Restoring the parent diagnostic and leaving atomic payload changes to the graph digest fixed all four. Overlapping focused runs then passed 327, 316 and 65 cases. The first full run exited 1 with 987 passes and four failures. A fresh cycle had two hygiene lineage entries. Restoring its approved stage into a new ledger had zero and held one patch. Pass 2 now checks the approved membership alongside the published crosswalk. A separate regression checks actual manager assignments and Undo in both runs. Three direct retry assertions in `tests/unit/test_sql_write_outcomes.py` lacked the original digest. They now capture the submitted intent and verify that missing or changed digests cannot reopen a write, while an identical proven refusal remains eligible. All 11 targeted checks passed with exit 0.
+
+Final verification passed 992 backend tests in 388.98 seconds, including 92 in the new standard relationship suite. Pytest, Ruff, frontend typecheck, 41 frontend tests, production build and both Git whitespace checks exited 0. Vitest reported non-failing jsdom navigation warnings. No deployment changes were required.
+
 ## 2026-12-28 | M8.1 Slice 3C.3 Final | YAML receipt provenance
 
 Clean `main`, `origin/main` and live main matched `b764c913af311f058bff0dbfb06c1b37e2bb52dd`. Before production edits, `tests/unit/test_repair_intent.py` reproduced three failures with nine passes. The expanded run with `tests/unit/test_write_responses.py` had 83 failures and 23 passes. The tests parsed YAML with the production connector and JMESPath 1.1.0. A real migration refusal, approved Gate 4 `ABS("budget")` repair, persistent state and an HTTP transport committing to a separate SQLite database with enforced foreign keys exposed the following differences.

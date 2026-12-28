@@ -49,7 +49,7 @@ from gtadx.connectors.http_resilience import (
 )
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.connectors.yaml_receipts import receipt_paths
-from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -1085,13 +1085,13 @@ class YAMLSpecConnector:
                     norm = [
                         {
                             c: _coerce_arrow_value(r.get(c), field_types.get(c, FieldType.STRING))
-                            for c in cols
+                            for c in cols if c in r
                         }
                         for r in records
                         if isinstance(r, dict)
                     ]
                     for i in range(0, len(norm), batch_size):
-                        yield pa.Table.from_pylist(norm[i : i + batch_size], schema=arrow_schema)
+                        yield source_records(norm[i : i + batch_size], schema=arrow_schema)
                     yielded += len(norm)
                 if cap is not None and yielded >= cap:
                     break
@@ -1181,12 +1181,12 @@ class YAMLSpecConnector:
                 c: _coerce_arrow_value(
                     merged_by_pk[pk_k].get(c), field_types.get(c, FieldType.STRING)
                 )
-                for c in cols
+                for c in cols if c in merged_by_pk[pk_k]
             }
             for pk_k in merged_order
         ]
         for i in range(0, len(merged_norm), batch_size):
-            yield pa.Table.from_pylist(merged_norm[i : i + batch_size], schema=arrow_schema)
+            yield source_records(merged_norm[i : i + batch_size], schema=arrow_schema)
 
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
         """Verify how many of this run's target_ids exist in destination in bounded chunks."""

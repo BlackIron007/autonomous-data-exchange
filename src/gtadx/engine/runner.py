@@ -34,11 +34,20 @@ from gtadx.connectors.base import (
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.engine.bulk_resilience import BulkDispatcher
-from gtadx.engine.cycle_patch import alternate_index, execute_patches, source_keys
+from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
+from gtadx.engine.relationships import (
+    ParentIndexes,
+    alternate_index,
+    checked_insert_results,
+    homogeneous_batches,
+    relationship_bindings,
+    resolve_insert,
+    source_keys,
+)
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
 from gtadx.engine.state import (
     RecordStatus,
@@ -52,6 +61,7 @@ from gtadx.engine.transform import (
     DuckDBTransformer,
     _mask_pii_fields,
     pad_missing_source_fields,
+    presence_columns,
     validate_field_mapping_sql,
 )
 from gtadx.hitl.gates import (
@@ -77,7 +87,7 @@ from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
-from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_presence
 from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog, identity_converter
 from gtadx.security.redactor import redact_text
 
@@ -832,6 +842,11 @@ class MigrationRunner:
         self._stage_paths[active_run_id] = stage_db_path
 
         chunk_size = 10_000
+        standard = {p.entity for p in plan.phases if p.mode == "insert"}
+        presence = {
+            em.source_entity: presence_columns(em, target_catalog.entities[em.target_entity])
+            for em in mapping.entities if em.target_entity in standard
+        }
         idx_by_source: dict[str, int] = {
             em.source_entity: idx for idx, em in enumerate(mapping.entities, start=1)
         }
@@ -900,7 +915,10 @@ class MigrationRunner:
                 meta_by_source[str(rec["source_entity"])] = rec
 
             def _compute_hashes(em: Any) -> tuple[str, str]:
-                r_json = json.dumps(em.business_rules, sort_keys=True, default=str)
+                r_json = json.dumps(
+                    ["scalar-relationships", presence.get(em.source_entity), em.business_rules],
+                    sort_keys=True, default=str,
+                )
                 v_json = json.dumps(
                     {
                         "excluded": sorted(em.excluded_cluster_ids),
@@ -922,7 +940,10 @@ class MigrationRunner:
                 idx_val = idx_by_source[s_name]
                 prev_rec = meta_by_source.get(s_name)
                 r_h, v_h = _compute_hashes(em)
-                if prev_rec is None or int(prev_rec.get("extracted") or 0) != 1:
+                if (
+                    prev_rec is None or prev_rec["idx"] != idx_val
+                    or int(prev_rec.get("extracted") or 0) != 1
+                ):
                     return False, r_h, v_h
                 if prev_rec.get("entity_warning"):
                     return True, r_h, v_h
@@ -1047,7 +1068,7 @@ class MigrationRunner:
                 prev = meta_by_source.get(src_name)
                 raw_tbl_name = f"raw_{idx}"
                 if (
-                    prev is not None
+                    prev is not None and prev["idx"] == idx
                     and int(prev.get("extracted") or 0) == 1
                     and (prev.get("entity_warning") or (raw_tbl_name in existing_tables))
                 ):
@@ -1063,6 +1084,7 @@ class MigrationRunner:
                 async with extract_sem:
                     raw_rows_total = 0
                     created = False
+                    integer_columns: set[str] = set()
 
                     def _stage_write_chunk(
                         tbl_to_write: pa.Table, *, create_new: bool
@@ -1071,11 +1093,28 @@ class MigrationRunner:
                         stage_con.register(reg_name, tbl_to_write)
                         try:
                             if create_new:
+                                integer_columns.update(
+                                    f.name for f in tbl_to_write.schema
+                                    if pa.types.is_integer(f.type)
+                                )
                                 stage_con.execute(
                                     f'CREATE OR REPLACE TABLE "{raw_tbl_name}" '
                                     f"AS SELECT * FROM {reg_name}"
                                 )
                             else:
+                                # DuckDB otherwise casts later text into the first integer
+                                # batch's type, silently merging keys such as 7 and 007.
+                                for field in tbl_to_write.schema:
+                                    if field.name in integer_columns and (
+                                        pa.types.is_string(field.type)
+                                        or pa.types.is_large_string(field.type)
+                                    ):
+                                        quoted = field.name.replace('"', '""')
+                                        stage_con.execute(
+                                            f'ALTER TABLE "{raw_tbl_name}" ALTER COLUMN '
+                                            f'"{quoted}" TYPE VARCHAR'
+                                        )
+                                        integer_columns.remove(field.name)
                                 stage_con.execute(
                                     f'INSERT INTO "{raw_tbl_name}" BY NAME '
                                     f"SELECT * FROM {reg_name}"
@@ -1091,6 +1130,13 @@ class MigrationRunner:
                                 pad_missing_source_fields(raw_chunk, src_schema),
                                 src_schema,
                             )
+                            for marker, (column, _) in presence.get(src_name, {}).items():
+                                if marker in padded.column_names:
+                                    raise ValueError("Reserved relationship metadata column")
+                                padded = padded.append_column(
+                                    marker,
+                                    source_presence(raw_chunk, column),
+                                )
                             async with duck_write_lock:
                                 await asyncio.to_thread(
                                     _stage_write_chunk, padded, create_new=not created
@@ -1107,6 +1153,7 @@ class MigrationRunner:
                                 await asyncio.to_thread(
                                     _stage_write_chunk, empty_tbl, create_new=True
                                 )
+                        existing_tables.add(raw_tbl_name)
                         return idx, src_name, raw_tbl_name, raw_rows_total, None
                     except CredentialExpiredError:
                         raise
@@ -1171,6 +1218,13 @@ class MigrationRunner:
                     if f.semantic_hint is not None
                 }
 
+                protected = {src_schema.primary_key}
+                if tgt_schema:
+                    identities = {tgt_schema.primary_key}
+                    identities.update(e.source_field for e in tgt_schema.foreign_keys)
+                    for fm in entity_map.field_mappings:
+                        if fm.target_field in identities:
+                            protected.update(fm.effective_source_fields())
                 norm_created = False
                 read_cur = stage_con.cursor()
                 rel = read_cur.sql(f'SELECT * FROM "{raw_tbl_name}"')
@@ -1206,6 +1260,7 @@ class MigrationRunner:
                             chunk_tbl,
                             semantic_hints=hints,
                             match_columns=resolved_cfg[0] or None,
+                            preserve=protected,
                         )
                         cleansed_chunk = _cast_null_columns(cleansed_chunk, src_schema)
                         stage_con.register("_m7_norm_chunk", cleansed_chunk)
@@ -1672,13 +1727,23 @@ class MigrationRunner:
                 if p.mode == "atomic_graph"
             })
 
+            self.state.check_migration_scopes(active_run_id, {
+                (em.source_entity, em.target_entity) for em in mapping.entities
+                if em.target_entity in standard
+            })
+            indexes = ParentIndexes(
+                approved_merges={
+                    src: output.golden_to_merged for src, output in hygiene_by_source.items()
+                },
+            )
+            pair_cache: dict[tuple[str, str], list[tuple[Any, Any]]] = {}
+
             async def _parent_alt_pairs(
                 *,
                 child_src_schema: EntitySchema,
                 child_entity_map: Any,
                 tgt_fk_field: str,
                 parent_src_name: str,
-                graph: bool = False,
             ) -> list[tuple[Any, Any]] | None:
                 """None denotes a primary-key edge. An unavailable alternate has no matches."""
                 parent_src_schema = source_catalog.entities.get(parent_src_name)
@@ -1687,22 +1752,21 @@ class MigrationRunner:
                 columns = source_keys(
                     child_src_schema, child_entity_map, tgt_fk_field, parent_src_name,
                 )
-                if graph and len(set(columns)) > 1:
+                if len(set(columns)) > 1:
                     return []
                 alt_col = columns[0] if columns else None
-                if not alt_col or alt_col == parent_src_schema.primary_key:
+                if not columns or alt_col == parent_src_schema.primary_key:
                     return None
+                if not alt_col:
+                    return []
                 p_idx = idx_by_source.get(parent_src_name)
                 if p_idx is None:
                     return []
-                # The initial table snapshot predates fresh extractions. Graph lookups
-                # need the raw aliases even when hygiene merged their rows.
+                # Only raw rows retain the exact approved alternate spellings and aliases.
                 src_tbl = f"raw_{p_idx}"
-                fresh_raw = graph and raw_source_counts[parent_src_name] > 0
-                if src_tbl not in existing_tables and not fresh_raw:
-                    src_tbl = f"clean_{p_idx}"
-                    if src_tbl not in existing_tables:
-                        return []
+                if not raw_source_counts.get(parent_src_name) or src_tbl not in existing_tables:
+                    return []
+                namespace = (parent_src_name, alt_col)
                 pk_q = '"' + parent_src_schema.primary_key.replace('"', '""') + '"'
                 alt_q = '"' + alt_col.replace('"', '""') + '"'
 
@@ -1719,34 +1783,9 @@ class MigrationRunner:
                     ).fetchall()
 
                 async with duck_write_lock:
-                    return await asyncio.to_thread(_fetch_pairs)
-
-            async def _enrich_parent_alt_fk_maps(
-                *,
-                child_src_schema: EntitySchema,
-                child_entity_map: Any,
-                tgt_fk_field: str,
-                parent_src_name: str,
-                lineage_map: dict[str, str],
-                target_map: dict[str, str],
-            ) -> None:
-                pairs = await _parent_alt_pairs(
-                    child_src_schema=child_src_schema, child_entity_map=child_entity_map,
-                    tgt_fk_field=tgt_fk_field, parent_src_name=parent_src_name,
-                )
-                if not pairs:
-                    return
-                for raw_pk, raw_alt in pairs:
-                    if raw_pk is None or raw_alt is None:
-                        continue
-                    pk_s = str(raw_pk)
-                    alt_s = str(raw_alt)
-                    golden_pk = lineage_map.get(pk_s, pk_s)
-                    lineage_map.setdefault(alt_s, golden_pk)
-                    if golden_pk in target_map:
-                        target_map.setdefault(alt_s, target_map[golden_pk])
-                    elif pk_s in target_map:
-                        target_map.setdefault(alt_s, target_map[pk_s])
+                    if namespace not in pair_cache:
+                        pair_cache[namespace] = await asyncio.to_thread(_fetch_pairs)
+                    return pair_cache[namespace]
 
             async def _run_insert_phase(phase: WritePhase) -> None:
                 entity_map = mapping.by_target(phase.entity)
@@ -1768,39 +1807,32 @@ class MigrationRunner:
                 active_fks = [
                     fk for fk in tgt_schema.foreign_keys if fk.source_field not in deferred_set
                 ]
-                parent_lineage_maps: dict[str, dict[str, str]] = {}
-                parent_status_maps: dict[str, dict[str, RecordStatus]] = {}
-                parent_target_maps: dict[str, dict[str, str]] = {}
-                for fk in active_fks:
-                    pmap = mapping.by_target(fk.target_entity)
-                    if pmap is None:
-                        continue
-                    psrc = pmap.source_entity
-                    if psrc not in parent_status_maps:
-                        parent_lineage_maps[psrc] = self.state.get_hygiene_lineage_map(
-                            active_run_id, psrc
-                        )
-                        parent_status_maps[psrc] = self.state.get_record_statuses_map(
-                            active_run_id, psrc
-                        )
-                        parent_target_maps[psrc] = self.state.lookup_target_ids_map(
-                            active_run_id, psrc
-                        )
-                    await _enrich_parent_alt_fk_maps(
-                        child_src_schema=src_schema,
-                        child_entity_map=entity_map,
-                        tgt_fk_field=fk.source_field,
-                        parent_src_name=psrc,
-                        lineage_map=parent_lineage_maps[psrc],
-                        target_map=parent_target_maps[psrc],
-                    )
-
+                bindings, relationship_plan = await relationship_bindings(
+                    state=self.state, run_id=active_run_id, entity=phase.entity,
+                    fields=[fk.source_field for fk in active_fks],
+                    mapping=mapping, source=source_catalog, destination=target_catalog,
+                    parent_pairs=_parent_alt_pairs, held=held_graph_entities,
+                    indexes=indexes, patch=False, repair=False,
+                )
+                markers = presence[src_name]
+                history = self.state.migration_history(active_run_id, src_name)
                 existing_statuses = self.state.get_record_statuses_map(active_run_id, src_name)
                 write_mode = (
                     "upsert"
                     if tgt_schema.supports_upsert and tgt_schema.external_id_field
                     else "insert"
                 )
+                if any(
+                    sid not in history and status in {
+                        RecordStatus.QUARANTINED, RecordStatus.COMPENSATED, RecordStatus.REJECTED,
+                    }
+                    for sid, status in existing_statuses.items()
+                ):
+                    raise RuntimeError("Missing migration intent. Review destination history.")
+                contract = compute_artifact_hash([
+                    active_run_id, src_name, phase.entity, write_mode, tgt_schema.primary_key,
+                    tgt_schema.external_id_field, relationship_plan, sorted(deferred_set),
+                ])
                 entity_rows_processed = 0
                 patch_cache: dict[str, dict[str, Any]] = {}
 
@@ -1811,6 +1843,7 @@ class MigrationRunner:
                         mapping=entity_map,
                         target_schema=tgt_schema,
                         parent_sort_field=parent_fk_field,
+                        presence=markers,
                     )
                     if transformed.num_rows == 0:
                         continue
@@ -1820,7 +1853,12 @@ class MigrationRunner:
                     original_rows: dict[str, dict[str, Any]] = {}
                     blocked_entries: list[dict[str, Any]] = []
 
+                    digests = {}
+                    disputed = []
                     for row in rows:
+                        for marker, (_, field) in markers.items():
+                            if row.pop(marker, True) is False and row.get(field) is None:
+                                row.pop(field, None)
                         raw_row = dict(row)
                         golden_sid = str(row["__source_id"])
                         if needs_patch_cache:
@@ -1828,47 +1866,29 @@ class MigrationRunner:
                                 f: raw_row[f] for f in deferred_set if raw_row.get(f) is not None
                             }
 
-                        if existing_statuses.get(golden_sid) == RecordStatus.SUCCEEDED:
+                        blocked_reason, evidence = resolve_insert(
+                            row, tgt_schema, active_fks, bindings,
+                        )
+                        for df in deferred_set.intersection(row):
+                            row[df] = None
+                        digest = compute_artifact_hash([
+                            contract, row, evidence, sorted(g_to_m.get(golden_sid, [])),
+                        ])
+                        prior = history.pop(golden_sid, None)
+                        succeeded = existing_statuses.get(golden_sid) == RecordStatus.SUCCEEDED
+                        if prior and (
+                            prior[0] != phase.entity or prior[2] != digest or blocked_reason
+                            or (prior[1] == "SUCCEEDED") != succeeded
+                        ):
+                            disputed.append(golden_sid)
+                            quarantined_or_blocked_counts[src_name] += 1
+                            continue
+                        if succeeded:
                             for nf in num_fields:
-                                v = raw_row.get(nf)
+                                v = row.get(nf)
                                 if v is not None:
                                     expected_numeric_sums[src_name][nf] += float(v)
                             continue
-
-                        blocked_reason: str | None = None
-                        for fk in active_fks:
-                            raw_parent_ref = row.get(fk.source_field)
-                            if raw_parent_ref is None:
-                                continue
-                            parent_map = mapping.by_target(fk.target_entity)
-                            if parent_map is None:
-                                continue
-                            psrc = parent_map.source_entity
-                            p_ref_str = str(raw_parent_ref)
-                            resolved_parent_golden = parent_lineage_maps.get(psrc, {}).get(
-                                p_ref_str, p_ref_str
-                            )
-                            parent_status = parent_status_maps.get(psrc, {}).get(
-                                resolved_parent_golden
-                            )
-                            if fk.target_entity in held_graph_entities or parent_status in {
-                                RecordStatus.QUARANTINED,
-                                RecordStatus.BLOCKED_ON_PARENT,
-                                RecordStatus.REJECTED,
-                            }:
-                                blocked_reason = (
-                                    f"Blocked on parent {fk.target_entity} "
-                                    f"(source_id={resolved_parent_golden}, "
-                                    f"status={parent_status or 'unresolved'})"
-                                )
-                                break
-                            target_parent_id = parent_target_maps.get(psrc, {}).get(
-                                p_ref_str
-                            ) or parent_target_maps.get(psrc, {}).get(resolved_parent_golden)
-                            if target_parent_id is not None:
-                                row[fk.source_field] = _coerce_fk_value(
-                                    target_parent_id, tgt_schema, fk.source_field
-                                )
 
                         if blocked_reason is not None:
                             blocked_entries.append(
@@ -1884,23 +1904,24 @@ class MigrationRunner:
                             quarantined_or_blocked_counts[src_name] += 1
                             continue
 
-                        for df in deferred_set:
-                            if df in row:
-                                row[df] = None
+                        digests[golden_sid] = digest
                         original_rows[golden_sid] = raw_row
                         sendable_rows.append(row)
 
+                    if disputed:
+                        self.state.dispute_migrations(active_run_id, src_name, disputed)
                     if blocked_entries:
                         self.state.set_record_states_bulk(blocked_entries)
 
-                    if sendable_rows:
-                        send_table = pa.Table.from_pylist(sendable_rows)
+                    for chunk in homogeneous_batches(sendable_rows, chunk_size):
+                        send_table = pa.Table.from_pylist(list(chunk))
                         intent = WriteIntent(
                             run_id=active_run_id,
                             source_entity=src_name,
                             target_entity=phase.entity,
                             operation="migration",
-                            source_ids=tuple(str(r["__source_id"]) for r in sendable_rows),
+                            source_ids=tuple(str(r["__source_id"]) for r in chunk),
+                            migration_digests=digests,
                         )
                         self.state.begin_write(intent)
                         try:
@@ -1917,7 +1938,10 @@ class MigrationRunner:
                             if exc.confirmed_rejected_ids == intent.source_ids:
                                 self.state.reject_write(intent)
                             raise
-                        row_lookup = {str(r["__source_id"]): r for r in sendable_rows}
+                        results = checked_insert_results(
+                            send_table, results, tgt_schema, list(chunk),
+                        )
+                        row_lookup = {str(r["__source_id"]): r for r in chunk}
                         results = self.state.settle_write(
                             intent,
                             results,
@@ -1955,13 +1979,15 @@ class MigrationRunner:
                             RunEventType.BATCH_PROGRESS,
                             {
                                 "entity": phase.entity,
-                                "mode": "insert",
+                                "mode": write_mode,
                                 "succeeded": chunk_succeeded,
-                                "total": len(sendable_rows),
+                                "total": len(chunk),
                             },
                         )
                     entity_rows_processed += len(rows)
 
+                if history:
+                    self.state.dispute_migrations(active_run_id, src_name, history)
                 if quarantined_or_blocked_counts[src_name]:
                     for fk in tgt_schema.foreign_keys:
                         parent = mapping.by_target(fk.target_entity)
@@ -1970,7 +1996,6 @@ class MigrationRunner:
                         pairs = await _parent_alt_pairs(
                             child_src_schema=src_schema, child_entity_map=entity_map,
                             tgt_fk_field=fk.source_field, parent_src_name=parent.source_entity,
-                            graph=True,
                         )
                         if pairs is not None:
                             self.state.save_repair_alternates(
@@ -2034,7 +2059,7 @@ class MigrationRunner:
                         pairs = await _parent_alt_pairs(
                             child_src_schema=source_catalog.entities[batch.intent.source_entity],
                             child_entity_map=em, tgt_fk_field=field,
-                            parent_src_name=src, graph=True,
+                            parent_src_name=src,
                         )
                         # An alternate lives in its own namespace, even if it equals a primary ID.
                         alternate = alternate_index(pairs, aliases)
@@ -2186,6 +2211,7 @@ class MigrationRunner:
                     mapping=mapping, source=source_catalog, destination=target_catalog,
                     parent_pairs=_parent_alt_pairs, held=held_graph_entities,
                     dispatcher=self.dispatcher, target=target, chunk_size=chunk_size,
+                    approved_merges=indexes.approved_merges,
                 )
                 if patched_count > 0:
                     self._emit(
@@ -2759,13 +2785,3 @@ def _build_parity_error_detail(reconcile_report: Any) -> dict[str, str]:
         ),
         "technical_detail": "; ".join(mismatched) or "reconcile_report.passed=False",
     }
-
-
-def _coerce_fk_value(raw_val: str, schema: Any, field_name: str) -> Any:
-    fld = schema.get_field(field_name)
-    if fld is not None and fld.field_type.value == "int64":
-        try:
-            return int(raw_val)
-        except ValueError:
-            return raw_val
-    return raw_val

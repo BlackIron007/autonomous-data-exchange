@@ -327,6 +327,7 @@ def cleanse_table(
     semantic_hints: dict[str, str] | None = None,
     match_columns: list[str] | None = None,
     default_region: str = "US",
+    preserve: set[str] | None = None,
 ) -> pa.Table:
     """Cleanse columns deterministically and append __match_<col> keys for fuzzy blocking."""
     hints = semantic_hints or {}
@@ -350,6 +351,8 @@ def cleanse_table(
                 row_regions[idx] = iso2
 
     for col_name, values in list(columns_data.items()):
+        if preserve and col_name in preserve:
+            continue
         hint = hints.get(col_name)
         if hint == "phone":
             columns_data[col_name] = [
@@ -466,12 +469,18 @@ def standardize_table_for_mapping(
     columns_data: dict[str, list[Any]] = table.to_pydict()
     modified_any = False
 
+    # Automatic numeric and address cleanup cannot change identity spellings.
+    identities = {target_schema.primary_key, *(e.source_field for e in target_schema.foreign_keys)}
     customized_src_cols = {
         src_col
         for fm in mapping.field_mappings
         if fm.mapping_kind in {"constant", "picklist", "split", "sql_expr"}
+        or fm.target_field in identities
         for src_col in fm.effective_source_fields()
     }
+
+    if source_schema:
+        customized_src_cols.add(source_schema.primary_key)
 
     for fm in mapping.field_mappings:
         if fm.mapping_kind in {"constant", "picklist", "split", "sql_expr"}:

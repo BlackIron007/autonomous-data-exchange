@@ -103,7 +103,16 @@ async def test_parent_transaction_outcome(tmp_path, monkeypatch, fault):
     ])
     args = dict(run_id="r", target=target, mapping=mapping)
     source = SQLConnector(f"sqlite:///{src}")
+    submitted = {}
     with closing(StateStore(log)) as store:
+        begin = store.begin_write
+
+        def capture(intent):
+            if intent.target_entity == "parents":
+                submitted.update(intent.migration_digests)
+            begin(intent)
+
+        monkeypatch.setattr(store, "begin_write", capture)
         run = MigrationRunner(store).run(source=source, auto_approve=True, **args)
         if fault == "commit":
             with pytest.raises(sa.exc.IntegrityError, match="FOREIGN KEY"):
@@ -159,7 +168,11 @@ async def test_parent_transaction_outcome(tmp_path, monkeypatch, fault):
             assert dict(db.execute("SELECT * FROM parents")) == (expected if unresolved else seed)
             assert dict(db.execute("SELECT * FROM children")) == (children if unresolved else {})
         for sid, status in intents.items():
-            intent = WriteIntent("r", "parents", "parents", "migration", (sid,))
+            scope = ("r", "parents", "parents", "migration", (sid,))
+            for missing_or_changed in (None, {sid: "changed"}):
+                with pytest.raises(RuntimeError, match="prevents dispatch"):
+                    store.begin_write(WriteIntent(*scope, migration_digests=missing_or_changed))
+            intent = WriteIntent(*scope, migration_digests={sid: submitted[sid]})
             if status == "REJECTED":
                 store.begin_write(intent)
             else:
