@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import aclosing, closing
 
 import httpx
+import jmespath
 import pyarrow as pa
 import pytest
 
@@ -349,3 +350,178 @@ entities:
     assert calls == ["POST"] * (1 if protocol == "odata" else 2)
     assert results[0].status == ("SUCCEEDED" if echo == 8 else "UNCERTAIN")
     assert results[1].status == ("SUCCEEDED" if protocol == "yaml" or echo == 8 else "UNCERTAIN")
+
+
+def receipt_spec(identity, created=None, client=False):
+    return YAMLConnectorSpec.from_yaml(f"""
+system_name: test
+base_url: https://example.com
+allow_private_network: true
+supports_idempotency_key: true
+entities:
+  C:
+    foreign_keys:
+      - {{source_entity: C, source_field: p, target_entity: P, target_field: id}}
+    insert: &write
+      method: POST
+      path: /C
+      id_jmespath: {json.dumps(identity)}
+      created_jmespath: {json.dumps(created)}
+      client_assigned_id: {client}
+      write_policy: {{non_application_statuses: [401, 409, 429], guaranteed_keyed_replay: true}}
+    upsert: {{<<: *write, method: PUT}}
+    patch: {{<<: *write, method: PATCH, path: "/C/{{id}}"}}
+""")
+
+
+async def selected_write(mode, identity, body, *, code=201, created=None, client=False, p=8):
+    calls = []
+
+    def reply(request):
+        calls.append(request.method)
+        return httpx.Response(code, json=body) if len(calls) == 1 else httpx.Response(204)
+
+    spec = receipt_spec(identity, created, client)
+    transport = httpx.MockTransport(reply)
+    async with aclosing(YAMLSpecConnector(spec, inner_transport=transport)) as conn:
+        row = {"__source_id": "33", "p": p}
+        if client or mode == "patch":
+            row["id"] = 1
+        result, = await BulkDispatcher(policy=BulkRetryPolicy(base_delay_seconds=0)).dispatch_batch(
+            run_id="r", entity="C", connector=conn, mode=mode, batch=pa.Table.from_pylist([row]),
+        )
+    assert calls == [{"insert": "POST", "upsert": "PUT", "patch": "PATCH"}[mode]]
+    if result.status == "UNCERTAIN":
+        assert result.target_id is None and result.effect == "UNKNOWN"
+        assert result.evidence == "UNKNOWN" and not result.created_payload
+    return result
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert"])
+@pytest.mark.parametrize("path,field", [
+    ("result.key", "key"), ('result."key"', "key"), ('"result".key', "key"),
+    ('result."record-id"', "record-id"), ('result."key name"', "key name"),
+    (r'result."a\"b.c"', 'a"b.c'), ("result.items[0].key", "key"),
+    ('result.items[0]."record-id"', "record-id"),
+])
+async def test_selected_resource(mode, path, field):
+    resource = {field: 1, "p": 8}
+    other = {field: 1, "success": False, "p": 7}
+    body = {"result": {"items": [resource, other]} if "[" in path else resource, "other": other}
+    assert jmespath.compile(path).search(body) == 1
+    good = await selected_write(mode, path, body)
+    assert (good.target_id, good.effect) == ("1", "CREATED" if mode == "insert" else "UNKNOWN")
+    resource["success"] = False
+    assert (await selected_write(mode, path, body)).status == "UNCERTAIN"
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert", "patch"])
+@pytest.mark.parametrize("extra", [
+    {"id": 2}, {"id": None}, {"success": False}, {"applied": False}, {"error": "invalid"},
+    {"created": True, "made": False}, {"made": None}, {"p": "8"}, {"p": 7}, {"p": None},
+    {"key": None}, {"key": []},
+])
+async def test_selected_conflicts(mode, extra):
+    body = {"result": {"key": 1, "made": mode != "patch", **extra}}
+    result = await selected_write(
+        mode, 'result."key"', body, code=200, created='result."made"', client=True,
+    )
+    assert result.status == "UNCERTAIN"
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert", "patch"])
+@pytest.mark.parametrize("identity,created,body", [
+    ("id", 'result."new flag"', {"id": 1, "result": {"new flag": False, "success": False}}),
+    ('result."key"', "made", {"made": False, "result": {"key": 1, "applied": False}}),
+    ("result.items[0].key", None, {"result": {"success": False, "items": [{"key": 1}]}}),
+    ("result.items[0].key", None, {"result": {"items": []}}),
+    ('result."key"', None, {"result": None}),
+])
+async def test_selected_envelopes(mode, identity, created, body):
+    result = await selected_write(mode, identity, body, code=200, created=created, client=True)
+    assert result.status == "UNCERTAIN"
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert", "patch"])
+@pytest.mark.parametrize("code", [401, 409, 429, 503])
+async def test_selected_refusal(mode, code):
+    result = await selected_write(mode, 'detail."code"', {"detail": {"code": None}}, code=code)
+    assert result.status == "UNCERTAIN"
+
+
+@pytest.mark.parametrize("identity,created", [
+    ("result.key || result.alternate", None), ("first.key || second.key", None),
+    ("(first || second).key", None), ("result.items[*].key", None),
+    ("to_string(result.key)", "made"), ("id", "first.made || second.made"),
+    ("first.key", "second.made"), ("items[0].id", "items[1].made"),
+    ("result.key", 'result."key"'), ("result.key", "result.key.made"),
+    ("items[0].id", "items.made"), ("result.ids[0]", None),
+])
+def test_ambiguous_write_selectors(identity, created):
+    jmespath.compile(identity)
+    if created:
+        jmespath.compile(created)
+    spec = receipt_spec(identity, created)
+    with pytest.raises(ValueError, match="receipt"):
+        spec.compile_expressions()
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert", "patch"])
+async def test_selected_update(mode):
+    result = await selected_write(
+        mode, 'result.items[-1]."record-id"', {"result": {"items": [
+            {"success": False}, {"record-id": 1, "p": None, "new flag": False},
+        ]}}, code=200, created='result.items[-1]."new flag"', p=None,
+    )
+    assert (result.target_id, result.effect) == ("1", "UPDATED")
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert"])
+async def test_selected_optional_fields(mode):
+    missing = await selected_write(mode, 'result."key"', {"result": {}}, client=True)
+    assert missing.target_id == "1"
+    unknown = await selected_write(mode, 'result."key"', {"result": {"key": 1}}, created="made")
+    assert (unknown.target_id, unknown.effect) == ("1", "UNKNOWN")
+    empty = await selected_write(mode, 'result."key"', None, code=204, client=True)
+    assert (empty.target_id, empty.effect) == ("1", "UNKNOWN")
+    absent = await selected_write(mode, 'result."key"', {"result": {"success": True}})
+    assert absent.status == "UNCERTAIN"
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert", "patch"])
+async def test_selected_array(mode):
+    result = await selected_write(
+        mode, '[0]."key"', [{"key": 1, "made": False}], code=200, created="[0].made",
+    )
+    assert (result.target_id, result.effect) == ("1", "UPDATED")
+    invalid = await selected_write(mode, '[0]."key"', [{"key": 1, "p": 7}], code=200)
+    assert invalid.status == "UNCERTAIN"
+    diagnostic = await selected_write(
+        mode, 'detail."code"', [{"error": "busy"}, {"detail": {"code": 1}}], code=429,
+    )
+    assert diagnostic.status == "UNCERTAIN"
+
+
+@pytest.mark.parametrize("mode", ["insert", "upsert", "patch"])
+async def test_selected_creation_context(mode):
+    result = await selected_write(
+        mode, "id", {"id": 1, "meta": {"new flag": False}}, code=200, created='meta."new flag"',
+    )
+    assert (result.target_id, result.effect) == ("1", "UPDATED")
+    disputed = await selected_write(
+        mode, "id", {"detail": {"code": None}}, code=429, created='detail."code"',
+    )
+    assert disputed.status == "UNCERTAIN"
+
+
+async def test_selected_patch_without_declared_relationships():
+    spec = receipt_spec('result."key"')
+    spec.entities["C"].foreign_keys.clear()
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"result": {"key": 1, "p": 7}})
+    )
+    async with aclosing(YAMLSpecConnector(spec, inner_transport=transport)) as conn:
+        result, = await conn.write_batch(
+            "C", pa.table({"__source_id": ["33"], "id": [1], "p": [8]}), mode="patch",
+        )
+    assert result.status == "UNCERTAIN"

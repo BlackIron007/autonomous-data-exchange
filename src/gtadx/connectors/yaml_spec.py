@@ -43,12 +43,12 @@ from gtadx.connectors.base import (
 from gtadx.connectors.http_receipts import CreationReceipt, receipt_body
 from gtadx.connectors.http_resilience import (
     HTTPWritePolicy,
-    patch_receipt,
     request_with_transient_retry,
     resource_segment,
     write_headers,
 )
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
+from gtadx.connectors.yaml_receipts import receipt_paths
 from gtadx.schema.arrow_codec import entity_to_arrow_schema
 from gtadx.schema.ir import (
     EntitySchema,
@@ -88,23 +88,15 @@ class EndpointOpSpec(BaseModel):
     def receipt(
         self, id_field: str, schema: EntitySchema | None, *,
         upsert: bool = False, update_only: bool = False,
+        patch_fields: tuple[str, ...] | None = None,
     ) -> CreationReceipt:
-        # For paths to a nested resource, inspect its envelope alongside the root.
-        containers = []
-        for path in (self.id_jmespath, self.created_jmespath):
-            if path and re.fullmatch(r"(?:[\w.\[\]-]+\.)?\w+", path):
-                parent, _, field = path.rpartition(".")
-                if parent:
-                    containers.append((jmespath.compile(parent).search, field))
-                else:
-                    containers.append((lambda body: body, field))
+        paths = receipt_paths(self.id_jmespath, self.created_jmespath)
+        relationships = tuple(e.source_field for e in schema.foreign_keys) if schema else ()
         return CreationReceipt(
-            id_field=id_field, extract_id=jmespath.compile(self.id_jmespath).search,
-            extract_created=(
-                jmespath.compile(self.created_jmespath).search if self.created_jmespath else None
-            ),
-            containers=tuple(containers),
-            relationships=tuple(e.source_field for e in schema.foreign_keys) if schema else (),
+            id_field=id_field, extract_id=paths.identity, extract_created=paths.created,
+            layers=paths.layers,
+            indexed_root=bool(paths.parent) and isinstance(paths.parent[0], int),
+            relationships=patch_fields if patch_fields is not None else relationships,
             client_assigned=self.client_assigned_id, upsert=upsert, update_only=update_only,
         )
 
@@ -228,19 +220,18 @@ class YAMLConnectorSpec(BaseModel):
         if self.default_entity is not None:
             all_specs.append(self.default_entity)
         for ent in all_specs:
-            for op in (
-                ent.read,
-                ent.insert,
-                ent.patch,
-                ent.upsert,
-                ent.delete,
-                ent.soft_delete_probe,
+            for op, write in (
+                (ent.read, False), (ent.insert, True), (ent.patch, True),
+                (ent.upsert, True), (ent.delete, False), (ent.soft_delete_probe, False),
             ):
                 if op is not None:
                     jmespath.compile(op.items_jmespath)
-                    jmespath.compile(op.id_jmespath)
-                    if op.created_jmespath:
-                        jmespath.compile(op.created_jmespath)
+                    if write:
+                        receipt_paths(op.id_jmespath, op.created_jmespath)
+                    else:
+                        jmespath.compile(op.id_jmespath)
+                        if op.created_jmespath:
+                            jmespath.compile(op.created_jmespath)
                     if op.next_cursor_jmespath:
                         jmespath.compile(op.next_cursor_jmespath)
                     if op.next_url_jmespath:
@@ -1356,7 +1347,12 @@ class YAMLSpecConnector:
             "{id}" not in op.path or op.method not in {"PATCH", "PUT", "POST"}
         ):
             raise ValueError("A patch endpoint must address the destination key")
-        receipt = op.receipt(id_field, ent_schema)
+        # A cycle patch carries exactly the submitted relationship fields, even
+        # when discovery supplied richer metadata than the endpoint template.
+        receipt = op.receipt(
+            id_field, ent_schema,
+            patch_fields=tuple(filtered.column_names) if mode == "patch" else None,
+        )
         results: list[WriteOperationResult] = []
         for idx, row in enumerate(filtered.to_pylist(), start=resume_offset):
             payload = dict(row)
@@ -1372,15 +1368,12 @@ class YAMLSpecConnector:
             resp = await op.write_policy.send_row(
                 self._request, op.method, path, payload,
                 row_idem if self._supports_idempotency_key else None, results,
-                receipt=receipt if mode == "insert" else None,
+                receipt=receipt, patch_request=mode == "patch",
             )
-            if mode == "patch":
-                results.append(patch_receipt(
-                    src_id, target_id, resp, op.write_policy, id_field, results,
-                    extract_id=receipt.extract_id, extract_created=receipt.extract_created,
-                ))
-            else:
-                results.append(receipt.result(src_id, resp, payload, op.write_policy, results))
+            results.append(receipt.result(
+                src_id, resp, payload, op.write_policy, results,
+                patch_selector=target_id if mode == "patch" else None,
+            ))
         return results
 
     async def upsert_batch(

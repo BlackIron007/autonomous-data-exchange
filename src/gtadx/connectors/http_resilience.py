@@ -67,7 +67,7 @@ class HTTPWritePolicy(WriteCapabilities):
         payload: dict[str, Any],
         key: str | None,
         prefix: list[WriteOperationResult],
-        *, receipt: CreationReceipt | None = None,
+        *, receipt: CreationReceipt | None = None, patch_request: bool = False,
     ) -> httpx.Response:
         """Keep completed operations outside any retry of this row."""
         try:
@@ -77,8 +77,11 @@ class HTTPWritePolicy(WriteCapabilities):
                 json=payload,
                 read_only=False,
                 write_policy=self,
-                patch_request=receipt is None,
-                accept_refusal=receipt.allows_refusal if receipt else consistent_refusal,
+                patch_request=patch_request or receipt is None,
+                accept_refusal=(
+                    (lambda reply: receipt.allows_refusal(reply, payload))
+                    if receipt else consistent_refusal
+                ),
                 headers=write_headers(key),
             )
         except (UpstreamNetworkError, CredentialExpiredError) as exc:
@@ -136,27 +139,22 @@ def resource_segment(value: Any) -> str:
 
 def patch_receipt(
     sid: str, selector: str, response: httpx.Response, policy: HTTPWritePolicy,
-    id_field: str, prefix: list[WriteOperationResult], *,
-    extract_id: Callable[[Any], Any] | None = None,
-    extract_created: Callable[[Any], Any] | None = None,
+    id_field: str, prefix: list[WriteOperationResult],
 ) -> WriteOperationResult:
     """An addressed update can return no representation, never a conflicting one."""
     data = receipt_body(response)
     if not isinstance(data, dict):
         return uncertain_write(sid)
-    key = extract_id(data) if extract_id else data.get(id_field)
-    created = extract_created(data) if extract_created else None
-    if any(flag is not None and flag is not False for flag in (created, data.get("created"))):
+    if data.get("created") is not None and data["created"] is not False:
         return uncertain_write(sid)
     code = response.status_code
     if code not in (200, 204):
-        if key is not None or id_field in data or data.get("success", False) is not False:
+        if id_field in data or data.get("success", False) is not False:
             return uncertain_write(sid)
         policy.check_rate_limit(response, prefix)
         return policy.failure(sid, response)
     if (
-        (key is not None and destination_id(key) != selector)
-        or (id_field in data and destination_id(data[id_field]) != selector)
+        (id_field in data and destination_id(data[id_field]) != selector)
         or data.get("success", True) is not True or data.get("errors") or data.get("error")
     ):
         return uncertain_write(sid)

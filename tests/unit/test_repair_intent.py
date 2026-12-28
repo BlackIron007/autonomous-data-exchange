@@ -17,6 +17,7 @@ from gtadx.connectors.base import WriteEffect, WriteEvidence, WriteOperationResu
 from gtadx.connectors.http_resilience import HTTPWritePolicy
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
+from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.hitl.gates import GateName, RunState, compute_artifact_hash
@@ -763,9 +764,10 @@ async def test_undo_checks_publication(root, change):
 class RepairEndpoint:
     """Use the reflected destination schema and commit independently of each HTTP reply."""
 
-    def __init__(self, root, case):
+    def __init__(self, root, case, *, nested=False):
         self.root = root
         self.case = case
+        self.nested = nested
         self.posts = []
         self.deletes = []
         self.refreshes = 0
@@ -796,6 +798,8 @@ class RepairEndpoint:
             self.posts.append((entity, value))
             if len(self.posts) == 1 and self.case in ("refusal", "refresh", "second401"):
                 status = 429 if self.case == "refusal" else 401
+                if self.nested and self.case == "refresh":
+                    return httpx.Response(status, json=[{"message": "expired"}])
                 return httpx.Response(status, json={"error": "busy"})
             if entity == "C" and self.case == "relationship":
                 value = 7
@@ -805,6 +809,12 @@ class RepairEndpoint:
         if self.case == "second401":
             return httpx.Response(401, json={"id": minted, "success": True})
         if len(self.posts) == 1:
+            if self.nested and self.case == "negative":
+                return httpx.Response(
+                    201, content=b'{"result":{"key":7,"success":false,"created":false}}',
+                )
+            if self.case == "conflict":
+                return httpx.Response(201, content=b'{"result":{"key":7,"id":8}}')
             if self.case == "duplicate":
                 return httpx.Response(201, content=b'{"id":8,"id":7}')
             if self.case == "negative":
@@ -818,10 +828,41 @@ class RepairEndpoint:
                 raise asyncio.CancelledError
             if self.case == "lost":
                 raise httpx.ReadTimeout("lost")
-        receipt = {"id": minted}
+        receipt = {"key" if self.nested else "id": minted}
         if self.case != "omit":
             receipt[field] = str(value) if entity == "C" and self.case == "type" else value
-        return httpx.Response(201, json=receipt)
+        return httpx.Response(201, json={"result": receipt} if self.nested else receipt)
+
+
+def yaml_target(handler, selector, broker=None):
+    profile = YAMLConnectorSpec.from_yaml(f"""
+system_name: destination
+base_url: https://example.com
+auth_profile: test
+allow_private_network: true
+supports_idempotency_key: true
+entities: {{}}
+default_entity:
+  read: {{path: "/{{entity}}"}}
+  insert:
+    method: POST
+    path: "/{{entity}}"
+    id_jmespath: '{selector}'
+    write_policy: {{non_application_statuses: [422, 429]}}
+  delete: {{method: DELETE, path: "/{{entity}}/{{id}}"}}
+""")
+    return YAMLSpecConnector(
+        profile, broker=broker, inner_transport=httpx.MockTransport(handler),
+    )
+
+
+@pytest.mark.parametrize("selector", ["result.key", 'result."key"'])
+@pytest.mark.parametrize("case", [
+    "negative", "conflict", "relationship", "valid", "refusal", "refresh",
+])
+async def test_yaml_repair(root, case, selector):
+    endpoint = RepairEndpoint(root, case, nested=True)
+    await check_http_repair(root, case, endpoint, yaml_target(endpoint, selector, endpoint))
 
 
 @pytest.mark.parametrize("case", [
@@ -829,6 +870,19 @@ class RepairEndpoint:
     "cancel", "lost", "valid", "omit", "refusal", "refresh", "second401",
 ])
 async def test_http_repair(root, case):
+    endpoint = RepairEndpoint(root, case)
+    target = OpenAPIConnector(
+        "https://example.com", allow_private_network=True,
+        inner_transport=httpx.MockTransport(endpoint),
+        broker=None if case == "static" else endpoint, auth_profile="test",
+        write_policies={("P", "insert"): HTTPWritePolicy(
+            non_application_statuses={429}, guaranteed_keyed_replay=case == "503",
+        )},
+    )
+    await check_http_repair(root, case, endpoint, target)
+
+
+async def check_http_repair(root, case, endpoint, target):
     for name in ("src", "dst"):
         with sqlite3.connect(root / f"{name}.db") as db:
             db.executescript("""
@@ -841,16 +895,11 @@ async def test_http_repair(root, case):
                 db.execute("INSERT INTO P VALUES(7,99)")
     mapping = spec(("P", ["budget"]), ("C", ["p"]), ("D", ["c"]))
     dest = await prepare(root, mapping)
-    endpoint = RepairEndpoint(root, case)
-    target = OpenAPIConnector(
-        "https://example.com", allow_private_network=True,
-        inner_transport=httpx.MockTransport(endpoint),
-        broker=None if case == "static" else endpoint, auth_profile="test",
-        write_policies={("P", "insert"): HTTPWritePolicy(
-            non_application_statuses={429}, guaranteed_keyed_replay=case == "503",
-        )},
-    )
-    target._catalog = await dest.discover_schema()
+    catalog = await dest.discover_schema()
+    if isinstance(target, YAMLSpecConnector):
+        target.seed_catalog(catalog)
+    else:
+        target._catalog = catalog
     args = dict(run_id="r", mapping=mapping, target=target)
     success = case in {"valid", "omit", "refusal", "refresh"}
     child = case in {"relationship", "type"}
@@ -926,7 +975,8 @@ async def test_http_repair(root, case):
         with closing(manager.state):
             manager._run_configs["r"] = {"mapping": mapping, "target_conn_id": "target"}
             manager.build_connector = lambda _: target
-            assert (await manager.rollback_run("r", confirm_sequence_gaps=True)).error_message
+            blocked = await manager.rollback_run("r", confirm_sequence_gaps=True)
+            assert blocked.error_message and blocked.state != RunState.ROLLED_BACK
             with pytest.raises(RunConflictError):
                 await manager.start_resume_background("r")
             app = create_control_plane_app(manager)
@@ -936,10 +986,11 @@ async def test_http_repair(root, case):
                 response = await client.post("/runs/r/self-heal/apply", json={})
                 assert response.status_code == 409
             assert manager.state.unresolved_writes("r") == {disputed}
-        assert not endpoint.deletes and dest.read() == before
+        assert endpoint.posts == calls and not endpoint.deletes and dest.read() == before
 
 
-async def test_http_mixed_prefix(root):
+@pytest.mark.parametrize("protocol", ["openapi", "yaml"])
+async def test_http_mixed_prefix(root, protocol):
     with sqlite3.connect(root / "src.db") as db:
         db.execute("INSERT INTO P VALUES(90,-43),(91,-44),(92,-45)")
     dest = await prepare(root)
@@ -954,15 +1005,18 @@ async def test_http_mixed_prefix(root):
             return httpx.Response(429, json={"success": False})
         with sqlite3.connect(root / "dst.db") as db:
             key = db.execute("INSERT INTO P(budget) VALUES(?)", (value,)).lastrowid
+        if protocol == "yaml":
+            return httpx.Response(201, json={"result": {"key": key, "success": value != 43}})
         if value == 43:
             return httpx.Response(201, content=b'{"id":2,"id":7}')
         return httpx.Response(201, json={"id": key})
 
-    async with aclosing(OpenAPIConnector(
+    connector = yaml_target(reply, 'result."key"') if protocol == "yaml" else OpenAPIConnector(
         "https://example.com", allow_private_network=True,
         inner_transport=httpx.MockTransport(reply),
         write_policies={("P", "insert"): HTTPWritePolicy(non_application_statuses={422, 429})},
-    )) as target:
+    )
+    async with aclosing(connector) as target:
         target._catalog = await dest.discover_schema()
         args = dict(run_id="r", mapping=PARENT, target=target)
         with closing(StateStore(root / "state.db")) as store:

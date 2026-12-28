@@ -1,5 +1,23 @@
 # GT-ADX engineering log
 
+## 2026-12-28 | M8.1 Slice 3C.3 Final | YAML receipt provenance
+
+Clean `main`, `origin/main` and live main matched `b764c913af311f058bff0dbfb06c1b37e2bb52dd`. Before production edits, `tests/unit/test_repair_intent.py` reproduced three failures with nine passes. The expanded run with `tests/unit/test_write_responses.py` had 83 failures and 23 passes. The tests parsed YAML with the production connector and JMESPath 1.1.0. A real migration refusal, approved Gate 4 `ABS("budget")` repair, persistent state and an HTTP transport committing to a separate SQLite database with enforced foreign keys exposed the following differences.
+
+| Baseline response | Observed effect |
+| --- | --- |
+| HTTP 201 with key 7, success and creation both false, or key 7 with direct ID 8 | Both committed P/8 with budget 42. `result.key` held each. `result."key"` published 7 as created, joined C/1 to P/7 with budget 99, released D/1 and passed parity. After reopening state, Undo deleted D/1, C/1 and P/7 and reported rollback. Only P/8 remained. |
+| C received integer 8 and stored and echoed 7 | The unquoted selector held C. The quoted one published all three keys, released D and completed with successful parity despite the join to P/7. Undo deleted D/1, C/1 and P/8. |
+| Null key selected by `detail."code"` in a diagnostic | A 401 reached credential handling and a configured 409 counted as refusal. A configured 429 repeated insert, upsert and patch. A keyed 503 repeated insert and upsert. The nonempty patch transport guard stopped the 503 replay. |
+
+The prior regular expression omitted valid resource contexts that JMESPath could still select. Under `src/gtadx/connectors/`, `yaml_receipts.py` and `yaml_spec.py` now derive a single enclosing path from the compiled selectors. Quoting, escaping and fixed object indices preserve the selected evidence. Computations, fallback, projection and disconnected paths fail configuration validation. `http_receipts.py` and `http_resilience.py` use the same context for refusal, authentication, transport and final settlement. YAML patches check the addressed key, creation claims and submitted fields. Both bundled YAML profiles compiled unchanged.
+
+With either spelling each disputed parent caused one POST, no mapping, no ownership and no descendants. Both P/7 and P/8 survived. In the child case only P/8 was published. The disputed join to P/7 remained available for review with no D. Restart preserved the holds and withheld parity. Direct and manager Undo sent no deletes. Verified runs, including genuine refresh and throttle retry, deleted only D/1, C/1 and P/8. A mixed batch retained two verified siblings, a refusal and a disputed row.
+
+`docs/FRD.md` v3.29 and `docs/ARCHITECTURE.md` document the contract. `docs/frd_history/FRD_v3.28.md` preserves blob `7dfdc2e82bb995f318562961668fb9d728e2daa3`. Compiled path caching and response-local decoding limit added work to path and evidence checks within bounded batches. No new SQL queries, destination reads or deployment changes were required. The adapter depends on the installed parser's syntax tree and rejects unknown node kinds. Omitted echoes and historical receipts still require destination review when relationships are in doubt. Standard insert relationship resolution, raw fallback and conversion remain in Slice 3C.4.
+
+The initial 106 regression cases passed after correction. Overlapping focused runs passed 502 and 117 tests. The single full backend run passed 900 tests in 346.92 seconds. Pytest, Ruff, frontend typecheck, 41 frontend tests, production build and Git whitespace checks exited 0. Vitest reported a non-failing jsdom navigation warning. Suite duration includes the new cases and does not measure throughput.
+
 ## 2026-12-27 | M8.1 Slice 3C.3 Corrective | Creation receipts and repair relationships
 
 Clean `main`, `origin/main` and the live remote matched `4d953e6606a197824354af816fd0dd4a2ff2f5e1`. Before production edits, the new cases in `tests/unit/test_repair_intent.py` and `tests/unit/test_write_responses.py` produced 10 failures and 4 passes, then 61 failures and 6 passes. The fixture used a real migration refusal, approved `ABS("budget")` for source P=89, a separate ledger and an HTTP transport committing to SQLite with enforced foreign keys.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -41,7 +41,12 @@ def receipt_body(response: httpx.Response) -> Any:
 
 def consistent_refusal(response: httpx.Response) -> bool:
     """Only empty or diagnostic-only challenges can authorize another mutation."""
-    body = receipt_body(response)
+    if "gtadx.diagnostic" not in response.extensions:
+        response.extensions["gtadx.diagnostic"] = _diagnostic(receipt_body(response))
+    return response.extensions["gtadx.diagnostic"]
+
+
+def _diagnostic(body: Any) -> bool:
     pending = list(body) if isinstance(body, list) else [body]
     if not pending or not all(isinstance(item, dict) for item in pending):
         return False
@@ -73,23 +78,43 @@ class CreationReceipt:
     id_field: str
     extract_id: Selector | None = None
     extract_created: Selector | None = None
-    containers: tuple[tuple[Selector, str], ...] = ()
+    layers: Callable[[Any], Iterable[dict[str, Any]]] | None = None
+    indexed_root: bool = False
     relationships: tuple[str, ...] = ()
     client_assigned: bool = False
     upsert: bool = False
     update_only: bool = False
 
-    def allows_refusal(self, response: httpx.Response) -> bool:
+    def allows_refusal(
+        self, response: httpx.Response, payload: dict[str, Any] | None = None,
+    ) -> bool:
         if not consistent_refusal(response):
             return False
+        if self.layers and not response.content:
+            return True
         body = receipt_body(response)
+        # Some APIs send arrays of diagnostics even for object-shaped resources.
+        # Each diagnostic must be safe, including fields used as custom keys.
+        if isinstance(body, list) and self.layers:
+            if self.indexed_root:
+                return len(body) == 1 and self._refusal_item(body, payload)
+            return all(self._refusal_item(item, payload) for item in body)
+        return self._refusal_item(body, payload)
+
+    def _refusal_item(self, body: Any, payload: dict[str, Any] | None) -> bool:
         # Configured selectors can also address diagnostic fields.
         try:
             flag = self.extract_created(body) if self.extract_created else None
-            return (
-                not (isinstance(body, dict) and self.id_field in body)
-                and (not self.extract_id or self.extract_id(body) is None)
-                and (flag is None or _flag(flag) is False)
+            if (self.extract_id and self.extract_id(body) is not None) or (
+                flag is not None and _flag(flag) is not False
+            ):
+                return False
+            layers = self.layers(body) if self.layers else (body,)
+            return not any(
+                self.id_field in layer or any(
+                    conflicting_echo(payload or {}, layer, f) for f in self.relationships
+                )
+                for layer in layers if isinstance(layer, dict)
             )
         except (ValueError, TypeError):
             return False
@@ -97,38 +122,37 @@ class CreationReceipt:
     def result(
         self, sid: str, response: httpx.Response, payload: dict[str, Any],
         policy: HTTPWritePolicy, prefix: list[WriteOperationResult],
+        *, patch_selector: str | None = None,
     ) -> WriteOperationResult:
         if not response.is_success:
-            if not self.allows_refusal(response):
+            if not self.allows_refusal(response, payload):
                 return uncertain_write(sid)
             policy.check_rate_limit(response, prefix)
             return policy.failure(sid, response)
 
+        if patch_selector is not None and response.status_code not in (200, 204):
+            return uncertain_write(sid)
         raw = receipt_body(response)
         # A declarative selector may address a single returned representation by index.
-        body = raw[0] if self.extract_id and isinstance(raw, list) and len(raw) == 1 else raw
+        body = raw[0] if self.indexed_root and isinstance(raw, list) and len(raw) == 1 else raw
         if not isinstance(body, dict):
             return uncertain_write(sid)
         try:
             key = self.extract_id(raw) if self.extract_id else body.get(self.id_field)
             reported = self.extract_created(raw) if self.extract_created else None
-            layers = [body]
-            for select, field in self.containers:
-                layer = select(raw)
-                if layer is None:
-                    continue
-                if not isinstance(layer, dict) or (field in layer and layer[field] is None):
-                    return uncertain_write(sid)
-                if all(layer is not other for other in layers):
-                    layers.append(layer)
+            layers = tuple(self.layers(raw)) if self.layers and response.content else (body,)
         except (ValueError, TypeError):
             return uncertain_write(sid)
-        assigned = payload.get(self.id_field) if self.client_assigned else None
+        assigned = patch_selector
+        if assigned is None and self.client_assigned:
+            assigned = payload.get(self.id_field)
         if key is None:
             key = assigned
         target = destination_id(key)
         # A bodyless fulfilment can lack a key. An explicit invalid key is disputed.
-        if target is None and (key is not None or self.id_field in body):
+        if target is None and (
+            key is not None or self.id_field in body or (self.layers and response.content)
+        ):
             return uncertain_write(sid)
         created = _flag(reported)
         if reported is not None and created is None:
@@ -151,6 +175,13 @@ class CreationReceipt:
                     return uncertain_write(sid)
                 observed = direct
 
+        if patch_selector is not None:
+            if observed is True or (reported is not None and reported is not False):
+                return uncertain_write(sid)
+            return WriteOperationResult(
+                source_id=sid, target_id=patch_selector, status="SUCCEEDED",
+                status_code=response.status_code, effect=WriteEffect.UPDATED, created_payload=body,
+            )
         if not self.upsert and observed is False and (
             created is None or response.status_code == 201
         ):
