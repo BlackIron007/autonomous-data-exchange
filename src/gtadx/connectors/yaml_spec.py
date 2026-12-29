@@ -1125,8 +1125,15 @@ class YAMLSpecConnector:
         merged_by_pk: dict[str, dict[str, Any]] = {}
         pk_type = arrow_schema.field(pk_name).type
         owners = {name: i for i, chunk in enumerate(chunks) for name in chunk if name != pk_name}
-        conflicts: dict[str, set[str]] = {}
-        staging = source_identities.get() is not None
+        conflicts: dict[str, dict[str, list[Any]]] = {}
+        identities = source_identities.get()
+        staging = identities is not None
+
+        def dispute(key: str, name: str, *observations: Any) -> None:
+            values = conflicts.setdefault(key, {}).setdefault(name, [])
+            if identities and name in identities:
+                values.extend(v for v in observations if type(v) in (str, int))
+
         missing = object()
         for chunk_idx, chunk_cols in enumerate(chunks):
             seen: set[str] = set()
@@ -1169,7 +1176,7 @@ class YAMLSpecConnector:
                             raise SourceEvidenceError(f"Invalid wide key {entity}.{pk_name}")
                         pk_key = str(raw_pk)
                         if pk_key in seen:
-                            conflicts.setdefault(pk_key, set()).add(pk_name)
+                            dispute(pk_key, pk_name)
                             # A second occurrence within one field request can
                             # carry a competing alternate. Stream it to staging
                             # instead of dropping its evidence during assembly.
@@ -1186,20 +1193,22 @@ class YAMLSpecConnector:
                             merged_order.append(pk_key)
                         merged = merged_by_pk[pk_key]
                         if isinstance(rec, DisputedRow):
-                            conflicts.setdefault(pk_key, set()).update(rec.disputed)
+                            for name, observations in rec.disputed.items():
+                                dispute(pk_key, name, *observations)
                         # The owning chunk must corroborate any unsolicited value.
                         # Omission from a disjoint chunk carries no information.
                         for name in chunk_cols:
                             if name in merged and name not in rec:
-                                conflicts.setdefault(pk_key, set()).add(name)
+                                dispute(pk_key, name)
                         for name, value in rec.items():
                             previous = merged.get(name, missing)
                             if previous is missing:
                                 if owners.get(name, chunk_idx) < chunk_idx:
-                                    conflicts.setdefault(pk_key, set()).add(name)
+                                    dispute(pk_key, name)
                                 merged[name] = value
                             elif not same_json(previous, value):
-                                conflicts.setdefault(pk_key, set()).add(name)
+                                # The assembled value stays in merged until finalization.
+                                dispute(pk_key, name, value)
                     chunk_yielded += len(records)
                     for i in range(0, len(repeats), batch_size):
                         yield source_records(

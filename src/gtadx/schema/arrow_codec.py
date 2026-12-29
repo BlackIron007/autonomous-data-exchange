@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,6 +13,8 @@ import pyarrow.compute as pc
 
 from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, identity_converter
 from gtadx.strict_json import DisputedRow
+
+COMPETING = b"gtadx.competing."
 
 # Bind the mapping for one async extraction without mutating shared connectors or
 # changing the read_batches protocol for third-party Arrow producers.
@@ -108,6 +111,7 @@ def source_records(
     masks = {}
     arrays = []
     conflicts: dict[str, list[bool]] = {}
+    competing: dict[str, list[str | int]] = {}
     known = set(schema.names)
     for index, row in enumerate(rows):
         if isinstance(row, DisputedRow):
@@ -117,8 +121,16 @@ def source_records(
                 if label not in conflicts:
                     conflicts[label] = [False] * len(rows)
                 conflicts[label][index] = True
+                if name in known and (schema.field(name).metadata or {}).get(b"gtadx.identity"):
+                    # Keep original scalar types until the engine applies its bound
+                    # schema. No observation carries an owner or a row position.
+                    competing.setdefault(name, []).extend(
+                        v for v in row.disputed[name] if type(v) in (str, int)
+                    )
     for name, mask in conflicts.items():
         masks[b"gtadx.disputed." + name.encode()] = pa.array(mask).buffers()[1].to_pybytes()
+    for name, observations in competing.items():
+        masks[COMPETING + name.encode()] = json.dumps(observations).encode()
     for field in schema:
         name = field.name
         values = [row.get(name) for row in rows]

@@ -62,7 +62,9 @@ async def check_restart(root, source, spec, expected, held):
     assert submitted == receipts == sum(map(len, keys.values()))
     assert dst.read("SELECT COUNT(*) FROM C") == [(len(expected),)]
     assert dst.read("SELECT COUNT(*) FROM D") == [(len(expected),)]
-    assert [(e, len(rows)) for e, rows in dst.calls] == [(e, len(keys[e])) for e in "PCD"]
+    assert [(e, len(rows)) for e, rows in dst.calls] == [
+        (e, len(keys[e])) for e in "PCD" if keys[e]
+    ]
     return dst
 
 
@@ -270,7 +272,11 @@ async def test_duplicate_fields(root, field):
 
     source = await reader(root, "openapi", handle, ddl=ddl)
     try:
-        await check_restart(root, source, plan(), [("good", "A", "dg")], True)
+        # The two code members veto both 7 and 8, including x's claim to 7.
+        expected = [] if field == "alternate" else [("good", "A", "dg")]
+        dst = await check_restart(root, source, plan(), expected, True)
+        if field == "alternate":
+            assert dst.read("SELECT id FROM P") == [("A",)]
     finally:
         await source.aclose()
 

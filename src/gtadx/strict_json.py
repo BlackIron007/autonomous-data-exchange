@@ -45,10 +45,13 @@ class SourceEvidenceError(ValueError):
 class DisputedRow(dict):
     """Keep the field and presence evidence but never choose a disputed value."""
 
-    def __init__(self, row: dict, fields: set[str]):
+    def __init__(self, row: dict, competing: dict[str, list[Any]]):
         super().__init__(row)
-        self.disputed = fields
-        for name in fields:
+        # A disputed scalar can veto ownership but cannot supply a mapped value.
+        self.disputed = competing
+        for name, observations in competing.items():
+            if name in row:
+                observations.append(row[name])
             self[name] = None
 
 
@@ -67,10 +70,11 @@ class SourcePage:
         if len(row) == len(pairs):
             return row
         seen = set()
-        repeated = set()
-        for name, _ in pairs:
+        repeated: dict[str, list[Any]] = {}
+        # The final occurrence is already in row.
+        for name, value in reversed(pairs):
             if name in seen:
-                repeated.add(name)
+                repeated.setdefault(name, []).append(value)
             seen.add(name)
         row = DisputedRow(row, repeated)
         self.disputed.add(id(row))

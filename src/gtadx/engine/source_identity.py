@@ -8,11 +8,12 @@ import pyarrow.compute as pc
 
 from gtadx.engine.field_binding import Fields
 from gtadx.engine.state import RecordStatus, StateStore
-from gtadx.schema.arrow_codec import field_type_to_arrow, source_scalar
+from gtadx.schema.arrow_codec import COMPETING, field_type_to_arrow, source_scalar
 from gtadx.schema.ir import FieldType, MappingSpec, SchemaCatalog
+from gtadx.strict_json import strict_json
 
 ISSUE = "__gtadx_invalid_identity"
-STAGE_VERSION = "source-evidence-v3:"
+STAGE_VERSION = "source-evidence-v4:"
 
 
 @dataclass(frozen=True)
@@ -22,10 +23,45 @@ class SourceIdentities:
     labels: dict[str, str]
     required_text: set[str]
     fields: Fields
+    alternates: frozenset[str]
 
     @property
     def names(self) -> frozenset[str]:
         return frozenset(self.types)
+
+    def stage_competing(self, con: Any, idx: int, batch: pa.Table, *, create: bool) -> None:
+        """Stage only vetoes, outside physical counts, projections and merge membership."""
+        if not self.alternates:
+            return
+        if create:
+            con.execute(
+                f"CREATE OR REPLACE TABLE competing_{idx} (field_name VARCHAR, spelling VARCHAR)"
+            )
+        metadata = batch.schema.metadata or {}
+        for name in self.alternates:
+            key = name.encode()
+            if b"gtadx.disputed." + key not in metadata:
+                continue
+            dtype = field_type_to_arrow(self.types[name])
+            try:
+                observations = strict_json(metadata[COMPETING + key])
+                if not isinstance(observations, list) or any(
+                    type(raw) not in (str, int) for raw in observations
+                ):
+                    raise ValueError
+                values: set[str | None] = {
+                    str(value) for raw in observations
+                    if (value := source_scalar(raw, dtype)) is not None and str(value).strip()
+                }
+            except (KeyError, ValueError):
+                # Older producers can flag a dispute without retaining the observations.
+                # A NULL veto disables just this alternate namespace.
+                values = {None}
+            if values:
+                con.execute(
+                    f"INSERT INTO competing_{idx} SELECT ?, unnest(?::VARCHAR[])",
+                    [name, list(values)],
+                )
 
     def prepare(self, table: pa.Table) -> pa.Table:
         """Consume invalidity before padding. Use one fixed physical type per identity."""
@@ -107,6 +143,7 @@ def compile_identities(
                         f"{edge.source_entity}.{edge.source_field}"
                     )
                     required.add(edge.target_field)
+        alternates = frozenset(required - {src.primary_key})
         receivers = {
             fk.source_field: f"{dst.name}.{fk.source_field} referencing "
             f"{fk.target_entity}.{fk.target_field}"
@@ -138,7 +175,9 @@ def compile_identities(
                     required.add(name)
         types = {f.name: f.field_type for f in src.fields if f.name in labels}
         types.setdefault(src.primary_key, FieldType.STRING)
-        plans[src.name] = SourceIdentities(src.primary_key, types, labels, required, Fields(src))
+        plans[src.name] = SourceIdentities(
+            src.primary_key, types, labels, required, Fields(src), alternates.intersection(types)
+        )
     return plans
 
 

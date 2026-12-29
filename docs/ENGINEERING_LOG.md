@@ -1,5 +1,52 @@
 # GT-ADX engineering log
 
+## 2026-12-29 | M8.1 Slice 3C.4 Targeted Closure | Disputed alternate keys
+
+Clean main, origin/main and live remote main matched `fe2aeed4f9ff7e486dc73df2cc5d48d7c2d3707c`. Before production edits, both unchanged wide controls passed. Adding code 7 to the second x fragment passed forward and failed in reverse with the actual join `('fraction', 'Z', 'df')`. The expanded fixture passed four cases and failed four. Both reproduction commands exited 1. The YAML reader split 200 additional fields into two parent requests over isolated HTTP. The production runner used Arrow, disk-backed DuckDB, a reopened SQLite ledger and a separate foreign-key-enforcing SQLite destination.
+
+**Raw stage and destination evidence**
+
+The table shows x's raw codes in surplus and assembly order. Both x rows carried the id hold. The other raw rows were z with uid Z and code 8, and w with uid W and code 9. A failure means both `('fraction', 'Z', 'df')` and `('good', 'W', 'dg')` joined. A pass means only the second joined.
+
+| Initial codes | Later code | Baseline forward | Baseline reversed |
+| --- | --- | --- | --- |
+| 7, 8 | omitted | 8, 7 pass | 7, 8 pass |
+| 7, 8 | 7 | 8, 7 pass | 7, NULL fail |
+| 7, 8 | 6 | 8, NULL pass | 7, NULL fail |
+| 7, 6 | 8 | 6, NULL fail | 7, NULL fail |
+
+In every failure only two physical occurrences were blocked. Verified publications, write intents and CREATED compensation entries covered P/z to Z, P/w to W, C/good to good, D/dg to dg, C/fraction to fraction and D/df to df. The ledger reported no unresolved writes or Undo blocker. Each passing case held four occurrences and had only the first four publications, intents and receipts. Both outcomes persisted through two restarts in QUARANTINE_REVIEW with failed reconciliation.
+
+**Correction and recovery**
+
+Wide assembly recorded disputed field names, then cleared the selected value before staging. When 8 was absent from the surplus row this erased the only competing claim. Duplicate decoded JSON members had the same loss. In `src/gtadx`, `connectors/yaml_spec.py` and `strict_json.py` now retain competing observations while clearing executable values. `schema/arrow_codec.py` carries disputed identity scalars on their original batch. `engine/source_identity.py` applies the bound scalar rules and bulk stages distinct spellings per field and batch outside physical rows. `engine/runner.py` combines them with raw pairs under a null owner. Missing evidence for a flagged alternate disables its namespace. One lookup protects standard, graph, cycle and saved Gate 4 relationships.
+
+All eight corrected cases retained only `('good', 'W', 'dg')`, with two parent requests, four blocked occurrences (x twice, fraction and df), four legitimate creations and only w in the saved alternate namespace. Reopening twice added no dispatch. `tests/unit/test_repeated_source_identity.py` also covers paginated duplicate members, one-row batches, text spelling, missing evidence, graph dispatch, cyclic patches and interrupted upgrade. `tests/unit/test_source_evidence.py` now checks that duplicate members claiming 7 and 8 veto both, while the independent parent remains published.
+
+A separate four-request check used all six orderings of three codes above 2^53. It retained 18 competing spellings across 30 physical parent rows and preserved all six independent joins through restart.
+
+The v4 fingerprint rejects incompatible stages. `engine/state.py` reseeds pending checks on older ledgers even when both source tables exist. In a separate four-process check, the exported baseline created the bad join. An interrupted second parent request on upgrade left only the surplus row in the partial stage and all three entities pending. Revalidation recovered both 7 and 8, withdrew verification for fraction and df, blocked automatic Undo and retained the six historical receipts and both destination joins without dispatch. A further restart preserved this result. In a fresh run, removing the competing table forced two parent requests, followed by zero on reuse. Gate 4 dispatched nothing and Undo removed the four verified creations.
+
+**Performance and limits**
+
+The unchanged `tests/unit/benchmark_relationships.py` harness had blob `463a5818acc338dfecff30502fe9a0abca5eccc6`. Each fresh-process pair used `uv run python tests/unit/benchmark_relationships.py 10001 10000 --no-trace` with the exported baseline and working source. Module paths confirmed the imports. Every process exited 0, verified 10,001 joins, counted 52 filtered ledger reads and sent 250 P, 250 Q, 10,000 C and one C. An initial three pairs measured 2.820, 2.734, 2.737 seconds on baseline and 2.842, 2.729, 2.708 seconds during development. The final measurements below followed the test runs.
+
+| Final SQL pair | Baseline seconds | Corrected seconds |
+| --- | --- | --- |
+| Baseline first | 2.707 | 2.700 |
+| Corrected first | 2.652 | 2.665 |
+| Baseline first | 2.699 | 2.670 |
+
+The median changed from 2.699 to 2.670 seconds, about 1.1% lower. The ranges overlap. The small sample does not establish a speed improvement. `uv run python tests/unit/benchmark_identity_conflicts.py` exited 0 in 0.600 seconds with 10,001 conflicting identities, 20,002 blocked occurrences, 37 ledger reads, two dispatches and three independent creations.
+
+`uv run python tests/unit/benchmark_wide_extraction.py` exited 0. Each case staged 768 parent rows with 200 additional fields, read the parent twice and read each dependent entity once. The normal case verified 512 joins in 5.731 seconds with a 5.6 MiB Python peak and a 2,895,872-byte stage. The overlap case verified 256 independent joins, blocked 768 occurrences and stored 512 competing spellings in 4.599 seconds with a 3.9 MiB peak and a 3,158,016-byte stage. The latter file was 256 KiB larger. Fewer writes and warm caches limit timing and memory comparisons. Tracing excludes native Arrow and DuckDB memory.
+
+Wide reads still assemble the primary membership in memory. Extra batch metadata and local staging scale with disputed observations. Normal values have no duplicate evidence store. An upstream producer that discards both a conflict and its marker leaves no signal to recover. Historical effects with unresolved evidence require operator review.
+
+**Verification**
+
+The targeted run passed 35 tests and the broader source, relationship, graph, cycle, repair and recovery run passed 451. The full backend suite passed 1,105 tests in 518.03 seconds. Ruff, frontend typecheck, 41 frontend tests and the production build exited 0. Vitest reported the existing jsdom navigation and React act warnings. FRD v3.34 and `docs/ARCHITECTURE.md` describe the correction. The unchanged `docs/frd_history/FRD_v3.33.md` matches the original FRD blob `0a640a8c922ee7ff970deb89f12ed16b56c3aa03`. Deployment settings and topology are unchanged.
+
 ## 2026-12-29 | M8.1 Slice 3C.4 Closure | Repeated source identity integrity
 
 Clean main, origin/main and independently queried remote main matched `b90582e6d19c2c9e5c0819d0d31cffb0bb630f54`. The original suite passed 1,067 tests in 448.89 seconds. No supplied test file was available. Before production edits the first 13 independent cases in `tests/unit/test_repeated_source_identity.py` yielded 11 failures and two passing distinct-ID controls. The production runner read real Arrow batches from isolated HTTP transports into disk-backed DuckDB. Each completed fixture reopened the SQLite ledger and checked actual joins at a separate FK-enforcing SQLite destination across two restarts.

@@ -402,9 +402,9 @@ class StateStore:
                 """CREATE INDEX IF NOT EXISTS idx_repair ON write_intents(run_id)
                    WHERE operation IN ('repair','dependent','repair_patch')"""
             )
-            # Earlier ledgers could finish revalidation without checking sibling
-            # occurrences. Fence their publications on open, before recovery.
-            if self.conn.execute(
+            # A v3 ledger can have both tables and still have lost alternate
+            # observations. Fence its publications before any recovery operation.
+            if self.conn.execute("PRAGMA user_version").fetchone()[0] < 4 or self.conn.execute(
                 """SELECT count(*) FROM sqlite_master WHERE type='table'
                    AND name IN ('source_revalidation','source_hold_counts')"""
             ).fetchone()[0] != 2:
@@ -430,6 +430,7 @@ class StateStore:
                            WHERE state='COMPLETED' AND run_id IN
                              (SELECT run_id FROM source_revalidation)"""
                     )
+                    self.conn.execute("PRAGMA user_version=4")
                     self.conn.execute("RELEASE upgrade_sources")
             self.conn.commit()
             self._upgrade_creation_claims()

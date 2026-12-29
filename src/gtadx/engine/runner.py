@@ -931,7 +931,7 @@ class MigrationRunner:
             def _compute_hashes(em: Any) -> tuple[str, str]:
                 keys = identities[em.source_entity]
                 r_json = json.dumps(
-                    [keys.primary, keys.types, sorted(keys.required_text),
+                    [keys.primary, keys.types, sorted(keys.required_text), sorted(keys.alternates),
                      source_catalog.entities[em.source_entity].model_dump(mode="json"),
                      [fm.model_dump(mode="json") for fm in em.field_mappings],
                      presence.get(em.source_entity)],
@@ -954,6 +954,11 @@ class MigrationRunner:
                     hashlib.sha256(v_json.encode("utf-8")).hexdigest()[:16],
                 )
 
+            def _raw_available(name: str, idx: int) -> bool:
+                return f"raw_{idx}" in existing_tables and (
+                    not identities[name].alternates or f"competing_{idx}" in existing_tables
+                )
+
             def _can_reuse_clean_entry(em: Any) -> tuple[bool, str, str]:
                 s_name = em.source_entity
                 idx_val = idx_by_source[s_name]
@@ -969,7 +974,7 @@ class MigrationRunner:
                     and prev_rec.get("rules_hash") == r_h
                     and prev_rec.get("vetoes_hash") == v_h
                     and f"clean_{idx_val}" in existing_tables
-                    and f"raw_{idx_val}" in existing_tables
+                    and _raw_available(s_name, idx_val)
                 )
                 return ok, r_h, v_h
 
@@ -1094,7 +1099,7 @@ class MigrationRunner:
                     prev is not None and prev["idx"] == idx
                     and int(prev.get("extracted") or 0) == 1
                     and prev.get("rules_hash") == _compute_hashes(mapping.by_source(src_name))[0]
-                    and raw_tbl_name in existing_tables
+                    and _raw_available(src_name, idx)
                 ):
                     return (
                         idx,
@@ -1122,8 +1127,9 @@ class MigrationRunner:
                     integer_columns: set[str] = set()
 
                     def _stage_write_chunk(
-                        tbl_to_write: pa.Table, *, create_new: bool
+                        tbl_to_write: pa.Table, original: pa.Table, *, create_new: bool
                     ) -> None:
+                        keys.stage_competing(stage_con, idx, original, create=create_new)
                         reg_name = "_m7_ext_chunk"
                         stage_con.register(reg_name, tbl_to_write)
                         try:
@@ -1176,7 +1182,8 @@ class MigrationRunner:
                                     )
                                 async with duck_write_lock:
                                     await _stage_io(
-                                        _stage_write_chunk, padded, create_new=not created
+                                        _stage_write_chunk, padded, raw_chunk,
+                                        create_new=not created,
                                     )
                                     created = True
                                 raw_rows_total += padded.num_rows
@@ -1188,7 +1195,7 @@ class MigrationRunner:
                             )
                             async with duck_write_lock:
                                 await _stage_io(
-                                    _stage_write_chunk, empty_tbl, create_new=True
+                                    _stage_write_chunk, empty_tbl, empty_tbl, create_new=True
                                 )
                         existing_tables.add(raw_tbl_name)
                         return idx, src_name, raw_tbl_name, raw_rows_total, None
@@ -1830,15 +1837,21 @@ class MigrationRunner:
                         str(r[1])
                         for r in stage_con.execute(f'PRAGMA table_info("{src_tbl}")').fetchall()
                     }
-                    if parent_src_schema.primary_key not in cols or alt_col not in cols:
+                    if (
+                        parent_src_schema.primary_key not in cols or alt_col not in cols
+                        or alt_col not in identities[parent_src_name].alternates
+                    ):
                         return []
                     # Ownerless evidence vetoes even a matching valid alternate.
                     # Keep eligible raw aliases, including approved merged IDs.
-                    return stage_con.execute(
+                    pairs = stage_con.execute(
                         f'SELECT CASE WHEN {ISSUE} IS NULL THEN CAST({pk_q} AS VARCHAR) END, '
                         f'CAST({alt_q} AS VARCHAR) '
-                        f'FROM "{src_tbl}" WHERE {alt_q} IS NOT NULL'
+                        f'FROM "{src_tbl}" WHERE {alt_q} IS NOT NULL '
+                        f'UNION ALL SELECT NULL, spelling FROM competing_{p_idx} '
+                        'WHERE field_name = ?', [alt_col],
                     ).fetchall()
+                    return [] if (None, None) in pairs else pairs
 
                 async with duck_write_lock:
                     if namespace not in pair_cache:

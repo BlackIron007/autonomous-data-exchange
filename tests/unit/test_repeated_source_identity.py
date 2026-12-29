@@ -1,12 +1,13 @@
 """Physical identity conflicts through staged execution and reopened publication."""
 
+import sqlite3
 from contextlib import closing
 
 import duckdb
 import httpx
 import pytest
 from benchmark_identity_conflicts import benchmark
-from test_graph_intent import SPEC, Graph
+from test_graph_intent import SPEC, Graph, RelatedGraph, related_mapping
 from test_graph_intent import files as files
 from test_source_evidence import DESCENDANTS, PARENTS, plan, reader
 from test_source_identity import SOURCE
@@ -234,6 +235,267 @@ async def test_wide_duplicate_alternate(root, reverse):
             assert state.get_record_status("r", "P", "x") == "BLOCKED_ON_PARENT"
             assert not state.repair_alternates("r")
             assert [w.source_id for w in state.get_applied_wal_reverse("r")] == ["z"]
+    finally:
+        await source.aclose()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_wide_overlapping_alternate(root, reverse):
+    fields = "".join(f", business_column_with_long_name_{i} TEXT" for i in range(200))
+    ddl = ALT.replace("code INTEGER UNIQUE", "code INTEGER UNIQUE" + fields)
+    chunks = []
+
+    def handle(request):
+        if request.url.path == "/P":
+            chunks.append(request.url.params["q"])
+            if len(chunks) == 1:
+                repeated = [dict(id="x", uid="A", code=k) for k in (7, 8)]
+                if reverse:
+                    repeated.reverse()
+                return httpx.Response(200, json=[*repeated, dict(id="z", uid="Z", code=8)])
+            return httpx.Response(200, json=[dict(id="x", code=7), dict(id="z")])
+        if request.url.path == "/C":
+            return httpx.Response(200, json=[dict(id="fraction", ref=8)])
+        return httpx.Response(200, json=[dict(id="df", ref="fraction")])
+
+    source = await reader(root, "yaml", handle, ddl=ddl)
+    dst = Destination(root)
+    try:
+        result = await run(root, dst, plan(), source)
+        assert len(chunks) == 2
+        assert not dst.read(JOIN) and dst.read("SELECT * FROM P") == [("Z",)]
+        assert result.blocked_count == 4 and not result.reconciliation.passed
+        with closing(StateStore(root / "state.db")) as state:
+            assert state.get_record_status("r", "P", "x") == "BLOCKED_ON_PARENT"
+            assert not state.repair_alternates("r")
+            assert [w.source_id for w in state.get_applied_wal_reverse("r")] == ["z"]
+    finally:
+        await source.aclose()
+
+
+WIDE = ALT.replace("code INTEGER UNIQUE", "code INTEGER UNIQUE" + "".join(
+    f", business_column_with_long_name_{i} TEXT" for i in range(200)
+))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("codes,later", [((7, 8), None), ((7, 8), 7), ((7, 8), 6), ((7, 6), 8)])
+async def test_wide_competing_codes(root, reverse, codes, later):
+    chunks = []
+
+    def handle(request):
+        if request.url.path == "/P":
+            chunks.append(request.url.params["q"])
+            if len(chunks) == 1:
+                repeated = [dict(id="x", uid="A", code=k) for k in codes]
+                if reverse:
+                    repeated.reverse()
+                rows = [*repeated, dict(id="z", uid="Z", code=8), dict(id="w", uid="W", code=9)]
+            else:
+                x = dict(id="x") if later is None else dict(id="x", code=later)
+                rows = [x, dict(id="z"), dict(id="w")]
+            return httpx.Response(200, json=rows)
+        if request.url.path == "/C":
+            return httpx.Response(200, json=[dict(id="fraction", ref=8), dict(id="good", ref=9)])
+        return httpx.Response(200, content=DESCENDANTS)
+
+    source = await reader(root, "yaml", handle, ddl=WIDE)
+    holds = {("P", "x"): 2, ("C", "fraction"): 1, ("D", "df"): 1}
+    await verify(root, source, {"z": "Z", "w": "W"}, [("good", "W", "dg")], holds)
+    assert len(chunks) == 2 and "code" in chunks[0] and "code" not in chunks[1]
+    with closing(StateStore(root / "state.db")) as ledger:
+        assert [sid for _, _, _, sid in ledger.repair_alternates("r")] == ["w"]
+        assert sorted(
+            (w.source_id, w.target_id, w.action.value) for w in ledger.get_applied_wal_reverse("r")
+        ) == [
+            ("dg", "dg", "CREATED"), ("good", "good", "CREATED"),
+            ("w", "W", "CREATED"), ("z", "Z", "CREATED"),
+        ]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_paged_wide_members(root, missing):
+    # Earlier and later duplicate members plus a surplus on another page.
+    pages = []
+
+    def handle(request):
+        tail = b"}"
+        if request.url.path == "/P":
+            pages.append(request.url.params.get("cursor"))
+            if len(pages) == 1:
+                body = b'[{"id":"x","code":6,"code":7},{"id":"z","uid":"Z","code":"008"}]'
+                tail = b',"next":"two"}'
+            elif len(pages) == 2:
+                body = b'[{"id":"x","code":5},{"id":"w","uid":"W","code":"8"}]'
+            else:
+                body = b'[{"id":"w"},{"id":"z"},{"id":"x","code":"008","co\\u0064e":4}]'
+        elif request.url.path == "/C":
+            body = b'[{"id":"fraction","ref":"008"},{"id":"good","ref":"8"}]'
+        else:
+            body = DESCENDANTS
+        return httpx.Response(200, content=b'{"data":{"items":' + body + b"}" + tail)
+
+    ddl = WIDE.replace("code INTEGER", "code TEXT").replace("ref INTEGER", "ref TEXT")
+    source = await reader(root, "yaml", handle, ddl=ddl, nested=True)
+    read = source.read_batches
+
+    async def observed(entity, **kwargs):
+        kwargs["batch_size"] = 1
+        async for table in read(entity, **kwargs):
+            if missing and entity == "P":
+                metadata = table.schema.metadata or {}
+                metadata.pop(b"gtadx.competing.code", None)
+                table = table.replace_schema_metadata(metadata)
+            yield table
+
+    source.read_batches = observed
+    dst = Destination(root)
+    try:
+        for _ in range(2):
+            result = await run(root, dst, plan(), source)
+            assert result.blocked_count == (6 if missing else 4)
+            assert dst.read(JOIN) == ([] if missing else [("good", "W", "dg")])
+            assert sorted(dst.read("SELECT id FROM P")) == [("W",), ("Z",)]
+        assert pages == [None, "two", None]
+        with duckdb.connect(str(get_run_stage_db_path("r")), read_only=True) as stage:
+            assert stage.execute("SELECT count(*) FROM raw_1").fetchone() == (4,)
+            rows = stage.execute("SELECT spelling FROM competing_1 WHERE field_name='code'")
+            assert {value for value, in rows.fetchall()} == (
+                {None} if missing else {"4", "6", "7", "008"}
+            )
+    finally:
+        await source.aclose()
+
+
+async def test_wide_v3_upgrade(root):
+    phase = "legacy"
+    requests = []
+
+    def handle(request):
+        if request.url.path == "/P":
+            requests.append(phase)
+            if "code" in request.url.params["q"]:
+                # Legacy staging lost the first code, leaving only 7.
+                code = 6 if phase == "legacy" else 8
+                rows = [dict(id="x", uid="A", code=k) for k in (code, 7)]
+                rows.extend([dict(id="w", uid="W", code=9), dict(id="z", uid="Z", code=8)])
+            elif phase == "broken":
+                return httpx.Response(200, content=b"[")
+            else:
+                rows = [dict(id="x", code=7), dict(id="w"), dict(id="z")]
+            return httpx.Response(200, json=rows)
+        if request.url.path == "/C":
+            return httpx.Response(200, json=[dict(id="fraction", ref=8), dict(id="good", ref=9)])
+        return httpx.Response(200, content=DESCENDANTS)
+
+    source = await reader(root, "yaml", handle, ddl=WIDE)
+    dst = Destination(root)
+    old = [("fraction", "Z", "df"), ("good", "W", "dg")]
+    try:
+        await run(root, dst, plan(), source)
+        assert dst.read(JOIN) == old
+        with closing(sqlite3.connect(root / "state.db")) as db, db:
+            db.execute("PRAGMA user_version=0")
+            assert not db.execute("SELECT 1 FROM source_revalidation").fetchall()
+        with duckdb.connect(str(get_run_stage_db_path("r"))) as stage:
+            stage.execute("DROP TABLE competing_1")
+            stage.execute("UPDATE _stage_meta SET rules_hash='source-evidence-v3:legacy'")
+        for phase in ("broken", "recheck"):
+            with closing(StateStore(root / "state.db")) as ledger:
+                assert ledger.pending_sources("r") == set("PCD")
+                assert not ledger.verified_parent_keys("r", "C", "C")
+                assert ledger.rollback_preflight("r")[1]
+                with pytest.raises(PermissionError, match="Revalidate"):
+                    await MigrationRunner(ledger).propose_self_heal(
+                        run_id="r", mapping=plan(), target_catalog=await dst.discover_schema()
+                    )
+            if phase == "broken":
+                with pytest.raises(ValueError, match="source evidence for P"):
+                    await run(root, dst, plan(), source)
+            else:
+                result = await run(root, dst, plan(), source)
+                assert not result.reconciliation.passed
+        for _ in range(2):
+            result = await run(root, dst, plan(), source)
+            assert result.state == RunState.QUARANTINE_REVIEW
+            with closing(StateStore(root / "state.db")) as ledger:
+                assert ledger.unresolved_writes("r") == {("C", "fraction"), ("D", "df")}
+                assert ledger.verified_parent_keys("r", "C", "C") == {"good": "good"}
+                assert ledger.verified_parent_keys("r", "D", "D") == {"dg": "dg"}
+                assert [sid for _, _, _, sid in ledger.repair_alternates("r")] == ["w"]
+                assert (await MigrationRunner(ledger).rollback(
+                    run_id="r", target=dst, mapping=plan()
+                )).error_message
+            assert len(dst.calls) == 3 and dst.read(JOIN) == old
+        assert requests == [
+            "legacy", "legacy", "broken", "broken", "recheck", "recheck"
+        ]
+    finally:
+        await source.aclose()
+
+
+async def test_disputed_graph_parent(files):
+    spec = related_mapping(files, "alternate")
+    dst = RelatedGraph(files)
+    ddl = """
+        CREATE TABLE Parents(id TEXT PRIMARY KEY, code TEXT, dest TEXT);
+        CREATE TABLE A(id TEXT PRIMARY KEY, ref TEXT REFERENCES B(id),
+                       link TEXT REFERENCES Parents(code));
+        CREATE TABLE B(id TEXT PRIMARY KEY, ref TEXT REFERENCES A(id));
+        CREATE TABLE Child(id TEXT PRIMARY KEY, ref TEXT REFERENCES A(id));
+    """
+
+    def handle(request):
+        if request.url.path == "/Parents":
+            return httpx.Response(200, content=(
+                b'[{"id":"x","dest":"X","code":"7","code":"8"},'
+                b'{"id":"z","dest":"Z","code":"7"}]'
+            ))
+        return httpx.Response(200, json=[dict(id="1", ref="1", link="7")])
+
+    source = await reader(files, "yaml", handle, ddl=ddl)
+    try:
+        for _ in range(2):
+            result = await run(files, dst, spec, source)
+            assert result.state == RunState.QUARANTINE_REVIEW
+            assert dst.calls == ["P"] and dst.rows() == [[], [], []]
+            with closing(StateStore(files / "state.db")) as ledger:
+                assert ledger.verified_parent_keys("r", "Parents", "P") == {"z": "Z"}
+                assert "parent" in ledger.list_record_states("r", "A")[0]["error_message"].lower()
+    finally:
+        await source.aclose()
+
+
+async def test_disputed_patch_parent(root):
+    ddl = WIDE.replace("uid TEXT", "manager INTEGER REFERENCES P(code)")
+    requests = []
+
+    def handle(request):
+        requests.append(request.url.params["q"])
+        if len(requests) == 1:
+            rows = [dict(id="x", code=7), dict(id="z", code=8), dict(id="w", code=9),
+                    dict(id="fraction", manager=8), dict(id="good", manager=9)]
+        else:
+            rows = [dict(id="x", code=8), *(dict(id=k) for k in ("z", "w", "fraction", "good"))]
+        return httpx.Response(200, json=rows)
+
+    source = await reader(root, "yaml", handle, ddl=ddl)
+    with closing(sqlite3.connect(root / "dst.db")) as db, db:
+        db.execute("ALTER TABLE P ADD COLUMN manager TEXT REFERENCES P(id)")
+    dst = Destination(root)
+    try:
+        spec = mapping(P=dict(id="id", manager="manager"))
+        for _ in range(2):
+            result = await run(root, dst, spec, source)
+            assert result.state == RunState.QUARANTINE_REVIEW
+            assert dst.read("SELECT id,manager FROM P ORDER BY id") == [
+                ("fraction", None), ("good", "w"), ("w", None), ("z", None)
+            ]
+            with closing(StateStore(root / "state.db")) as ledger:
+                assert ledger.unresolved_writes("r") == {("P", "fraction")}
+        # Omitted and deferred manager fields use separate insert batches.
+        assert len(requests) == 2 and len(dst.calls) == 3
+        assert dst.calls[-1] == ("P", [{"__source_id": "good", "id": "good", "manager": "w"}])
     finally:
         await source.aclose()
 
