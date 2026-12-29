@@ -12,6 +12,7 @@ from gtadx.schema.arrow_codec import field_type_to_arrow, source_scalar
 from gtadx.schema.ir import FieldType, MappingSpec, SchemaCatalog
 
 ISSUE = "__gtadx_invalid_identity"
+STAGE_VERSION = "source-evidence-v3:"
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,21 @@ def compile_identities(
     return plans
 
 
+def mark_repeated_identities(con: Any, raw: str, primary: str) -> None:
+    """Seal the complete, typed raw scope before any filtering or survivorship.
+
+    Equal projected values cannot prove equal source occurrences. Keep every
+    alternate as evidence, but withhold the entire repeated primary group.
+    """
+    pk = primary.replace('"', '""')
+    con.execute(
+        f'UPDATE "{raw}" SET {ISSUE} = ? WHERE {ISSUE} IS NULL AND "{pk}" IN ('
+        f'SELECT "{pk}" FROM "{raw}" WHERE "{pk}" IS NOT NULL '
+        f'GROUP BY "{pk}" HAVING count(*) > 1)',
+        [primary],
+    )
+
+
 def hold_invalid_rows(
     con: Any,
     raw: str,
@@ -148,35 +164,38 @@ def hold_invalid_rows(
     state: StateStore,
     run_id: str,
     entity: str,
-) -> tuple[int, int]:
+) -> int:
     """Persist only safely addressable holds. Empty payloads cannot authorize Gate 4 replay."""
     pk = plan.primary.replace('"', '""')
-    cursor = con.execute(f'SELECT "{pk}", {ISSUE} FROM "{raw}" WHERE {ISSUE} IS NOT NULL')
-    count = anonymous = 0
-    prior = None
+    cursor = con.execute(
+        f'SELECT "{pk}", min({ISSUE}), count(*) FROM "{raw}" '
+        f'WHERE {ISSUE} IS NOT NULL GROUP BY "{pk}"'
+    )
+    count = extra = 0
     while rows := cursor.fetchmany(10_000):
-        if prior is None:
-            prior = state.get_record_statuses_map(run_id, entity)
         entries = []
-        for sid, field in rows:
-            count += 1
+        for sid, field, occurrences in rows:
+            count += occurrences
             if sid is None:
-                anonymous += 1
-            elif prior.get(str(sid)) in (None, RecordStatus.BLOCKED_ON_PARENT):
-                entries.append(
-                    dict(
-                        run_id=run_id,
-                        entity=entity,
-                        source_id=str(sid),
-                        status=RecordStatus.BLOCKED_ON_PARENT,
-                        payload={},
-                        error_message=(
-                            f"Invalid source identity for "
-                            f"{plan.labels.get(field, entity + '.' + (field or 'record'))}. "
-                            "Correct the source and extract again."
-                        ),
-                    )
+                extra += occurrences
+                continue
+            extra += occurrences - 1
+            label = plan.labels.get(field, entity + "." + (field or "record"))
+            reason = (
+                f"Repeated source identity for {entity}.{plan.primary} ({occurrences} rows)."
+                if occurrences > 1 else f"Invalid source identity for {label}."
+            )
+            entries.append(
+                dict(
+                    run_id=run_id,
+                    entity=entity,
+                    source_id=str(sid),
+                    status=RecordStatus.BLOCKED_ON_PARENT,
+                    payload={},
+                    error_message=f"{reason} Correct the source and extract again.",
                 )
+            )
         if entries:
             state.set_record_states_bulk(entries)
-    return count, anonymous
+    state.set_extra_source_holds(run_id, entity, extra)
+    return count

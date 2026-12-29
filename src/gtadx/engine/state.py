@@ -402,22 +402,33 @@ class StateStore:
                 """CREATE INDEX IF NOT EXISTS idx_repair ON write_intents(run_id)
                    WHERE operation IN ('repair','dependent','repair_patch')"""
             )
-            # A pre-upgrade publication has no proof that extraction preserved
-            # field spelling or duplicate evidence. Fence it even before resume.
-            if not self.conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_revalidation'"
-            ).fetchone():
+            # Earlier ledgers could finish revalidation without checking sibling
+            # occurrences. Fence their publications on open, before recovery.
+            if self.conn.execute(
+                """SELECT count(*) FROM sqlite_master WHERE type='table'
+                   AND name IN ('source_revalidation','source_hold_counts')"""
+            ).fetchone()[0] != 2:
                 with self.conn:
                     self.conn.execute("SAVEPOINT upgrade_sources")
                     self.conn.execute(
-                        """CREATE TABLE source_revalidation (
+                        """CREATE TABLE IF NOT EXISTS source_revalidation (
                            run_id TEXT NOT NULL, entity TEXT NOT NULL,
                            PRIMARY KEY(run_id,entity)) WITHOUT ROWID"""
                     )
                     self.conn.execute(
-                        """INSERT INTO source_revalidation
+                        """CREATE TABLE IF NOT EXISTS source_hold_counts (
+                           run_id TEXT NOT NULL, entity TEXT NOT NULL, extra INTEGER NOT NULL,
+                           PRIMARY KEY(run_id,entity)) WITHOUT ROWID"""
+                    )
+                    self.conn.execute(
+                        """INSERT OR IGNORE INTO source_revalidation
                            SELECT run_id,source_entity FROM write_intents
                            UNION SELECT run_id,entity FROM record_states"""
+                    )
+                    self.conn.execute(
+                        """UPDATE pipeline_runs SET state='QUARANTINE_REVIEW'
+                           WHERE state='COMPLETED' AND run_id IN
+                             (SELECT run_id FROM source_revalidation)"""
                     )
                     self.conn.execute("RELEASE upgrade_sources")
             self.conn.commit()
@@ -597,9 +608,12 @@ class StateStore:
                 continue
             for sid in merged_ids:
                 rows_to_write.append((run_id, entity, g_str, str(sid)))
-        if not rows_to_write:
-            return
-        with self._lock:
+        # Each materialization supplies a complete snapshot, including when
+        # revalidation withdraws the last alias of a formerly approved merge.
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM hygiene_lineage WHERE run_id=? AND entity=?", (run_id, entity),
+            )
             self.conn.executemany(
                 """
                 INSERT INTO hygiene_lineage
@@ -610,7 +624,6 @@ class StateStore:
                 """,
                 rows_to_write,
             )
-            self.conn.commit()
 
     def get_hygiene_lineage_map(self, run_id: str, entity: str) -> dict[str, str]:
         with self._lock:
@@ -1035,12 +1048,25 @@ class StateStore:
             ).fetchone()
         return RecordStatus(row["status"]) if row else None
 
+    def set_extra_source_holds(self, run_id: str, entity: str, extra: int) -> None:
+        """Count anonymous rows and additional occurrences without synthetic source IDs."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO source_hold_counts VALUES (?,?,?)",
+                (run_id, entity, extra),
+            )
+
     def count_record_statuses(self, run_id: str) -> dict[str, int]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM record_states "
-                "WHERE run_id = ? GROUP BY status",
-                (run_id,),
+                """SELECT status, sum(n) AS cnt FROM (
+                       SELECT status, count(*) AS n FROM record_states
+                       WHERE run_id=? GROUP BY status
+                       UNION ALL
+                       SELECT 'BLOCKED_ON_PARENT', extra FROM source_hold_counts
+                       WHERE run_id=? AND extra>0
+                   ) GROUP BY status""",
+                (run_id, run_id),
             ).fetchall()
         return {str(r["status"]): int(r["cnt"]) for r in rows}
 

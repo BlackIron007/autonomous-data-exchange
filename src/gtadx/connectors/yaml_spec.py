@@ -49,7 +49,12 @@ from gtadx.connectors.http_resilience import (
 )
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.connectors.yaml_receipts import receipt_paths
-from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records, source_scalar
+from gtadx.schema.arrow_codec import (
+    entity_to_arrow_schema,
+    source_identities,
+    source_records,
+    source_scalar,
+)
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -1121,6 +1126,7 @@ class YAMLSpecConnector:
         pk_type = arrow_schema.field(pk_name).type
         owners = {name: i for i, chunk in enumerate(chunks) for name in chunk if name != pk_name}
         conflicts: dict[str, set[str]] = {}
+        staging = source_identities.get() is not None
         missing = object()
         for chunk_idx, chunk_cols in enumerate(chunks):
             seen: set[str] = set()
@@ -1156,6 +1162,7 @@ class YAMLSpecConnector:
                 if records:
                     if cap is not None:
                         records = records[: max(0, cap - chunk_yielded)]
+                    repeats = []
                     for rec in records:
                         raw_pk = source_scalar(rec.get(pk_name), pk_type)
                         if raw_pk is None or not str(raw_pk).strip():
@@ -1163,6 +1170,11 @@ class YAMLSpecConnector:
                         pk_key = str(raw_pk)
                         if pk_key in seen:
                             conflicts.setdefault(pk_key, set()).add(pk_name)
+                            # A second occurrence within one field request can
+                            # carry a competing alternate. Stream it to staging
+                            # instead of dropping its evidence during assembly.
+                            if staging:
+                                repeats.append(rec)
                             continue
                         seen.add(pk_key)
                         if pk_key not in merged_by_pk:
@@ -1189,6 +1201,10 @@ class YAMLSpecConnector:
                             elif not same_json(previous, value):
                                 conflicts.setdefault(pk_key, set()).add(name)
                     chunk_yielded += len(records)
+                    for i in range(0, len(repeats), batch_size):
+                        yield source_records(
+                            repeats[i : i + batch_size], arrow_schema, decode=decode
+                        )
                 if cap is not None and chunk_yielded >= cap:
                     break
                 next_url = continuation(read_op.next_url_jmespath, payload)
@@ -1203,6 +1219,10 @@ class YAMLSpecConnector:
 
         for key, fields in conflicts.items():
             merged_by_pk[key] = DisputedRow(merged_by_pk[key], fields)
+            if staging and pk_name in fields:
+                # Every fragment already validated to this same canonical key.
+                # Keep the dispute bitmap and an address for the grouped hold.
+                merged_by_pk[key][pk_name] = key
         for i in range(0, len(merged_order), batch_size):
             rows = [merged_by_pk[key] for key in merged_order[i : i + batch_size]]
             yield source_records(rows, arrow_schema, decode=decode)

@@ -1,5 +1,43 @@
 # GT-ADX engineering log
 
+## 2026-12-29 | M8.1 Slice 3C.4 Closure | Repeated source identity integrity
+
+Clean main, origin/main and independently queried remote main matched `b90582e6d19c2c9e5c0819d0d31cffb0bb630f54`. The original suite passed 1,067 tests in 448.89 seconds. No supplied test file was available. Before production edits the first 13 independent cases in `tests/unit/test_repeated_source_identity.py` yielded 11 failures and two passing distinct-ID controls. The production runner read real Arrow batches from isolated HTTP transports into disk-backed DuckDB. Each completed fixture reopened the SQLite ledger and checked actual joins at a separate FK-enforcing SQLite destination across two restarts.
+
+| Fixture | Baseline | Corrected |
+| --- | --- | --- |
+| OpenAPI parent x twice, disputed uid and alternate 8, either order | x published A. Both fraction to A with df and good to Z with dg survived. | Only z to Z, good to Z and dg to good. Three creations. Both x observations, fraction and df are blocked. |
+| YAML child fraction twice, escaped duplicate member on a cursor page, reversed, one page, separate batches or 7.9 | Both fraction to H with df and good to A with dg survived. | Parents 7 to A and 8 to H, good to A and dg to good. Four creations. Both fraction observations and df are blocked. |
+| Two valid conflicting references, identical repeats, null versus omission, integer versus string | A and H reached the destination. Registration raised before any child joined. | The same four independent creations as the other repeated-child cases survive. |
+| Distinct IDs | With disputed y, x still published A and z published Z. With disputed other, fraction joined H and released df. | Both controls retain their independent joins and hold only the bad row and its dependents. |
+
+The first two failures had six verified keys, six intents, six creation receipts, zero blocked records, failed parity, no unresolved writes and no Undo blocker. The corrected runs stay in quarantine review with failed parity. The tests check exact payloads, clean membership, statuses, receipt and intent membership, alias publication and physical counts. Additional coverage exercises upsert eligibility, atomic groups, cycles, Gate 4 and safe Undo. A wide YAML control exposed a discarded repeat that let fraction join Z and release df in one order. Both orders now block that shared alternate.
+
+**Implementation and recovery**
+
+In `src/gtadx/engine`, `source_identity.py` and `runner.py` group the complete typed stage before hygiene. Even identical repeats require review because projection can erase distinctions. Distinct eligible IDs remain mergeable. Raw alternate values retain null owners for disputed rows. The same ambiguity applies to saved repair namespaces. `connectors/yaml_spec.py` forwards surplus observations within wide field requests. `engine/state.py` replaces stale lineage, persists the physical count beyond addressable records and seeds source revalidation on upgrade. The runner withholds old parity reports. `engine/self_heal.py` and `api/manager.py` guard historical recovery. Manager readiness rebuilds require checked stages.
+
+Older ledgers with an empty v2 revalidation table were reopened, interrupted during a fresh read and resumed through the manager. Conflicting historical parent or child writes and their dependent writes became uncertain. Two more restarts left the original destination links untouched and blocked Undo. Matching history revalidated without redispatch and retained working Undo.
+
+**Fresh-process SQL measurements**
+
+The unchanged `tests/unit/benchmark_relationships.py` harness had Git blob `463a5818acc338dfecff30502fe9a0abca5eccc6`. Each pair alternated the exported b90582e6 source tree and working source tree under `uv run python`. The printed runner and SQL module paths confirmed the imports. All eight valid processes exited 0, passed reconciliation and verified all 10,001 joins across four references. Each measured 52 filtered bulk ledger reads and four dispatches of 250 P, 250 Q, 10,000 C and one C.
+
+| Arguments | Baseline seconds | Corrected seconds |
+| --- | --- | --- |
+| `10001 10000 --no-trace` | 2.606, 2.667, 2.632 | 2.678, 2.660, 2.647 |
+| `10001 1000` | 8.704 | 8.650 |
+
+The untraced median rose from 2.632 to 2.660 seconds, about 1.1%. The ranges overlap and one pair was faster after the change. The single traced pair peaked at 32.2 MiB each. Tracing excludes native Arrow and DuckDB allocations. These local measurements cannot establish remote throughput or a memory ceiling.
+
+`uv run python tests/unit/benchmark_identity_conflicts.py` exited 0 in a separate process. It measured 0.614 seconds for 10,001 conflicting IDs across 1,000-row batches, 20,002 blocked occurrences, two valid parents and one valid child joining A. It counted 37 SQLite SELECT or WITH statements during execution, including reads outside the valid harness filter. Two dispatches produced three intents and three receipts. Bulk writes still scale with the number of held identities.
+
+**Verification and limits**
+
+The focused source and relationship run passed 188 tests. After adding the last upgrade controls, all 23 new tests and four manager and readiness integration tests passed together. The full backend suite passed 1,090 tests in 457.59 seconds. Ruff, frontend typecheck, 41 frontend tests and the production build all exited 0. Vitest reported jsdom navigation and React act warnings. Git reported working-copy line ending normalization.
+
+The engine cannot restore evidence already discarded upstream. Wide assembly retains its existing in-memory object set. A repeated export of the same record requires correction and re-extraction. Prior repairs without a safe ordinary resume require manual review. Deployment settings and topology are unchanged. FRD v3.33 and `docs/ARCHITECTURE.md` describe the contract. The unchanged `docs/frd_history/FRD_v3.32.md` matches the baseline FRD blob `5aa45515d45b22356df32b71ed4c9c1211887261`.
+
 ## 2026-12-29 | M8.1 Slice 3C.4 Final | Field binding and source evidence
 
 Clean main, origin/main and live main matched `e7534d19a6796a470f7c10e7aef8464db75203a6`. Before production edits, the ten initial cases in `tests/unit/test_source_evidence.py` returned eight failures and two passes with exit 1. They used the production runner, SQLAlchemy, Arrow, disk-backed DuckDB, reopened SQLite state and an independent foreign-key-enforcing destination. OpenAPI and YAML received raw bytes from isolated HTTP transports. The table reports rows dispatched for P, C and D. Each entity used one dispatch. Every initial result persisted on restart with no additional dispatch. The foreign key checks alone detected none of the incorrect joins.

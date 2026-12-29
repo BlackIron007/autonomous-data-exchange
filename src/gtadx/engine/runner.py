@@ -50,7 +50,13 @@ from gtadx.engine.relationships import (
     source_keys,
 )
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
-from gtadx.engine.source_identity import ISSUE, compile_identities, hold_invalid_rows
+from gtadx.engine.source_identity import (
+    ISSUE,
+    STAGE_VERSION,
+    compile_identities,
+    hold_invalid_rows,
+    mark_repeated_identities,
+)
 from gtadx.engine.state import (
     RecordStatus,
     StateStore,
@@ -499,9 +505,10 @@ class MigrationRunner:
         self.state = state_store
         self.ledger = HITLLedger(
             state_store.conn, lock=state_store._lock,
-            pending_repair=lambda run: state_store.incomplete_repairs(run) or (
-                state_store.has_repairs(run)
-                and state_store.get_run_state(run) == RunState.QUARANTINE_REVIEW
+            pending_repair=lambda run: (
+                bool(state_store.pending_sources(run)) or state_store.incomplete_repairs(run)
+                or (state_store.has_repairs(run)
+                    and state_store.get_run_state(run) == RunState.QUARANTINE_REVIEW)
             ),
         )
         self.planner = CycleBreakingPlanner()
@@ -924,7 +931,7 @@ class MigrationRunner:
             def _compute_hashes(em: Any) -> tuple[str, str]:
                 keys = identities[em.source_entity]
                 r_json = json.dumps(
-                    ["source-evidence-v2", keys.primary, keys.types, sorted(keys.required_text),
+                    [keys.primary, keys.types, sorted(keys.required_text),
                      source_catalog.entities[em.source_entity].model_dump(mode="json"),
                      [fm.model_dump(mode="json") for fm in em.field_mappings],
                      presence.get(em.source_entity)],
@@ -943,7 +950,7 @@ class MigrationRunner:
                     sort_keys=True,
                 )
                 return (
-                    hashlib.sha256(r_json.encode("utf-8")).hexdigest()[:16],
+                    STAGE_VERSION + hashlib.sha256(r_json.encode("utf-8")).hexdigest()[:16],
                     hashlib.sha256(v_json.encode("utf-8")).hexdigest()[:16],
                 )
 
@@ -1408,6 +1415,11 @@ class MigrationRunner:
                     else:
                         raw_source_counts[src_name] = raw_cnt
                         async with duck_write_lock:
+                            if raw_cnt > 1:
+                                await _stage_io(
+                                    mark_repeated_identities, stage_con, r_tbl_name,
+                                    identities[src_name].primary,
+                                )
                             dedup_out, excluded_cnt, ent_clean_cnts = await asyncio.to_thread(
                                 _materialize_clean_from_raw, idx=idx, entity_map=entity_map
                             )
@@ -1665,18 +1677,13 @@ class MigrationRunner:
             quarantined_or_blocked_counts: dict[str, int] = {
                 em.source_entity: 0 for em in mapping.entities
             }
-            missing_primary = 0
             for src_name, idx in idx_by_source.items():
                 if f"clean_{idx}" not in existing_tables:
                     raise RuntimeError("Source stage unavailable. Review extraction.")
-                if not raw_source_counts.get(src_name):
-                    continue
-                count, anonymous = await asyncio.to_thread(
+                quarantined_or_blocked_counts[src_name] = await asyncio.to_thread(
                     hold_invalid_rows, stage_con, f"raw_{idx}", identities[src_name], self.state,
                     active_run_id, src_name,
                 )
-                quarantined_or_blocked_counts[src_name] = count
-                missing_primary += anonymous
             expected_numeric_sums: dict[str, dict[str, float]] = {
                 em.source_entity: {fld: 0.0 for fld in em.numeric_reconcile_fields}
                 for em in mapping.entities
@@ -1825,8 +1832,11 @@ class MigrationRunner:
                     }
                     if parent_src_schema.primary_key not in cols or alt_col not in cols:
                         return []
+                    # Ownerless evidence vetoes even a matching valid alternate.
+                    # Keep eligible raw aliases, including approved merged IDs.
                     return stage_con.execute(
-                        f'SELECT CAST({pk_q} AS VARCHAR), CAST({alt_q} AS VARCHAR) '
+                        f'SELECT CASE WHEN {ISSUE} IS NULL THEN CAST({pk_q} AS VARCHAR) END, '
+                        f'CAST({alt_q} AS VARCHAR) '
                         f'FROM "{src_tbl}" WHERE {alt_q} IS NOT NULL'
                     ).fetchall()
 
@@ -1930,6 +1940,11 @@ class MigrationRunner:
                             or (prior[1] == "SUCCEEDED") != succeeded
                         ):
                             disputed.append(golden_sid)
+                            blocked_entries.append(dict(
+                                run_id=active_run_id, entity=src_name, source_id=golden_sid,
+                                status=RecordStatus.BLOCKED_ON_PARENT, payload={},
+                                error_message="Submission changed. Review destination history.",
+                            ))
                             quarantined_or_blocked_counts[src_name] += 1
                             continue
                         if succeeded:
@@ -2319,7 +2334,7 @@ class MigrationRunner:
 
         counts = self.state.count_record_statuses(active_run_id)
         quarantined_cnt = counts.get(RecordStatus.QUARANTINED.value, 0)
-        blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0) + missing_primary
+        blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
         succeeded_cnt = counts.get(RecordStatus.SUCCEEDED.value, 0)
 
         if (

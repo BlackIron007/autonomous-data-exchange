@@ -489,6 +489,8 @@ class QuarantineSelfHealer:
     ) -> SelfHealPlan:
         """Group eligible quarantined rows (heal_attempt == 0) and synthesize repair SQL."""
         if state_store.has_repairs(run_id):
+            if state_store.pending_sources(run_id):
+                raise PermissionError("Revalidate source evidence before Gate 4 recovery.")
             artifact = ledger.get_gate_artifact(run_id, GateName.QUARANTINE_RESOLUTION)
             if not artifact:
                 raise PermissionError("Restore the approved Gate 4 plan.")

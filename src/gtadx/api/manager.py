@@ -122,7 +122,7 @@ from gtadx.engine.self_heal import (
     classify_quarantine_error,
     humanize_quarantine_error,
 )
-from gtadx.engine.source_identity import ISSUE, compile_identities
+from gtadx.engine.source_identity import ISSUE, STAGE_VERSION, compile_identities
 from gtadx.engine.sql_probe import humanize_sql_validation_error
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import (
@@ -2192,6 +2192,8 @@ class ControlPlaneManager:
 
     async def propose_self_heal(self, run_id: str, *, session_id: str = "default") -> SelfHealPlan:
         sid = self._assert_run_access(run_id, session_id)
+        if self.state.pending_sources(run_id):
+            raise RunConflictError("Revalidate source evidence before Gate 4 recovery.")
         cfg = self._run_configs.get(run_id)
         if cfg is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -2215,6 +2217,8 @@ class ControlPlaneManager:
         self, run_id: str, *, auto_approve: bool = False, session_id: str = "default"
     ) -> dict[str, int]:
         sid = self._assert_run_access(run_id, session_id)
+        if self.state.pending_sources(run_id):
+            raise RunConflictError("Revalidate source evidence before Gate 4 recovery.")
         if (
             self.state.dispatching_count(run_id) or self.state.incomplete_patches(run_id)
             or self.state.repair_conflicts(run_id)
@@ -3001,6 +3005,16 @@ class ControlPlaneManager:
             invalidated_run_ids=invalidated,
         )
 
+    @staticmethod
+    def _require_checked_stage(con: Any, idx: int, entity: str) -> None:
+        # A raw table can also belong to an interrupted read or an older runner.
+        if not con.execute(
+            """SELECT 1 FROM _stage_meta WHERE idx=? AND source_entity=?
+               AND extracted=1 AND starts_with(rules_hash, ?)""",
+            [idx, entity, STAGE_VERSION],
+        ).fetchall():
+            raise RunConflictError("Resume extraction before rebuilding hygiene.")
+
     async def _rehash_gate2_for_run(self, run_id: str) -> str | None:
         cfg = self._run_configs.get(run_id)
         if cfg is None:
@@ -3015,17 +3029,14 @@ class ControlPlaneManager:
         run_sid = self._run_session.get(run_id, "default")
         source_catalog = await self.get_catalog(source_conn_id, session_id=run_sid)
         target_catalog = await self.get_catalog(target_conn_id, session_id=run_sid)
-        raw_samples_by_source: dict[str, pa.Table | None] = {}
         source_catalog = bind_catalog(source_catalog, {em.source_entity for em in mapping.entities})
         target_catalog = bind_catalog(target_catalog, {em.target_entity for em in mapping.entities})
         mapping = bind_mapping(mapping, source_catalog, target_catalog)
         identities = compile_identities(mapping, source_catalog, target_catalog)
         stage_db_path = get_run_stage_db_path(run_id, self.settings)
         if not stage_db_path.exists():
-            for em in mapping.entities:
-                raw_samples_by_source[em.source_entity] = await self._sample_entity_table(
-                    source_conn_id, em.source_entity, limit=50000
-                )
+            # A source sample cannot establish entity-wide uniqueness.
+            return None
 
         def _compute_rehash_sync() -> tuple[
             dict[str, int],
@@ -3043,43 +3054,22 @@ class ControlPlaneManager:
                 "dates_standardized": 0,
             }
             loc_props: list[MergeProposal] = []
-            stage_con = (
-                open_duckdb(stage_db_path, read_only=True, settings=self.settings)
-                if stage_db_path.exists()
-                else None
-            )
+            stage_con = open_duckdb(stage_db_path, read_only=True, settings=self.settings)
             try:
-                stage_tables: set[str] = set()
-                if stage_con is not None:
-                    stage_tables = {
-                        str(r[0])
-                        for r in stage_con.execute(
-                            "SELECT table_name FROM information_schema.tables "
-                            "WHERE table_schema = 'main'"
-                        ).fetchall()
-                    }
                 for idx, em in enumerate(mapping.entities, start=1):
                     src_name = em.source_entity
                     src_schema = source_catalog.entities[src_name]
                     tgt_schema = target_catalog.entities.get(em.target_entity)
                     raw_stage_tbl = f"raw_{idx}"
-                    if stage_con is not None and raw_stage_tbl in stage_tables:
-                        raw_tbl: pa.Table | None = stage_con.sql(
-                            f'SELECT * FROM "{raw_stage_tbl}" LIMIT 50000'
-                        ).to_arrow_table()
-                    else:
-                        raw_tbl = raw_samples_by_source.get(src_name)
-                    if raw_tbl is None:
-                        loc_raw[src_name] = 0
-                        loc_excl[src_name] = 0
-                        loc_merged[src_name] = 0
-                        continue
+                    self._require_checked_stage(stage_con, idx, src_name)
+                    raw_tbl = stage_con.sql(
+                        f'SELECT * FROM "{raw_stage_tbl}" LIMIT 50000'
+                    ).to_arrow_table()
 
                     raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
                     loc_raw[src_name] = raw_tbl.num_rows
                     protected = set(identities[src_name].names)
-                    if ISSUE in raw_tbl.column_names:
-                        raw_tbl = raw_tbl.filter(raw_tbl[ISSUE].is_null()).drop([ISSUE])
+                    raw_tbl = raw_tbl.filter(raw_tbl[ISSUE].is_null()).drop([ISSUE])
                     if tgt_schema is not None:
                         raw_tbl, ent_clean = standardize_table_for_mapping(
                             raw_tbl,
@@ -3127,8 +3117,7 @@ class ControlPlaneManager:
                     loc_merged[src_name] = dedup.input_row_count - dedup.output_row_count
                     loc_props.extend(dedup.proposals)
             finally:
-                if stage_con is not None:
-                    stage_con.close()
+                stage_con.close()
             return loc_raw, loc_excl, loc_merged, loc_clean, loc_props
 
         raw_counts, excluded_counts, merged_counts, total_clean_counts, proposals = (
@@ -3822,6 +3811,7 @@ class ControlPlaneManager:
                         clean_tbl_name = f"clean_{idx}"
                         if raw_tbl_name not in tbls:
                             continue
+                        self._require_checked_stage(scon, idx, r_em.source_entity)
                         src_sch = source_catalog.entities[r_em.source_entity]
                         protected = set(identities[r_em.source_entity].names)
                         tgt_sch = target_catalog.entities.get(r_em.target_entity)
