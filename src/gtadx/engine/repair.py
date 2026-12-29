@@ -17,6 +17,7 @@ from gtadx.connectors.base import (
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
+from gtadx.engine.field_binding import bind_catalog, bind_mapping
 from gtadx.engine.planner import CycleBreakingPlanner, WritePhase
 from gtadx.engine.relationships import (
     ParentIndexes,
@@ -74,6 +75,8 @@ class RepairContext:
         mapping: MappingSpec,
         destination: SchemaCatalog,
     ):
+        if state.pending_sources(run_id):
+            raise PermissionError("Revalidate source evidence before Gate 4 recovery.")
         self.run_id = run_id
         self.state = state
         self.ledger = ledger
@@ -93,6 +96,11 @@ class RepairContext:
                     or original.field_mappings != em.field_mappings
                 ):
                     raise PermissionError("Repair mapping differs from schema approval.")
+            self.source = bind_catalog(self.source, {em.source_entity for em in mapping.entities})
+            self.destination = bind_catalog(
+                destination, {em.target_entity for em in mapping.entities}
+            )
+            self.mapping = bind_mapping(mapping, self.source, self.destination)
         self.history = state.repair_history(run_id)
         self.prior = {
             (i["source_entity"], i["source_id"]): i

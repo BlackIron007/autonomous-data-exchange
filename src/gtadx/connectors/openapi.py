@@ -37,6 +37,7 @@ from gtadx.schema.ir import (
     SideEffectDescriptor,
 )
 from gtadx.security.ssrf import create_guarded_async_client
+from gtadx.strict_json import SourcePage, strict_json
 
 
 def _openapi_prop_to_field_type(prop: dict[str, Any]) -> FieldType:
@@ -141,7 +142,7 @@ class OpenAPIConnector:
         """Fetch and compile OpenAPI 3.x paths + schemas into Canonical Schema IR."""
         resp = await self._request("GET", self.openapi_path)
         resp.raise_for_status()
-        spec = resp.json()
+        spec = strict_json(resp.content)
         self._raw_spec = spec
 
         schemas = spec.get("components", {}).get("schemas", {})
@@ -353,8 +354,9 @@ class OpenAPIConnector:
         path = self._entity_paths.get(entity, f"/{entity}")
         resp = await self._request("GET", path)
         resp.raise_for_status()
-        payload = resp.json()
-        records = payload.get("items", payload) if isinstance(payload, dict) else payload
+        page = SourcePage(resp.content)
+        payload = page.body
+        records = page.rows(payload.get("items") if isinstance(payload, dict) else payload)
         if not records:
             return
         if max_rows is not None:

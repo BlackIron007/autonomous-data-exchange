@@ -131,7 +131,9 @@ class ParityReconciler:
         con = open_duckdb(rec_db, settings=cfg)
         entity_reports: list[EntityReconciliation] = []
         # Count parity over the published subset cannot resolve a disputed write.
-        all_passed = state_store is None or not state_store.unresolved_writes(run_id)
+        all_passed = state_store is None or not (
+            state_store.unresolved_writes(run_id) or state_store.pending_sources(run_id)
+        )
 
         tgt_table_map: dict[str, str] = {}
         tgt_row_counts: dict[str, int] = {}

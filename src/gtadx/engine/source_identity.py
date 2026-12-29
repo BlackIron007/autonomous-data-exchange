@@ -1,12 +1,12 @@
 """Compile source namespaces once and isolate unsafe rows before staging and hygiene."""
 
-import re
 from dataclasses import dataclass
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from gtadx.engine.field_binding import Fields
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.schema.arrow_codec import field_type_to_arrow, source_scalar
 from gtadx.schema.ir import FieldType, MappingSpec, SchemaCatalog
@@ -20,6 +20,7 @@ class SourceIdentities:
     types: dict[str, FieldType]
     labels: dict[str, str]
     required_text: set[str]
+    fields: Fields
 
     @property
     def names(self) -> frozenset[str]:
@@ -27,10 +28,14 @@ class SourceIdentities:
 
     def prepare(self, table: pa.Table) -> pa.Table:
         """Consume invalidity before padding. Use one fixed physical type per identity."""
-        if any(c.lower() == ISSUE for c in table.column_names):
-            raise ValueError("Reserved source identity column")
+        self.fields.check_batch(table.column_names)
         issue = pa.nulls(table.num_rows, pa.string())
         metadata = table.schema.metadata or {}
+        for key, bits in metadata.items():
+            if key.startswith(b"gtadx.disputed."):
+                field = key.removeprefix(b"gtadx.disputed.").decode()
+                mask = pa.Array.from_buffers(pa.bool_(), table.num_rows, [None, pa.py_buffer(bits)])
+                issue = pc.if_else(mask, field, issue)
         for name, kind in self.types.items():
             dtype = field_type_to_arrow(kind)
             index = table.schema.get_field_index(name)
@@ -106,6 +111,10 @@ def compile_identities(
             f"{fk.target_entity}.{fk.target_field}"
             for fk in dst.foreign_keys
         }
+        receivers.update({
+            f.name: f"{dst.name}.{f.name}" for f in dst.fields
+            if f.is_primary_key or f.is_external_id or f.name in dst.key_fields
+        })
         for fm in em.field_mappings:
             field = fm.target_field
             if fm.mapping_kind == "constant" or (
@@ -113,13 +122,6 @@ def compile_identities(
             ):
                 continue
             inputs = set(fm.effective_source_fields())
-            if fm.transform_sql:
-                # Expressions can refer to fields outside the explicit source list.
-                for f in src.fields:
-                    if re.search(
-                        r"(?<!\w)" + re.escape(f.name) + r"(?!\w)", fm.transform_sql, re.I
-                    ):
-                        inputs.add(f.name)
             for name in inputs:
                 label = receivers.get(field, f"{dst.name}.{field}")
                 labels.setdefault(name, f"{src.name}.{name} mapped to {label}")
@@ -135,7 +137,7 @@ def compile_identities(
                     required.add(name)
         types = {f.name: f.field_type for f in src.fields if f.name in labels}
         types.setdefault(src.primary_key, FieldType.STRING)
-        plans[src.name] = SourceIdentities(src.primary_key, types, labels, required)
+        plans[src.name] = SourceIdentities(src.primary_key, types, labels, required, Fields(src))
     return plans
 
 
@@ -169,8 +171,8 @@ def hold_invalid_rows(
                         status=RecordStatus.BLOCKED_ON_PARENT,
                         payload={},
                         error_message=(
-                            f"Invalid source identity for {plan.labels[field]}. "
-                            f"Expected lossless {plan.types[field].value} input. "
+                            f"Invalid source identity for "
+                            f"{plan.labels.get(field, entity + '.' + (field or 'record'))}. "
                             "Correct the source and extract again."
                         ),
                     )

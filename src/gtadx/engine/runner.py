@@ -37,6 +37,7 @@ from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
+from gtadx.engine.field_binding import bind_catalog, bind_mapping
 from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.relationships import (
@@ -91,6 +92,7 @@ from gtadx.schema.ai_mapper import resolve_dedup_config
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, identity_scope, source_presence
 from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog, identity_converter
 from gtadx.security.redactor import redact_text
+from gtadx.strict_json import SourceEvidenceError
 
 
 class MigrationResult(BaseModel):
@@ -801,6 +803,8 @@ class MigrationRunner:
                 await target.describe_entities(tgt_needed)
                 target_catalog = await target.discover_schema()
         target_entities = [em.target_entity for em in mapping.entities]
+        source_catalog = bind_catalog(source_catalog, {em.source_entity for em in mapping.entities})
+        target_catalog = bind_catalog(target_catalog, set(target_entities))
         side_effects = await call_inspect_side_effects(target, entities=target_entities)
         plan = self.planner.build_plan(
             target_catalog,
@@ -834,6 +838,7 @@ class MigrationRunner:
         if plan.blocking_warnings:
             raise ValueError("; ".join(plan.blocking_warnings))
 
+        mapping = bind_mapping(mapping, source_catalog, target_catalog)
         _preflight_validate_mappings(source_catalog, mapping)
 
         # --- Stage 2: PROFILING (Single-Pass Disk-Staged DuckDB) -> Gate 2 ---
@@ -919,7 +924,9 @@ class MigrationRunner:
             def _compute_hashes(em: Any) -> tuple[str, str]:
                 keys = identities[em.source_entity]
                 r_json = json.dumps(
-                    ["source-identities-v1", keys.primary, keys.types, sorted(keys.required_text),
+                    ["source-evidence-v2", keys.primary, keys.types, sorted(keys.required_text),
+                     source_catalog.entities[em.source_entity].model_dump(mode="json"),
+                     [fm.model_dump(mode="json") for fm in em.field_mappings],
                      presence.get(em.source_entity)],
                     sort_keys=True, default=str,
                 )
@@ -1061,6 +1068,16 @@ class MigrationRunner:
             # Single-pass bounded concurrent extraction into raw_{idx} tables on disk
             extract_sem = asyncio.Semaphore(cfg.stage_concurrency)
 
+            async def _stage_io(fn: Callable, *args: Any, **kwargs: Any) -> None:
+                # Cancelling a sibling does not stop its native DuckDB thread.
+                # Keep the write lock until that thread has released the connection.
+                task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task
+                    raise
+
             async def _extract_entity_to_stage(
                 idx: int, src_name: str
             ) -> tuple[int, str, str, int, str | None]:
@@ -1080,6 +1097,7 @@ class MigrationRunner:
                         None,
                     )
 
+                self.state.require_source_check(active_run_id, src_name)
                 src_schema = source_catalog.entities[src_name]
                 keys = identities[src_name]
                 # Invalidate before replacing the raw table, including interrupted
@@ -1150,7 +1168,7 @@ class MigrationRunner:
                                         source_presence(raw_chunk, column),
                                     )
                                 async with duck_write_lock:
-                                    await asyncio.to_thread(
+                                    await _stage_io(
                                         _stage_write_chunk, padded, create_new=not created
                                     )
                                     created = True
@@ -1162,18 +1180,22 @@ class MigrationRunner:
                                 src_schema,
                             )
                             async with duck_write_lock:
-                                await asyncio.to_thread(
+                                await _stage_io(
                                     _stage_write_chunk, empty_tbl, create_new=True
                                 )
                         existing_tables.add(raw_tbl_name)
                         return idx, src_name, raw_tbl_name, raw_rows_total, None
+                    except SourceEvidenceError as exc:
+                        raise SourceEvidenceError(
+                            f"Invalid source evidence for {src_name}"
+                        ) from exc
                     except CredentialExpiredError:
                         raise
                     except (httpx.HTTPStatusError, UpstreamNetworkError) as exc:
                         msg = f"Could not read source table {src_name!r}: {type(exc).__name__}"
                         logging.getLogger(__name__).warning(msg)
                         async with duck_write_lock:
-                            await asyncio.to_thread(
+                            await _stage_io(
                                 stage_con.execute, f'DROP TABLE IF EXISTS "{raw_tbl_name}"'
                             )
                         return idx, src_name, "", 0, msg
@@ -1181,7 +1203,7 @@ class MigrationRunner:
                         msg = f"Unreadable source table {src_name!r}: {type(exc).__name__}"
                         logging.getLogger(__name__).warning(msg)
                         async with duck_write_lock:
-                            await asyncio.to_thread(
+                            await _stage_io(
                                 stage_con.execute, f'DROP TABLE IF EXISTS "{raw_tbl_name}"'
                             )
                         return idx, src_name, "", 0, msg
@@ -1631,7 +1653,6 @@ class MigrationRunner:
                 return paused
 
             # --- Stage 4: EXECUTING (Parallel DAG Waves + Clean-Staged Streaming) ---
-            _preflight_validate_mappings(source_catalog, mapping)
             self.state.upsert_run(
                 run_id=active_run_id,
                 state=RunState.EXECUTING,
@@ -2029,6 +2050,7 @@ class MigrationRunner:
                             self.state.save_repair_alternates(
                                 active_run_id, src_name, fk.source_field, pairs,
                             )
+                self.state.finish_source_check(active_run_id, src_name)
                 if needs_patch_cache and patch_cache:
                     cached_rows_by_target[phase.entity] = patch_cache
                 async with exec_done_lock:
@@ -2213,6 +2235,7 @@ class MigrationRunner:
 
                 for batch in members:
                     src = batch.intent.source_entity
+                    self.state.finish_source_check(active_run_id, src)
                     entity = batch.intent.target_entity
                     if entity in held_graph_entities:
                         quarantined_or_blocked_counts[src] += len(batch.payloads)

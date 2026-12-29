@@ -25,6 +25,7 @@ from gtadx.schema.ir import (
     SideEffectDescriptor,
 )
 from gtadx.security.ssrf import validate_url
+from gtadx.strict_json import SourceEvidenceError, SourcePage, source_rows, strict_json
 
 _MUTATION_VERBS = frozenset(
     {
@@ -305,7 +306,15 @@ class MCPBridgeConnector:
         req_limit = min(batch_size, max(1, int(max_rows))) if max_rows is not None else batch_size
         async with self._session_ctx() as session:
             res = await self._verify_and_call_tool(session, tool_name, {"limit": req_limit})
-        records = _extract_tool_json_records(res)
+        if res.is_error:
+            raise SourceEvidenceError("Source tool reported an error")
+        if res.structured_content is not None:
+            data = res.structured_content
+            records = source_rows(data.get("items", [data]) if isinstance(data, dict) else data)
+        else:
+            page = SourcePage(_extract_tool_text(res))
+            data = page.body
+            records = page.rows(data.get("items", [data]) if isinstance(data, dict) else data)
         if not records:
             return
         if max_rows is not None:
@@ -388,8 +397,8 @@ def _extract_tool_json_records(res: mcp_types.CallToolResult) -> list[dict[str, 
     if not text:
         return []
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
+        parsed = strict_json(text)
+    except ValueError:
         return []
     if isinstance(parsed, list):
         return [r for r in parsed if isinstance(r, dict)]

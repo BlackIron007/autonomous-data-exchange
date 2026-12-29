@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, identity_converter
+from gtadx.strict_json import DisputedRow
 
 # Bind the mapping for one async extraction without mutating shared connectors or
 # changing the read_batches protocol for third-party Arrow producers.
@@ -106,6 +107,18 @@ def source_records(
     """Validate before Arrow or protocol coercion. Bitmaps belong to this exact batch."""
     masks = {}
     arrays = []
+    conflicts: dict[str, list[bool]] = {}
+    known = set(schema.names)
+    for index, row in enumerate(rows):
+        if isinstance(row, DisputedRow):
+            for name in sorted(row.disputed):
+                # Never put an arbitrary response key into diagnostics.
+                label = name if name in known else ""
+                if label not in conflicts:
+                    conflicts[label] = [False] * len(rows)
+                conflicts[label][index] = True
+    for name, mask in conflicts.items():
+        masks[b"gtadx.disputed." + name.encode()] = pa.array(mask).buffers()[1].to_pybytes()
     for field in schema:
         name = field.name
         values = [row.get(name) for row in rows]

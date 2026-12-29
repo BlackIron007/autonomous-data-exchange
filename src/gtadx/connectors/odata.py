@@ -50,7 +50,7 @@ from gtadx.schema.ir import (
     SideEffectDescriptor,
 )
 from gtadx.security.ssrf import create_guarded_async_client
-from gtadx.strict_json import strict_json
+from gtadx.strict_json import SourceEvidenceError, SourcePage, strict_json
 
 _ODATA_DATE_RE = re.compile(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$")
 
@@ -827,14 +827,19 @@ class ODataConnector:
         while next_url:
             resp = await self._request("GET", next_url)
             resp.raise_for_status()
-            data = resp.json()
+            page = SourcePage(resp.content)
+            data = page.body
+            if not isinstance(data, dict) or ("d" in data and "value" in data):
+                raise SourceEvidenceError("Invalid OData envelope")
 
             if "d" in data and isinstance(data["d"], dict):
-                rows = data["d"].get("results", [])
+                rows = page.rows(data["d"].get("results"))
                 next_url = data["d"].get("__next")
             else:
-                rows = data.get("value", [])
+                rows = page.rows(data.get("value"))
                 next_url = data.get("@odata.nextLink")
+            if next_url is not None and not isinstance(next_url, str):
+                raise SourceEvidenceError("Invalid OData continuation")
 
             if rows:
                 if cap is not None:

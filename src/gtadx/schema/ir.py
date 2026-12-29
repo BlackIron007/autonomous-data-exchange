@@ -265,6 +265,7 @@ class EntitySchema(BaseModel):
 
     name: str
     primary_key: str
+    ascii_identifier_aliases: bool = False
     key_fields: list[str] = Field(default_factory=list)
     natural_keys: list[str] = Field(default_factory=list)
     external_id_field: str | None = None

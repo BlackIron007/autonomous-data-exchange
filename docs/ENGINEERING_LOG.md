@@ -1,5 +1,44 @@
 # GT-ADX engineering log
 
+## 2026-12-29 | M8.1 Slice 3C.4 Final | Field binding and source evidence
+
+Clean main, origin/main and live main matched `e7534d19a6796a470f7c10e7aef8464db75203a6`. Before production edits, the ten initial cases in `tests/unit/test_source_evidence.py` returned eight failures and two passes with exit 1. They used the production runner, SQLAlchemy, Arrow, disk-backed DuckDB, reopened SQLite state and an independent foreign-key-enforcing destination. OpenAPI and YAML received raw bytes from isolated HTTP transports. The table reports rows dispatched for P, C and D. Each entity used one dispatch. Every initial result persisted on restart with no additional dispatch. The foreign key checks alone detected none of the incorrect joins.
+
+| Input and source evidence | Baseline joins and publication | Corrected joins and publication |
+| --- | --- | --- |
+| A1. SQLite stored 7 as integer and 7.9 as real in Ref. They joined A and B at source. | Mapping ref sent both children to A and released dg and df. 3/2/2 rows, seven intents, verified keys and creation receipts. Completed with passing parity. | Both spellings give good to A and dg to good. 3/1/1 rows and five verified creations, including all three parents. Fraction and df stay held. Parity fails. Exact Ref also behaved correctly before the fix. |
+| A2. C.Ref referenced P.code. Code 7 belonged to B while primary 7 belonged to A. | Exact Ref joined c to B. Mapping ref joined c to A. Both released d and completed with passing parity. | Both spellings join c to B and d to c. 2/1/1 rows and four verified creations with passing parity. |
+| B1. OpenAPI and YAML supplied 7 to A and 8 to H, a valid sibling and two child members decoding to ref. | Last value 7 produced A and last value 8 produced H. Both released df, completed and passed parity with 2/2/2 rows and six verified creations. | In either order, good joins A and dg joins good. 2/1/1 rows and four verified creations. Fraction and df stay held and parity fails. |
+| B2. A 200-business-field YAML query exceeded the 5,500-character threshold. The same child supplied 8 and 7 in separate chunks. | Reversing the two chunks switched A to H, again with 2/2/2 rows, six verified creations, df released and passing parity. | The two real field requests preserve only good to A and dg to good, with 2/1/1 rows, four verified creations and failed parity. Consistent repeats and disjoint fields pass. |
+
+**Implementation and recovery**
+
+Under `src/gtadx`, `schema/ir.py` and `connectors/sql.py` describe identifier matching. `engine/field_binding.py`, `engine/source_identity.py`, `engine/relationships.py`, `engine/runner.py`, `engine/repair.py` and `api/manager.py` share physical names across ingestion, projections, readiness, graph and recovery. The execution copy preserves approval evidence. DuckDB parses expression dependencies before binding. Unavailable declared alternates retain an empty namespace. The engine rejects ambiguous catalog or Arrow names before DuckDB can rename them.
+
+`strict_json.py`, `schema/arrow_codec.py` and the OpenAPI, YAML, OData, GraphQL and MCP connectors isolate duplicate evidence before conversion. Only actual selected objects can carry row-level conflicts. YAML compares typed overlaps and field ownership before merging. A malformed second page exposed a cancellation race. The runner now waits for a native DuckDB write to finish before closing the shared connection. A fresh read starts from the first page.
+
+`engine/state.py` and `engine/reconcile.py` withhold prior evidence while revalidation is pending. The historical fixture reopened an older ledger with a wrong child and descendant. Gate 4 and Undo were blocked before extraction and again after interruption. Fresh validation preserved good and dg, marked fraction and df uncertain and left the destination unchanged. Another restart did not redispatch. Existing tests retain Undo for verified creations when there is no disputed historical write.
+
+**Final paired benchmarks**
+
+Each process used `uv run python` in the same environment with the same harness. The printed module paths alternated between the exported e7534d19 src tree and the working src tree for the runner and SQL adapter or the OpenAPI adapter. All 14 final processes exited 0.
+
+| Harness and arguments | Baseline seconds | Corrected seconds | Median before / after |
+| --- | --- | --- | --- |
+| `tests/unit/benchmark_relationships.py 10001 10000 --no-trace` | 2.644, 2.777, 2.669 | 2.717, 2.655, 2.656 | 2.669 / 2.656 |
+| `tests/unit/benchmark_relationships.py 10001 1000` | 8.783 | 8.745 | single traced pair |
+| `tests/unit/benchmark_source_read.py` | 0.0541, 0.0522, 0.0530 | 0.1079, 0.1070, 0.1088 | 0.0530 / 0.1079 |
+
+All SQL processes completed reconciliation and verified 10,001 joins against both parents and all four references. Each counted 52 bulk ledger reads under the harness filter and four dispatches of 250 P, 250 Q, 10,000 C and one C. Median untraced throughput including parents was 3,934.3 and 3,953.5 rows/s respectively. The small difference falls within run variation. Traced peaks were 32.2 MiB each, excluding native allocations.
+
+The HTTP measurement timed ten reads of 10,001 two-field rows after warmup, including isolated transport, decoding and Arrow batches of 1,000. Strict member detection roughly doubled local read time, adding 5.49 ms per page at the medians. This measurement excludes remote latency, wide-object memory, invalid-row populations and destination execution. Wide reads still retain the assembled object set in memory.
+
+**Verification and limits**
+
+The final focused source and standard relationship run passed 167 tests with exit 0. The full backend suite passed 1,067 tests in 443.02 seconds. Ruff, frontend typecheck, 41 frontend tests, the production build and the working diff check all exited 0, as did the backend suite. Vitest emitted jsdom navigation warnings. Git reported working-copy line ending normalization. FRD v3.32 and the architecture describe the contract. The unchanged v3.31 archive has baseline Git blob `a522c19db6592b0dfc01c30f871cfc07e4feaca8`. No deployment settings or topology changed.
+
+A connector cannot reconstruct evidence already discarded by a driver, upstream service or structured tool session. Schemas with names that collide in DuckDB require explicit disambiguation upstream. A projected duplicate without its original object or inconsistent wide membership requires a fresh read. Pending historical repairs without a safe ordinary resume require operator review. The retained ledger and single-owner requirements remain.
+
 ## 2026-12-28 | M8.1 Slice 3C.4 Corrective | Source identity preservation
 
 Before editing, clean main, origin/main and live GitHub main matched `02c000b6447e44ef9127e57ee76cea9097a3a8a2`. The first production-runner regression set returned 16 failures and 6 passes before production edits. It used Arrow, disk-backed DuckDB, SQLAlchemy, a reopened SQLite ledger, an independent FK-enforcing SQLite destination and isolated transports.

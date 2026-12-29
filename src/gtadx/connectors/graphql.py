@@ -37,6 +37,7 @@ from gtadx.schema.ir import (
     SideEffectDescriptor,
 )
 from gtadx.security.ssrf import create_guarded_async_client
+from gtadx.strict_json import SourceEvidenceError, SourcePage, strict_json
 
 SleepFn = Callable[[float], Awaitable[None]]
 
@@ -229,7 +230,7 @@ class GraphQLConnector:
 
         schema_dict: dict[str, Any] | None = None
         if resp.status_code == 200:
-            payload = resp.json()
+            payload = strict_json(resp.content)
             if payload.get("data", {}).get("__schema"):
                 schema_dict = payload["data"]["__schema"]
 
@@ -329,12 +330,16 @@ class GraphQLConnector:
                     retry_after=resp.headers.get("Retry-After"),
                 )
             resp.raise_for_status()
-            body = resp.json()
+            page = SourcePage(resp.content)
+            body = page.body
+            if not isinstance(body, dict) or body.get("errors"):
+                raise SourceEvidenceError("Invalid GraphQL response")
+            data = body.get("data")
+            conn = data.get(query_name) if isinstance(data, dict) else None
+            if not isinstance(conn, dict):
+                raise SourceEvidenceError("Missing GraphQL connection")
+            nodes = page.rows(conn.get("nodes"))
             await self._maybe_throttle(body)
-            conn = (body.get("data") or {}).get(query_name)
-            if not conn:
-                break
-            nodes = conn.get("nodes") or []
             if nodes:
                 if cap is not None:
                     nodes = nodes[: max(0, cap - yielded)]
@@ -342,10 +347,16 @@ class GraphQLConnector:
                 yielded += len(nodes)
             if cap is not None and yielded >= cap:
                 break
-            page_info = conn.get("pageInfo") or {}
+            page_info = conn.get("pageInfo", {})
+            if not isinstance(page_info, dict) or not isinstance(
+                page_info.get("hasNextPage", False), bool
+            ):
+                raise SourceEvidenceError("Invalid GraphQL pagination")
             if not page_info.get("hasNextPage"):
                 break
             cursor = page_info.get("endCursor")
+            if not isinstance(cursor, str) or not cursor:
+                raise SourceEvidenceError("Missing GraphQL cursor")
 
     async def write_batch(
         self,

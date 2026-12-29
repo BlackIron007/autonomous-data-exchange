@@ -59,6 +59,13 @@ def source_keys(
         if fm.target_field == field
         for name in fm.effective_source_fields()
     }
+    # Never let an edge declared for a different parent fall back to a
+    # same-spelled primary ID (including the atomic graph path).
+    if any(
+        edge.source_field in columns and edge.target_entity != parent
+        for edge in child.foreign_keys
+    ):
+        return [""]
     return [
         edge.target_field
         for edge in child.foreign_keys
@@ -159,13 +166,7 @@ async def relationship_bindings(
             )
         child = source.entities[src]
         columns = set(source_keys(child, em, field, ps))
-        if len(columns) > 1 or (
-            fm
-            and any(
-                fk.source_field in fm.effective_source_fields() and fk.target_entity != ps
-                for fk in child.foreign_keys
-            )
-        ):
+        if len(columns) > 1 or "" in columns:
             continue
         column = next(iter(columns), source.entities[ps].primary_key)
         namespace = (ps, column)

@@ -105,6 +105,7 @@ from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
+from gtadx.engine.field_binding import Fields, bind_catalog, bind_entity, bind_mapping
 from gtadx.engine.runner import (
     MigrationResult,
     MigrationRunner,
@@ -2439,6 +2440,8 @@ class ControlPlaneManager:
         mapping: MappingSpec = cfg["mapping"]
         target_conn = self.build_connector(cfg["target_conn_id"])
         target_entities = [em.target_entity for em in mapping.entities]
+        source_catalog = bind_catalog(source_catalog, {em.source_entity for em in mapping.entities})
+        target_catalog = bind_catalog(target_catalog, set(target_entities))
         plan = self.runner.planner.build_plan(
             target_catalog,
             target_entities,
@@ -2590,8 +2593,9 @@ class ControlPlaneManager:
                 source_entity_name=em.source_entity,
                 session_id=sid,
             )
+            bound = bind_entity(em, Fields(src_ent)) if src_ent is not None else em
             seen_targets: set[str] = set()
-            for fm in em.field_mappings:
+            for fm in bound.field_mappings:
                 if fm.target_field in seen_targets:
                     raise ValueError(f"Duplicate target field mapping: {fm.target_field!r}")
                 seen_targets.add(fm.target_field)
@@ -2643,22 +2647,16 @@ class ControlPlaneManager:
             req.target_conn_id, req.entity_mapping.target_entity, session_id=sid
         )
 
+        bound = bind_entity(req.entity_mapping, Fields(src_ent), Fields(tgt_ent))
         limit = max(1, min(50, int(req.sample_size)))
         needed_cols_list: list[str] = []
         if src_ent.primary_key and src_ent.primary_key != "__row_id":
             needed_cols_list.append(src_ent.primary_key)
         src_field_names = {f.name for f in src_ent.fields if f.name != "__row_id"}
-        for fm in req.entity_mapping.field_mappings:
-            for s in (fm.source_fields or []) or ([fm.source_field] if fm.source_field else []):
+        for fm in bound.field_mappings:
+            for s in fm.effective_source_fields():
                 if s in src_field_names and s not in needed_cols_list:
                     needed_cols_list.append(s)
-            if fm.transform_sql:
-                for qcol in re.findall(r'"([^"]+)"', fm.transform_sql):
-                    if qcol in src_field_names and qcol not in needed_cols_list:
-                        needed_cols_list.append(qcol)
-                for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", fm.transform_sql):
-                    if tok in src_field_names and tok not in needed_cols_list:
-                        needed_cols_list.append(tok)
         if not needed_cols_list:
             needed_cols_list = [f.name for f in src_ent.fields if f.name != "__row_id"]
         needed_cols_set = frozenset(needed_cols_list)
@@ -2724,7 +2722,7 @@ class ControlPlaneManager:
         xray = await asyncio.to_thread(
             self.runner.transformer.preview_transform,
             source_table=src_table,
-            mapping=req.entity_mapping,
+            mapping=bound,
             target_schema=tgt_ent,
             limit=limit,
             redact_pii=req.redact_pii,
@@ -3018,6 +3016,9 @@ class ControlPlaneManager:
         source_catalog = await self.get_catalog(source_conn_id, session_id=run_sid)
         target_catalog = await self.get_catalog(target_conn_id, session_id=run_sid)
         raw_samples_by_source: dict[str, pa.Table | None] = {}
+        source_catalog = bind_catalog(source_catalog, {em.source_entity for em in mapping.entities})
+        target_catalog = bind_catalog(target_catalog, {em.target_entity for em in mapping.entities})
+        mapping = bind_mapping(mapping, source_catalog, target_catalog)
         identities = compile_identities(mapping, source_catalog, target_catalog)
         stage_db_path = get_run_stage_db_path(run_id, self.settings)
         if not stage_db_path.exists():
@@ -3505,6 +3506,8 @@ class ControlPlaneManager:
             stage_db_path = get_run_stage_db_path(run_id, self.settings)
             force_reprofile = run_id in self.runner._readiness_dirty_runs
             if stage_db_path.exists():
+                source_catalog = await self.get_catalog(source_conn_id, session_id=sid)
+                mapping = bind_mapping(mapping, source_catalog, target_catalog)
 
                 def _load_or_compute_readiness() -> list[dict[str, Any]]:
                     scon = open_duckdb(stage_db_path, read_only=True, settings=self.settings)
@@ -3654,6 +3657,8 @@ class ControlPlaneManager:
         source_catalog = await self.get_catalog(cfg["source_conn_id"], session_id=sid)
         target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=sid)
 
+        source_catalog = bind_catalog(source_catalog, {em.source_entity for em in mapping.entities})
+        target_catalog = bind_catalog(target_catalog, {em.target_entity for em in mapping.entities})
         prior_g1_decision = self.runner.ledger.has_valid_approval(
             run_id=run_id,
             gate=GateName.SCHEMA_APPROVAL,
@@ -3808,8 +3813,9 @@ class ControlPlaneManager:
                         ).fetchall()
                     }
                     # Rebuild clean_{idx} from raw_{idx} if skip_rows added rules
-                    identities = compile_identities(mapping, source_catalog, target_catalog)
-                    for idx, r_em in enumerate(mapping.entities, start=1):
+                    bound = bind_mapping(mapping, source_catalog, target_catalog)
+                    identities = compile_identities(bound, source_catalog, target_catalog)
+                    for idx, r_em in enumerate(bound.entities, start=1):
                         if r_em.source_entity not in rules_changed_sources:
                             continue
                         raw_tbl_name = f"raw_{idx}"
@@ -3912,7 +3918,7 @@ class ControlPlaneManager:
 
                     in_scope_targets = {em_item.target_entity for em_item in mapping.entities}
                     found: list[dict[str, Any]] = []
-                    for idx, r_em in enumerate(mapping.entities, start=1):
+                    for idx, r_em in enumerate(bound.entities, start=1):
                         c_tbl = f"clean_{idx}"
                         tgt_sch = target_catalog.entities.get(r_em.target_entity)
                         if tgt_sch is None or c_tbl not in tbls:

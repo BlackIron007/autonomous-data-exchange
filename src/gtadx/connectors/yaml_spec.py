@@ -61,6 +61,7 @@ from gtadx.schema.ir import (
     normalize_field_type,
 )
 from gtadx.security.ssrf import ResolverFn, create_guarded_async_client
+from gtadx.strict_json import DisputedRow, SourceEvidenceError, SourcePage, same_json, strict_json
 
 SleepFn = Callable[[float], Awaitable[None]]
 
@@ -577,7 +578,7 @@ class YAMLSpecConnector:
                 status_code=401,
             )
         try:
-            payload = resp.json()
+            payload = strict_json(resp.content)
         except ValueError:
             return static_entities, []
         if not isinstance(payload, dict):
@@ -706,7 +707,7 @@ class YAMLSpecConnector:
                 if d_resp.status_code >= 400:
                     return obj_name, None
                 try:
-                    data = d_resp.json()
+                    data = strict_json(d_resp.content)
                 except ValueError:
                     return obj_name, None
                 return obj_name, data if isinstance(data, dict) else None
@@ -917,7 +918,7 @@ class YAMLSpecConnector:
             # Restricted orgs (Tooling/Metadata 403/404/400) degrade cleanly to empty warnings
             if resp.status_code >= 400 or _is_html_response(resp):
                 return []
-            payload = resp.json()
+            payload = strict_json(resp.content)
             items = jmespath.search(probe.items_jmespath, payload) or []
             out: list[SideEffectDescriptor] = []
             for item in items:
@@ -1059,6 +1060,23 @@ class YAMLSpecConnector:
         else:
             chunks = [selected_cols]
 
+        def read_page(raw: bytes) -> tuple[Any, list[dict[str, Any]]]:
+            page = SourcePage(raw)
+            selected = jmespath.search(read_op.items_jmespath, page.body)
+            return page.body, page.rows(selected)
+
+        def continuation(expr: str | None, payload: Any) -> str | None:
+            if not expr:
+                return None
+            value = jmespath.search(expr, payload)
+            if value is None or value == "":
+                return None
+            if type(value) is int and expr == read_op.next_cursor_jmespath:
+                return str(value)
+            if not isinstance(value, str):
+                raise SourceEvidenceError("Invalid source pagination evidence")
+            return value
+
         if len(chunks) == 1:
             cursor: str | None = None
             next_url: str | None = None
@@ -1079,27 +1097,20 @@ class YAMLSpecConnector:
                         params=params or None,
                     )
                 resp.raise_for_status()
-                payload = resp.json()
-                records = jmespath.search(read_op.items_jmespath, payload) or []
+                payload, records = read_page(resp.content)
                 if records:
                     if cap is not None:
                         records = records[: max(0, cap - yielded)]
-                    rows = [r for r in records if isinstance(r, dict)]
+                    rows = records
                     for i in range(0, len(rows), batch_size):
                         yield source_records(rows[i : i + batch_size], arrow_schema, decode=decode)
                     yielded += len(rows)
                 if cap is not None and yielded >= cap:
                     break
-                next_url = (
-                    jmespath.search(read_op.next_url_jmespath, payload)
-                    if read_op.next_url_jmespath
-                    else None
-                )
+                next_url = continuation(read_op.next_url_jmespath, payload)
                 if next_url:
                     continue
-                if not read_op.next_cursor_jmespath:
-                    break
-                cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
+                cursor = continuation(read_op.next_cursor_jmespath, payload)
                 if not cursor:
                     break
             return
@@ -1108,6 +1119,9 @@ class YAMLSpecConnector:
         merged_order: list[str] = []
         merged_by_pk: dict[str, dict[str, Any]] = {}
         pk_type = arrow_schema.field(pk_name).type
+        owners = {name: i for i, chunk in enumerate(chunks) for name in chunk if name != pk_name}
+        conflicts: dict[str, set[str]] = {}
+        missing = object()
         for chunk_idx, chunk_cols in enumerate(chunks):
             seen: set[str] = set()
             extra_where: str | None = None
@@ -1138,44 +1152,57 @@ class YAMLSpecConnector:
                         params=params or None,
                     )
                 resp.raise_for_status()
-                payload = resp.json()
-                records = jmespath.search(read_op.items_jmespath, payload) or []
+                payload, records = read_page(resp.content)
                 if records:
                     if cap is not None:
                         records = records[: max(0, cap - chunk_yielded)]
                     for rec in records:
-                        if not isinstance(rec, dict):
-                            continue
                         raw_pk = source_scalar(rec.get(pk_name), pk_type)
-                        if raw_pk is None or not str(raw_pk).strip() or str(raw_pk) in seen:
-                            raise ValueError("Wide read requires unique scalar primary identities")
+                        if raw_pk is None or not str(raw_pk).strip():
+                            raise SourceEvidenceError(f"Invalid wide key {entity}.{pk_name}")
                         pk_key = str(raw_pk)
+                        if pk_key in seen:
+                            conflicts.setdefault(pk_key, set()).add(pk_name)
+                            continue
                         seen.add(pk_key)
                         if pk_key not in merged_by_pk:
                             if chunk_idx:
-                                raise ValueError("Wide read primary identities changed")
+                                raise SourceEvidenceError(
+                                    f"Wide membership changed for {entity}.{pk_name}"
+                                )
                             merged_by_pk[pk_key] = {}
                             merged_order.append(pk_key)
-                        merged_by_pk[pk_key].update(rec)
+                        merged = merged_by_pk[pk_key]
+                        if isinstance(rec, DisputedRow):
+                            conflicts.setdefault(pk_key, set()).update(rec.disputed)
+                        # The owning chunk must corroborate any unsolicited value.
+                        # Omission from a disjoint chunk carries no information.
+                        for name in chunk_cols:
+                            if name in merged and name not in rec:
+                                conflicts.setdefault(pk_key, set()).add(name)
+                        for name, value in rec.items():
+                            previous = merged.get(name, missing)
+                            if previous is missing:
+                                if owners.get(name, chunk_idx) < chunk_idx:
+                                    conflicts.setdefault(pk_key, set()).add(name)
+                                merged[name] = value
+                            elif not same_json(previous, value):
+                                conflicts.setdefault(pk_key, set()).add(name)
                     chunk_yielded += len(records)
                 if cap is not None and chunk_yielded >= cap:
                     break
-                next_url = (
-                    jmespath.search(read_op.next_url_jmespath, payload)
-                    if read_op.next_url_jmespath
-                    else None
-                )
+                next_url = continuation(read_op.next_url_jmespath, payload)
                 if next_url:
                     continue
-                if not read_op.next_cursor_jmespath:
-                    break
-                cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
+                cursor = continuation(read_op.next_cursor_jmespath, payload)
                 if not cursor:
                     break
 
             if seen != merged_by_pk.keys():
-                raise ValueError("Wide read primary identities changed")
+                raise SourceEvidenceError(f"Wide membership changed for {entity}.{pk_name}")
 
+        for key, fields in conflicts.items():
+            merged_by_pk[key] = DisputedRow(merged_by_pk[key], fields)
         for i in range(0, len(merged_order), batch_size):
             rows = [merged_by_pk[key] for key in merged_order[i : i + batch_size]]
             yield source_records(rows, arrow_schema, decode=decode)
@@ -1242,7 +1269,7 @@ class YAMLSpecConnector:
                             read_op.method, path, params=params, read_only=True
                         )
                     resp.raise_for_status()
-                    payload = resp.json()
+                    payload = strict_json(resp.content)
                     records = jmespath.search(read_op.items_jmespath, payload) or []
                     for rec in records:
                         if isinstance(rec, dict) and pk_name in rec and rec[pk_name] is not None:

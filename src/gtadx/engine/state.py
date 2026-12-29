@@ -402,6 +402,24 @@ class StateStore:
                 """CREATE INDEX IF NOT EXISTS idx_repair ON write_intents(run_id)
                    WHERE operation IN ('repair','dependent','repair_patch')"""
             )
+            # A pre-upgrade publication has no proof that extraction preserved
+            # field spelling or duplicate evidence. Fence it even before resume.
+            if not self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_revalidation'"
+            ).fetchone():
+                with self.conn:
+                    self.conn.execute("SAVEPOINT upgrade_sources")
+                    self.conn.execute(
+                        """CREATE TABLE source_revalidation (
+                           run_id TEXT NOT NULL, entity TEXT NOT NULL,
+                           PRIMARY KEY(run_id,entity)) WITHOUT ROWID"""
+                    )
+                    self.conn.execute(
+                        """INSERT INTO source_revalidation
+                           SELECT run_id,source_entity FROM write_intents
+                           UNION SELECT run_id,entity FROM record_states"""
+                    )
+                    self.conn.execute("RELEASE upgrade_sources")
             self.conn.commit()
             self._upgrade_creation_claims()
 
@@ -705,6 +723,41 @@ class StateStore:
             rows_to_write,
         )
 
+    def require_source_check(self, run_id: str, entity: str) -> None:
+        """Fence previous evidence durably before replacing a retained source stage."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                """INSERT OR IGNORE INTO source_revalidation
+                   SELECT ?,? WHERE EXISTS (
+                     SELECT 1 FROM record_states WHERE run_id=? AND entity=?
+                   ) OR EXISTS (
+                     SELECT 1 FROM write_intents WHERE run_id=? AND source_entity=?
+                   )""",
+                (run_id, entity) * 3,
+            )
+
+            # Blocked rows have no dispatch intent. Their old projected payload
+            # is executable at Gate 4 only if the new pass supplies it again.
+            self.conn.execute(
+                """UPDATE record_states SET payload_json='{}'
+                   WHERE run_id=? AND entity=? AND status='BLOCKED_ON_PARENT'
+                     AND heal_attempt=0""",
+                (run_id, entity),
+            )
+
+    def pending_sources(self, run_id: str) -> set[str]:
+        with self._lock:
+            return {r[0] for r in self.conn.execute(
+                "SELECT entity FROM source_revalidation WHERE run_id=?", (run_id,),
+            )}
+
+    def finish_source_check(self, run_id: str, entity: str) -> None:
+        """Only after all prior attempts have matched or become individually uncertain."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM source_revalidation WHERE run_id=? AND entity=?", (run_id, entity),
+            )
+
     def verified_parent_keys(
         self, run_id: str, source_entity: str, target_entity: str,
     ) -> dict[str, str]:
@@ -717,6 +770,8 @@ class StateStore:
                    JOIN write_intents i ON i.run_id=k.run_id AND i.source_entity=k.source_entity
                      AND i.target_entity=k.target_entity AND i.source_id=k.source_id
                    WHERE k.run_id=? AND k.source_entity=? AND k.target_entity=?
+                     AND NOT EXISTS (SELECT 1 FROM source_revalidation v
+                                     WHERE v.run_id=k.run_id AND v.entity=k.source_entity)
                      AND k.is_canonical=1 AND k.merged_into_source_id=k.source_id
                      AND r.status='SUCCEEDED' AND i.status='SUCCEEDED'
                      AND (i.operation='migration' OR
@@ -1768,7 +1823,8 @@ class StateStore:
                 ).fetchone()[0]
                 blocker = rollback_blocker(
                     entries, uncertain + len(self._patch_conflicts(run_id, undo=True))
-                    + len(self.repair_conflicts(run_id, undo=True)),
+                    + len(self.repair_conflicts(run_id, undo=True))
+                    + len(self.pending_sources(run_id)),
                 )
             return entries, blocker
 

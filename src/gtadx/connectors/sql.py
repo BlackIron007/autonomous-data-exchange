@@ -162,6 +162,7 @@ class SQLConnector:
             entities[table_name] = EntitySchema(
                 name=table_name,
                 primary_key=primary_key,
+                ascii_identifier_aliases=self._engine.dialect.name == "sqlite",
                 fields=fields,
                 foreign_keys=fk_edges,
                 supports_patch=not is_view,
