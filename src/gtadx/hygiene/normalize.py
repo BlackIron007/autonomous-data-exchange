@@ -454,6 +454,7 @@ def standardize_table_for_mapping(
     mapping: EntityMapping,
     target_schema: EntitySchema,
     source_schema: EntitySchema | None = None,
+    preserve: set[str] | frozenset[str] | None = None,
 ) -> tuple[pa.Table, dict[str, int]]:
     """Auto-clean currency numerics, country aliases, and mixed dates aligned to target types."""
     counts = {
@@ -481,6 +482,7 @@ def standardize_table_for_mapping(
 
     if source_schema:
         customized_src_cols.add(source_schema.primary_key)
+    customized_src_cols.update(preserve or ())
 
     for fm in mapping.field_mappings:
         if fm.mapping_kind in {"constant", "picklist", "split", "sql_expr"}:

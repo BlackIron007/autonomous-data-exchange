@@ -839,19 +839,13 @@ class ODataConnector:
             if rows:
                 if cap is not None:
                     rows = rows[: max(0, cap - yielded)]
-                normalized_rows = [
-                    {
-                        col: normalize_odata_value(r.get(col), field_types[col])
-                        for col in arrow_schema.names if col in r
-                    }
-                    for r in rows
-                ]
-                for i in range(0, len(normalized_rows), batch_size):
+                for i in range(0, len(rows), batch_size):
                     yield source_records(
-                        normalized_rows[i : i + batch_size],
+                        rows[i : i + batch_size],
                         schema=arrow_schema,
+                        decode=lambda col, value: normalize_odata_value(value, field_types[col]),
                     )
-                yielded += len(normalized_rows)
+                yielded += len(rows)
             if cap is not None and (yielded >= cap or not rows):
                 break
 

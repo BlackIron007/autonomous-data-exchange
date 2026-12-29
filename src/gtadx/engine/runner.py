@@ -49,6 +49,7 @@ from gtadx.engine.relationships import (
     source_keys,
 )
 from gtadx.engine.self_heal import QuarantineSelfHealer, SelfHealPlan
+from gtadx.engine.source_identity import ISSUE, compile_identities, hold_invalid_rows
 from gtadx.engine.state import (
     RecordStatus,
     StateStore,
@@ -87,7 +88,7 @@ from gtadx.hygiene.rule_compiler import BusinessRuleEngine, BusinessRuleSpec
 from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
-from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_presence
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, identity_scope, source_presence
 from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog, identity_converter
 from gtadx.security.redactor import redact_text
 
@@ -842,6 +843,7 @@ class MigrationRunner:
         self._stage_paths[active_run_id] = stage_db_path
 
         chunk_size = 10_000
+        identities = compile_identities(mapping, source_catalog, target_catalog)
         standard = {p.entity for p in plan.phases if p.mode == "insert"}
         presence = {
             em.source_entity: presence_columns(em, target_catalog.entities[em.target_entity])
@@ -915,12 +917,15 @@ class MigrationRunner:
                 meta_by_source[str(rec["source_entity"])] = rec
 
             def _compute_hashes(em: Any) -> tuple[str, str]:
+                keys = identities[em.source_entity]
                 r_json = json.dumps(
-                    ["scalar-relationships", presence.get(em.source_entity), em.business_rules],
+                    ["source-identities-v1", keys.primary, keys.types, sorted(keys.required_text),
+                     presence.get(em.source_entity)],
                     sort_keys=True, default=str,
                 )
                 v_json = json.dumps(
                     {
+                        "rules": em.business_rules,
                         "excluded": sorted(em.excluded_cluster_ids),
                         "included": sorted(em.included_cluster_ids),
                         "threshold": em.fuzzy_threshold,
@@ -945,13 +950,12 @@ class MigrationRunner:
                     or int(prev_rec.get("extracted") or 0) != 1
                 ):
                     return False, r_h, v_h
-                if prev_rec.get("entity_warning"):
-                    return True, r_h, v_h
                 ok = (
                     int(prev_rec.get("cleaned") or 0) == 1
                     and prev_rec.get("rules_hash") == r_h
                     and prev_rec.get("vetoes_hash") == v_h
                     and f"clean_{idx_val}" in existing_tables
+                    and f"raw_{idx_val}" in existing_tables
                 )
                 return ok, r_h, v_h
 
@@ -962,11 +966,6 @@ class MigrationRunner:
                 warn_text = prev_rec.get("entity_warning")
                 if warn_text:
                     entity_warnings.append({"entity": s_name, "reason": str(warn_text)})
-                    raw_source_counts[s_name] = 0
-                    excluded_by_rule_counts[s_name] = 0
-                    merged_duplicate_counts[s_name] = 0
-                    clean_row_counts[s_name] = 0
-                    return
                 src_schema = source_catalog.entities[s_name]
                 raw_cnt = int(prev_rec.get("raw_rows") or 0)
                 excluded_cnt = int(prev_rec.get("excluded_rows") or 0)
@@ -1070,17 +1069,28 @@ class MigrationRunner:
                 if (
                     prev is not None and prev["idx"] == idx
                     and int(prev.get("extracted") or 0) == 1
-                    and (prev.get("entity_warning") or (raw_tbl_name in existing_tables))
+                    and prev.get("rules_hash") == _compute_hashes(mapping.by_source(src_name))[0]
+                    and raw_tbl_name in existing_tables
                 ):
                     return (
                         idx,
                         src_name,
                         str(prev.get("raw_table") or raw_tbl_name),
                         int(prev.get("raw_rows") or 0),
-                        prev.get("entity_warning"),
+                        None,
                     )
 
                 src_schema = source_catalog.entities[src_name]
+                keys = identities[src_name]
+                # Invalidate before replacing the raw table, including interrupted
+                # upgrades where the next run could otherwise reuse a partial stage.
+                if prev is not None:
+                    async with duck_write_lock:
+                        stage_con.execute(
+                            "DELETE FROM _stage_meta WHERE source_entity = ?", [src_name]
+                        )
+                    meta_by_source.pop(src_name)
+                existing_tables.discard(f"clean_{idx}")
                 async with extract_sem:
                     raw_rows_total = 0
                     created = False
@@ -1095,15 +1105,14 @@ class MigrationRunner:
                             if create_new:
                                 integer_columns.update(
                                     f.name for f in tbl_to_write.schema
-                                    if pa.types.is_integer(f.type)
+                                    if f.name not in keys.types and pa.types.is_integer(f.type)
                                 )
                                 stage_con.execute(
                                     f'CREATE OR REPLACE TABLE "{raw_tbl_name}" '
                                     f"AS SELECT * FROM {reg_name}"
                                 )
                             else:
-                                # DuckDB otherwise casts later text into the first integer
-                                # batch's type, silently merging keys such as 7 and 007.
+                                # Retain legacy widening only for ordinary business columns.
                                 for field in tbl_to_write.schema:
                                     if field.name in integer_columns and (
                                         pa.types.is_string(field.type)
@@ -1123,30 +1132,33 @@ class MigrationRunner:
                             stage_con.unregister(reg_name)
 
                     try:
-                        async for raw_chunk in source.read_batches(src_name, batch_size=chunk_size):
-                            if raw_chunk.num_rows == 0 or raw_chunk.num_columns == 0:
-                                continue
-                            padded = _cast_null_columns(
-                                pad_missing_source_fields(raw_chunk, src_schema),
-                                src_schema,
-                            )
-                            for marker, (column, _) in presence.get(src_name, {}).items():
-                                if marker in padded.column_names:
-                                    raise ValueError("Reserved relationship metadata column")
-                                padded = padded.append_column(
-                                    marker,
-                                    source_presence(raw_chunk, column),
+                        with identity_scope(keys.names):
+                            async for raw_chunk in source.read_batches(
+                                src_name, batch_size=chunk_size
+                            ):
+                                if raw_chunk.num_rows == 0 or raw_chunk.num_columns == 0:
+                                    continue
+                                padded = _cast_null_columns(
+                                    pad_missing_source_fields(keys.prepare(raw_chunk), src_schema),
+                                    src_schema,
                                 )
-                            async with duck_write_lock:
-                                await asyncio.to_thread(
-                                    _stage_write_chunk, padded, create_new=not created
-                                )
-                                created = True
-                            raw_rows_total += padded.num_rows
+                                for marker, (column, _) in presence.get(src_name, {}).items():
+                                    if marker in padded.column_names:
+                                        raise ValueError("Reserved relationship metadata column")
+                                    padded = padded.append_column(
+                                        marker,
+                                        source_presence(raw_chunk, column),
+                                    )
+                                async with duck_write_lock:
+                                    await asyncio.to_thread(
+                                        _stage_write_chunk, padded, create_new=not created
+                                    )
+                                    created = True
+                                raw_rows_total += padded.num_rows
 
                         if not created:
                             empty_tbl = _cast_null_columns(
-                                _empty_arrow_table_for_schema(src_schema),
+                                keys.prepare(_empty_arrow_table_for_schema(src_schema)),
                                 src_schema,
                             )
                             async with duck_write_lock:
@@ -1158,7 +1170,7 @@ class MigrationRunner:
                     except CredentialExpiredError:
                         raise
                     except (httpx.HTTPStatusError, UpstreamNetworkError) as exc:
-                        msg = f"Could not read source table {src_name!r}: {exc}"
+                        msg = f"Could not read source table {src_name!r}: {type(exc).__name__}"
                         logging.getLogger(__name__).warning(msg)
                         async with duck_write_lock:
                             await asyncio.to_thread(
@@ -1166,7 +1178,7 @@ class MigrationRunner:
                             )
                         return idx, src_name, "", 0, msg
                     except Exception as exc:
-                        msg = f"Skipped restricted or unreadable table {src_name!r}: {exc}"
+                        msg = f"Unreadable source table {src_name!r}: {type(exc).__name__}"
                         logging.getLogger(__name__).warning(msg)
                         async with duck_write_lock:
                             await asyncio.to_thread(
@@ -1218,16 +1230,12 @@ class MigrationRunner:
                     if f.semantic_hint is not None
                 }
 
-                protected = {src_schema.primary_key}
-                if tgt_schema:
-                    identities = {tgt_schema.primary_key}
-                    identities.update(e.source_field for e in tgt_schema.foreign_keys)
-                    for fm in entity_map.field_mappings:
-                        if fm.target_field in identities:
-                            protected.update(fm.effective_source_fields())
+                protected = set(identities[src_name].names)
                 norm_created = False
                 read_cur = stage_con.cursor()
-                rel = read_cur.sql(f'SELECT * FROM "{raw_tbl_name}"')
+                rel = read_cur.sql(
+                    f'SELECT * EXCLUDE ({ISSUE}) FROM "{raw_tbl_name}" WHERE {ISSUE} IS NULL'
+                )
                 reader = (
                     rel.to_arrow_reader(batch_size=chunk_size)
                     if hasattr(rel, "to_arrow_reader")
@@ -1244,6 +1252,7 @@ class MigrationRunner:
                                 mapping=entity_map,
                                 target_schema=tgt_schema,
                                 source_schema=src_schema,
+                                preserve=protected,
                             )
                             for k, v in c_counts.items():
                                 ent_clean_totals[k] = ent_clean_totals.get(k, 0) + v
@@ -1298,7 +1307,7 @@ class MigrationRunner:
                 if not norm_created:
                     stage_con.execute(
                         f'CREATE OR REPLACE TABLE "{clean_tbl_name}" '
-                        f'AS SELECT * FROM "{raw_tbl_name}" WHERE FALSE'
+                        f'AS SELECT * EXCLUDE ({ISSUE}) FROM "{raw_tbl_name}" WHERE FALSE'
                     )
                     out = HygieneOutput(
                         cleaned_table=None,
@@ -1386,6 +1395,15 @@ class MigrationRunner:
                         excluded_by_rule_counts[src_name] = excluded_cnt
                         merged_duplicate_counts[src_name] = merged_cnt
                         clean_row_counts[src_name] = dedup_out.output_row_count
+                        invalid_count = raw_cnt - excluded_cnt - dedup_out.input_row_count
+                        warning = None
+                        if invalid_count:
+                            pk = identities[src_name].primary
+                            warning = (
+                                f"{invalid_count} rows held for invalid source identities. "
+                                f"Check {src_name}.{pk}, referenced keys and relationship inputs."
+                            )
+                            entity_warnings.append({"entity": src_name, "reason": warning})
                         hygiene_by_source[src_name] = dedup_out
                         all_proposals.extend(dedup_out.proposals)
                         self.state.record_hygiene_lineage(
@@ -1401,7 +1419,7 @@ class MigrationRunner:
                                 stage_con.execute,
                                 """
                                 INSERT OR REPLACE INTO _stage_meta VALUES
-                                (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 1)
+                                (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
                                 """,
                                 [
                                     idx,
@@ -1418,6 +1436,7 @@ class MigrationRunner:
                                     r_hash,
                                     v_hash,
                                     props_serialized,
+                                    warning,
                                 ],
                             )
                         existing_tables.add(clean_tbl_name)
@@ -1625,6 +1644,18 @@ class MigrationRunner:
             quarantined_or_blocked_counts: dict[str, int] = {
                 em.source_entity: 0 for em in mapping.entities
             }
+            missing_primary = 0
+            for src_name, idx in idx_by_source.items():
+                if f"clean_{idx}" not in existing_tables:
+                    raise RuntimeError("Source stage unavailable. Review extraction.")
+                if not raw_source_counts.get(src_name):
+                    continue
+                count, anonymous = await asyncio.to_thread(
+                    hold_invalid_rows, stage_con, f"raw_{idx}", identities[src_name], self.state,
+                    active_run_id, src_name,
+                )
+                quarantined_or_blocked_counts[src_name] = count
+                missing_primary += anonymous
             expected_numeric_sums: dict[str, dict[str, float]] = {
                 em.source_entity: {fld: 0.0 for fld in em.numeric_reconcile_fields}
                 for em in mapping.entities
@@ -1705,11 +1736,7 @@ class MigrationRunner:
                                 await asyncio.to_thread(cur.close)
                     return
 
-                # Fallback if stage table is missing (e.g., unit test bypassing Stage 2)
-                src_schema = source_catalog.entities[src_name]
-                async for fallback_chunk in source.read_batches(src_name, batch_size=chunk_size):
-                    if fallback_chunk.num_rows > 0:
-                        yield pad_missing_source_fields(fallback_chunk, src_schema)
+                raise RuntimeError("Source stage unavailable. Review extraction.")
 
             total_exec_tables = max(
                 1, sum(1 for p in plan.phases if p.mode in {"insert", "atomic_graph"})
@@ -1844,6 +1871,7 @@ class MigrationRunner:
                         target_schema=tgt_schema,
                         parent_sort_field=parent_fk_field,
                         presence=markers,
+                        preserve=identities[src_name].names,
                     )
                     if transformed.num_rows == 0:
                         continue
@@ -2130,6 +2158,7 @@ class MigrationRunner:
                             mapping=emap,
                             target_schema=t_schema,
                             parent_sort_field=p_fk,
+                            preserve=identities[emap.source_entity].names,
                         )
                         async for c in _iter_clean_chunks(emap.source_entity, t_schema)
                     ]
@@ -2150,7 +2179,10 @@ class MigrationRunner:
                     ))
 
                 bindings: list[tuple[str, ...]] = []
-                reason = await _resolve_graph(members, cluster_batches, bindings)
+                if any(quarantined_or_blocked_counts[b.intent.source_entity] for b in members):
+                    reason = "Correct unsupported source identities before atomic dispatch."
+                else:
+                    reason = await _resolve_graph(members, cluster_batches, bindings)
                 group = WriteGroup(tuple(members), tuple(bindings))
                 if reason:
                     self.state.block_group(group, reason)
@@ -2255,6 +2287,7 @@ class MigrationRunner:
             raw_source_counts=raw_source_counts,
             merged_duplicate_counts=merged_duplicate_counts,
             quarantined_or_blocked_counts=quarantined_or_blocked_counts,
+            identity_issues={w["entity"]: w["reason"] for w in entity_warnings},
             excluded_by_rule_counts=excluded_by_rule_counts,
             expected_numeric_sums=expected_numeric_sums,
             ledger=self.ledger,
@@ -2263,7 +2296,7 @@ class MigrationRunner:
 
         counts = self.state.count_record_statuses(active_run_id)
         quarantined_cnt = counts.get(RecordStatus.QUARANTINED.value, 0)
-        blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
+        blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0) + missing_primary
         succeeded_cnt = counts.get(RecordStatus.SUCCEEDED.value, 0)
 
         if (
@@ -2682,6 +2715,10 @@ class MigrationRunner:
         hygiene_art = self.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
         if hygiene_art is not None:
             h_payload = hygiene_art["payload"]
+            if h_payload.get("entity_warnings"):
+                # A source row without a usable primary has no record_states key.
+                # Gate 4 cannot establish its identity from successful siblings.
+                return summary
             raw_source_counts = {str(k): int(v) for k, v in h_payload.get("raw_counts", {}).items()}
             excluded_by_rule_counts = {
                 str(k): int(v) for k, v in h_payload.get("excluded_by_rule", {}).items()

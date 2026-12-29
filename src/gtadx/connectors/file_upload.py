@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import WriteOperationResult
 from gtadx.engine.duckdb_config import open_duckdb
+from gtadx.schema.arrow_codec import source_identities, source_scalar
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -241,7 +242,8 @@ def _coerce_column(values: list[Any], field_type: FieldType) -> list[Any]:
                 else:
                     out.append(str(v))
             elif field_type == FieldType.INT64:
-                out.append(int(float(v)) if isinstance(v, str) else int(v))
+                number = int(v)
+                out.append(number if -(1 << 63) <= number < (1 << 63) else None)
             elif field_type == FieldType.FLOAT64:
                 out.append(float(v))
             elif field_type == FieldType.BOOLEAN:
@@ -302,6 +304,7 @@ class FileUploadConnector:
         self._staging_dir = Path(tempfile.mkdtemp(prefix="gtadx_upload_", dir=cfg.temp_dir))
         self._db_path = self._staging_dir / "staging.duckdb"
         self._table_map: dict[str, str] = {}
+        self._invalid: dict[str, dict[str, str]] = {}
         self._lock = threading.RLock()
         self._diagnostics: dict[str, Any] = {
             "filename": filename,
@@ -382,6 +385,7 @@ class FileUploadConnector:
                 )
             )
 
+        masks = self._invalid[entity_name] = {}
         for i, h in enumerate(headers):
             ft = field_types[i]
             coerced = _coerce_column(col_values[i], ft)
@@ -394,6 +398,20 @@ class FileUploadConnector:
                 coerced = _coerce_column(col_values[i], FieldType.STRING)
 
             arrays[h] = pa.array(coerced, type=_arrow_type(ft))
+            # Discovery precedes mapping. Retain only a bit for cells whose
+            # original representation is not recoverable from the typed column.
+            invalid = []
+            for row, value in zip(raw_rows, coerced, strict=True):
+                raw = row[i] if i < len(row) else None
+                invalid.append(raw is not None and (
+                    value is None or source_scalar(raw, arrays[h].type) != value
+                ))
+            if any(invalid):
+                marker = f"__gtadx_loss_{i}"
+                if marker in {h.lower() for h in headers}:
+                    raise ValueError("Reserved upload metadata column")
+                masks[h] = marker
+                arrays[marker] = pa.array(invalid)
             nullable = any(v is None for v in coerced)
             is_pk = h == pk_name
             fields.append(
@@ -542,6 +560,8 @@ class FileUploadConnector:
                             val = xlrd.xldate_as_datetime(val, book.datemode)
                         elif ctype == xlrd.XL_CELL_ERROR:
                             val = "#VALUE!"
+                        elif ctype == xlrd.XL_CELL_BOOLEAN:
+                            val = bool(val)
                         elif ctype == xlrd.XL_CELL_TEXT and _LEADING_ZERO_RE.match(
                             str(val).strip()
                         ):
@@ -686,8 +706,9 @@ class FileUploadConnector:
             con.execute(
                 f'CREATE OR REPLACE TABLE "{raw_tbl}" AS '
                 "SELECT * FROM read_csv(?, header=True, sep=?, quote='\"', escape='\"', "
-                "all_varchar=True, null_padding=True, strict_mode=False, normalize_names=False)",
-                [str(tmp_csv), delim],
+                "all_varchar=True, force_not_null=?, null_padding=True, strict_mode=False, "
+                "normalize_names=False)",
+                [str(tmp_csv), delim, headers],
             )
             entities[entity_name] = self._finalize_duckdb_table(
                 con=con,
@@ -839,6 +860,18 @@ class FileUploadConnector:
             else f"{_q(src)} AS {_q(tgt)}"
             for src, tgt in col_pairs
         ]
+        masks = self._invalid[entity_name] = {}
+        for i, (src, tgt) in enumerate(col_pairs):
+            if (orig_types or {}).get(tgt, "VARCHAR") != "VARCHAR":
+                continue
+            marker = f"__gtadx_loss_{i}"
+            if marker in {c.lower() for c in cols}:
+                raise ValueError("Reserved upload metadata column")
+            masks[tgt] = marker
+            clean_proj.append(
+                f"COALESCE(UPPER(TRIM({_q(src)})) IN ({err_literals}) OR {_q(src)} = '', "
+                f"FALSE) AS {_q(marker)}"
+            )
         if clean_proj:
             con.execute(
                 f"CREATE OR REPLACE TEMP TABLE _m7_clean AS "
@@ -962,6 +995,15 @@ class FileUploadConnector:
         for i, (c, ft) in enumerate(zip(cols, field_types, strict=True)):
             cq = _q(c)
             dtype = (orig_types or {}).get(c, "VARCHAR")
+            if c in masks:
+                marker = _q(masks[c])
+                if ft == FieldType.INT64:
+                    cast_exprs.append(
+                        f"{marker} OR ({cq} IS DISTINCT FROM "
+                        f"CAST(TRY_CAST({cq} AS BIGINT) AS VARCHAR)) AS {marker}"
+                    )
+                else:
+                    cast_exprs.append(marker)
             if dtype != "VARCHAR" and not (ft == FieldType.STRING and dtype != "VARCHAR"):
                 cast_exprs.append(cq)
             elif ft == FieldType.INT64:
@@ -1099,10 +1141,13 @@ class FileUploadConnector:
         if wm_col and since_value is not None and wm_col not in valid_fields:
             raise ValueError(f"Unknown watermark column {wm_col!r} for entity {entity!r}")
         proj_cols = [c for c in columns if c in valid_fields] if columns else []
-        select_expr = (
-            ", ".join(f'"{c.replace(chr(34), chr(34) * 2)}"' for c in proj_cols)
-            if proj_cols
-            else "*"
+        selected = proj_cols or [f.name for f in self._catalog.entities[entity].fields]
+        identities = source_identities.get() or ()
+        masks = {
+            k: v for k, v in self._invalid[entity].items() if k in identities and k in selected
+        }
+        select_expr = ", ".join(
+            f'"{c.replace(chr(34), chr(34) * 2)}"' for c in [*selected, *masks.values()]
         )
         cap = max(1, int(max_rows)) if max_rows is not None else None
         yielded = 0
@@ -1165,6 +1210,14 @@ class FileUploadConnector:
 
             if tbl.num_rows == 0:
                 break
+            if masks:
+                metadata = {
+                    b"gtadx.invalid." + k.encode(): (
+                        tbl[v].combine_chunks().buffers()[1].to_pybytes()
+                    )
+                    for k, v in masks.items()
+                }
+                tbl = tbl.select(selected).replace_schema_metadata(metadata)
             yield tbl
             yielded += tbl.num_rows
             if cap is not None and yielded >= cap:
@@ -1185,7 +1238,8 @@ class FileUploadConnector:
                     f'SELECT * FROM "{duck_table}" LIMIT ?',
                     params=[max(1, limit)],
                 ).to_arrow_table()
-                return tbl.to_pylist()
+                visible = [f.name for f in self._catalog.entities[entity].fields]
+                return tbl.select(visible).to_pylist()
             finally:
                 con.close()
 

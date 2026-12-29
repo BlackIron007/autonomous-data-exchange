@@ -1,4 +1,4 @@
-"""Run with uv run python tests/unit/benchmark_relationships.py [child count] [source chunk]."""
+"""Run with uv run python tests/unit/benchmark_relationships.py [count] [chunk] [--no-trace]."""
 
 import asyncio
 import os
@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from test_standard_relationships import Destination, mapping, run, setup
 
 from gtadx.connectors.sql import SQLConnector
+from gtadx.engine import runner
 from gtadx.engine.state import StateStore
 from gtadx.hitl.gates import RunState
 
@@ -77,12 +78,15 @@ async def benchmark(root, count, chunk):
             reads += 1
 
     store.conn.set_trace_callback(count_reads)
-    tracemalloc.start()
+    trace = "--no-trace" not in sys.argv
+    if trace:
+        tracemalloc.start()
     start = time.perf_counter()
     result = await run(root, dst, spec, source=source, store=store)
     elapsed = time.perf_counter() - start
-    peak = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop()
+    peak = f"{tracemalloc.get_traced_memory()[1] / 2**20:.1f} MiB" if trace else "untraced"
+    if trace:
+        tracemalloc.stop()
     assert result.state == RunState.COMPLETED
     assert dst.read("""SELECT COUNT(*) FROM C JOIN P ON C.p=P.id
         AND C.alt=P.id AND C.also=P.id JOIN Q ON Q.id=C.q
@@ -91,11 +95,12 @@ async def benchmark(root, count, chunk):
     source._engine.dispose()
     print(
         f"{count=} {chunk=} {elapsed=:.3f}s {(count + 500) / elapsed:.1f} rows/s "
-        f"{peak / 2**20:.1f} MiB {reads=} {dst.calls=}"
+        f"{peak} {reads=} {dst.calls=} verified={count}"
     )
 
 
 if __name__ == "__main__":
+    print(runner.__file__, SQLConnector.__module__, sys.modules[SQLConnector.__module__].__file__)
     with TemporaryDirectory() as folder:
         count = int(sys.argv[1]) if len(sys.argv) > 1 else 10001
         chunk = int(sys.argv[2]) if len(sys.argv) > 2 else 10000

@@ -586,13 +586,20 @@ async def test_sparse_http_source(root, protocol, monkeypatch):
     spec = simple(root, nullable="DEFAULT 7")
     dst = Destination(root)
     catalog = await SQLConnector(f"sqlite:///{root / 'src.db'}").discover_schema()
+    source = http_source(
+        protocol, monkeypatch, catalog, [{"id": "89", "uid": "8", "code": "right"}],
+        [{"id": "a"}, {"id": "b", "ref": None}, {"id": "c", "ref": "89"}],
+    )
+    async with aclosing(source):
+        result = await run(root, dst, spec, source=source)
+    assert result.state == RunState.COMPLETED
+    assert dst.read("SELECT * FROM C ORDER BY id") == [("a", 7), ("b", None), ("c", 8)]
+    assert len([e for e, _ in dst.calls if e == "C"]) == 3
 
+
+def http_source(protocol, monkeypatch, catalog, parents, children):
     def handle(request):
-        rows = (
-            [{"id": "89", "uid": "8", "code": "right"}]
-            if request.url.path == "/P"
-            else [{"id": "a"}, {"id": "b", "ref": None}, {"id": "c", "ref": "89"}]
-        )
+        rows = parents if request.url.path == "/P" else children
         return httpx.Response(200, json=rows)
 
     transport = httpx.MockTransport(handle)
@@ -620,11 +627,7 @@ default_entity:
             inner_transport=transport,
         )
         source.seed_catalog(catalog)
-    async with aclosing(source):
-        result = await run(root, dst, spec, source=source)
-    assert result.state == RunState.COMPLETED
-    assert dst.read("SELECT * FROM C ORDER BY id") == [("a", 7), ("b", None), ("c", 8)]
-    assert len([e for e, _ in dst.calls if e == "C"]) == 3
+    return source
 
 
 async def test_different_arrow_types_in_source_batches(root):

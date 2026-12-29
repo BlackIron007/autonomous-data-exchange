@@ -1130,6 +1130,9 @@ class StateStore:
         self, run_id: str, entity: str, field: str, pairs: list[tuple[Any, Any]],
     ) -> None:
         """Keep the source namespace across stage cleanup, without storing alternate values."""
+        # A missing owner is ambiguous even when a second row has a valid key.
+        # Dropping just the ownerless pair would make that row unique at Gate 4.
+        unowned = {alt for pk, alt in pairs if pk is None}
         with self._lock, self.conn:
             self.conn.execute(
                 "DELETE FROM repair_alternates WHERE run_id=? AND entity=? AND field=?",
@@ -1138,7 +1141,7 @@ class StateStore:
             self.conn.executemany(
                 "INSERT OR IGNORE INTO repair_alternates VALUES (?,?,?,?,?)",
                 ((run_id, entity, field, compute_artifact_hash([str(alt)]), str(pk))
-                 for pk, alt in pairs if pk is not None and alt is not None),
+                 for pk, alt in pairs if alt is not None and alt not in unowned),
             )
 
     def repair_alternates(self, run_id: str) -> list[tuple[str, str, str, str]]:

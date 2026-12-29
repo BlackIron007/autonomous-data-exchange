@@ -315,13 +315,15 @@ class DuckDBTransformer:
         target_schema: EntitySchema,
         parent_sort_field: str | None = None,
         presence: dict[str, tuple[str, str]] | None = None,
+        preserve: frozenset[str] | None = None,
     ) -> pa.Table:
         """Apply field mappings, drop read-only auto-numbers, dedup on match_keys, and sort."""
         if source_table.num_rows == 0:
             return source_table
 
         source_table, _ = standardize_table_for_mapping(
-            source_table, mapping=mapping, target_schema=target_schema
+            source_table, mapping=mapping, target_schema=target_schema,
+            preserve=preserve or {source_pk},
         )
 
         auto_readonly = {

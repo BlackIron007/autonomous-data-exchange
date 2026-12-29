@@ -117,6 +117,7 @@ class ParityReconciler:
         raw_source_counts: dict[str, int],
         merged_duplicate_counts: dict[str, int],
         quarantined_or_blocked_counts: dict[str, int],
+        identity_issues: dict[str, str] | None = None,
         excluded_by_rule_counts: dict[str, int] | None = None,
         expected_numeric_sums: dict[str, dict[str, float]] | None = None,
         ledger: HITLLedger,
@@ -232,6 +233,9 @@ class ParityReconciler:
 
                 notes: list[str] = []
                 passed = True
+                if identity_issues and src_name in identity_issues:
+                    notes.append(identity_issues[src_name])
+                    passed = False
 
                 if expected_rows != actual_rows:
                     passed = False

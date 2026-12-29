@@ -2,12 +2,49 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType
+from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, identity_converter
+
+# Bind the mapping for one async extraction without mutating shared connectors or
+# changing the read_batches protocol for third-party Arrow producers.
+source_identities: ContextVar[frozenset[str] | None] = ContextVar("source_identities", default=None)
+
+
+@contextmanager
+def identity_scope(names: frozenset[str]) -> Iterator[None]:
+    token = source_identities.set(names)
+    try:
+        yield
+    finally:
+        source_identities.reset(token)
+
+
+_INT = FieldSchema(name="integer", field_type=FieldType.INT64)
+_parse_integer = identity_converter(_INT, _INT)
+assert _parse_integer is not None
+
+
+def source_scalar(value: Any, dtype: pa.DataType) -> str | int | None:
+    """None for unsupported non-null values. Never stringify arbitrary objects."""
+    if type(value) is int and -(1 << 63) <= value < (1 << 63):
+        if dtype == pa.int64():
+            return value
+        if dtype == pa.string():
+            return str(value)
+    if type(value) is str:
+        if dtype == pa.string():
+            return value
+        if dtype == pa.int64():
+            return _parse_integer(value)
+    return None
+
 
 _FIELD_TYPE_TO_ARROW: dict[FieldType, pa.DataType] = {
     FieldType.STRING: pa.string(),
@@ -45,28 +82,58 @@ def arrow_to_field_type(arrow_type: pa.DataType) -> FieldType:
 
 def entity_to_arrow_schema(entity: EntitySchema) -> pa.Schema:
     """Build a pyarrow.Schema from a Canonical EntitySchema."""
+    keys = source_identities.get()
+    if keys is None:
+        keys = frozenset([entity.primary_key, *(fk.source_field for fk in entity.foreign_keys)])
     fields = [
         pa.field(
             f.name,
             field_type_to_arrow(f.field_type),
             nullable=f.nullable,
+            metadata={b"gtadx.identity": b"1"} if f.name in keys else None,
         )
         for f in entity.fields
     ]
     return pa.schema(fields)
 
 
-def source_records(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    """Keep omission distinct from explicit null without adding user-visible columns."""
-    table = pa.Table.from_pylist(rows, schema=schema)
+def source_records(
+    rows: list[dict[str, Any]],
+    schema: pa.Schema,
+    *,
+    decode: Callable[[str, Any], Any] | None = None,
+) -> pa.Table:
+    """Validate before Arrow or protocol coercion. Bitmaps belong to this exact batch."""
     masks = {}
-    for name, column in zip(schema.names, table.columns, strict=True):
+    arrays = []
+    for field in schema:
+        name = field.name
+        values = [row.get(name) for row in rows]
+        if (field.metadata or {}).get(b"gtadx.identity"):
+            invalid = None
+            text = pa.types.is_string(field.type)
+            for i, raw in enumerate(values):
+                if raw is None or (text and type(raw) is str):
+                    continue
+                values[i] = source_scalar(raw, field.type)
+                if values[i] is None:
+                    if invalid is None:
+                        invalid = [False] * len(rows)
+                    invalid[i] = True
+            if invalid:
+                masks[b"gtadx.invalid." + name.encode()] = (
+                    pa.array(invalid).buffers()[1].to_pybytes()
+                )
+        elif decode:
+            values = [decode(name, v) for v in values]
+        column = pa.array(values, type=field.type)
+        arrays.append(column)
         if column.null_count and any(name not in row for row in rows):
             supplied = pa.array([name in row for row in rows], type=pa.bool_())
             masks[b"gtadx.present." + name.encode()] = supplied.buffers()[1].to_pybytes()
-    if masks:
-        return table.replace_schema_metadata({**(schema.metadata or {}), **masks})
-    return table
+    return pa.Table.from_arrays(
+        arrays, schema=schema.with_metadata({**(schema.metadata or {}), **masks})
+    )
 
 
 def source_presence(table: pa.Table, name: str) -> pa.Array:

@@ -49,7 +49,7 @@ from gtadx.connectors.http_resilience import (
 )
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.connectors.yaml_receipts import receipt_paths
-from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records, source_scalar
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -1015,6 +1015,9 @@ class YAMLSpecConnector:
         cap = max(1, int(max_rows)) if max_rows is not None else None
         path = read_op.path.format(entity=entity)
 
+        def decode(column: str, value: Any) -> Any:
+            return _coerce_arrow_value(value, field_types.get(column, FieldType.STRING))
+
         def _build_query_str(field_list: list[str], extra_where: str | None = None) -> str:
             assert read_op.query_template is not None
             q = read_op.query_template.format(entity=entity, fields=", ".join(field_list))
@@ -1081,18 +1084,10 @@ class YAMLSpecConnector:
                 if records:
                     if cap is not None:
                         records = records[: max(0, cap - yielded)]
-                    cols = list(arrow_schema.names)
-                    norm = [
-                        {
-                            c: _coerce_arrow_value(r.get(c), field_types.get(c, FieldType.STRING))
-                            for c in cols if c in r
-                        }
-                        for r in records
-                        if isinstance(r, dict)
-                    ]
-                    for i in range(0, len(norm), batch_size):
-                        yield source_records(norm[i : i + batch_size], schema=arrow_schema)
-                    yielded += len(norm)
+                    rows = [r for r in records if isinstance(r, dict)]
+                    for i in range(0, len(rows), batch_size):
+                        yield source_records(rows[i : i + batch_size], arrow_schema, decode=decode)
+                    yielded += len(rows)
                 if cap is not None and yielded >= cap:
                     break
                 next_url = (
@@ -1112,7 +1107,9 @@ class YAMLSpecConnector:
         # Wide-object chunked read (>5,500 chars): execute field chunks cleanly and merge by PK
         merged_order: list[str] = []
         merged_by_pk: dict[str, dict[str, Any]] = {}
+        pk_type = arrow_schema.field(pk_name).type
         for chunk_idx, chunk_cols in enumerate(chunks):
+            seen: set[str] = set()
             extra_where: str | None = None
             if chunk_idx > 0 and merged_order and len(merged_order) <= 100:
                 escaped = ", ".join(
@@ -1146,16 +1143,17 @@ class YAMLSpecConnector:
                 if records:
                     if cap is not None:
                         records = records[: max(0, cap - chunk_yielded)]
-                    for row_i, rec in enumerate(records):
+                    for rec in records:
                         if not isinstance(rec, dict):
                             continue
-                        raw_pk = rec.get(pk_name)
-                        pk_key = (
-                            str(raw_pk)
-                            if raw_pk is not None and str(raw_pk) != ""
-                            else f"__idx_{chunk_yielded + row_i}"
-                        )
+                        raw_pk = source_scalar(rec.get(pk_name), pk_type)
+                        if raw_pk is None or not str(raw_pk).strip() or str(raw_pk) in seen:
+                            raise ValueError("Wide read requires unique scalar primary identities")
+                        pk_key = str(raw_pk)
+                        seen.add(pk_key)
                         if pk_key not in merged_by_pk:
+                            if chunk_idx:
+                                raise ValueError("Wide read primary identities changed")
                             merged_by_pk[pk_key] = {}
                             merged_order.append(pk_key)
                         merged_by_pk[pk_key].update(rec)
@@ -1175,18 +1173,12 @@ class YAMLSpecConnector:
                 if not cursor:
                     break
 
-        cols = list(arrow_schema.names)
-        merged_norm = [
-            {
-                c: _coerce_arrow_value(
-                    merged_by_pk[pk_k].get(c), field_types.get(c, FieldType.STRING)
-                )
-                for c in cols if c in merged_by_pk[pk_k]
-            }
-            for pk_k in merged_order
-        ]
-        for i in range(0, len(merged_norm), batch_size):
-            yield source_records(merged_norm[i : i + batch_size], schema=arrow_schema)
+            if seen != merged_by_pk.keys():
+                raise ValueError("Wide read primary identities changed")
+
+        for i in range(0, len(merged_order), batch_size):
+            rows = [merged_by_pk[key] for key in merged_order[i : i + batch_size]]
+            yield source_records(rows, arrow_schema, decode=decode)
 
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
         """Verify how many of this run's target_ids exist in destination in bounded chunks."""

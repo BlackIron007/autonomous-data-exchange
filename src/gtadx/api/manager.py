@@ -121,6 +121,7 @@ from gtadx.engine.self_heal import (
     classify_quarantine_error,
     humanize_quarantine_error,
 )
+from gtadx.engine.source_identity import ISSUE, compile_identities
 from gtadx.engine.sql_probe import humanize_sql_validation_error
 from gtadx.engine.state import RecordStatus, StateStore
 from gtadx.engine.transform import (
@@ -3017,6 +3018,7 @@ class ControlPlaneManager:
         source_catalog = await self.get_catalog(source_conn_id, session_id=run_sid)
         target_catalog = await self.get_catalog(target_conn_id, session_id=run_sid)
         raw_samples_by_source: dict[str, pa.Table | None] = {}
+        identities = compile_identities(mapping, source_catalog, target_catalog)
         stage_db_path = get_run_stage_db_path(run_id, self.settings)
         if not stage_db_path.exists():
             for em in mapping.entities:
@@ -3074,12 +3076,16 @@ class ControlPlaneManager:
 
                     raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
                     loc_raw[src_name] = raw_tbl.num_rows
+                    protected = set(identities[src_name].names)
+                    if ISSUE in raw_tbl.column_names:
+                        raw_tbl = raw_tbl.filter(raw_tbl[ISSUE].is_null()).drop([ISSUE])
                     if tgt_schema is not None:
                         raw_tbl, ent_clean = standardize_table_for_mapping(
                             raw_tbl,
                             mapping=em,
                             target_schema=tgt_schema,
                             source_schema=src_schema,
+                            preserve=protected,
                         )
                         for k, v in ent_clean.items():
                             loc_clean[k] = loc_clean.get(k, 0) + v
@@ -3103,6 +3109,7 @@ class ControlPlaneManager:
                         raw_tbl,
                         semantic_hints=hints,
                         match_columns=fuzzy_fields or None,
+                        preserve=protected,
                     )
                     dedup = self.runner.deduplicator.deduplicate(
                         entity=src_name,
@@ -3801,6 +3808,7 @@ class ControlPlaneManager:
                         ).fetchall()
                     }
                     # Rebuild clean_{idx} from raw_{idx} if skip_rows added rules
+                    identities = compile_identities(mapping, source_catalog, target_catalog)
                     for idx, r_em in enumerate(mapping.entities, start=1):
                         if r_em.source_entity not in rules_changed_sources:
                             continue
@@ -3809,9 +3817,13 @@ class ControlPlaneManager:
                         if raw_tbl_name not in tbls:
                             continue
                         src_sch = source_catalog.entities[r_em.source_entity]
+                        protected = set(identities[r_em.source_entity].names)
                         tgt_sch = target_catalog.entities.get(r_em.target_entity)
                         raw_tbl = pad_missing_source_fields(
-                            scon.sql(f'SELECT * FROM "{raw_tbl_name}"').to_arrow_table(),
+                            scon.sql(
+                                f'SELECT * EXCLUDE ({ISSUE}) FROM "{raw_tbl_name}" '
+                                f'WHERE {ISSUE} IS NULL'
+                            ).to_arrow_table(),
                             src_sch,
                         )
                         excl_cnt = 0
@@ -3821,6 +3833,7 @@ class ControlPlaneManager:
                                 mapping=r_em,
                                 target_schema=tgt_sch,
                                 source_schema=src_sch,
+                                preserve=protected,
                             )
                         if r_em.business_rules:
                             r_specs = [
@@ -3841,6 +3854,7 @@ class ControlPlaneManager:
                             raw_tbl,
                             semantic_hints=hints,
                             match_columns=fuzzy_fields or None,
+                            preserve=protected,
                         )
                         scon.register("_m76_qf_norm", cleansed)
                         try:

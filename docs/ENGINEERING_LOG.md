@@ -1,5 +1,39 @@
 # GT-ADX engineering log
 
+## 2026-12-28 | M8.1 Slice 3C.4 Corrective | Source identity preservation
+
+Before editing, clean main, origin/main and live GitHub main matched `02c000b6447e44ef9127e57ee76cea9097a3a8a2`. The first production-runner regression set returned 16 failures and 6 passes before production edits. It used Arrow, disk-backed DuckDB, SQLAlchemy, a reopened SQLite ledger, an independent FK-enforcing SQLite destination and isolated transports.
+
+| Probe | Baseline observation | Corrected evidence |
+| --- | --- | --- |
+| SQLite source INTEGER affinity | Source storage classes integer 7 and real 7.9 joined A and B respectively. The typed Arrow reader reduced 7.9 to 7. Both C rows joined A, both D rows executed, both FK checks were clear and reconciliation and restart accepted the result. | P published 7 to A and 7.9 to B. Only good joined A and only dg joined good. Both FK checks stayed clear. The fraction and df stayed blocked across restart. |
+| Integer-declared HTTP references | OpenAPI and YAML dispatched 7.9 and 7.1 as 7 and ?7.9 as ?7. YAML mapped true to 1, 007 to 7 and oops to null. Mixed inputs could also fail the whole read. | Fractional numbers, booleans, noncanonical numeric text, malformed and empty text, signed overflow and containers held locally. Canonical zero, 7, null and an omitted field stored C, A, null and the server default A respectively. GraphQL, OData and an in-memory MCP session also covered mapping-only references. |
+| Mixed Arrow | With integer first, DuckDB mapped 7.9 and decimal 7.9 to 8 and true to 1. Reverse order lost the valid sibling. | Both orders retained 7 and held the unsupported row. Empty and null-first batches, mixed widths, both INT64 bounds and distinct text 007 retained their outcomes. An approved arithmetic expression produced identical results with source chunks of 1, 2 and 10,000. |
+| Parent ownership | Fractional primary and alternate values could authorize children keyed by 7. | The valid parent and child survived. No fabricated primary, lineage or alternate owner appeared. An ownerless alternate stayed ambiguous at Gate 4. |
+
+Under `src/gtadx`, `schema/arrow_codec.py` and `connectors/{sql,yaml_spec,odata,file_upload}.py` preserve invalidity separately from omission. OpenAPI, GraphQL and MCP already call the shared codec. `engine/source_identity.py` compiles the protected fields and validates Arrow producers. `engine/runner.py` versions raw and clean reuse and excludes invalid inputs before hygiene. `engine/transform.py`, `hygiene/normalize.py` and `api/manager.py` preserve protected inputs during projection and readiness rebuilds. `engine/state.py` keeps ownerless matches from becoming unique in stored alternate evidence. `engine/reconcile.py` records the hold independently of count parity.
+
+The SQL run retained four verified intents, crosswalks and creation receipts. No held row acquired a write or delete right. Reopening, proposing and approving Gate 4 added no dispatch. Undo removed exactly the verified creations. An incompatible stage forced re-extraction. A separate fixture with an already published wrong join disputed the prior intent, withheld the parent key and stopped Undo without altering the destination. Correction of historical effects remains an operator decision.
+
+**Performance measurements**
+
+Use `uv run python tests/unit/benchmark_relationships.py` with each argument pair below. Append `--no-trace` for the last measurement. Three consecutive baseline/corrective pairs per configuration used the same harness and local environment. Fresh processes printed the runner and SQL module paths under an exported baseline src or the working tree src. Each timed migration and reconciliation included 500 parents. The harness asserted completion and every expected four-reference child join after timing. SQLite statement tracing counts SELECT and WITH reads against the publication, record, lineage, intent and compensation tables. Traced peaks exclude native DuckDB and Arrow memory.
+
+| Children / chunk | Baseline seconds (three runs) | Corrected seconds (three runs) | Median seconds before / after | Median rows/s before / after | Peak MiB both | Reads both | Dispatches both |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,000 / 1,000 | 1.548, 1.572, 1.539 | 1.701, 1.552, 1.555 | 1.548 / 1.555 | 969.0 / 964.7 | 4.2 | 39 | 3 |
+| 10,001 / 1,000 | 8.891, 8.680, 9.046 | 8.795, 8.788, 8.808 | 8.891 / 8.795 | 1,181.1 / 1,194.0 | 32.2 | 52 | 4 |
+| 10,001 / 10,000 | 8.739, 8.570, 8.589 | 8.808, 8.538, 8.592 | 8.589 / 8.592 | 1,222.6 / 1,222.1 | 32.2 | 52 | 4 |
+| 10,001 / 10,000 untraced | 2.696, 2.623, 2.640 | 2.722, 2.654, 2.640 | 2.640 / 2.654 | 3,978.3 / 3,956.4 | off | 52 | 4 |
+
+All 24 paired processes exited 0. Each sent 250 P and 250 Q in one batch each, followed by either 1,000 C or 10,000 C and one C. The local medians varied by about one percent or less. Python tracing materially increases elapsed time. The harness measures valid SQL rows and ledger reads, without modeling remote latency, large invalid populations or native peak memory. Parent indexes still scale with the referenced namespaces. Upload loss flags require additional local storage. The implementation adds no remote inference pass, per-row lookup or service.
+
+**Verification and limits**
+
+The regressions in `tests/unit/test_source_identity.py` share the isolated HTTP and SQLite helpers in `test_standard_relationships.py`. A focused relationship, graph, cycle and repair run passed 280 tests. The final focused source, file, namespace and scale run passed 53 tests. Both exited 0. The full backend suite passed 1,024 tests in 400.33 seconds with exit 0. The working and staged whitespace checks passed. The frontend typecheck, 41 tests and production build exited 0. Vitest reported jsdom navigation and React act warnings. Ruff passed with exit 0.
+
+FRD v3.31 and the architecture describe the contract. The v3.30 archive matches baseline blob `56eacc796cb33c970c3e6d62a70881aebe6f1561`. No deployment or topology changes were needed. Only exact signed integers and text are supported identities. Third-party producers must preserve the original representation and row-aligned metadata. Data changed by the source system, driver or a custom producer before that boundary cannot be reconstructed. Wide reads with inconsistent or unidentifiable membership require a fresh source read. Missing historical evidence, unavailable source data and disputed writes require review. The existing single-owner and retained-ledger requirements remain.
+
 ## 2026-12-28 | M8.1 Slice 3C.4 | Standard relationships
 
 Clean main, origin/main and live main matched `b6c9523224d04c60cfe30f77c9181604fa6a04e8`. Before production changes, the first SQL assertions in `tests/unit/test_standard_relationships.py` produced 28 failures and 8 passes. The expanded suite produced 50 failures and 31 passes. These runs used the real runner, staged DuckDB, persistent state, isolated HTTP transports and a separate SQLite destination with foreign keys enabled.

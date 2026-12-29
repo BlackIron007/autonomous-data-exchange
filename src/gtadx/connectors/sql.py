@@ -22,7 +22,7 @@ from gtadx.connectors.base import (
     filter_writable_batch_columns,
     uncertain_write,
 )
-from gtadx.schema.arrow_codec import entity_to_arrow_schema
+from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -241,7 +241,7 @@ class SQLConnector:
                 if not chunk:
                     break
                 rows = [dict(r) for r in chunk]
-                yield pa.Table.from_pylist(rows, schema=arrow_schema)
+                yield source_records(rows, arrow_schema)
                 yielded += len(rows)
                 if cap is not None and yielded >= cap:
                     break

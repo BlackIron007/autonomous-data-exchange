@@ -1,0 +1,180 @@
+"""Compile source namespaces once and isolate unsafe rows before staging and hygiene."""
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from gtadx.engine.state import RecordStatus, StateStore
+from gtadx.schema.arrow_codec import field_type_to_arrow, source_scalar
+from gtadx.schema.ir import FieldType, MappingSpec, SchemaCatalog
+
+ISSUE = "__gtadx_invalid_identity"
+
+
+@dataclass(frozen=True)
+class SourceIdentities:
+    primary: str
+    types: dict[str, FieldType]
+    labels: dict[str, str]
+    required_text: set[str]
+
+    @property
+    def names(self) -> frozenset[str]:
+        return frozenset(self.types)
+
+    def prepare(self, table: pa.Table) -> pa.Table:
+        """Consume invalidity before padding. Use one fixed physical type per identity."""
+        if any(c.lower() == ISSUE for c in table.column_names):
+            raise ValueError("Reserved source identity column")
+        issue = pa.nulls(table.num_rows, pa.string())
+        metadata = table.schema.metadata or {}
+        for name, kind in self.types.items():
+            dtype = field_type_to_arrow(kind)
+            index = table.schema.get_field_index(name)
+            if index < 0:
+                column = pa.nulls(table.num_rows, dtype)
+                table = table.append_column(name, column)
+                index = table.num_columns - 1
+            else:
+                column = table.column(index)
+            mask = metadata.get(b"gtadx.invalid." + name.encode())
+            invalid = None
+            if mask is not None:
+                invalid = pa.Array.from_buffers(
+                    pa.bool_(), table.num_rows, [None, pa.py_buffer(mask)]
+                )
+            if column.type != dtype or kind not in (FieldType.STRING, FieldType.INT64):
+                # Third-party Arrow batches can change physical type on every read.
+                # Do not let even a "safe" Arrow cast reinterpret bool or decimal.
+                if kind not in (FieldType.STRING, FieldType.INT64) or pa.types.is_null(column.type):
+                    normalized = pa.nulls(table.num_rows, dtype)
+                elif pa.types.is_signed_integer(column.type):
+                    normalized = pc.cast(column, dtype)
+                elif (
+                    pa.types.is_string(column.type)
+                    or pa.types.is_large_string(column.type)
+                    or pa.types.is_unsigned_integer(column.type)
+                    or pa.types.is_dictionary(column.type)
+                ):
+                    normalized = pa.array(
+                        [source_scalar(v, dtype) for v in column.to_pylist()], type=dtype
+                    )
+                else:
+                    normalized = pa.nulls(table.num_rows, dtype)
+                lost = pc.and_(pc.is_valid(column), pc.is_null(normalized))
+                invalid = lost if invalid is None else pc.or_(invalid, lost)
+                column = normalized
+                table = table.set_column(index, name, column)
+            if kind == FieldType.STRING and name in self.required_text:
+                blank = pc.fill_null(pc.equal(pc.utf8_trim_whitespace(column), ""), False)
+                invalid = blank if invalid is None else pc.or_(invalid, blank)
+            if name == self.primary:
+                missing = pc.is_null(column)
+                invalid = missing if invalid is None else pc.or_(invalid, missing)
+            if invalid is not None and pc.any(invalid).as_py():
+                issue = pc.if_else(invalid, name, issue)
+                # No unsafe primary or alternate may own an index entry.
+                table = table.set_column(index, name, pc.if_else(invalid, None, column))
+        return table.append_column(ISSUE, issue)
+
+
+def compile_identities(
+    mapping: MappingSpec,
+    source: SchemaCatalog,
+    target: SchemaCatalog,
+) -> dict[str, SourceIdentities]:
+    """Include inputs identified only by the receiver and alternates declared by children."""
+    plans = {}
+    for em in mapping.entities:
+        src = source.entities[em.source_entity]
+        dst = target.entities[em.target_entity]
+        labels = {src.primary_key: f"{src.name}.{src.primary_key} (source primary key)"}
+        required = {src.primary_key}
+        for child in mapping.entities:
+            for edge in source.entities[child.source_entity].foreign_keys:
+                if edge.target_entity == src.name and edge.target_field != src.primary_key:
+                    labels[edge.target_field] = (
+                        f"{src.name}.{edge.target_field} referenced by "
+                        f"{edge.source_entity}.{edge.source_field}"
+                    )
+                    required.add(edge.target_field)
+        receivers = {
+            fk.source_field: f"{dst.name}.{fk.source_field} referencing "
+            f"{fk.target_entity}.{fk.target_field}"
+            for fk in dst.foreign_keys
+        }
+        for fm in em.field_mappings:
+            field = fm.target_field
+            if fm.mapping_kind == "constant" or (
+                field not in receivers and field not in (dst.primary_key, dst.external_id_field)
+            ):
+                continue
+            inputs = set(fm.effective_source_fields())
+            if fm.transform_sql:
+                # Expressions can refer to fields outside the explicit source list.
+                for f in src.fields:
+                    if re.search(
+                        r"(?<!\w)" + re.escape(f.name) + r"(?!\w)", fm.transform_sql, re.I
+                    ):
+                        inputs.add(f.name)
+            for name in inputs:
+                label = receivers.get(field, f"{dst.name}.{field}")
+                labels.setdefault(name, f"{src.name}.{name} mapped to {label}")
+                # Plain text (including empty) reaches resolve_insert unchanged so
+                # Gate 4 keeps the original mapped payload. Reject blanks earlier
+                # if a transform could turn them into a null or default.
+                if field in receivers and (
+                    fm.default_if_empty
+                    or fm.transform_sql
+                    or fm.mapping_kind != "direct"
+                    or em.business_rules
+                ):
+                    required.add(name)
+        types = {f.name: f.field_type for f in src.fields if f.name in labels}
+        types.setdefault(src.primary_key, FieldType.STRING)
+        plans[src.name] = SourceIdentities(src.primary_key, types, labels, required)
+    return plans
+
+
+def hold_invalid_rows(
+    con: Any,
+    raw: str,
+    plan: SourceIdentities,
+    state: StateStore,
+    run_id: str,
+    entity: str,
+) -> tuple[int, int]:
+    """Persist only safely addressable holds. Empty payloads cannot authorize Gate 4 replay."""
+    pk = plan.primary.replace('"', '""')
+    cursor = con.execute(f'SELECT "{pk}", {ISSUE} FROM "{raw}" WHERE {ISSUE} IS NOT NULL')
+    count = anonymous = 0
+    prior = None
+    while rows := cursor.fetchmany(10_000):
+        if prior is None:
+            prior = state.get_record_statuses_map(run_id, entity)
+        entries = []
+        for sid, field in rows:
+            count += 1
+            if sid is None:
+                anonymous += 1
+            elif prior.get(str(sid)) in (None, RecordStatus.BLOCKED_ON_PARENT):
+                entries.append(
+                    dict(
+                        run_id=run_id,
+                        entity=entity,
+                        source_id=str(sid),
+                        status=RecordStatus.BLOCKED_ON_PARENT,
+                        payload={},
+                        error_message=(
+                            f"Invalid source identity for {plan.labels[field]}. "
+                            f"Expected lossless {plan.types[field].value} input. "
+                            "Correct the source and extract again."
+                        ),
+                    )
+                )
+        if entries:
+            state.set_record_states_bulk(entries)
+    return count, anonymous
