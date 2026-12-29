@@ -301,6 +301,36 @@ The standard settlement and `StateStore.append_write_results` share the same cla
 
 The API and runner use the same preflight over pending entries. Each cycle patch needs a preceding creation for that run, entity, source and destination ID. Any unsafe entry blocks all patches and deletes. An attempted Undo persists `ROLLBACK_BLOCKED` with counts and recovery guidance. The report suppresses retry controls. For eligible runs the runner checkpoints confirmed chunks, stops at incomplete prerequisites and resumes outstanding work in dependency order. Repair and Undo share the manager's run lock.
 
+### Verified compensation and rollback outcomes
+
+Creation ownership answers whether the run may address a record. A separate receipt establishes what Undo achieved. The runner retains the source validation, intent, publication, repair and patch checks above, clears cyclic references, then deletes in reverse dependency order. Each incomplete wave stops all dependent waves.
+
+`CompensationReceipt` binds the entity, action, destination ID and exact set of fields being cleared. The adapter owns protocol interpretation. The shared dispatcher buffers native callbacks and checks receipts against the submitted membership and the returned success and failure sets. Omitted, duplicate, additional, overlapping or misaddressed results invalidate the chunk. A valid partition can retain independently verified siblings. A silent return or exception gives no positive evidence.
+
+| Evidence | Checkpoint and recovery |
+| --- | --- |
+| `VERIFIED` | The operation proved its required effect. Resolve the log entry and mark the source record compensated only for deletion. |
+| `ABSENT` | A trusted record-specific contract proves the requested key is absent. Resolve deletion only. |
+| `NOT_APPLIED` | A reliable refusal before execution leaves the operation pending and eligible for an explicit retry. |
+| `UNSUPPORTED` | No operation was dispatched. Check the binding, resource path or supported selector before retrying. |
+| `UNCERTAIN` or outstanding `DISPATCHING` | Keep the original entry applied. Block automatic Undo and blind replay. Inspect destination audit history and backups. |
+
+**Protocol evidence**
+
+* MCP requires a bound, registered tool and the same unique live schema hash. Validate arguments and declared structured output against pinned schemas locally with external reference retrieval disabled. Accept an exact `{"deletedId":"A"}` or `{"updated":{"id":"A","parent":null}}` for these example operations. Structured content and a single strict JSON text block must agree when both exist. Tool errors, argument echoes and ambiguous content cannot authorize a checkpoint.
+* GraphQL sends one mutation per selector. Delete selects `deletedId`. Update requests the addressed object ID and every cleared field. Include the configured error list when advertised. Require the exact operation and expected result, HTTP 200 and no application errors. Only explicit pre-execution validation or parse refusals without data can reopen. Duplicate members, null or partial results and unrelated IDs remain uncertain.
+* OpenAPI, OData and YAML require a supported operation on an addressed resource. An empty HTTP 204 on that operation is sufficient. A 200 representation must establish the delete or return the correct resource key and explicit nulls for every intended field. A generic 404 or 410, exception message, authorization failure or missing metadata proves no record absence.
+* YAML bulk deletion requires a strict array of uniquely identified outcomes covering the entire submission. Positions and aggregate status cannot supply missing evidence. Declare `absent_codes` or `refusal_codes` only for documented per-ID guarantees. Empty 405 permits the declared individual operation. No verification GET is required for trustworthy receipts.
+* SQL checks exact canonical keys in bounded groups and reads back the deletion or null postcondition within the transaction. Release evidence only after commit. A missing patch target is unresolved. File export checks the internal key, staged table and all requested columns.
+
+**Durability and cost**
+
+The dispatcher limits each registration to one connector chunk. SQL supports 500 keys, declarative batches at most 200, OpenAPI and OData 100, and the shared fallback defaults to 200 with eight concurrent operations. Smaller configured limits apply. Before dispatch, SQLite compares the pending entries and stores `undo_evidence=DISPATCHING` plus an `undo_binding` digest over log identity, run, sequence, action, source, destination, patch fields and evidence. No remote call holds a ledger transaction. Settlement checks the dispatch again and commits the new evidence, binding, compensation statuses and record updates together. A failed settlement retains the original dispatch. Final preflight checks every requirement before completion.
+
+The additive columns and partial index require no external service. Two bulk transactions per chunk cover registration and settlement. Each includes a membership read and keyed updates. The current plan and summaries scale with the number of entries, while active requests and buffered acknowledgements are chunked. The engineering log records traced costs.
+
+Unbound historical compensation and detectable interrupted legacy attempts require review. The upgrade preserves recorded actions and statuses, and never reconstructs ownership or retries an old uncertain effect. Status reports and certificates withhold unverified completion. Previously exported reports, recorded events, discarded evidence and attempts with no durable trace cannot be repaired retroactively.
+
 Recovery still requires the correct destination and connector. The ledger cannot detect later key reuse, restore prior field values or make a remote commit and a local checkpoint atomic. Review external side effects and uncertain acknowledgements using the destination's audit history or backups.
 
 The intent ledger assumes a single active owner per run and retained SQLite storage. Losing the database or replacing an ephemeral volume loses its evidence. Earlier graph submissions without durable evidence cannot be reconstructed. A destination can omit relationship echoes or change values after acknowledging them. Existence checks alone cannot prove the intended join. A source that already discarded a field or normalized its spelling cannot supply that missing evidence later. Historical mutations without receipts cannot be verified retroactively. Inaccurate refusal or replay declarations, expired key retention and interrupted subrequests remain risks. Additional execution paths and a manual resolution interface are separate work.

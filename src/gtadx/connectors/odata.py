@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import secrets
@@ -20,19 +19,22 @@ from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     BatchAtomicFailureError,
     CompensateBatchResult,
+    CompensationEvidence,
+    CompensationReceipt,
     WriteEffect,
     WriteEvidence,
     WriteOperationResult,
     ambiguous_write_status,
     check_atomic_results,
+    compensate_singly,
+    compensation_request,
     conflicting_echo,
     destination_id,
     filter_writable_batch_columns,
     graph_relationships,
-    is_idempotent_absent_response,
-    is_idempotent_delete_error_code,
     uncertain_write,
 )
+from gtadx.connectors.http_receipts import compensation_response
 from gtadx.connectors.http_resilience import (
     DEFAULT_HTTP_WRITE,
     HTTPWritePolicy,
@@ -1059,32 +1061,9 @@ class ODataConnector:
                 resp = await send()
         return resp
 
-    async def _compensate_one(
-        self,
-        entity: str,
-        key_fields: list[str],
-        *,
-        action: Literal["delete", "patch_null"],
-        target_id: str,
-        patch_fields: dict[str, Any] | None = None,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        schema = self._catalog.entities[entity] if self._catalog else None
-        key_path = _format_odata_key_segment(target_id, key_fields, schema)
-        hdrs = dict(extra_headers or {})
-        if action == "patch_null" and patch_fields:
-            resp = await self._request(
-                "PATCH",
-                f"/{entity}({key_path})",
-                json=dict.fromkeys(patch_fields, None),
-                headers=hdrs,
-            )
-            if not is_idempotent_absent_response(resp.status_code, resp.text):
-                resp.raise_for_status()
-        elif action == "delete":
-            resp = await self._request("DELETE", f"/{entity}({key_path})", headers=hdrs)
-            if not is_idempotent_absent_response(resp.status_code, resp.text):
-                resp.raise_for_status()
+    @staticmethod
+    def compensation_chunk_size(entity: str, action: str) -> int:
+        return 100
 
     async def compensate_batch(
         self,
@@ -1096,58 +1075,46 @@ class ODataConnector:
         on_chunk_done: Callable[[list[str], dict[str, str]], None] | None = None,
         concurrency: int = 8,
     ) -> CompensateBatchResult:
-        """Delete/unpatch OData records with bounded concurrency and idempotent 404 handling."""
-        clean_ids = list(dict.fromkeys(str(i) for i in target_ids if str(i)))
-        if not clean_ids:
-            return CompensateBatchResult()
-
         catalog = self._catalog or await self.discover_schema()
-        key_fields = catalog.entities[entity].effective_key_fields()
-        extra_headers: dict[str, str] = {}
+        schema = catalog.entities[entity]
         csrf = await self._ensure_csrf_token()
-        if csrf:
-            extra_headers["x-csrf-token"] = csrf
+        headers = {"x-csrf-token": csrf} if csrf else {}
 
-        sem = asyncio.Semaphore(max(1, concurrency))
-        succeeded_ids: list[str] = []
-        failed_errors: dict[str, str] = {}
+        async def one(entity, *, action, target_id, patch_fields):
+            request = compensation_request(entity, action, target_id, patch_fields)
+            if (
+                (action == "delete" and not schema.supports_delete)
+                or (action == "patch_null" and not schema.supports_patch)
+                or request.fields.intersection(schema.effective_key_fields())
+            ):
+                return request.with_evidence(CompensationEvidence.UNSUPPORTED)
+            keys = schema.effective_key_fields()
+            if len(keys) != 1:
+                parts = [part.partition("=") for part in target_id.split("|")]
+                if [k for k, _, _ in parts] != keys or not all(v for _, _, v in parts):
+                    return request.with_evidence(CompensationEvidence.UNSUPPORTED)
+                segment = ",".join(
+                    f"{k}={_format_odata_key_segment(v, [k], schema)}" for k, _, v in parts
+                )
+            else:
+                segment = _format_odata_key_segment(target_id, keys, schema)
+            url = f"/{entity}({segment})"
+            if action == "patch_null":
+                response = await self._request(
+                    "PATCH", url, json=dict.fromkeys(request.fields), headers=headers,
+                    read_only=False,
+                )
+            else:
+                response = await self._request("DELETE", url, headers=headers, read_only=False)
+            return compensation_response(
+                request, response, schema.primary_key, (f.name for f in schema.fields),
+            )
 
-        async def _one(tid: str) -> tuple[str, str | None]:
-            async with sem:
-                try:
-                    await self._compensate_one(
-                        entity,
-                        key_fields,
-                        action=action,
-                        target_id=tid,
-                        patch_fields=(
-                            patch_fields_by_id.get(tid) if patch_fields_by_id else None
-                        ),
-                        extra_headers=extra_headers,
-                    )
-                    return tid, None
-                except Exception as exc:
-                    err_txt = str(exc)
-                    if is_idempotent_delete_error_code(err_txt):
-                        return tid, None
-                    return tid, err_txt
-
-        for start in range(0, len(clean_ids), 100):
-            slice_ids = clean_ids[start : start + 100]
-            outcomes = await asyncio.gather(*(_one(tid) for tid in slice_ids))
-            chunk_ok: list[str] = []
-            chunk_err: dict[str, str] = {}
-            for tid, err in outcomes:
-                if err is None:
-                    chunk_ok.append(tid)
-                    succeeded_ids.append(tid)
-                else:
-                    chunk_err[tid] = err
-                    failed_errors[tid] = err
-            if on_chunk_done is not None:
-                on_chunk_done(chunk_ok, chunk_err)
-
-        return CompensateBatchResult(succeeded_ids=succeeded_ids, failed_errors=failed_errors)
+        return await compensate_singly(
+            one, entity, action=action, target_ids=target_ids,
+            patch_fields_by_id=patch_fields_by_id,
+            on_chunk_done=on_chunk_done, concurrency=concurrency,
+        )
 
     async def compensate(
         self,
@@ -1157,33 +1124,13 @@ class ODataConnector:
         target_id: str | None = None,
         target_ids: list[str] | None = None,
         patch_fields: dict[str, Any] | None = None,
-    ) -> CompensateBatchResult | None:
-        if target_ids is not None:
-            return await self.compensate_batch(
-                entity,
-                action=action,
-                target_ids=target_ids,
-                patch_fields_by_id=(
-                    {str(tid): patch_fields for tid in target_ids} if patch_fields else None
-                ),
-            )
-        if target_id is None:
-            return None
-        catalog = self._catalog or await self.discover_schema()
-        key_fields = catalog.entities[entity].effective_key_fields()
-        extra_headers: dict[str, str] = {}
-        csrf = await self._ensure_csrf_token()
-        if csrf:
-            extra_headers["x-csrf-token"] = csrf
-        await self._compensate_one(
-            entity,
-            key_fields,
-            action=action,
-            target_id=target_id,
-            patch_fields=patch_fields,
-            extra_headers=extra_headers,
+    ) -> CompensateBatchResult | CompensationReceipt:
+        ids = target_ids if target_ids is not None else [target_id or ""]
+        result = await self.compensate_batch(
+            entity, action=action, target_ids=ids,
+            patch_fields_by_id=dict.fromkeys(ids, patch_fields) if patch_fields else None,
         )
-        return None
+        return result if target_ids is not None else result.receipts[0]
 
     async def aclose(self) -> None:
         await self._client.aclose()

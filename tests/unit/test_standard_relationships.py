@@ -507,6 +507,11 @@ async def test_echo(root, protocol, echo, monkeypatch):
             "https://example.com", allow_private_network=True, inner_transport=transport
         )
         target._catalog = catalog
+        target._entity_paths = {name: f"/{name}" for name in catalog.entities}
+        target._raw_spec = {"paths": {
+            f"/{name}/{{id}}": {"delete": {"responses": {"204": {}}}}
+            for name in catalog.entities
+        }}
 
         async def discover():
             return catalog

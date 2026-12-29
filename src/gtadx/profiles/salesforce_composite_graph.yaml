@@ -58,6 +58,7 @@ default_entity:
     method: DELETE
     path: /services/data/${api_version}/composite/sobjects
     ids_param: ids
+    absent_codes: [ENTITY_IS_DELETED]
     chunk_size: 200
     extra_params:
       allOrNone: "false"
@@ -108,6 +109,7 @@ entities:
       method: DELETE
       path: /services/data/${api_version}/composite/sobjects
       ids_param: ids
+      absent_codes: [ENTITY_IS_DELETED]
       chunk_size: 200
       extra_params:
         allOrNone: "false"
@@ -152,6 +154,7 @@ entities:
       method: DELETE
       path: /services/data/${api_version}/composite/sobjects
       ids_param: ids
+      absent_codes: [ENTITY_IS_DELETED]
       chunk_size: 200
       extra_params:
         allOrNone: "false"

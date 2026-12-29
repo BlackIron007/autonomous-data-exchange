@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from gtadx.api.app import create_control_plane_app
 from gtadx.api.manager import ControlPlaneManager
+from gtadx.connectors.base import CompensationEvidence, CompensationReceipt, compensation_request
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
@@ -542,6 +543,8 @@ async def test_yaml_batch_delete_500_ids_idempotent_and_chunk_checkpoint_resume(
     spec = YAMLConnectorSpec.model_validate(rendered)
     calls: list[httpx.Request] = []
     fail_second_batch = True
+    # This fixture guarantees refusal before execution for this exact code.
+    spec.entities["Account"].batch_delete.refusal_codes = frozenset({"SERVER_UNAVAILABLE"})
 
     def _handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
@@ -674,7 +677,7 @@ async def test_sql_odata_openapi_batch_rollback_and_idempotency(tmp_path) -> Non
     finally:
         sql_conn.close()
 
-    # 2. OData & OpenAPI bounded concurrent idempotent delete (404 + ENTITY_IS_DELETED)
+    # 2. Neither endpoint 404 nor an uncorrelated body proves record absence.
     odata_seen = 0
 
     def _odata_handler(request: httpx.Request) -> httpx.Response:
@@ -713,7 +716,7 @@ async def test_sql_odata_openapi_batch_rollback_and_idempotency(tmp_path) -> Non
             ores = await odata.compensate_batch(
                 "Items", action="delete", target_ids=["a", "b", "c", "d"]
             )
-            assert len(ores.succeeded_ids) == 4
+            assert ores.succeeded_ids == ["a", "d"] and set(ores.failed_errors) == {"b", "c"}
             assert odata_seen == 4
         finally:
             await odata.aclose()
@@ -769,7 +772,7 @@ async def test_sql_odata_openapi_batch_rollback_and_idempotency(tmp_path) -> Non
         )
         try:
             ares = await oa.compensate_batch("items", action="delete", target_ids=["x", "y"])
-            assert len(ares.succeeded_ids) == 2
+            assert ares.succeeded_ids == ["y"] and set(ares.failed_errors) == {"x"}
             assert openapi_seen == 2
         finally:
             await oa.aclose()
@@ -817,8 +820,11 @@ def test_background_rollback_endpoint_returns_202_and_completes() -> None:
 
         async def compensate(
             self, entity: str, *, action, target_id: str, patch_fields=None
-        ) -> None:
+        ) -> CompensationReceipt:
             deleted.append(f"{entity}:{target_id}")
+            return compensation_request(entity, action, target_id).with_evidence(
+                CompensationEvidence.VERIFIED
+            )
 
     from gtadx.api.models import ConnectionSummary
 

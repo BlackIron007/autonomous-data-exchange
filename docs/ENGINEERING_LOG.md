@@ -1,5 +1,57 @@
 # GT-ADX engineering log
 
+## 2026-12-29 | M8.1 Slice 4 | Verified compensation and rollback outcomes
+
+Clean main, origin/main and independently queried live main matched `9c3e505bc9cdc77788c5dae6890abcfa82c250bc`. The v3.34 archive matches the original FRD blob `1968eeb47f461679c19237771a51616170ecb565`. FRD v3.35 and the architecture guide describe the new evidence rules. Deployment settings and topology are unchanged.
+
+**Reproduction before production edits**
+
+No independent review file was present. `tests/unit/test_undo_receipts.py` used the production runner, a file-backed StateStore, pinned in-memory MCP sessions, isolated GraphQL HTTP and a separate SQLite database. The completed run had a CREATED entry for Item, source s, destination A. A initially referenced P. The ten core cases produced nine failures and one passing control. Four additional cycle tests failed. The combined run with `test_mcp_bridge.py` exited 1 with 13 failures and two passes.
+
+| Scenario | External calls in each isolated case | Baseline observation | Corrected observation |
+| --- | --- | --- | --- |
+| Missing MCP delete | Zero | A survived | Unsupported, A remains pending |
+| MCP tool error | One change tool call with ID A | A survived | Uncertain, A remains pending |
+| GraphQL application error, wrong deletedId B or endpoint 404 | One deleteItem request for A per case | A survived | All three uncertain, A remains pending |
+| GraphQL deletedId A | One deleteItem request for A | A removed | A removed and verified |
+| Missing MCP patch, tool error, GraphQL application error or endpoint 404 | Zero for missing binding, otherwise one tool or updateItem request with parent null | All four left A.parent=P and returned A in the success callback | All four leave A.parent=P and report A only as failed |
+
+All six original delete attempts returned ROLLED_BACK with one compensated entry and zero pending, even after reopening the ledger. Only the control legitimately achieved that outcome. Corrected failures retain one APPLIED entry and zero compensated through restart. The successful control retains one bound checkpoint and issues no further request.
+
+For the full cycle, the fixture registered and settled the forward patch with a digest and saved Item-before-Parent deletion order. The baseline reported three compensations in every negative case. Missing MCP issued zero calls, the bound MCP error issued two and both GraphQL failures issued updateItem, deleteItem, then deleteParent. All three entries now stay pending without any delete. Even a lost reply after the destination actually cleared parent leaves deletion blocked across restart. Both positive protocol controls clear the field, delete Item, then delete Parent and retain all three checkpoints.
+
+**Changes and recovery**
+
+* `connectors/base.py` binds compensation evidence to operation, entity, target and exact field names. The dispatcher validates membership and buffered callbacks before releasing each chunk. It no longer treats a normal return, exception text or HTTP status alone as general absence evidence.
+* `connectors/mcp.py` checks explicit bindings, unique live pins, local input and output schemas and consistent structured or strict text receipts. `pyproject.toml` and `uv.lock` declare the already locked JSON Schema and reference libraries directly. An empty registry prevents external schema lookups. `connectors/graphql.py` requests cleared fields and checks the exact mutation envelope, application errors and ID.
+* `connectors/http_receipts.py`, `openapi.py`, `odata.py` and `yaml_spec.py` verify addressed operations and strict bulk partitions. The bulk v2 and composite graph YAML profiles explicitly declare the record-specific deleted code. Only documented refusal evidence can release an attempted operation for retry. `sql.py` checks exact primary keys and postconditions before commit. `file_export.py` checks the staged table, key and complete patch field set.
+* `engine/state.py` registers the exact pending work in SQLite, checks the binding again and atomically settles log evidence and record status. `engine/runner.py` checkpoints independent results, gates all later waves on complete prerequisites and verifies final preflight. `api/manager.py` and `engine/certificate.py` withhold unverified historical completion. `Step4TransferReport.tsx` requires explicit Undo completion, shows review status and suppresses a misleading match label. Existing source evidence, publication and creation rules remain in force.
+* The new suite covers malformed and duplicate replies, callbacks, drift, SQL triggers, mixed results, refusal, process interruption, settlement failure and background and direct execution. `test_m8_0_sql_rules_and_rollback.py` and `test_undo_evidence.py` now use explicit proof and refusal contracts. `test_standard_relationships.py` and `test_repair_intent.py` declare the DELETE routes supplied by their mock OpenAPI handlers. Their ownership and destination assertions remain intact. `studio.test.tsx` checks blocked records and incomplete responses.
+
+In a separate process check, an exported baseline produced a false MCP completion and a second ledger represented a legacy partial attempt. Two fresh readers per case retained A with parent P, preserved the unbound COMPENSATED row for review and held the pending partial attempt as UNCERTAIN. A third writer exited deliberately with code 47 after the real SQL delete committed and before local settlement. Two readers preserved APPLIED with DISPATCHING and left a replacement A untouched. The harness exited 0.
+
+**Measured cost**
+
+Two fresh-process pairs alternated baseline and working source, checking the imported module path. Each run seeded 1,000 CREATED entries and separate SQLite rows. A mock YAML batch endpoint applied all, even IDs only or none and returned exact per-ID results. Failed items had an undeclared error code. Times include SQLite statement tracing and Python allocation tracing during rollback. The full test suite was running concurrently.
+
+| Workload | Rows left and pending | Baseline seconds | Slice 4 seconds | Baseline peak MiB | Slice 4 peak MiB | Ledger commits before / after |
+| --- | --- | --- | --- | --- | --- | --- |
+| Successful | 0 | 0.165, 0.179 | 0.565, 0.544 | 1.93, 1.95 | 3.23 | 14 / 15 |
+| Mixed | 500 | 0.217, 0.216 | 0.676, 0.451 | 2.30 | 3.29 | 13 / 14 |
+| Failed | 1,000 | 0.135, 0.139 | 0.392, 0.402 | 3.25 | 3.24 | 3 / 14 |
+
+Every run sent five requests of 200 IDs and no remote verification reads. Only complete success emitted rollback completion. Slice 4 used ten immediate transactions for the five chunks, ten membership reads and two checks of recorded Undo evidence. Ten bulk update calls executed 2,000 keyed log updates, up from five set updates for successful and mixed workloads and zero for total failure. Record upserts remained 1,000, 500 and zero. Commit totals include preflight, run and event work. SQL destinations separately incur grouped key and postcondition reads. Each native SQL batch also reflects table metadata. The measurements show added local overhead. They exclude native allocations and network latency. Requests are bounded, while the pending plan and accumulated receipt summaries still scale with run size.
+
+A separate SQLite target check used 1,000 text keys and a trigger that ignored none, half or all of the deletes. Both versions sent two bulk deletes. Baseline reported 1,000 compensated and ROLLED_BACK in all three cases, including when 500 or 1,000 rows survived. Slice 4 verified 1,000, 500 and zero effects respectively and completed only the first run. Target statement counts rose from seven PRAGMAs and three SELECTs to 14 PRAGMAs and ten SELECTs including reflection. Ledger commits changed from eight for each case to nine, eight and eight. Single traced timings were 0.132, 0.146 and 0.102 seconds before and 0.522, 0.381 and 0.367 seconds after. Python peaks were 2.00, 1.76 and 1.86 MiB before and 4.29, 4.24 and 4.10 MiB after.
+
+**Limits**
+
+The system trusts correct protocol contracts and the configured destination. Neither a lost response nor an earlier unbound checkpoint proves what happened remotely. Review uncertain operations against destination history or backups. Upgrades preserve the old rows and events and cannot identify unrecorded attempts, detect subsequent key reuse or correct previously exported reports. This slice adds no restore or manual adjudication workflow.
+
+**Verification**
+
+The original and extended Undo reproductions with MCP pinning passed 72 tests. The broader checks exposed older assumptions about empty connector returns, endpoint errors and undeclared mock routes. After correcting the fixtures, the focused API and Undo run passed 97 tests and the OpenAPI repair and vertical slice rerun passed 17. The first full run reported 1,170 passes and two failures in the standard relationship fixture. Its 15 echo cases passed after declaring its mock DELETE routes. The final full backend run passed 1,176 tests in 494.42 seconds with exit code 0. Ruff, frontend typecheck, all 42 frontend tests and the production build exited 0. Vitest emitted the existing jsdom navigation warnings.
+
 ## 2026-12-29 | M8.1 Slice 3C.4 Targeted Closure | Disputed alternate keys
 
 Clean main, origin/main and live remote main matched `fe2aeed4f9ff7e486dc73df2cc5d48d7c2d3707c`. Before production edits, both unchanged wide controls passed. Adding code 7 to the second x fragment passed forward and failed in reverse with the actual join `('fraction', 'Z', 'df')`. The expanded fixture passed four cases and failed four. Both reproduction commands exited 1. The YAML reader split 200 additional fields into two parent requests over isolated HTTP. The production runner used Arrow, disk-backed DuckDB, a reopened SQLite ledger and a separate foreign-key-enforcing SQLite destination.

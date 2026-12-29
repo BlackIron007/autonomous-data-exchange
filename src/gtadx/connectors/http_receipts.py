@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from gtadx.connectors.base import (
+    CompensationEvidence,
+    CompensationReceipt,
     WriteEffect,
     WriteOperationResult,
     conflicting_echo,
@@ -37,6 +39,32 @@ def receipt_body(response: httpx.Response) -> Any:
             body = None
         response.extensions["gtadx.receipt"] = body
     return response.extensions["gtadx.receipt"]
+
+
+def compensation_response(
+    request: CompensationReceipt, response: httpx.Response, key: str,
+    resource_fields: Iterable[str] = (),
+) -> CompensationReceipt:
+    """Only for a declared DELETE or PATCH on one exact resource URL."""
+    if response.status_code == 204 and not response.content:
+        return request.with_evidence(CompensationEvidence.VERIFIED)
+    if response.status_code == 200:
+        body = receipt_body(response)
+        if request.action == "delete":
+            if body == {"deletedId": request.target_id} or (
+                isinstance(body, dict) and body.get("success") is True
+                and destination_id(body.get(key)) == request.target_id
+                and not body.keys() - {key, "success", "errors"} and body.get("errors", []) == []
+            ):
+                return request.with_evidence(CompensationEvidence.VERIFIED)
+        elif (
+            isinstance(body, dict) and destination_id(body.get(key)) == request.target_id
+            and not body.keys() & {"error", "errors", "success", "created", "applied", "deletedId"}
+            and body.keys() <= {key, *request.fields, *resource_fields}
+            and all(field in body and body[field] is None for field in request.fields)
+        ):
+            return request.with_evidence(CompensationEvidence.VERIFIED)
+    return request
 
 
 def consistent_refusal(response: httpx.Response) -> bool:

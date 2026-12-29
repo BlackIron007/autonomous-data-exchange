@@ -15,7 +15,14 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, Field
 
-from gtadx.connectors.base import WriteOperationResult, destination_id, uncertain_write
+from gtadx.connectors.base import (
+    CompensationEvidence,
+    CompensationReceipt,
+    WriteOperationResult,
+    compensation_request,
+    destination_id,
+    uncertain_write,
+)
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -67,6 +74,7 @@ class MCPToolDescriptor(BaseModel):
     schema_hash: str
     description: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)
+    output_schema: dict[str, Any] | None = None
 
 
 class MCPSessionAdapter(Protocol):
@@ -147,6 +155,7 @@ class MCPBridgeConnector:
         self.allow_stdio = allow_stdio
         self.entity_tool_bindings = entity_tool_bindings or {}
         self.tool_descriptors: dict[str, MCPToolDescriptor] = {}
+        self._validators: dict[tuple[str, str], Any] = {}
         self._catalog: SchemaCatalog | None = None
 
     @asynccontextmanager
@@ -186,6 +195,7 @@ class MCPBridgeConnector:
                 resources = []
 
         self.tool_descriptors.clear()
+        self._validators.clear()
         entities: dict[str, EntitySchema] = {}
 
         for tool in tools_res.tools:
@@ -197,6 +207,7 @@ class MCPBridgeConnector:
                 schema_hash=schema_hash,
                 description=tool.description or "",
                 input_schema=dict(tool.input_schema),
+                output_schema=tool.output_schema,
             )
             self.tool_descriptors[tool.name] = desc
 
@@ -283,10 +294,10 @@ class MCPBridgeConnector:
             raise KeyError(f"Unregistered MCP tool: {tool_name!r}")
 
         live_tools = await session.list_tools()
-        live_tool = next((t for t in live_tools.tools if t.name == tool_name), None)
-        if live_tool is None:
-            raise MCPToolDriftError(f"MCP tool {tool_name!r} disappeared after approval")
-        live_hash = compute_tool_schema_hash(live_tool)
+        matches = [t for t in live_tools.tools if t.name == tool_name]
+        if len(matches) != 1:
+            raise MCPToolDriftError("Expected one registered MCP tool after approval")
+        live_hash = compute_tool_schema_hash(matches[0])
         if live_hash != pinned.schema_hash:
             raise MCPToolDriftError(
                 f"MCP tool rug-pull detected on {tool_name!r}: "
@@ -358,6 +369,21 @@ class MCPBridgeConnector:
                     )
         return results
 
+    def _conforms(self, tool: MCPToolDescriptor, side: str, value: Any) -> bool:
+        """Validate pinned schemas locally, including for injected sessions."""
+        from jsonschema.validators import validator_for
+        from referencing import Registry
+
+        schema = tool.input_schema if side == "input" else tool.output_schema
+        if schema is None:
+            return True
+        key = (tool.schema_hash, side)
+        if key not in self._validators:
+            cls = validator_for(schema)
+            cls.check_schema(schema)
+            self._validators[key] = cls(schema, registry=Registry())
+        return self._validators[key].is_valid(value)
+
     async def compensate(
         self,
         entity: str,
@@ -365,16 +391,40 @@ class MCPBridgeConnector:
         action: Literal["delete", "patch_null"],
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> CompensationReceipt:
+        request = compensation_request(entity, action, target_id, patch_fields)
         bindings = self.entity_tool_bindings.get(entity, {})
         tool_name = bindings.get("delete" if action == "delete" else "patch")
-        if not tool_name:
-            return
-        args: dict[str, Any] = {"id": target_id}
-        if action == "patch_null" and patch_fields:
-            args.update(dict.fromkeys(patch_fields, None))
+        if not tool_name or tool_name not in self.tool_descriptors or "id" in request.fields:
+            return request.with_evidence(CompensationEvidence.UNSUPPORTED)
+        args = {"id": target_id, **dict.fromkeys(request.fields)}
+        tool = self.tool_descriptors[tool_name]
+        if not self._conforms(tool, "input", args):
+            return request.with_evidence(CompensationEvidence.UNSUPPORTED)
         async with self._session_ctx() as session:
-            await self._verify_and_call_tool(session, tool_name, args)
+            result = await self._verify_and_call_tool(session, tool_name, args.copy())
+        if (
+            result.is_error is not False or len(result.content) > 1
+            or (tool.output_schema is not None and result.structured_content is None)
+            or not self._conforms(tool, "output", result.structured_content)
+        ):
+            return request
+        # Never accept an invocation echo. Both representations, when present,
+        # must independently attest to the exact operation and field set.
+        expected = {"deletedId": target_id} if action == "delete" else {"updated": args}
+        bodies = []
+        if result.structured_content is not None:
+            bodies.append(result.structured_content)
+        for block in result.content:
+            if block.type != "text":
+                return request
+            try:
+                bodies.append(strict_json(block.text))
+            except ValueError:
+                return request
+        if bodies and all(body == expected for body in bodies):
+            return request.with_evidence(CompensationEvidence.VERIFIED)
+        return request
 
 
 def _extract_tool_text(res: mcp_types.CallToolResult) -> str:

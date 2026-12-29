@@ -15,8 +15,11 @@ from pydantic import BaseModel
 from gtadx.auth.broker import ConnectionBroker
 from gtadx.connectors.base import (
     BatchRetryableError,
+    CompensationEvidence,
+    CompensationReceipt,
     WriteEvidence,
     WriteOperationResult,
+    compensation_request,
     destination_id,
     uncertain_write,
 )
@@ -508,20 +511,67 @@ class GraphQLConnector:
         action: Literal["delete", "patch_null"],
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
-        if action == "patch_null" and patch_fields:
-            null_args = ", ".join(f"{k}: null" for k in patch_fields)
-            obj_field = entity[0].lower() + entity[1:]
-            q = (
-                f"mutation {{ update{entity}(input: {{ id: {json.dumps(target_id)}, "
-                f"{null_args} }}) {{ {obj_field} {{ id }} }} }}"
+    ) -> CompensationReceipt:
+        request = compensation_request(entity, action, target_id, patch_fields)
+        if "id" in request.fields or self.payload_error_field in (
+            "deletedId", entity[0].lower() + entity[1:],
+        ):
+            return request.with_evidence(CompensationEvidence.UNSUPPORTED)
+        for name in (entity, *request.fields):
+            graphql.assert_name(name)
+        selector = json.dumps(target_id)
+        if action == "patch_null":
+            fields = sorted(request.fields)
+            null_args = ", ".join(f"{k}: null" for k in fields)
+            obj = entity[0].lower() + entity[1:]
+            op = f"update{entity}"
+            args = f"input: {{ id: {selector}, {null_args} }}"
+            selection = f"{obj} {{ id {' '.join(fields)} }}"
+            expected = {obj: {"id": target_id, **dict.fromkeys(fields)}}
+        else:
+            op = f"delete{entity}"
+            args, selection = f"id: {selector}", "deletedId"
+            expected = {"deletedId": target_id}
+
+        # Include the configured business error list when advertised by the schema.
+        types = {t["name"]: t for t in self._raw_schema.get("types", [])}
+        root = (self._raw_schema.get("mutationType") or {}).get("name")
+        for mutation in types.get(root, {}).get("fields") or []:
+            if mutation["name"] == op:
+                _, name, _, _ = _unwrap_gql_type(mutation["type"])
+                if any(f["name"] == self.payload_error_field
+                       for f in types.get(name, {}).get("fields") or []):
+                    selection += f" {graphql.assert_name(self.payload_error_field)} {{ message }}"
+                    expected[self.payload_error_field] = []
+        query = f"mutation {{ {op}({args}) {{ {selection} }} }}"
+        resp = await self._request("POST", "", json={"query": query}, read_only=False)
+        body = receipt_body(resp)
+        if not isinstance(body, dict) or body.keys() - {"data", "errors", "extensions"}:
+            return request
+        if not isinstance(body.get("extensions", {}), dict):
+            return request
+        errors = body.get("errors", [])
+        if resp.status_code in (200, 400) and "data" not in body and (
+            isinstance(errors, list) and errors and all(
+                isinstance(err, dict) and not err.keys() - {"message", "locations", "extensions"}
+                and isinstance(err.get("message"), str) and err["message"].strip()
+                and isinstance(err.get("extensions"), dict)
+                and err["extensions"].keys() == {"code"}
+                and err["extensions"].get("code") in (
+                    "GRAPHQL_VALIDATION_FAILED", "GRAPHQL_PARSE_FAILED",
+                ) for err in errors
             )
-            resp = await self._request("POST", "", json={"query": q})
-            resp.raise_for_status()
-        elif action == "delete":
-            q = f'mutation {{ delete{entity}(id: {json.dumps(target_id)}) {{ deletedId }} }}'
-            resp = await self._request("POST", "", json={"query": q})
-            resp.raise_for_status()
+        ):
+            return request.with_evidence(CompensationEvidence.NOT_APPLIED)
+        if resp.status_code != 200 or errors != []:
+            return request
+        data = body.get("data")
+        if data == {op: expected} or (
+            self.payload_error_field not in expected
+            and data == {op: {**expected, self.payload_error_field: []}}
+        ):
+            return request.with_evidence(CompensationEvidence.VERIFIED)
+        return request
 
     async def aclose(self) -> None:
         await self._client.aclose()

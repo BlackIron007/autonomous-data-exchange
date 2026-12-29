@@ -362,8 +362,8 @@ class ProtocolConnector(Protocol):
         action: Literal["delete", "patch_null"],
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
-        """Execute a compensating action during WAL saga rollback."""
+    ) -> CompensationReceipt | CompensateBatchResult:
+        """Supply operation-specific evidence for WAL rollback."""
 
 
 @runtime_checkable
@@ -479,39 +479,104 @@ async def call_inspect_side_effects(
     ]
 
 
-class CompensateBatchResult(BaseModel):
-    """Per-chunk outcome of batch/concurrent compensating rollback operations."""
+class CompensationEvidence(StrEnum):
+    VERIFIED = "VERIFIED"
+    ABSENT = "ABSENT"
+    NOT_APPLIED = "NOT_APPLIED"
+    UNSUPPORTED = "UNSUPPORTED"
+    UNCERTAIN = "UNCERTAIN"
 
+
+class CompensationReceipt(BaseModel):
+    """A connector attests to one addressed effect, including every cleared field."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    entity: str
+    action: Literal["delete", "patch_null"]
+    target_id: str
+    fields: frozenset[str] = frozenset()
+    evidence: CompensationEvidence
+
+    def with_evidence(self, evidence: CompensationEvidence) -> Self:
+        return self.model_copy(update={"evidence": evidence})
+
+    @property
+    def verified(self) -> bool:
+        return self.evidence is CompensationEvidence.VERIFIED or (
+            self.action == "delete" and self.evidence is CompensationEvidence.ABSENT
+        )
+
+
+class CompensateBatchResult(BaseModel):
+    """Summaries alone never authorize checkpoints."""
+
+    receipts: list[CompensationReceipt] = Field(default_factory=list)
     succeeded_ids: list[str] = Field(default_factory=list)
     failed_errors: dict[str, str] = Field(default_factory=dict)
 
-
-_IDEMPOTENT_DELETE_TOKENS: tuple[str, ...] = (
-    "entity_is_deleted",
-    "entity is deleted",
-    "not_found",
-    "resource_not_found",
-    "does not exist",
-    "no such record",
-    "already deleted",
-)
+    def extend(self, receipts: list[CompensationReceipt], callback: Callable | None) -> None:
+        ok = [r.target_id for r in receipts if r.verified]
+        errors = {r.target_id: r.evidence.value for r in receipts if not r.verified}
+        self.receipts.extend(receipts)
+        self.succeeded_ids.extend(ok)
+        self.failed_errors.update(errors)
+        if callback:
+            callback(ok, errors)
 
 
-def is_idempotent_delete_error_code(code: str | None, message: str | None = None) -> bool:
-    """Return True when a per-record delete/patch error means the row is already absent."""
-    combined = f"{code or ''} {message or ''}".strip().lower()
-    if not combined:
-        return False
-    return any(tok in combined for tok in _IDEMPOTENT_DELETE_TOKENS) or "404" in combined
+def compensation_request(
+    entity: str, action: Literal["delete", "patch_null"], tid: str,
+    fields: dict[str, Any] | None = None,
+) -> CompensationReceipt:
+    if (
+        not entity.strip() or not tid.strip() or bool(fields) != (action == "patch_null")
+        or any(not k.strip() for k in fields or {})
+    ):
+        raise ValueError("Invalid Undo selector or field set")
+    return CompensationReceipt(
+        entity=entity, action=action, target_id=tid, fields=frozenset(fields or {}),
+        evidence=CompensationEvidence.UNCERTAIN,
+    )
 
 
-def is_idempotent_absent_response(status_code: int | None, body_text: str | None = None) -> bool:
-    """Return True when an HTTP response indicates the record is already deleted/absent."""
-    if status_code in {200, 204, 404, 410}:
-        return True
-    if status_code in {400, 422} and body_text:
-        return is_idempotent_delete_error_code(body_text)
-    return False
+def _matches(expected: CompensationReceipt, actual: Any) -> bool:
+    return (
+        isinstance(actual, CompensationReceipt)
+        and isinstance(actual.evidence, CompensationEvidence)
+        and (actual.evidence is not CompensationEvidence.ABSENT or expected.action == "delete")
+        and expected.model_copy(update={"evidence": actual.evidence}) == actual
+    )
+
+
+async def compensate_singly(
+    operation: Callable, entity: str, *, action: Literal["delete", "patch_null"],
+    target_ids: list[str], patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
+    on_chunk_done: Callable | None = None, concurrency: int = 8, chunk_size: int = 100,
+) -> CompensateBatchResult:
+    """Bound both concurrency and the number of live tasks. Never inspect exception text."""
+    if len(target_ids) != len(set(target_ids)):
+        raise ValueError("Duplicate Undo selector")
+    sem = asyncio.Semaphore(max(1, concurrency))
+    result = CompensateBatchResult()
+
+    async def one(tid: str) -> CompensationReceipt:
+        fields = (patch_fields_by_id or {}).get(tid)
+        expected = compensation_request(entity, action, tid, fields)
+        async with sem:
+            try:
+                reply = await operation(
+                    entity, action=action, target_id=tid, patch_fields=fields,
+                )
+                if _matches(expected, reply):
+                    return reply
+            except Exception:
+                pass  # The destination may have committed before the failure.
+            return expected
+
+    for start in range(0, len(target_ids), chunk_size):
+        chunk = target_ids[start:start + chunk_size]
+        result.extend(await asyncio.gather(*(one(tid) for tid in chunk)), on_chunk_done)
+    return result
 
 
 async def call_compensate_batch(
@@ -522,72 +587,80 @@ async def call_compensate_batch(
     target_ids: list[str],
     patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
     on_chunk_done: Callable[[list[str], dict[str, str]], None] | None = None,
+    before_dispatch: Callable[[list[str]], None] | None = None,
+    settle: Callable[[list[CompensationReceipt]], None] | None = None,
     concurrency: int = 8,
-    chunk_size: int = 200,
+    chunk_size: int | None = None,
 ) -> CompensateBatchResult:
-    """Invoke connector.compensate_batch (unwrapping proxies) or bounded concurrent fallback."""
-    clean_ids = list(dict.fromkeys(str(i) for i in target_ids if str(i)))
-    if not clean_ids:
-        return CompensateBatchResult()
-
+    """Buffer native callbacks until receipts, summaries and request membership agree."""
+    if len(set(target_ids)) != len(target_ids) or (
+        set(patch_fields_by_id or {}) != (set(target_ids) if action == "patch_null" else set())
+    ):
+        raise ValueError("Invalid Undo membership")
+    result = CompensateBatchResult()
     cur = connector
     seen: set[int] = set()
-    batch_fn = None
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        fn = getattr(type(cur), "compensate_batch", None)
-        if fn is not None and callable(fn):
-            batch_fn = cur.compensate_batch
+        if callable(getattr(type(cur), "compensate_batch", None)):
             break
         cur = getattr(cur, "_inner", None)
+    native = getattr(cur, "compensate_batch", None)
+    limit = getattr(cur, "compensation_chunk_size", None)
+    step = max(1, limit(entity, action)) if callable(limit) else 200
+    if chunk_size is not None:
+        step = min(step, max(1, chunk_size))
 
-    if batch_fn is not None:
-        return await batch_fn(
-            entity,
-            action=action,
-            target_ids=clean_ids,
-            patch_fields_by_id=patch_fields_by_id,
-            on_chunk_done=on_chunk_done,
+    for start in range(0, len(target_ids), step):
+        ids = target_ids[start:start + step]
+        fields = (
+            {tid: dict.fromkeys(patch_fields_by_id[tid]) for tid in ids}
+            if patch_fields_by_id else None
         )
+        expected = {
+            tid: compensation_request(entity, action, tid, fields and fields[tid]) for tid in ids
+        }
+        if before_dispatch:
+            before_dispatch(ids)
+        callbacks: list[tuple[str, bool]] = []
 
-    sem = asyncio.Semaphore(max(1, concurrency))
-    all_succeeded: list[str] = []
-    all_failed: dict[str, str] = {}
+        def collect(ok: list[str], errors: dict[str, str], log=callbacks) -> None:
+            if not ok and not errors:
+                raise ValueError("Empty Undo callback")
+            log.extend((tid, True) for tid in ok)
+            log.extend((tid, False) for tid in errors)
 
-    async def _run_one(tid: str) -> tuple[str, str | None]:
-        async with sem:
-            try:
-                pfields = patch_fields_by_id.get(tid) if patch_fields_by_id else None
-                await connector.compensate(
-                    entity,
-                    action=action,
-                    target_id=tid,
-                    patch_fields=pfields,
+        try:
+            if native:
+                reply = await native(
+                    entity, action=action, target_ids=ids.copy(), patch_fields_by_id=fields,
+                    on_chunk_done=collect,
                 )
-                return tid, None
-            except Exception as exc:
-                err_txt = str(exc)
-                if is_idempotent_delete_error_code(err_txt):
-                    return tid, None
-                return tid, err_txt
-
-    step = max(1, chunk_size)
-    for start in range(0, len(clean_ids), step):
-        slice_ids = clean_ids[start : start + step]
-        outcomes = await asyncio.gather(*(_run_one(tid) for tid in slice_ids))
-        chunk_ok: list[str] = []
-        chunk_err: dict[str, str] = {}
-        for tid, err in outcomes:
-            if err is None:
-                chunk_ok.append(tid)
-                all_succeeded.append(tid)
             else:
-                chunk_err[tid] = err
-                all_failed[tid] = err
-        if on_chunk_done is not None:
-            on_chunk_done(chunk_ok, chunk_err)
-
-    return CompensateBatchResult(succeeded_ids=all_succeeded, failed_errors=all_failed)
+                reply = await compensate_singly(
+                    connector.compensate, entity, action=action, target_ids=ids,
+                    patch_fields_by_id=fields, concurrency=concurrency, chunk_size=step,
+                )
+            receipts = list(reply.receipts)
+            claimed = Counter((r.target_id, r.verified) for r in receipts)
+            valid = (
+                isinstance(reply, CompensateBatchResult)
+                and Counter(r.target_id for r in receipts) == Counter(ids)
+                and all(_matches(expected[r.target_id], r) for r in receipts)
+                and Counter(reply.succeeded_ids) == Counter(
+                    r.target_id for r in receipts if r.verified
+                )
+                and reply.failed_errors.keys() == {r.target_id for r in receipts if not r.verified}
+                and (not callbacks or Counter(callbacks) == claimed)
+            )
+        except Exception:
+            valid = False
+        if not valid:
+            receipts = list(expected.values())
+        if settle:
+            settle(receipts)
+        result.extend(receipts, on_chunk_done)
+    return result
 
 
 async def call_verify_records_exist(

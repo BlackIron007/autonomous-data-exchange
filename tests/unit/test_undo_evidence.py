@@ -7,7 +7,7 @@ import pyarrow as pa
 import pytest
 
 from gtadx.api.manager import ControlPlaneManager
-from gtadx.connectors.base import WriteOperationResult
+from gtadx.connectors.base import CompensationEvidence, WriteOperationResult, compensation_request
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher, BulkRetryPolicy
@@ -143,10 +143,12 @@ class Tree:
 
     async def compensate(self, entity, *, action, target_id, patch_fields=None):
         self.calls.append((action, target_id))
+        request = compensation_request(entity, action, target_id, patch_fields)
         if self.fail == target_id:
-            raise RuntimeError("temporary failure")
+            return request.with_evidence(CompensationEvidence.NOT_APPLIED)
         if action == "delete":
             self.records[entity].remove(target_id)
+        return request.with_evidence(CompensationEvidence.VERIFIED)
 
 
 @pytest.mark.asyncio

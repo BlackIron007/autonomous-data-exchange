@@ -900,6 +900,11 @@ async def check_http_repair(root, case, endpoint, target):
         target.seed_catalog(catalog)
     else:
         target._catalog = catalog
+        target._entity_paths = {name: f"/{name}" for name in catalog.entities}
+        target._raw_spec = {"paths": {
+            f"/{name}/{{id}}": {"delete": {"responses": {"204": {}}}}
+            for name in catalog.entities
+        }}
     args = dict(run_id="r", mapping=mapping, target=target)
     success = case in {"valid", "omit", "refusal", "refresh"}
     child = case in {"relationship", "type"}

@@ -531,12 +531,15 @@ export function Step4TransferReport({
         onToast?.("Undoing transfer in the background...", "info");
         return;
       }
-      if ((res.failed_count ?? 0) > 0 || res.error_message) {
-        const rev = res.compensated_count ?? 0;
-        const tot = res.total_wal_count ?? (rollbackPre?.applied_wal_count ?? rev);
+      if (
+        res.state !== "ROLLED_BACK" ||
+        (res.failed_count ?? 0) !== 0 ||
+        res.error_message ||
+        (res.total_wal_count != null && res.compensated_count !== res.total_wal_count)
+      ) {
         const msg =
           res.error_message ??
-          `Reversed ${rev} of ${tot} records — click Retry Undo to finish.`;
+          "Undo could not be confirmed. Review the destination records and transfer history.";
         setRollbackError({ summary: msg, technical: null });
         onToast?.(msg, "error");
         await refreshAll();
@@ -574,7 +577,7 @@ export function Step4TransferReport({
       ? "Undone"
       : runSummary?.state === "ROLLING_BACK"
         ? "Undoing..."
-        : runSummary?.state === "FAILED"
+        : runSummary?.state === "FAILED" || rollbackError
           ? "Review Required"
           : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
             ? "Paused"
@@ -1189,6 +1192,7 @@ export function Step4TransferReport({
             );
           });
           const formatCrosswalkStatus = (st: string) => {
+            if (st === "REVIEW_REQUIRED") return "Review required";
             if (st === "SUCCEEDED") return "Transferred";
             if (st === "ROLLED_BACK" || st === "COMPENSATED") return "Undone";
             if (st === "QUARANTINED" || st === "REJECTED") return "Paused";
@@ -1224,6 +1228,7 @@ export function Step4TransferReport({
                   <option value="QUARANTINED">Paused</option>
                   <option value="BLOCKED_ON_PARENT">Waiting on parent</option>
                   <option value="ROLLED_BACK">Undone</option>
+                  <option value="REVIEW_REQUIRED">Review required</option>
                 </select>
               </div>
 

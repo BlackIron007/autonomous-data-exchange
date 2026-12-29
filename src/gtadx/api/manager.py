@@ -81,6 +81,7 @@ from gtadx.config import RuntimeSettings
 from gtadx.connectors import probe as _probe_mod
 from gtadx.connectors.base import (
     CompensateBatchResult,
+    CompensationReceipt,
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
@@ -344,7 +345,7 @@ class _SQLiteAutoincrementProxy:
         target_id: str | None = None,
         target_ids: list[str] | None = None,
         patch_fields: dict[str, Any] | None = None,
-    ) -> CompensateBatchResult | None:
+    ) -> CompensateBatchResult | CompensationReceipt:
         return await self._inner.compensate(
             entity,
             action=action,
@@ -499,7 +500,7 @@ class _OverlayConnectorProxy:
         target_id: str | None = None,
         target_ids: list[str] | None = None,
         patch_fields: dict[str, Any] | None = None,
-    ) -> CompensateBatchResult | None:
+    ) -> CompensateBatchResult | CompensationReceipt:
         return await self._inner.compensate(
             entity,
             action=action,
@@ -2137,6 +2138,16 @@ class ControlPlaneManager:
             if latest_progress is not None and last_error is not None:
                 break
         raw_err_detail = self.state.get_run_failure_detail(run_id)
+        if (
+            run_id not in self._active_runs and not self._lock_for_run(run_id).locked()
+            and (state in (RunState.FAILED, RunState.ROLLING_BACK) or not raw_err_detail)
+        ):
+            # Preserve historical rows and events, but never advertise unverified completion.
+            held = self.state.undo_blocker(run_id)
+            if held:
+                raw_err_detail = held
+                if state in (RunState.ROLLED_BACK, RunState.ROLLING_BACK):
+                    state = RunState.FAILED
         rollback_error = (
             raw_err_detail
             if (
@@ -2182,6 +2193,8 @@ class ControlPlaneManager:
             summary["failure_detail"] = failure_detail
         if rollback_error is not None:
             summary["rollback_error"] = rollback_error
+            if self.state.undo_blocker(run_id):
+                summary["reconciliation"] = None
         return summary
 
     def list_run_events(
@@ -2200,7 +2213,7 @@ class ControlPlaneManager:
         lock = self._lock_for_run(run_id)
         if (
             lock.locked() or self.state.dispatching_count(run_id)
-            or self.state.repair_conflicts(run_id)
+            or self.state.repair_conflicts(run_id) or self.state.undo_blocker(run_id)
         ):
             raise RunConflictError("Review outstanding writes before proposing repairs.")
         async with lock:
@@ -2221,7 +2234,7 @@ class ControlPlaneManager:
             raise RunConflictError("Revalidate source evidence before Gate 4 recovery.")
         if (
             self.state.dispatching_count(run_id) or self.state.incomplete_patches(run_id)
-            or self.state.repair_conflicts(run_id)
+            or self.state.repair_conflicts(run_id) or self.state.undo_blocker(run_id)
         ):
             raise RunConflictError("Review outstanding writes against destination history.")
         cfg = self._run_configs.get(run_id)
@@ -2356,24 +2369,16 @@ class ControlPlaneManager:
                         session_id=sid,
                     )
                     raise
-                except Exception as exc:
-                    self._run_errors[run_id] = redact_text(str(exc))
-                    logging.getLogger(__name__).exception(
-                        "Background rollback %s failed", run_id
-                    )
+                except Exception:
+                    self._run_errors[run_id] = "Undo interrupted. Review destination history."
                     with contextlib.suppress(Exception):
-                        cur_detail = self.state.get_run_failure_detail(run_id)
-                        if cur_detail is None or cur_detail.get("code") != "ROLLBACK_PARTIAL":
-                            cur_detail = {
-                                "code": "ROLLBACK_PARTIAL",
-                                "title": "Undo could not finish",
-                                "plain_english_reason": (
-                                    "Could not finish removing all transferred records. "
-                                    "Click Retry Undo to resume."
-                                ),
-                                "suggested_fix": "Click Retry Undo to finish.",
-                                "technical_detail": redact_text(str(exc)),
-                            }
+                        cur_detail = self.state.undo_blocker(run_id) or {
+                            "code": "ROLLBACK_PARTIAL",
+                            "title": "Undo could not finish",
+                            "plain_english_reason": self._run_errors[run_id],
+                            "suggested_fix": "Check the connection and review Undo preflight.",
+                            "technical_detail": "Undo interrupted.",
+                        }
                         self.state.upsert_run(
                             run_id=run_id,
                             state=restore_state,

@@ -22,9 +22,12 @@ from openpyxl.cell import WriteOnlyCell
 
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import (
+    CompensationEvidence,
+    CompensationReceipt,
     WriteEffect,
     WriteEvidence,
     WriteOperationResult,
+    compensation_request,
     destination_id,
     uncertain_write,
 )
@@ -672,9 +675,11 @@ class FileExportConnector:
         action: Literal["delete", "patch_null"],
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> CompensationReceipt:
+        request = compensation_request(entity, action, target_id, patch_fields)
+        unsupported = request.with_evidence(CompensationEvidence.UNSUPPORTED)
         if entity not in self._catalog.entities:
-            return
+            return unsupported
         with self._lock:
             duck_table = self._table_map.get(entity)
             if (
@@ -682,7 +687,7 @@ class FileExportConnector:
                 or duck_table not in self._created_tables
                 or not self._db_path.exists()
             ):
-                return
+                return unsupported
             con = open_duckdb(self._db_path)
             try:
                 info_rows = con.execute(f"PRAGMA table_info({_quote_ident(duck_table)})").fetchall()
@@ -697,18 +702,25 @@ class FileExportConnector:
                     raise ValueError("Ambiguous export target ID. Review duplicate keys.")
 
                 if action == "delete":
+                    if matches == (0,):
+                        return request.with_evidence(CompensationEvidence.ABSENT)
                     con.execute(
                         f"DELETE FROM {_quote_ident(duck_table)} WHERE {where_sql}",
                         where_params,
                     )
                 elif action == "patch_null" and patch_fields:
                     valid_cols = [c for c in patch_fields if c in table_cols]
+                    if matches != (1,) or len(valid_cols) != len(patch_fields):
+                        return unsupported
+                    if "__target_id" in valid_cols:
+                        return unsupported
                     if valid_cols:
                         set_sql = ", ".join(f"{_quote_ident(c)} = NULL" for c in valid_cols)
                         con.execute(
                             f"UPDATE {_quote_ident(duck_table)} SET {set_sql} WHERE {where_sql}",
                             where_params,
                         )
+                return request.with_evidence(CompensationEvidence.VERIFIED)
             finally:
                 con.close()
 
@@ -719,8 +731,8 @@ class FileExportConnector:
         action: Literal["delete", "patch_null"],
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
-    ) -> None:
-        await asyncio.to_thread(
+    ) -> CompensationReceipt:
+        return await asyncio.to_thread(
             self._compensate_sync,
             entity,
             action=action,

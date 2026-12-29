@@ -15,9 +15,12 @@ from sqlalchemy import MetaData, Table, create_engine, inspect, text
 
 from gtadx.connectors.base import (
     CompensateBatchResult,
+    CompensationEvidence,
+    CompensationReceipt,
     WriteEffect,
     WriteEvidence,
     WriteOperationResult,
+    compensation_request,
     destination_id,
     filter_writable_batch_columns,
     uncertain_write,
@@ -402,6 +405,10 @@ class SQLConnector:
                     results.append(uncertain_write(src_id))
         return results
 
+    @staticmethod
+    def compensation_chunk_size(entity: str, action: str) -> int:
+        return 500
+
     async def compensate_batch(
         self,
         entity: str,
@@ -411,122 +418,89 @@ class SQLConnector:
         patch_fields_by_id: dict[str, dict[str, Any]] | None = None,
         on_chunk_done: Callable[[list[str], dict[str, str]], None] | None = None,
     ) -> CompensateBatchResult:
-        """Delete or unpatch SQL rows in parameterized IN chunks (<= 500 IDs/chunk)."""
-        clean_ids = list(dict.fromkeys(str(i) for i in target_ids if str(i)))
-        if not clean_ids:
-            return CompensateBatchResult()
+        """Check exact keys and postconditions in the transaction that performs the DML."""
+        if len(target_ids) != len(set(target_ids)):
+            raise ValueError("Duplicate Undo selector")
+        table = Table(entity, MetaData(), autoload_with=self._engine)
+        keys = list(table.primary_key.columns)
+        result = CompensateBatchResult()
 
-        metadata = MetaData()
-        table = Table(entity, metadata, autoload_with=self._engine)
-        pk_cols = [c.name for c in table.primary_key.columns]
-        pk_col = pk_cols[0] if pk_cols else "id"
-        is_int_pk = isinstance(
-            table.c[pk_col].type, (sa.Integer, sa.BigInteger, sa.SmallInteger)
-        )
+        def execute(requests: list[CompensationReceipt]) -> list[CompensationReceipt]:
+            unsupported = [r.with_evidence(CompensationEvidence.UNSUPPORTED) for r in requests]
+            if len(keys) != 1:
+                return unsupported
+            key = keys[0]
+            fields = requests[0].fields
+            if key.name in fields or not fields.issubset(table.c.keys()):
+                return unsupported
+            ids = {r.target_id for r in requests}
+            if isinstance(key.type, sa.Integer):
+                if any(not re.fullmatch(r"0|-?[1-9][0-9]*", tid) for tid in ids):
+                    return unsupported
+                values = [int(tid) for tid in ids]
+            elif isinstance(key.type, sa.String):
+                values = list(ids)
+            else:
+                return unsupported
+            where = key.in_(values)
+            with self._engine.begin() as conn:
+                # A case-insensitive collation must never select a different key.
+                found = set(conn.scalars(sa.select(key).where(where)))
+                present = {str(value) for value in found}
+                if not present <= ids:
+                    return unsupported
+                if found:
+                    predicate = key.in_(found)
+                    if action == "delete":
+                        conn.execute(table.delete().where(predicate))
+                    else:
+                        conn.execute(table.update().where(predicate).values(dict.fromkeys(fields)))
+                after = {
+                    str(row[0]): row[1:] for row in conn.execute(
+                        sa.select(key, *(table.c[f] for f in fields)).where(where)
+                    )
+                }
+            receipts = []
+            for request in requests:
+                tid = request.target_id
+                evidence = CompensationEvidence.UNCERTAIN
+                if action == "delete" and tid not in after:
+                    evidence = (CompensationEvidence.VERIFIED if tid in present
+                                else CompensationEvidence.ABSENT)
+                elif action == "patch_null" and tid in present and tid in after and all(
+                    value is None for value in after[tid]
+                ):
+                    evidence = CompensationEvidence.VERIFIED
+                receipts.append(request.with_evidence(evidence))
+            return receipts
 
-        def _coerce_id(raw: str) -> tuple[bool, Any]:
-            if is_int_pk:
+        size = self.compensation_chunk_size(entity, action)
+        for start in range(0, len(target_ids), size):
+            groups: dict[frozenset[str], list[CompensationReceipt]] = {}
+            for tid in target_ids[start:start + size]:
+                request = compensation_request(
+                    entity, action, tid, (patch_fields_by_id or {}).get(tid),
+                )
+                groups.setdefault(request.fields, []).append(request)
+            for requests in groups.values():
                 try:
-                    return True, int(raw)
-                except ValueError:
-                    return False, raw
-            return True, raw
-
-        succeeded_ids: list[str] = []
-        failed_errors: dict[str, str] = {}
-        chunk_size = 500
-
-        if action == "delete":
-            for start in range(0, len(clean_ids), chunk_size):
-                raw_chunk = clean_ids[start : start + chunk_size]
-                typed_chunk: list[Any] = []
-                for rid in raw_chunk:
-                    valid, val = _coerce_id(rid)
-                    if valid:
-                        typed_chunk.append(val)
-                chunk_ok: list[str] = []
-                chunk_err: dict[str, str] = {}
-                try:
-                    if typed_chunk:
-                        with self._engine.begin() as conn:
-                            conn.execute(table.delete().where(table.c[pk_col].in_(typed_chunk)))
-                    # 0 rows deleted is idempotent success (already absent in destination)
-                    chunk_ok = list(raw_chunk)
-                except Exception as exc:
-                    err_txt = str(exc)
-                    chunk_err = {rid: err_txt for rid in raw_chunk}
-                succeeded_ids.extend(chunk_ok)
-                failed_errors.update(chunk_err)
-                if on_chunk_done is not None:
-                    on_chunk_done(chunk_ok, chunk_err)
-        elif action == "patch_null":
-            grouped: dict[tuple[str, ...], list[str]] = {}
-            for rid in clean_ids:
-                pf = (patch_fields_by_id or {}).get(rid) or {}
-                if not pf:
-                    succeeded_ids.append(rid)
-                    continue
-                grouped.setdefault(tuple(sorted(pf.keys())), []).append(rid)
-            for cols_key, group_ids in grouped.items():
-                null_updates = dict.fromkeys(cols_key, None)
-                for start in range(0, len(group_ids), chunk_size):
-                    raw_chunk = group_ids[start : start + chunk_size]
-                    typed_chunk = []
-                    for rid in raw_chunk:
-                        valid, val = _coerce_id(rid)
-                        if valid:
-                            typed_chunk.append(val)
-                    chunk_ok = []
-                    chunk_err = {}
-                    try:
-                        if typed_chunk:
-                            with self._engine.begin() as conn:
-                                conn.execute(
-                                    table.update()
-                                    .where(table.c[pk_col].in_(typed_chunk))
-                                    .values(**null_updates)
-                                )
-                        chunk_ok = list(raw_chunk)
-                    except Exception as exc:
-                        err_txt = str(exc)
-                        chunk_err = {rid: err_txt for rid in raw_chunk}
-                    succeeded_ids.extend(chunk_ok)
-                    failed_errors.update(chunk_err)
-                    if on_chunk_done is not None:
-                        on_chunk_done(chunk_ok, chunk_err)
-
-        return CompensateBatchResult(succeeded_ids=succeeded_ids, failed_errors=failed_errors)
+                    receipts = execute(requests)
+                except Exception:
+                    receipts = requests
+                result.extend(receipts, on_chunk_done)
+        return result
 
     async def compensate(
-        self,
-        entity: str,
-        *,
-        action: Literal["delete", "patch_null"],
-        target_id: str | None = None,
-        target_ids: list[str] | None = None,
+        self, entity: str, *, action: Literal["delete", "patch_null"],
+        target_id: str | None = None, target_ids: list[str] | None = None,
         patch_fields: dict[str, Any] | None = None,
-    ) -> CompensateBatchResult | None:
-        """Delete inserted SQL row(s) or null out cyclic FK columns idempotently."""
-        if target_ids is not None:
-            return await self.compensate_batch(
-                entity,
-                action=action,
-                target_ids=target_ids,
-                patch_fields_by_id=(
-                    {str(tid): patch_fields for tid in target_ids} if patch_fields else None
-                ),
-            )
-        if target_id is None:
-            return None
-        res = await self.compensate_batch(
-            entity,
-            action=action,
-            target_ids=[target_id],
-            patch_fields_by_id=({target_id: patch_fields} if patch_fields else None),
+    ) -> CompensateBatchResult | CompensationReceipt:
+        ids = target_ids if target_ids is not None else [target_id or ""]
+        result = await self.compensate_batch(
+            entity, action=action, target_ids=ids,
+            patch_fields_by_id=dict.fromkeys(ids, patch_fields) if patch_fields else None,
         )
-        if res.failed_errors:
-            raise RuntimeError(next(iter(res.failed_errors.values())))
-        return None
+        return result if target_ids is not None else result.receipts[0]
 
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
         """Count verified destination rows for this run's target_ids via parameterized SQL IN."""

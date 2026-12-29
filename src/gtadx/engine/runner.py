@@ -22,6 +22,7 @@ from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import (
     BatchAtomicFailureError,
     BulkJobFailedError,
+    CompensationReceipt,
     CredentialExpiredError,
     LazyDescribingConnector,
     ProtocolConnector,
@@ -61,6 +62,7 @@ from gtadx.engine.state import (
     RecordStatus,
     StateStore,
     WALAction,
+    WALEntry,
     WriteBatch,
     WriteGroup,
     WriteIntent,
@@ -2499,8 +2501,8 @@ class MigrationRunner:
             plan_payload = schema_artifact["payload"].get("plan") or {}
             rollback_order = [str(e) for e in plan_payload.get("rollback_order", []) if e]
 
-        patch_by_entity: dict[str, list[Any]] = {}
-        insert_by_entity: dict[str, list[Any]] = {}
+        patch_by_entity: dict[str, list[WALEntry]] = {}
+        insert_by_entity: dict[str, list[WALEntry]] = {}
         entity_fallback_order: list[str] = []
         for entry in entries:
             if entry.action == WALAction.PATCH_CYCLE_FK:
@@ -2510,9 +2512,9 @@ class MigrationRunner:
                 if entry.target_entity not in entity_fallback_order:
                     entity_fallback_order.append(entry.target_entity)
 
-        ordered_delete_entities: list[str] = [
+        ordered_delete_entities = list(dict.fromkeys(
             e for e in rollback_order if e in insert_by_entity
-        ]
+        ))
         for e in entity_fallback_order:
             if e not in ordered_delete_entities:
                 ordered_delete_entities.append(e)
@@ -2537,139 +2539,68 @@ class MigrationRunner:
                 },
             )
 
+        async def reverse_entity(ent: str, entries: list[WALEntry], *, patch: bool) -> bool:
+            by_id: dict[str, list[WALEntry]] = {}
+            fields: dict[str, dict[str, Any]] = {}
+            for entry in entries:
+                by_id.setdefault(entry.target_id, []).append(entry)
+                if patch:
+                    fields.setdefault(entry.target_id, {}).update(dict.fromkeys(entry.patch_fields))
+            mapped = mapping.by_target(ent)
+
+            def register(ids: list[str]) -> None:
+                self.state.begin_compensation([e for tid in ids for e in by_id[tid]])
+
+            def settle(receipts: list[CompensationReceipt]) -> None:
+                nonlocal compensated
+                compensated += self.state.settle_compensation(
+                    [e for r in receipts for e in by_id[r.target_id]], receipts,
+                    mapped.source_entity if mapped else None,
+                )
+                _emit_rollback_progress(ent)
+
+            before = compensated
+            result = await call_compensate_batch(
+                target, ent, action="patch_null" if patch else "delete",
+                target_ids=list(by_id), patch_fields_by_id=fields if patch else None,
+                before_dispatch=register, settle=settle,
+            )
+            failed_errors.update(result.failed_errors)
+            return not failed_errors and compensated - before == len(entries)
+
         try:
-            # Wave 0: clear circular FK pointers BEFORE deleting any parent/child rows
+            # Every reference clear gates every delete. Children gate their parents.
             for ent in ordered_patch_entities:
-                ent_entries = patch_by_entity[ent]
-                wal_by_tid: dict[str, list[Any]] = {}
-                patch_fields_by_id: dict[str, dict[str, Any]] = {}
-                for e in ent_entries:
-                    wal_by_tid.setdefault(e.target_id, []).append(e)
-                    patch_fields_by_id.setdefault(e.target_id, {}).update(e.patch_fields)
-
-                def _on_patch_chunk(
-                    ok_ids: list[str],
-                    err_map: dict[str, str],
-                    _wal_map: dict[str, list[Any]] = wal_by_tid,
-                    _ent: str = ent,
-                ) -> None:
-                    nonlocal compensated
-                    ok_wal_ids: list[int] = []
-                    for tid in ok_ids:
-                        for we in _wal_map.get(tid, []):
-                            ok_wal_ids.append(we.id)
-                    if ok_wal_ids:
-                        self.state.mark_wal_compensated_bulk(ok_wal_ids)
-                        compensated += len(ok_wal_ids)
-                    failed_errors.update(err_map)
-                    _emit_rollback_progress(_ent)
-
-                before = compensated
-                outcome = await call_compensate_batch(
-                    target,
-                    ent,
-                    action="patch_null",
-                    target_ids=list(wal_by_tid.keys()),
-                    patch_fields_by_id=patch_fields_by_id,
-                    on_chunk_done=_on_patch_chunk,
-                )
-                failed_errors.update(outcome.failed_errors)
-                if failed_errors or compensated - before != len(ent_entries):
+                if not await reverse_entity(ent, patch_by_entity[ent], patch=True):
                     break
                 completed_tables += 1
                 _emit_rollback_progress(ent)
-
-            # Wave 1..N: delete inserted rows strictly in reverse dependency wave order
-            for ent in ordered_delete_entities:
-                if failed_errors or completed_tables < len(ordered_patch_entities):
-                    break
-                ent_entries = insert_by_entity[ent]
-                wal_by_tid = {}
-                for e in ent_entries:
-                    wal_by_tid.setdefault(e.target_id, []).append(e)
-                entity_map = mapping.by_target(ent)
-
-                def _on_delete_chunk(
-                    ok_ids: list[str],
-                    err_map: dict[str, str],
-                    _wal_map: dict[str, list[Any]] = wal_by_tid,
-                    _emap: Any = entity_map,
-                    _ent: str = ent,
-                ) -> None:
-                    nonlocal compensated
-                    ok_wal_ids: list[int] = []
-                    rs_updates: list[dict[str, Any]] = []
-                    for tid in ok_ids:
-                        for we in _wal_map.get(tid, []):
-                            ok_wal_ids.append(we.id)
-                            if _emap is not None:
-                                rs_updates.append(
-                                    {
-                                        "run_id": run_id,
-                                        "entity": _emap.source_entity,
-                                        "source_id": we.source_id,
-                                        "status": RecordStatus.COMPENSATED,
-                                        "target_id": we.target_id,
-                                    }
-                                )
-                    if ok_wal_ids:
-                        self.state.mark_wal_compensated_bulk(ok_wal_ids)
-                        if rs_updates:
-                            self.state.set_record_states_bulk(rs_updates)
-                        compensated += len(ok_wal_ids)
-                    failed_errors.update(err_map)
-                    _emit_rollback_progress(_ent)
-
-                before = compensated
-                outcome = await call_compensate_batch(
-                    target,
-                    ent,
-                    action="delete",
-                    target_ids=list(wal_by_tid.keys()),
-                    on_chunk_done=_on_delete_chunk,
-                )
-                failed_errors.update(outcome.failed_errors)
-                if failed_errors or compensated - before != len(ent_entries):
-                    break
-                completed_tables += 1
-                _emit_rollback_progress(ent)
-        except Exception as exc:
-            msg = (
-                f"Reversed {compensated} of {total_pending} records — "
-                "click Retry Undo to finish."
-            )
-            detail = {
-                "code": "ROLLBACK_PARTIAL",
-                "title": "Undo paused before finishing",
-                "plain_english_reason": msg,
-                "suggested_fix": "Click Retry Undo to resume from the last checkpoint.",
-                "technical_detail": redact_text(str(exc)),
-            }
-            self.state.upsert_run(
-                run_id=run_id,
-                state=restore_state,
-                source_name=src_name_label,
-                target_name=tgt_name_label,
-                error_detail=detail,
-            )
-            self.state.checkpoint_wal()
-            raise
+            else:
+                for ent in ordered_delete_entities:
+                    if not await reverse_entity(ent, insert_by_entity[ent], patch=False):
+                        break
+                    completed_tables += 1
+                    _emit_rollback_progress(ent)
+        except Exception:
+            # Ledger failures leave the registered dispatch in place for review.
+            failed_errors[""] = "Undo interrupted. Check the destination and local storage."
 
         self.state.checkpoint_wal()
-        remaining = self.state.get_applied_wal_reverse(run_id)
-        if remaining or failed_errors:
-            sample_err = next(iter(failed_errors.values()), "Some records could not be removed")
-            msg = (
-                f"Reversed {compensated} of {total_pending} records — "
-                "click Retry Undo to finish."
-            )
-            detail = {
-                "code": "ROLLBACK_PARTIAL",
-                "title": "Undo paused before finishing",
-                "plain_english_reason": msg,
-                "suggested_fix": "Click Retry Undo to resume removing the remaining records.",
-                "technical_detail": redact_text(sample_err),
-            }
+        remaining, blocker = self.state.rollback_preflight(run_id)
+        if remaining or failed_errors or blocker or compensated != total_pending:
+            if blocker:
+                detail = blocker
+            else:
+                detail = {
+                    "code": "ROLLBACK_PARTIAL",
+                    "title": "Undo paused before finishing",
+                    "plain_english_reason": (
+                        f"Reversed {compensated} of {total_pending} records. "
+                        "Check destination operation support and permissions before retrying Undo."
+                    ),
+                    "suggested_fix": "Resolve the refusal or missing operation before retrying.",
+                    "technical_detail": next(iter(failed_errors.values()), "Incomplete Undo"),
+                }
             self.state.upsert_run(
                 run_id=run_id,
                 state=restore_state,
@@ -2683,7 +2614,7 @@ class MigrationRunner:
                 compensated_count=compensated,
                 total_wal_count=total_pending,
                 failed_count=len(remaining),
-                error_message=msg,
+                error_message=detail["plain_english_reason"],
                 sequence_gap_warnings=seq_warnings,
             )
 
@@ -2744,6 +2675,8 @@ class MigrationRunner:
         auto_approve: bool = False,
     ) -> dict[str, int]:
         """Replay Gate-4-approved repaired rows (max 1 repair attempt per record)."""
+        if self.state.undo_blocker(run_id):
+            raise PermissionError("Review unresolved Undo operations before repair.")
         summary = await self.self_healer.apply_repairs(
             run_id=run_id,
             target=target,

@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from gtadx.connectors.base import (
+    CompensationReceipt,
     WriteEffect,
     WriteOperationResult,
     check_atomic_results,
@@ -170,6 +171,13 @@ class WALEntry(BaseModel):
     source_id: str
     patch_fields: dict[str, Any]
     status: str
+    undo_evidence: str | None = None
+
+    def undo_binding(self, evidence: str) -> str:
+        return compute_artifact_hash([
+            self.id, self.run_id, self.seq_no, self.action.value, self.target_entity,
+            self.target_id, self.source_id, self.patch_fields, evidence,
+        ])
 
 
 def _patch_fields(raw: str) -> dict[str, Any]:
@@ -386,6 +394,27 @@ class StateStore:
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
+            if "undo_evidence" not in {
+                r["name"] for r in self.conn.execute("PRAGMA table_info(wal_entries)")
+            }:
+                with self.conn:
+                    self.conn.execute("SAVEPOINT upgrade_undo")
+                    self.conn.execute("ALTER TABLE wal_entries ADD COLUMN undo_evidence TEXT")
+                    self.conn.execute("ALTER TABLE wal_entries ADD COLUMN undo_binding TEXT")
+                    # An interrupted legacy attempt may have sent any pending member.
+                    self.conn.execute(
+                        """UPDATE wal_entries SET undo_evidence='UNCERTAIN'
+                           WHERE status='APPLIED' AND run_id IN (
+                               SELECT run_id FROM pipeline_runs
+                               WHERE state IN ('ROLLING_BACK','ROLLED_BACK')
+                               OR error_detail_json LIKE '%ROLLBACK_PARTIAL%')"""
+                    )
+                    self.conn.execute("RELEASE upgrade_undo")
+            self.conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_undo_attempt ON wal_entries(run_id)
+                   WHERE status!='APPLIED' OR undo_evidence IS NOT NULL
+                      OR undo_binding IS NOT NULL"""
+            )
             if "patch_origin" not in {
                 r["name"] for r in self.conn.execute("PRAGMA table_info(wal_entries)")
             }:
@@ -548,7 +577,12 @@ class StateStore:
                 "SELECT state FROM pipeline_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
-        return RunState(row["state"]) if row else None
+        return self._reported_state(run_id, row["state"]) if row else None
+
+    def _reported_state(self, run_id: str, state: str) -> RunState:
+        if state == RunState.ROLLED_BACK and self.undo_blocker(run_id):
+            return RunState.FAILED
+        return RunState(state)
 
     def get_run_info(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -593,7 +627,9 @@ class StateStore:
                     """,
                     (session_id,),
                 ).fetchall()
-        return [dict(r) for r in rows]
+        return [
+            {**r, "state": self._reported_state(r["run_id"], r["state"]).value} for r in rows
+        ]
 
     def record_hygiene_lineage(
         self,
@@ -1167,6 +1203,10 @@ class StateStore:
                 (run_id,),
             ).fetchall()
 
+        verified = {
+            (e.target_entity, e.source_id, e.target_id)
+            for e in self.verified_compensations(run_id) if e.action == WALAction.CREATED
+        }
         tgt_lookup = entity_to_target or {}
         ent_filter = entity.strip().lower() if entity and entity.strip() else None
         stat_filter = status.strip().upper() if status and status.strip() else None
@@ -1176,11 +1216,10 @@ class StateStore:
             src_ent = str(r["entity"])
             tgt_ent = str(r["mapped_target_entity"] or tgt_lookup.get(src_ent) or src_ent)
             raw_status = str(r["status"])
-            display_status = (
-                "ROLLED_BACK"
-                if raw_status == RecordStatus.COMPENSATED.value
-                else raw_status
-            )
+            display_status = raw_status
+            if raw_status == RecordStatus.COMPENSATED.value:
+                key = tgt_ent, str(r["source_id"]), str(r["resolved_target_id"])
+                display_status = "ROLLED_BACK" if key in verified else "REVIEW_REQUIRED"
             if ent_filter and src_ent.lower() != ent_filter and tgt_ent.lower() != ent_filter:
                 continue
             if (
@@ -1836,12 +1875,56 @@ class StateStore:
                 (run_id,),
             ).fetchone()[0]
 
+    @staticmethod
+    def _valid_undo(row: sqlite3.Row) -> bool:
+        evidence = row["undo_evidence"]
+        return (
+            (row["status"] == "APPLIED" and evidence in ("UNSUPPORTED", "NOT_APPLIED"))
+            or (row["status"] == "COMPENSATED" and (
+                evidence == "VERIFIED" or
+                (evidence == "ABSENT" and row["action"] == "CREATED")
+            ))
+        ) and StateStore._wal_entry(row).undo_binding(evidence) == row["undo_binding"]
+
+    def verified_compensations(self, run_id: str) -> Iterable[WALEntry]:
+        with self._lock:
+            for row in self.conn.execute(
+                "SELECT * FROM wal_entries WHERE run_id=? AND status='COMPENSATED'", (run_id,),
+            ):
+                if self._valid_undo(row):
+                    yield self._wal_entry(row)
+
+    def undo_blocker(self, run_id: str) -> dict[str, str] | None:
+        """Never promote an old checkpoint or release an interrupted dispatch."""
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT * FROM wal_entries WHERE run_id=? AND
+                   (status!='APPLIED' OR undo_evidence IS NOT NULL OR undo_binding IS NOT NULL)""",
+                (run_id,),
+            )
+            for row in rows:
+                if self._valid_undo(row):
+                    continue
+                return {
+                    "code": "ROLLBACK_BLOCKED",
+                    "title": "Undo needs destination review",
+                    "plain_english_reason": (
+                        "A previous Undo operation could not be verified. Further changes "
+                        "are blocked. Review destination records and audit history."
+                    ),
+                    "suggested_fix": "Check destination IDs and relationships against a backup.",
+                    "technical_detail": "Missing, inconsistent or uncertain Undo evidence.",
+                }
+        return None
+
     def rollback_preflight(self, run_id: str) -> tuple[list[WALEntry], dict[str, str] | None]:
         """Read both ledgers from one snapshot, including runs with no compensation log."""
         with self._lock, self.conn:
             self.conn.execute("BEGIN")
             entries = self.get_applied_wal_reverse(run_id)
-            blocker = rollback_blocker(entries, self.dispatching_count(run_id))
+            blocker = self.undo_blocker(run_id) or rollback_blocker(
+                entries, self.dispatching_count(run_id),
+            )
             if blocker is None:
                 # A membership conflict can survive even a previously empty refusal.
                 uncertain = self.conn.execute(
@@ -1864,7 +1947,8 @@ class StateStore:
                 (row["target_entity"], row["source_id"])
                 for row in self.conn.execute(
                     """SELECT target_entity, source_id FROM wal_entries
-                       WHERE run_id=? AND action='UNRESOLVED' AND status='APPLIED'
+                       WHERE run_id=? AND (action='UNRESOLVED' OR
+                           undo_evidence IN ('DISPATCHING','UNCERTAIN')) AND status='APPLIED'
                        UNION ALL
                        SELECT target_entity, source_id FROM wal_entries
                        WHERE run_id=? AND action='UNKNOWN' AND target_id='' AND status='APPLIED'
@@ -1992,27 +2076,24 @@ class StateStore:
             rows = self.conn.execute(
                 """
                 SELECT id, run_id, seq_no, action, target_entity, target_id,
-                       source_id, patch_fields_json, status
+                       source_id, patch_fields_json, status, undo_evidence
                 FROM wal_entries
                 WHERE run_id = ? AND status = 'APPLIED'
                 ORDER BY seq_no DESC
                 """,
                 (run_id,),
             ).fetchall()
-        return [
-            WALEntry(
-                id=int(r["id"]),
-                run_id=str(r["run_id"]),
-                seq_no=int(r["seq_no"]),
-                action=WALAction(r["action"]),
-                target_entity=str(r["target_entity"]),
-                target_id=str(r["target_id"]),
-                source_id=str(r["source_id"]),
-                patch_fields=_patch_fields(r["patch_fields_json"]),
-                status=str(r["status"]),
-            )
-            for r in rows
-        ]
+        return [self._wal_entry(r) for r in rows]
+
+    @staticmethod
+    def _wal_entry(row: sqlite3.Row) -> WALEntry:
+        return WALEntry(
+            id=row["id"], run_id=row["run_id"], seq_no=row["seq_no"],
+            action=WALAction(row["action"]), target_entity=row["target_entity"],
+            target_id=row["target_id"], source_id=row["source_id"],
+            patch_fields=_patch_fields(row["patch_fields_json"]), status=row["status"],
+            undo_evidence=row["undo_evidence"],
+        )
 
     def append_wal_bulk(
         self,
@@ -2065,28 +2146,77 @@ class StateStore:
             )
         return base_seq + len(entries)
 
-    def mark_wal_compensated(self, entry_id: int) -> None:
-        with self._lock:
-            self.conn.execute(
-                "UPDATE wal_entries SET status = 'COMPENSATED' WHERE id = ?",
-                (entry_id,),
+    def begin_compensation(self, entries: list[WALEntry]) -> None:
+        """Claim the exact pending chunk before allowing any external effect."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._check_pending(entries)
+            cursor = self.conn.executemany(
+                """UPDATE wal_entries SET undo_evidence='DISPATCHING', undo_binding=?
+                   WHERE id=? AND status='APPLIED' AND (undo_evidence IS NULL
+                   OR undo_evidence IN ('NOT_APPLIED','UNSUPPORTED'))""",
+                ((e.undo_binding("DISPATCHING"), e.id) for e in entries),
             )
-            self.conn.commit()
+            if cursor.rowcount != len(entries):
+                raise RuntimeError("Undo dispatch blocked by an earlier attempt")
 
-    def mark_wal_compensated_bulk(self, entry_ids: list[int]) -> None:
-        """Mark a chunk of WAL entries COMPENSATED atomically so retries skip them."""
-        clean_ids = list(dict.fromkeys(int(eid) for eid in entry_ids))
-        if not clean_ids:
-            return
-        with self._lock:
-            for start in range(0, len(clean_ids), 500):
-                chunk = clean_ids[start : start + 500]
-                placeholders = ", ".join("?" for _ in chunk)
-                self.conn.execute(
-                    f"UPDATE wal_entries SET status = 'COMPENSATED' WHERE id IN ({placeholders})",
-                    chunk,
-                )
-            self.conn.commit()
+    def _check_pending(self, entries: list[WALEntry], *, dispatching: bool = False) -> None:
+        expected = {e.id: e for e in entries}
+        for ids in batched(expected, 500):
+            marks = ",".join("?" for _ in ids)
+            for row in self.conn.execute(f"SELECT * FROM wal_entries WHERE id IN ({marks})", ids):
+                entry = expected[row["id"]]
+                evidence = "DISPATCHING" if dispatching else entry.undo_evidence
+                if (
+                    entry.model_copy(update={"undo_evidence": evidence}) != self._wal_entry(row)
+                    or row["undo_binding"] != (entry.undo_binding(evidence) if evidence else None)
+                ):
+                    raise RuntimeError("Undo membership changed. Review destination history.")
+
+    def settle_compensation(
+        self, entries: list[WALEntry], receipts: list[CompensationReceipt], source: str | None,
+    ) -> int:
+        """Commit a complete partition and its record states in one transaction."""
+        by_id = {r.target_id: r for r in receipts}
+        if len(by_id) != len(receipts) or by_id.keys() != {e.target_id for e in entries}:
+            raise ValueError("Inconsistent Undo membership")
+        fields: dict[str, set[str]] = {}
+        updates, records = [], []
+        resolved = 0
+        for entry in entries:
+            receipt = by_id[entry.target_id]
+            delete = entry.action == WALAction.CREATED
+            if (
+                entry.target_entity != receipt.entity
+                or entry.action not in (WALAction.CREATED, WALAction.PATCH_CYCLE_FK)
+                or receipt.action != ("delete" if delete else "patch_null")
+            ):
+                raise ValueError("Inconsistent Undo operation")
+            fields.setdefault(entry.target_id, set()).update(entry.patch_fields)
+            evidence = receipt.evidence.value
+            status = "COMPENSATED" if receipt.verified else "APPLIED"
+            updates.append((status, evidence, entry.undo_binding(evidence), entry.id))
+            if receipt.verified:
+                resolved += 1
+                if delete and source:
+                    records.append(dict(
+                        run_id=entry.run_id, entity=source, source_id=entry.source_id,
+                        status=RecordStatus.COMPENSATED, target_id=entry.target_id,
+                    ))
+        if any(r.fields != fields[r.target_id] for r in receipts):
+            raise ValueError("Inconsistent Undo fields")
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._check_pending(entries, dispatching=True)
+            cursor = self.conn.executemany(
+                """UPDATE wal_entries SET status=?, undo_evidence=?, undo_binding=?
+                   WHERE id=? AND status='APPLIED' AND undo_evidence='DISPATCHING'""",
+                updates,
+            )
+            if cursor.rowcount != len(entries):
+                raise RuntimeError("Undo settlement blocked. Review destination history.")
+            self._set_record_states_bulk(records)
+        return resolved
 
     def checkpoint_wal(self) -> None:
         """Flush WAL frames safely back into the main SQLite database file."""

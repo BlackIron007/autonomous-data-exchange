@@ -11,7 +11,7 @@ import { Step4TransferReport } from "@/components/studio/Step4TransferReport";
 import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
 import { LiveEngineTransport } from "@/lib/transport/liveClient";
 import { useRunEventStream } from "@/lib/transport/useRunEventStream";
-import { EntitySchema, RunEvent, RunSummary } from "@/types/studio";
+import { EntitySchema, RunEvent, RunSummary, StudioTransport } from "@/types/studio";
 import { MockStudioTransport } from "./mockStudioTransport";
 
 const BANNED_JARGON_TERMS = [
@@ -5075,6 +5075,14 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       },
     };
     vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    vi.spyOn(transport, "getRunRecords").mockResolvedValue({
+      run_id: "blocked",
+      total: 1,
+      items: [{
+        entity: "Item", target_entity: "Item", source_pk: "s", target_id: "A",
+        status: "REVIEW_REQUIRED", error: null, updated_at: "2026-12-29T00:00:00Z",
+      }],
+    });
     render(
       <Step4TransferReport
         transport={transport}
@@ -5094,6 +5102,48 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     );
     expect(screen.queryByText(/retry undo/i)).not.toBeInTheDocument();
     expect(screen.getByTestId("undo-transfer-btn")).toBeDisabled();
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    fireEvent.click(await screen.findByTestId("crosswalk-toggle-btn"));
+    expect(await screen.findByRole("cell", { name: "Review required" })).toBeInTheDocument();
+  });
+
+  it("requires a completed Undo response before reporting success", async () => {
+    const transport: StudioTransport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "unconfirmed",
+      state: "COMPLETED",
+      record_counts: { SUCCEEDED: 1 },
+      decisions: [],
+      reconciliation: { passed: true, entities: [] },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    vi.spyOn(transport, "getRollbackPreflight").mockResolvedValue({
+      run_id: "unconfirmed",
+      applied_wal_count: 1,
+      sequence_gap_warnings: [],
+      requires_sequence_confirmation: false,
+    });
+    vi.spyOn(transport, "rollbackRun").mockResolvedValue({ state: "COMPLETED" });
+    render(
+      <Step4TransferReport
+        transport={transport}
+        runId="unconfirmed"
+        targetConnId="tgt"
+        targetProtocol="sql"
+        targetExportFormat="xlsx"
+        events={[]}
+        wsStatus="connected"
+        initialRunSummary={summary}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("undo-transfer-btn"));
+    fireEvent.click(await screen.findByTestId("confirm-undo-btn"));
+    expect(await screen.findByTestId("rollback-error-banner")).toHaveTextContent(
+      "Undo could not be confirmed"
+    );
+    expect(screen.queryByText(/Transfer undone/i)).not.toBeInTheDocument();
   });
 
   it("M8.0: Step 4 Undo uses background=true and closes modal to surface rollback errors visibly", async () => {

@@ -182,25 +182,22 @@ class AuditCertificateGenerator:
         decisions = ledger.list_decisions(run_id)
         counts = state_store.count_record_statuses(run_id)
 
-        wal_row = state_store.conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_cnt,
-                COALESCE(SUM(CASE WHEN status = 'COMPENSATED' THEN 1 ELSE 0 END), 0) AS comp_cnt
-            FROM wal_entries
-            WHERE run_id = ?
-            """,
-            (run_id,),
-        ).fetchone()
-        wal_total = int(wal_row["total_cnt"]) if wal_row else 0
-        wal_comp = int(wal_row["comp_cnt"]) if wal_row else 0
+        wal_total = state_store.conn.execute(
+            "SELECT COUNT(*) FROM wal_entries WHERE run_id=?", (run_id,),
+        ).fetchone()[0]
+        wal_comp = sum(1 for _ in state_store.verified_compensations(run_id))
+        state = RunState(run_row["state"])
+        if state_store.undo_blocker(run_id):
+            # A pre-Undo reconciliation cannot attest to the current destination.
+            reconciliation = None
+            state = RunState.FAILED
 
         now = datetime.now(UTC).isoformat()
         cert = AuditCertificate(
             certificate_id=f"cert-{run_id}",
             run_id=run_id,
             generated_at_utc=now,
-            run_state=RunState(run_row["state"]),
+            run_state=state,
             source_system=source_label or str(run_row["source_name"]),
             target_system=target_label or str(run_row["target_name"]),
             reconciliation=reconciliation,
