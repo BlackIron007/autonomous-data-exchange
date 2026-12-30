@@ -30,6 +30,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     write_headers,
 )
+from gtadx.connectors.identity import fingerprint
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -225,6 +226,12 @@ class GraphQLConnector:
             sleep_fn=self._sleep,
             **kwargs,
         )
+
+    def destination_address(self, schema: EntitySchema) -> str:
+        # The mutation convention used by this adapter addresses exactly the id field.
+        if not schema.scalar_id_represents("id"):
+            return ""
+        return fingerprint(str(self._client.base_url), self.auth_profile, schema.name)
 
     async def discover_schema(self) -> SchemaCatalog:
         """Introspect __schema or fall back to user-supplied SDL when introspection is disabled."""

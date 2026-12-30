@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal
+from urllib.parse import unquote
 
 import httpx
 import pyarrow as pa
@@ -14,6 +16,7 @@ from gtadx.connectors.base import (
     CompensationEvidence,
     CompensationReceipt,
     CredentialExpiredError,
+    WriteEvidence,
     WriteOperationResult,
     compensate_singly,
     compensation_request,
@@ -28,6 +31,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     resource_segment,
 )
+from gtadx.connectors.identity import fingerprint
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -36,6 +40,7 @@ from gtadx.schema.ir import (
     ForeignKeyEdge,
     SchemaCatalog,
     SideEffectDescriptor,
+    identity_converter,
 )
 from gtadx.security.ssrf import create_guarded_async_client
 from gtadx.strict_json import SourcePage, strict_json
@@ -77,6 +82,48 @@ def _is_nullable(prop: dict[str, Any], name: str, required: set[str]) -> bool:
     return name not in required
 
 
+def _path_key(
+    spec: dict[str, Any], path: str, method: str, name: str, key: str, kind: str,
+) -> bool:
+    """Require agreement across both parameter scopes, even for overrides."""
+    item = spec["paths"][path]
+    alias = False
+    for scope in (item, item[method]):
+        if not isinstance(scope, dict) or not isinstance(scope.get("parameters", []), list):
+            return False
+        if scope.get("x-primary-key", key) != key:
+            return False
+        seen = False
+        for param in scope.get("parameters", []):
+            if not isinstance(param, dict):
+                return False
+            if "$ref" in param:
+                ref = param["$ref"]
+                prefix = "#/components/parameters/"
+                if not isinstance(ref, str) or not ref.startswith(prefix) or len(param) != 1:
+                    return False
+                param = spec.get("components", {}).get("parameters", {}).get(ref[len(prefix):])
+                if not isinstance(param, dict) or "$ref" in param:
+                    return False
+            if param.get("in") != "path":
+                if param.get("name") == name or param.get("required"):
+                    return False
+                continue
+            schema = param.get("schema")
+            if (
+                seen or param.get("name") != name or param.get("required") is not True
+                or param.get("style", "simple") != "simple" or param.get("allowReserved")
+                or not isinstance(schema, dict) or schema.get("type") != kind
+                or param.get("type", kind) != kind or "content" in param
+                or any(k in schema for k in ("$ref", "oneOf", "anyOf", "allOf"))
+                or param.get("x-primary-key", key) != key
+            ):
+                return False
+            alias |= param.get("x-primary-key") == key
+            seen = True
+    return name == key or alias
+
+
 class OpenAPIConnector:
     """Universal OpenAPI 3.x REST connector enforcing SSRF checks and auth brokering."""
 
@@ -113,6 +160,8 @@ class OpenAPIConnector:
         self._catalog: SchemaCatalog | None = None
         self._entity_paths: dict[str, str] = {}
         self._raw_spec: dict[str, Any] = {}
+        self._selectors: dict[tuple[str, str], Callable[[str], str | None]] = {}
+        self._addresses: dict[str, str] = {}
         self._write_policies = dict(write_policies or {})
 
     async def _auth_headers(self) -> dict[str, str]:
@@ -145,6 +194,9 @@ class OpenAPIConnector:
         resp.raise_for_status()
         spec = strict_json(resp.content)
         self._raw_spec = spec
+        self._selectors.clear()
+        self._entity_paths.clear()
+        self._addresses.clear()
 
         schemas = spec.get("components", {}).get("schemas", {})
         paths = spec.get("paths", {})
@@ -161,6 +213,8 @@ class OpenAPIConnector:
             schema_ref = self._extract_schema_name(ops)
             if not schema_ref or schema_ref not in schemas:
                 continue
+            if entity_name in self._entity_paths:
+                raise ValueError("Ambiguous OpenAPI collection name")
             self._entity_paths[entity_name] = path
             schema_obj = schemas[schema_ref]
             entities[entity_name] = self._compile_entity(
@@ -287,6 +341,7 @@ class OpenAPIConnector:
             .get("items", {})
             .get("$ref")
         )
+        out_props = {}
         if resp_schema_ref:
             out_name = str(resp_schema_ref).split("/")[-1]
             out_props = spec.get("components", {}).get("schemas", {}).get(out_name, {}).get(
@@ -313,14 +368,46 @@ class OpenAPIConnector:
         for eff in schema_obj.get("x-side-effects", []):
             side_effects.append(SideEffectDescriptor(entity=entity_name, **eff))
 
-        item_path = f"{path}/{{{primary_key}}}"
-        item_ops = paths.get(item_path, {})
-        # Fallback: match any single-param subpath under `path`.
-        if not item_ops:
-            for p_key, p_ops in paths.items():
-                if p_key.startswith(f"{path}/{{"):
-                    item_ops = p_ops
-                    break
+        key = next((f for f in fields if f.name == primary_key), None)
+        convert = identity_converter(key, key)
+        definitions = [p[primary_key] for p in (props, out_props) if primary_key in p]
+        kind = definitions[0].get("type") if definitions else None
+        if (
+            convert and kind in ("string", "integer")
+            and all(
+                d.get("type") == kind and not d.get("oneOf") and not d.get("anyOf")
+                and not d.get("allOf") and not d.get("$ref") for d in definitions
+            )
+            and not (resp_schema_ref and spec["components"]["schemas"][out_name].get(
+                "x-primary-key", primary_key,
+            ) != primary_key)
+        ):
+            self._addresses[entity_name] = fingerprint(
+                str(self._client.base_url), self.auth_profile, path,
+                self._extract_schema_name(paths[path]), kind, definitions[0].get("format"),
+            )
+            prefix = path + "/"
+            children = [p for p in paths if p.startswith(prefix)]
+            literals = {unquote(p).rstrip("/") for p in children if "{" not in p}
+            templates = [p for p in children if "{" in p and "/" not in p[len(prefix):]]
+            if len(templates) == 1:
+                route = templates[0]
+                match = re.fullmatch(r"\{([^{}]+)\}", route[len(prefix):])
+                if match:
+                    def select(value: str) -> str | None:
+                        if (
+                            convert(value) is None or value in (".", "..")
+                            or "/" in value or "\\" in value
+                        ):
+                            return None
+                        url = prefix + resource_segment(value)
+                        return None if url in literals or unquote(url) in literals else url
+
+                    for method in ("delete", "patch"):
+                        if method in paths[route] and _path_key(
+                            spec, route, method, match[1], primary_key, kind,
+                        ):
+                            self._selectors[entity_name, method] = select
 
         return EntitySchema(
             name=entity_name,
@@ -329,9 +416,12 @@ class OpenAPIConnector:
             fields=fields,
             foreign_keys=fk_edges,
             side_effects=side_effects,
-            supports_patch="patch" in item_ops,
-            supports_delete="delete" in item_ops,
+            supports_patch=(entity_name, "patch") in self._selectors,
+            supports_delete=(entity_name, "delete") in self._selectors,
         )
+
+    def destination_address(self, schema: EntitySchema) -> str:
+        return self._addresses.get(schema.name, "")
 
     async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
         """Return target triggers/flows/rules/webhooks advertised in OpenAPI metadata."""
@@ -419,8 +509,16 @@ class OpenAPIConnector:
                 target_id = destination_id(row.pop(id_field))
                 if target_id is None:
                     raise ValueError("Missing patch selector")
+                select = self._selectors.get((entity, "patch"))
+                url = select(target_id) if select else None
+                if not url or not ent_schema or ent_schema.primary_key != id_field:
+                    results.append(WriteOperationResult(
+                        source_id=src_id, status="REJECTED", evidence=WriteEvidence.NOT_APPLIED,
+                        error="No compatible primary-key PATCH selector.",
+                    ))
+                    continue
                 resp = await policy.send_row(
-                    self._request, "PATCH", f"{path}/{resource_segment(target_id)}",
+                    self._request, "PATCH", url,
                     row, row_idem, results,
                 )
                 results.append(patch_receipt(src_id, target_id, resp, policy, id_field, results))
@@ -475,15 +573,11 @@ class OpenAPIConnector:
                 or request.fields.intersection(schema.effective_key_fields())
             ):
                 return request.with_evidence(CompensationEvidence.UNSUPPORTED)
-            path = self._entity_paths.get(entity)
             method = "delete" if action == "delete" else "patch"
-            if not path or not any(
-                route.startswith(path + "/{") and route.endswith("}")
-                and "/" not in route[len(path) + 1:] and method in ops
-                for route, ops in self._raw_spec.get("paths", {}).items()
-            ):
+            select = self._selectors.get((entity, method))
+            url = select(target_id) if select else None
+            if url is None:
                 return request.with_evidence(CompensationEvidence.UNSUPPORTED)
-            url = f"{path}/{resource_segment(target_id)}"
             headers = {}
             if action == "patch_null":
                 response = await self._request(

@@ -31,9 +31,11 @@ from gtadx.connectors.base import (
     destination_id,
     uncertain_write,
 )
+from gtadx.connectors.identity import fingerprint
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.schema.ir import (
     EntitySchema,
+    FieldSchema,
     FieldType,
     SchemaCatalog,
     SideEffectDescriptor,
@@ -185,6 +187,7 @@ class FileExportConnector:
         self._created_tables: set[str] = set()
         self._written_entities: set[str] = set()
         self._row_seq = 0
+        self._generation = 0
         self._lock = threading.RLock()
         self._catalog = SchemaCatalog(system_name=system_name, protocol="file_export", entities={})
         if catalog is not None:
@@ -230,6 +233,7 @@ class FileExportConnector:
 
     def configure_schema(self, catalog: SchemaCatalog) -> SchemaCatalog:
         """Initialize target schema metadata in memory; defer DuckDB DDL until first write_batch."""
+        self._generation += 1
         self._written_entities.clear()
         self._created_tables.clear()
         self._table_map.clear()
@@ -352,6 +356,21 @@ class FileExportConnector:
             return int(row[0]) if row else 0
         finally:
             con.close()
+
+    @staticmethod
+    def compensation_schema(schema: EntitySchema) -> EntitySchema:
+        # Export always indexes the complete publication in a hidden VARCHAR,
+        # including when the upload's synthetic row number was omitted.
+        return EntitySchema(
+            name=schema.name, primary_key="__target_id",
+            fields=[FieldSchema(name="__target_id", field_type=FieldType.STRING)],
+        )
+
+    def destination_address(self, schema: EntitySchema) -> str:
+        return fingerprint(
+            self._db_path, self._generation, self._table_map.get(schema.name),
+            schema.effective_key_fields(),
+        )
 
     async def discover_schema(self) -> SchemaCatalog:
         return self._catalog.model_copy(deep=True)

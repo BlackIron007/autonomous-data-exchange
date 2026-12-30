@@ -7,7 +7,9 @@ import re
 import sqlite3
 from collections.abc import AsyncIterator, Callable
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import pyarrow as pa
 import sqlalchemy as sa
@@ -25,6 +27,7 @@ from gtadx.connectors.base import (
     filter_writable_batch_columns,
     uncertain_write,
 )
+from gtadx.connectors.identity import active_destination, fingerprint
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -64,10 +67,33 @@ class SQLConnector:
         self.system_name = system_name
         self._engine = create_engine(normalized, future=True)
         self._catalog: SchemaCatalog | None = None
+        self._addresses: dict[str, str] = {}
+        self._schema_version: int | None = None
+        self._undo_metadata = MetaData()
+        self._memory_id = uuid4().hex
+
+    def destination_address(self, schema: EntitySchema) -> str:
+        return self._addresses.get(schema.name, "")
+
+    def _database(self) -> str:
+        url = self._engine.url
+        if url.get_backend_name() == "sqlite":
+            if url.database in (None, "", ":memory:"):
+                return fingerprint("memory", self._memory_id)
+            return fingerprint("sqlite", str(Path(url.database).resolve()), dict(url.query))
+        return fingerprint(
+            url.get_backend_name(), url.host, url.port, url.database, url.username, dict(url.query),
+        )
 
     async def discover_schema(self) -> SchemaCatalog:
         """Reflect tables, columns, primary keys, foreign keys, and auto-increment fields."""
         insp = inspect(self._engine)
+        self._addresses.clear()
+        self._undo_metadata = MetaData()
+        database = self._database()
+        if self._engine.dialect.name == "sqlite":
+            with self._engine.connect() as conn:
+                self._schema_version = conn.exec_driver_sql("PRAGMA schema_version").scalar()
         entities: dict[str, EntitySchema] = {}
 
         view_names = set(insp.get_view_names())
@@ -92,7 +118,30 @@ class SQLConnector:
                     if ddl_rows and ddl_rows[0][0]:
                         table_ddl = str(ddl_rows[0][0])
 
-            for col in insp.get_columns(table_name):
+            columns = insp.get_columns(table_name)
+            if pk_cols and not is_view:
+                # Reflection normalizes SQLite affinities and discards collations.
+                declared = {col["name"]: str(col["type"]) for col in columns}
+                collations = []
+                if self._engine.dialect.name == "sqlite":
+                    with self._engine.connect() as conn:
+                        declared = dict(conn.exec_driver_sql(
+                            "SELECT name,type FROM pragma_table_info(?) WHERE pk>0",
+                            (table_name,),
+                        ).all())
+                        collations = [
+                            tuple(row) for row in conn.exec_driver_sql(
+                                "SELECT x.name,x.coll FROM pragma_index_list(?) i "
+                                "JOIN pragma_index_xinfo(i.name) x "
+                                "WHERE i.origin='pk' AND x.key=1 ORDER BY x.seqno",
+                                (table_name,),
+                            )
+                        ]
+                self._addresses[table_name] = fingerprint(
+                    database, insp.default_schema_name, table_name,
+                    [(name, declared.get(name)) for name in pk_cols], collations,
+                )
+            for col in columns:
                 col_name = col["name"]
                 nullable = bool(col.get("nullable", True))
                 col_nullability[col_name] = nullable
@@ -165,6 +214,7 @@ class SQLConnector:
             entities[table_name] = EntitySchema(
                 name=table_name,
                 primary_key=primary_key,
+                key_fields=list(pk_cols) if len(pk_cols) > 1 else [],
                 ascii_identifier_aliases=self._engine.dialect.name == "sqlite",
                 fields=fields,
                 foreign_keys=fk_edges,
@@ -421,7 +471,13 @@ class SQLConnector:
         """Check exact keys and postconditions in the transaction that performs the DML."""
         if len(target_ids) != len(set(target_ids)):
             raise ValueError("Duplicate Undo selector")
-        table = Table(entity, MetaData(), autoload_with=self._engine)
+        identity = active_destination.get()
+        # Reuse reflected tables only while SQLite proves the catalog version.
+        cached = identity is not None and self._schema_version is not None
+        table = Table(
+            entity, self._undo_metadata if cached else MetaData(), autoload_with=self._engine,
+            resolve_fks=False,
+        )
         keys = list(table.primary_key.columns)
         result = CompensateBatchResult()
 
@@ -430,6 +486,13 @@ class SQLConnector:
             if len(keys) != 1:
                 return unsupported
             key = keys[0]
+            if identity is not None and (
+                identity.entity != entity or identity.resource != self._addresses.get(entity)
+                or len(identity.keys) != 1 or identity.keys[0][:2] != (
+                    key.name, _sa_type_to_field_type(key.type),
+                )
+            ):
+                return unsupported
             fields = requests[0].fields
             if key.name in fields or not fields.issubset(table.c.keys()):
                 return unsupported
@@ -444,6 +507,19 @@ class SQLConnector:
                 return unsupported
             where = key.in_(values)
             with self._engine.begin() as conn:
+                if identity is not None and conn.dialect.name == "sqlite":
+                    # Hold a read snapshot through DML. Reject DDL since discovery,
+                    # including a connection-local table shadowing the original.
+                    conn.exec_driver_sql("BEGIN")
+                    if (
+                        conn.exec_driver_sql("PRAGMA schema_version").scalar()
+                        != self._schema_version
+                        or conn.exec_driver_sql(
+                            "SELECT 1 FROM sqlite_temp_master WHERE name=? COLLATE NOCASE",
+                            (entity,),
+                        ).first()
+                    ):
+                        return unsupported
                 # A case-insensitive collation must never select a different key.
                 found = set(conn.scalars(sa.select(key).where(where)))
                 present = {str(value) for value in found}

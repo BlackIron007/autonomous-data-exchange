@@ -10,6 +10,7 @@ from contextlib import aclosing, closing, suppress
 import httpx
 import pytest
 import sqlalchemy as sa
+from http_destination import serve_catalog
 
 from gtadx.api.app import create_control_plane_app
 from gtadx.api.manager import ControlPlaneManager, RunConflictError
@@ -94,8 +95,15 @@ def root(tmp_path, monkeypatch):
     return tmp_path
 
 
-async def prepare(root, mapping=PARENT, before_plan=None):
-    target = Receiver(root)
+async def prepare(root, mapping=PARENT, before_plan=None, *, wire=None):
+    receiver = Receiver(root)
+    target = receiver
+    if wire is not None:
+        # Use the same REST destination throughout. The initial rejection is
+        # supplied by the SQLite constraint behind the test endpoint.
+        serve_catalog(wire, await receiver.discover_schema())
+        target = wire
+        target.write_batch = receiver.write_batch
     with closing(StateStore(root / "state.db")) as store:
         runner = MigrationRunner(store)
         result = await runner.run(
@@ -116,7 +124,9 @@ async def prepare(root, mapping=PARENT, before_plan=None):
         )
         assert plan.proposals[0].repair_sql == 'ABS("budget")'
         runner.approve_gate(run_id="r", gate=GATE, approver="operator")
-    return target
+    if wire is not None:
+        del wire.write_batch
+    return receiver
 
 
 def outcomes(store):
@@ -894,17 +904,7 @@ async def check_http_repair(root, case, endpoint, target):
             else:
                 db.execute("INSERT INTO P VALUES(7,99)")
     mapping = spec(("P", ["budget"]), ("C", ["p"]), ("D", ["c"]))
-    dest = await prepare(root, mapping)
-    catalog = await dest.discover_schema()
-    if isinstance(target, YAMLSpecConnector):
-        target.seed_catalog(catalog)
-    else:
-        target._catalog = catalog
-        target._entity_paths = {name: f"/{name}" for name in catalog.entities}
-        target._raw_spec = {"paths": {
-            f"/{name}/{{id}}": {"delete": {"responses": {"204": {}}}}
-            for name in catalog.entities
-        }}
+    dest = await prepare(root, mapping, wire=target)
     args = dict(run_id="r", mapping=mapping, target=target)
     success = case in {"valid", "omit", "refusal", "refresh"}
     child = case in {"relationship", "type"}
@@ -998,7 +998,6 @@ async def check_http_repair(root, case, endpoint, target):
 async def test_http_mixed_prefix(root, protocol):
     with sqlite3.connect(root / "src.db") as db:
         db.execute("INSERT INTO P VALUES(90,-43),(91,-44),(92,-45)")
-    dest = await prepare(root)
     calls = []
 
     def reply(request):
@@ -1022,7 +1021,7 @@ async def test_http_mixed_prefix(root, protocol):
         write_policies={("P", "insert"): HTTPWritePolicy(non_application_statuses={422, 429})},
     )
     async with aclosing(connector) as target:
-        target._catalog = await dest.discover_schema()
+        dest = await prepare(root, wire=target)
         args = dict(run_id="r", mapping=PARENT, target=target)
         with closing(StateStore(root / "state.db")) as store:
             await MigrationRunner(store).apply_self_heal(**args, target_catalog=target._catalog)

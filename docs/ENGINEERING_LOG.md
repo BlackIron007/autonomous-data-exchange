@@ -1,5 +1,70 @@
 # GT-ADX engineering log
 
+## 2026-12-30 | M8.1 Slice 4 Corrective | Destination identity and current verification
+
+Branch `main`, HEAD, origin/main and independently queried live main matched `c5d9c395a90570c8dfa1a5e906345e0ca7ab564f`. The v3.35 archive has the original Git blob `86ea3835ab0bf9edea37838356c7a0cfb6601e19`. The only initial worktree entry was the supplied combined `tests/unit/test_undo_identity.py`. Its Git hash remains `e45b8fd6094fcec8c9a3f0e7d745fbd54554604a`. The two separately named files were absent.
+
+### Phase 0 and corrected effects
+
+The unmodified combined tests failed seven cases and passed three controls on the approved baseline (exit 1). The fixture migrates from SQLite through Arrow into separate SQLite storage, using isolated transports for HTTP. The two cycle cases seed a durable settled creation and patch history. The corrected cycle fixture supplies original resource and key evidence before recording those writes. Every case reopens the file-backed ledger. Rows below are synthetic tuples of ID, code and optional parent. Operation counts cover external Undo mutations only.
+
+| Case | Before Undo, also the corrected rows for blocked cases | Baseline mutations and remaining rows | Corrected mutations and verified / pending |
+| --- | --- | --- | --- |
+| Code lookup | (A,fresh), (B,A) | One DELETE /Item/A removed B, leaving (A,fresh) | Zero, 0 / 1 |
+| Literal collision | (archived,fresh), (B,A) | One DELETE /Item/archived removed B, leaving (archived,fresh) | Zero, 0 / 1 |
+| Integer parameter | (007,fresh), (7,A) | One DELETE /Item/007 removed 7, leaving (007,fresh) | Zero, 0 / 1 |
+| Cyclic code lookup | (A,fresh,P), (B,A,Q), Parent P | PATCH /Item/A with `{"parent":null}`, DELETE /Item/A, DELETE /Parent/P. Only (A,fresh,P) remained, with no parent | Zero, 0 / 3, P retained |
+| SQL key changed to code | (A,fresh), (B,A) | One DELETE WHERE code IN ('A') removed B, leaving (A,fresh) | Zero, 0 / 1 |
+| Same change without a match | (A,fresh), (B,X) | Zero mutations, both remained, incorrect ABSENT | Zero, 0 / 1, no absence credit |
+| Exact route | (A,fresh), (B,A) | One DELETE /Item/A, leaving (B,A) | Same, 1 / 0 |
+| Exact cycle | (A,fresh,P), (B,A,Q), Parent P | Same three operations as the cyclic case, leaving (B,A,Q) and no P | Same, 3 / 0 |
+| Unchanged SQL | (A,fresh), (B,unchanged) | One DELETE WHERE id IN ('A'), leaving (B,unchanged) | Same, 1 / 0 |
+
+All nine baseline attempts reported ROLLED_BACK. The six corrected negative cases return to COMPLETED with an Undo issue, zero verified evidence and the pending counts shown. Unsupported resource operations are retryable once fixed. SQL drift requires destination review. All three positive controls remain ROLLED_BACK. The extra tests cover path and operation parameters, aliases, case, conflicting types, ambiguous routes, encoded keys and literals, endpoint replacement, tampered and missing authority, key order, composite and renamed keys, collation, absence, harmless additions and recovery.
+
+For the tenth case one YAML batch DELETE /Item with IDs B,A removed (A,first), confirmed B's refusal and left (B,second). Reopening showed COMPLETED, ROLLBACK_PARTIAL, COMPENSATED=1 and SUCCEEDED=1 in both versions. Previously the summary returned the passed migration report and HTML claimed a 100% match. The historical report remains passed. The corrected summary and certificate have null current reconciliation and the renderers use a shared Undo review status. Explicit retry sent only B, left no rows and reported ROLLED_BACK without reviving the snapshot. A separate interruption between committed chunks preserved the verified sibling, blocked drift on restart and completed only after the original schema returned.
+
+Five isolated processes checked the actual report text in HTML and the decoded PDF page streams. Migration showed 100% Match. The manager's mixed attempt and the next reader both showed Undo Requires Review. The successful retry and a final reader both showed Transfer Undone. No reader dispatched a request. All five exited 0.
+
+An additional baseline writer created one pending ledger and one falsely completed SQL drift ledger. Two fresh corrective readers retained the APPLIED and COMPENSATED rows respectively. The first destination still contained A and B. The second still contained only A. The historical false completion was reported as FAILED with zero verified credit. No reader inferred a new contract or changed a destination. All three processes exited 0.
+
+### Changes and limits
+
+* `connectors/identity.py`, `base.py`, `engine/runner.py` and `state.py` project immutable resource contracts before execution, bind log entries on publication, compare the live address before compensation and include it in receipt membership and checkpoint evidence. The same write path covers atomic graphs, cyclic updates and repairs. Existing authority, source hygiene and uncertainty checks remain in force.
+* `openapi.py` validates route uniqueness, literal collisions, exact type and case, and explicit primary-key aliases. `sql.py` checks physical selectors, caches reflected tables for the current SQLite schema version and retains transactional postconditions. `yaml_spec.py`, `odata.py`, `graphql.py`, `mcp.py` and `file_export.py` supply their own addressing evidence.
+* `api/manager.py`, `engine/certificate.py` and `Step4TransferReport.tsx` retire current verification independently of retry eligibility. The ledger's historical snapshot and events remain intact. The FRD and architecture guide describe the contract. Deployment settings and topology are unchanged.
+* Tests include the combined regression, `test_destination_selectors.py`, `studio.test.tsx` and the Undo, cycle, repair, relationship and SQL rollback suites. The shared HTTP test catalog and OpenAPI target fixture declare actual operation metadata. Synthetic writes now record original contracts. The repair mock uses the same HTTP destination from initial rejection through Undo.
+* An old row with no verifiable original address stays available for operator review. No authority is backfilled. Metadata cannot prove server honesty, key reuse, a physical replacement at the same logical address or an account change behind an unchanged profile. Remote schema changes between discovery and dispatch remain a race. Use destination audit history for uncertain effects. No later slice was started.
+
+### Direct rollback measurements
+
+Each of 48 fresh Python processes asserted the imported runner, ledger, base, YAML and SQL module paths against a Git archive of the approved baseline or the working source. Identical workloads seeded CREATED and successful records, reopened SQLite ledger storage and kept an independent SQLite destination. A mock YAML batch endpoint applied all, even IDs or none and returned per-ID successes or undeclared DENIED errors. SQLite BEFORE DELETE triggers ignored none, odd IDs or all. Every reader checked actual rows, pending entries and verified compensations against the requested outcome. The first count column gives both remaining rows and pending entries, followed by verified entries. Paired measurements give baseline / corrective.
+
+| Adapter, rows, effect | Left / verified | HTTP or DELETE calls | Ledger SELECTs | Commits | Seconds without allocation tracing | Seconds with tracing | Peak Python MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| YAML 1000 all | 0 / 1000 | 5 | 35 / 38 | 15 | 0.2304 / 0.1994 | 0.4939 / 0.5318 | 3.18 / 3.59 |
+| YAML 1000 half | 500 / 500 | 5 | 26 / 29 | 14 | 0.1753 / 0.1705 | 0.4335 / 0.5603 | 3.20 / 3.61 |
+| YAML 1000 none | 1000 / 0 | 5 | 26 / 29 | 14 | 0.1524 / 0.1476 | 0.4321 / 0.4367 | 3.39 / 3.87 |
+| SQL 1000 all | 0 / 1000 | 2 | 29 / 32 | 9 | 0.1707 / 0.1619 | 0.5152 / 0.6485 | 4.26 / 4.75 |
+| SQL 1000 half | 500 / 500 | 2 | 20 / 23 | 8 | 0.1556 / 0.1531 | 0.4430 / 0.4645 | 4.25 / 4.74 |
+| SQL 1000 none | 1000 / 0 | 2 | 20 / 23 | 8 | 0.1673 / 0.1378 | 0.4223 / 0.4703 | 4.25 / 4.74 |
+| YAML 10000 all | 0 / 10000 | 50 | 125 / 128 | 105 | 1.6617 / 1.6306 | 4.8123 / 5.1020 | 24.54 / 28.41 |
+| YAML 10000 half | 5000 / 5000 | 50 | 116 / 119 | 104 | 1.4523 / 1.5556 | 4.3275 / 4.4496 | 24.71 / 28.59 |
+| YAML 10000 none | 10000 / 0 | 50 | 116 / 119 | 104 | 1.3110 / 1.3434 | 4.2107 / 4.4808 | 30.15 / 35.89 |
+| SQL 10000 all | 0 / 10000 | 20 | 65 / 68 | 45 | 1.4554 / 1.4007 | 4.6870 / 4.8207 | 26.67 / 29.49 |
+| SQL 10000 half | 5000 / 5000 | 20 | 56 / 59 | 44 | 1.3210 / 1.3376 | 4.1803 / 4.1342 | 26.71 / 29.51 |
+| SQL 10000 none | 10000 / 0 | 20 | 56 / 59 | 44 | 1.1946 / 1.1023 | 4.1054 / 4.0412 | 31.27 / 35.96 |
+
+The baseline made zero catalog discovery calls during rollback. The corrective made one per run, local for static YAML. Neither used per-row destination requests or ledger SELECTs. SQL destination PRAGMAs changed from 14 to 13 at 1,000 rows and 140 to 31 at 10,000. Destination SELECTs changed from 10 to 17 and 100 to 71 respectively. Ledger UPDATEs remained two per input. Commits, external mutation calls and outcomes were identical. All benchmark commands exited 0.
+
+Each cell is a single observation. Both modes counted SQL statements, and only the traced runs enabled tracemalloc. Measurements exclude setup, migration and the final independent count checks. They exclude native allocations, real WAN latency and production database contention. The two revisions ran in separate sessions on the same workstation. At 10,000 rows the untraced mixed YAML case rose from 1.4523 to 1.5556 seconds. Peak Python memory rose by 2.80 to 5.74 MiB across those larger runs. The full plan and evidence remain linear in the number of entries. These samples do not establish a throughput guarantee.
+
+### Verification
+
+The independent and added regressions passed 37 tests. The API, certificate, cycle and protocol checks included a 210-test passing run. The full run also covered ownership, graph membership, repair and source evidence. The final 26-case recovery check covered changed migration scope, patch correspondence and the supplied combined file. The frontend focus passed 14 tests with 30 deselected. Each passed command exited 0. Intermediate failures exposed stale mock metadata, a fresh connector missing reflection at Gate 4, a test comparing cumulative checkpoints to one retry and a preflight check that prevented existing evidence revalidation. The runner now checks prior scopes before sealing addresses and distinguishes a refused preflight from a dispatched Undo when resuming. No safety assertion was relaxed.
+
+Final checks all exited 0. `uv run pytest -q --tb=short` passed 1,213 tests in 522.58 seconds. `uv run ruff check src tests` passed. In `frontend/`, `pnpm.cmd typecheck` passed, `pnpm.cmd test` passed 45 tests in two files and `pnpm.cmd build` generated four static pages. The frontend tests emitted non-fatal React act warnings. The worktree and index whitespace checks passed. The supplied test and archived FRD hashes were rechecked in the index.
+
 ## 2026-12-29 | M8.1 Slice 4 | Verified compensation and rollback outcomes
 
 Clean main, origin/main and independently queried live main matched `9c3e505bc9cdc77788c5dae6890abcfa82c250bc`. The v3.34 archive matches the original FRD blob `1968eeb47f461679c19237771a51616170ecb565`. FRD v3.35 and the architecture guide describe the new evidence rules. Deployment settings and topology are unchanged.

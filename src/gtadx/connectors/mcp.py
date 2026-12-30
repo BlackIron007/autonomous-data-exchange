@@ -7,6 +7,7 @@ import json
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from typing import Any, Literal, Protocol
+from uuid import uuid4
 
 import mcp.types as mcp_types
 import pyarrow as pa
@@ -23,6 +24,7 @@ from gtadx.connectors.base import (
     destination_id,
     uncertain_write,
 )
+from gtadx.connectors.identity import fingerprint
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -151,6 +153,7 @@ class MCPBridgeConnector:
         self.server_url = server_url
         self.stdio_params = stdio_params
         self._injected_session = session
+        self._session_id = uuid4().hex if session is not None else None
         self.allow_private_network = allow_private_network
         self.allow_stdio = allow_stdio
         self.entity_tool_bindings = entity_tool_bindings or {}
@@ -183,6 +186,16 @@ class MCPBridgeConnector:
                 yield session
             return
         raise ValueError("MCPBridgeConnector requires session, server_url, or stdio_params")
+
+    def destination_address(self, schema: EntitySchema) -> str:
+        if not schema.scalar_id_represents("id"):
+            return ""
+        bindings = self.entity_tool_bindings.get(schema.name, {})
+        return fingerprint(
+            self.server_url, self.stdio_params, self._session_id, bindings,
+            {tool: self.tool_descriptors[tool].schema_hash for tool in bindings.values()
+             if tool in self.tool_descriptors},
+        )
 
     async def discover_schema(self) -> SchemaCatalog:
         """Discover MCP tools/resources, pin tool schema hashes, and classify risk."""

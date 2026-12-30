@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from gtadx.api.app import create_control_plane_app
 from gtadx.api.manager import ControlPlaneManager
 from gtadx.connectors.base import CompensationEvidence, CompensationReceipt, compensation_request
+from gtadx.connectors.identity import destination_identities
 from gtadx.connectors.odata import ODataConnector
 from gtadx.connectors.openapi import OpenAPIConnector
 from gtadx.connectors.sql import SQLConnector
@@ -612,6 +613,10 @@ async def test_yaml_batch_delete_500_ids_idempotent_and_chunk_checkpoint_resume(
             (WALAction.CREATED, "Account", tid, f"src-{i}", None)
             for i, tid in enumerate(ids_500)
         ]
+        spec.metadata_discovery = None  # This isolated endpoint serves the static Account schema.
+        store.pin_destinations(run_id, destination_identities(
+            conn, await conn.discover_schema(), {"Account"},
+        ))
         store.append_wal_bulk(run_id=run_id, entries=wal_rows)
         store.set_record_states_bulk(
             [
@@ -783,7 +788,13 @@ def test_background_rollback_endpoint_returns_202_and_completes() -> None:
     deleted: list[str] = []
 
     class _FakeTarget:
+        def destination_address(self, schema):
+            return "background"
+
         async def discover_schema(self) -> SchemaCatalog:
+            return self.catalog()
+
+        def catalog(self) -> SchemaCatalog:
             return SchemaCatalog(
                 system_name="tgt",
                 protocol="sql",
@@ -852,6 +863,9 @@ def test_background_rollback_endpoint_returns_202_and_completes() -> None:
             ]
         ),
     }
+    mgr.state.pin_destinations(run_id, destination_identities(
+        _FakeTarget(), _FakeTarget().catalog(), {"Child", "Parent"},
+    ))
     mgr.state.append_wal_bulk(
         run_id=run_id,
         entries=[

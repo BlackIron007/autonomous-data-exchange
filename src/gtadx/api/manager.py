@@ -2182,7 +2182,10 @@ class ControlPlaneManager:
             "decisions": [
                 d.model_dump(mode="json") for d in self.runner.ledger.list_decisions(run_id)
             ],
-            "reconciliation": self.runner.ledger.get_reconciliation_report(run_id),
+            "reconciliation": (
+                self.runner.ledger.get_reconciliation_report(run_id)
+                if self.state.reconciliation_current(run_id) else None
+            ),
         }
         if latest_progress is not None:
             summary["progress"] = latest_progress
@@ -2193,8 +2196,6 @@ class ControlPlaneManager:
             summary["failure_detail"] = failure_detail
         if rollback_error is not None:
             summary["rollback_error"] = rollback_error
-            if self.state.undo_blocker(run_id):
-                summary["reconciliation"] = None
         return summary
 
     def list_run_events(

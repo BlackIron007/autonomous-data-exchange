@@ -42,6 +42,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     write_headers,
 )
+from gtadx.connectors.identity import fingerprint
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -106,6 +107,7 @@ def parse_csdl_metadata(
     *,
     system_name: str = "odata_service",
     extra_schemas: list[bytes] | None = None,
+    addresses: dict[str, str] | None = None,
 ) -> SchemaCatalog:
     """Parse OData V2 or V4 CSDL $metadata XML into Canonical Schema IR using lxml."""
     parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
@@ -196,6 +198,12 @@ def parse_csdl_metadata(
             continue
         key_fields: list[str] = list(et["keys"])
         primary_key = key_fields[0] if key_fields else "id"
+        if addresses is not None and key_fields:
+            types = {p["name"]: p["type"] for p in et["properties"]}
+            if all(types.get(k) in _EDM_TYPE_MAP for k in key_fields):
+                addresses[set_name] = fingerprint(
+                    es["entity_type"], [(k, types[k]) for k in key_fields],
+                )
         fields = [
             FieldSchema(
                 name=p["name"],
@@ -636,6 +644,7 @@ class ODataConnector:
             validate_base_url=False,
         )
         self._catalog: SchemaCatalog | None = None
+        self._addresses: dict[str, str] = {}
         self._csrf_token: str | None = None
         self.csrf_fetch_count: int = 0
         self.supports_atomic_graph: bool = True
@@ -767,6 +776,10 @@ class ODataConnector:
             self._csrf_token = None
         return self._csrf_token
 
+    def destination_address(self, schema: EntitySchema) -> str:
+        key = self._addresses.get(schema.name)
+        return fingerprint(str(self._client.base_url), self.auth_profile, key) if key else ""
+
     async def discover_schema(self) -> SchemaCatalog:
         """Fetch /$metadata CSDL XML (plus edmx:Reference schemas) and build SchemaCatalog."""
         resp = await self._request("GET", "/$metadata")
@@ -782,8 +795,10 @@ class ODataConnector:
                 ref_resp.raise_for_status()
                 extra_schemas.append(ref_resp.content)
 
+        self._addresses.clear()
         self._catalog = parse_csdl_metadata(
             xml_bytes,
+            addresses=self._addresses,
             system_name=self.system_name,
             extra_schemas=extra_schemas,
         )

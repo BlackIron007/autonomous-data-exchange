@@ -40,11 +40,23 @@ class AuditCertificate(BaseModel):
     source_system: str
     target_system: str
     reconciliation: ReconciliationReport | None = None
+    undo_started: bool = False
     hitl_decisions: list[HITLDecision] = Field(default_factory=list)
     record_status_counts: dict[str, int] = Field(default_factory=dict)
     wal_entries_total: int = 0
     wal_compensated_total: int = 0
     certificate_sha256: str = ""
+
+    @property
+    def current_report(self) -> ReconciliationReport | None:
+        """Also guard renderers receiving an older serialized certificate."""
+        if (
+            self.undo_started or self.wal_compensated_total
+            or self.record_status_counts.get("COMPENSATED")
+            or self.run_state in (RunState.ROLLING_BACK, RunState.ROLLED_BACK)
+        ):
+            return None
+        return self.reconciliation
 
 
 def _format_utc_timestamp(raw_ts: str) -> str:
@@ -61,27 +73,30 @@ def _format_utc_timestamp(raw_ts: str) -> str:
 
 
 def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
-    parity_passed = bool(cert.reconciliation and cert.reconciliation.passed)
+    parity_passed = bool(cert.current_report and cert.current_report.passed)
     paused_cnt = int(cert.record_status_counts.get("QUARANTINED", 0)) + int(
         cert.record_status_counts.get("BLOCKED_ON_PARENT", 0)
     )
     if cert.run_state == RunState.ROLLED_BACK:
         status_label = "Transfer Undone"
         fg, bg, border = "#475569", "#f1f5f9", "#cbd5e1"
+    elif cert.undo_started or cert.run_state == RunState.ROLLING_BACK:
+        status_label = "Undo Requires Review"
+        fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
     elif paused_cnt > 0 or cert.run_state == RunState.QUARANTINE_REVIEW:
         status_label = "Paused"
         fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
     elif parity_passed:
         status_label = "Verified — 100% Match"
         fg, bg, border = "#007782", "#e6f7f9", "#80d1d9"
-    elif cert.reconciliation is None and cert.run_state != RunState.FAILED:
+    elif cert.current_report is None and cert.run_state != RunState.FAILED:
         status_label = "Pending"
         fg, bg, border = "#5c5770", "#f3f2ef", "#e0dcd7"
     else:
         status_label = "Review Required"
         fg, bg, border = "#c81e1e", "#fff1f0", "#fca5a5"
 
-    entities = cert.reconciliation.entities if cert.reconciliation else []
+    entities = cert.current_report.entities if cert.current_report else []
     if cert.run_state == RunState.ROLLED_BACK:
         transferred = 0
         match_rate = "0%"
@@ -177,7 +192,8 @@ class AuditCertificateGenerator:
         if run_row is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
 
-        rec_dict = ledger.get_reconciliation_report(run_id)
+        current = state_store.reconciliation_current(run_id)
+        rec_dict = ledger.get_reconciliation_report(run_id) if current else None
         reconciliation = ReconciliationReport.model_validate(rec_dict) if rec_dict else None
         decisions = ledger.list_decisions(run_id)
         counts = state_store.count_record_statuses(run_id)
@@ -201,6 +217,7 @@ class AuditCertificateGenerator:
             source_system=source_label or str(run_row["source_name"]),
             target_system=target_label or str(run_row["target_name"]),
             reconciliation=reconciliation,
+            undo_started=not current,
             hitl_decisions=decisions,
             record_status_counts=counts,
             wal_entries_total=wal_total,
@@ -222,7 +239,7 @@ class AuditCertificateGenerator:
             return html.escape(str(val), quote=True)
 
         summary = _derive_report_summary(cert)
-        entities = cert.reconciliation.entities if cert.reconciliation else []
+        entities = cert.current_report.entities if cert.current_report else []
 
         if entities:
             entity_rows_html = "".join(
@@ -786,7 +803,7 @@ class AuditCertificateGenerator:
         rec_rows: list[list[Any]] = [
             ["Table", "Source", "Merged", "Exceptions", "Delivered", "Status"]
         ]
-        entities = cert.reconciliation.entities if cert.reconciliation else []
+        entities = cert.current_report.entities if cert.current_report else []
         active_entities = [
             ent
             for ent in entities

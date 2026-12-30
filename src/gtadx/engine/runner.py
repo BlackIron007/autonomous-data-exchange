@@ -34,6 +34,11 @@ from gtadx.connectors.base import (
     graph_relationships,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
+from gtadx.connectors.identity import (
+    compensation_scope,
+    destination_identities,
+    live_destinations,
+)
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
@@ -684,6 +689,14 @@ class MigrationRunner:
     ) -> MigrationResult:
         """Execute or resume a migration pipeline through all HITL gates and parity checks."""
         active_run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
+        prior = self.state.get_run_state(active_run_id)
+        if prior in (RunState.ROLLING_BACK, RunState.ROLLED_BACK) or self.state.has_undo_attempt(
+            active_run_id,
+        ):
+            return MigrationResult(
+                run_id=active_run_id, state=prior,
+                error_message="Undo has started. Review its history before another migration.",
+            )
         if self.state.has_repairs(active_run_id):
             return MigrationResult(
                 run_id=active_run_id,
@@ -1795,6 +1808,9 @@ class MigrationRunner:
                 (em.source_entity, em.target_entity) for em in mapping.entities
                 if em.target_entity in standard
             })
+            self.state.pin_destinations(
+                active_run_id, destination_identities(target, target_catalog, set(target_entities)),
+            )
             indexes = ParentIndexes(
                 approved_merges={
                     src: output.golden_to_merged for src, output in hygiene_by_source.items()
@@ -2459,6 +2475,18 @@ class MigrationRunner:
                 sequence_gap_warnings=seq_warnings,
             )
 
+        if entries:
+            entities = {entry.target_entity for entry in entries}
+            original = self.state.destinations(run_id)
+            try:
+                live = await live_destinations(target, entities)
+            except Exception:
+                live = {}
+            if any(name not in live or original.get(name) != live[name] for name in entities):
+                return self.record_blocked_rollback(
+                    run_id, self.state.identity_blocker(), total_pending, seq_warnings,
+                )
+
         run_info = self.state.get_run_info(run_id)
         src_name_label = str(run_info["source_name"]) if run_info else "source"
         tgt_name_label = str(run_info["target_name"]) if run_info else "target"
@@ -2560,11 +2588,12 @@ class MigrationRunner:
                 _emit_rollback_progress(ent)
 
             before = compensated
-            result = await call_compensate_batch(
-                target, ent, action="patch_null" if patch else "delete",
-                target_ids=list(by_id), patch_fields_by_id=fields if patch else None,
-                before_dispatch=register, settle=settle,
-            )
+            with compensation_scope(original[ent]):
+                result = await call_compensate_batch(
+                    target, ent, action="patch_null" if patch else "delete",
+                    target_ids=list(by_id), patch_fields_by_id=fields if patch else None,
+                    before_dispatch=register, settle=settle,
+                )
             failed_errors.update(result.failed_errors)
             return not failed_errors and compensated - before == len(entries)
 
@@ -2675,8 +2704,16 @@ class MigrationRunner:
         auto_approve: bool = False,
     ) -> dict[str, int]:
         """Replay Gate-4-approved repaired rows (max 1 repair attempt per record)."""
-        if self.state.undo_blocker(run_id):
-            raise PermissionError("Review unresolved Undo operations before repair.")
+        if self.state.has_undo_attempt(run_id) or self.state.get_run_state(run_id) in (
+            RunState.ROLLING_BACK, RunState.ROLLED_BACK,
+        ):
+            raise PermissionError("Review Undo history before repair.")
+        original = self.state.destinations(run_id)
+        if original and (
+            await live_destinations(target, set(original)) != original
+            or destination_identities(target, target_catalog, set(original)) != original
+        ):
+            raise PermissionError("Review changed destination identity before repair.")
         summary = await self.self_healer.apply_repairs(
             run_id=run_id,
             target=target,

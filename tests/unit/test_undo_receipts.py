@@ -16,6 +16,7 @@ from gtadx.connectors.base import (
     compensation_request,
 )
 from gtadx.connectors.graphql import GraphQLConnector
+from gtadx.connectors.identity import DestinationIdentity, destination_identities, fingerprint
 from gtadx.connectors.mcp import MCPBridgeConnector
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
@@ -23,7 +24,23 @@ from gtadx.engine.certificate import AuditCertificateGenerator
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import StateStore, WALAction, WriteIntent
 from gtadx.hitl.gates import GateName, RunState
-from gtadx.schema.ir import EntityMapping, MappingSpec
+from gtadx.schema.ir import EntityMapping, EntitySchema, FieldSchema, MappingSpec, SchemaCatalog
+
+
+def original_catalog(protocol="graphql"):
+    return SchemaCatalog(system_name="dst", protocol=protocol, entities={
+        name: EntitySchema(name=name, primary_key="id", fields=[
+            FieldSchema(name="id", field_type="string", is_primary_key=True),
+        ]) for name in ("Item", "Parent")
+    })
+
+
+def introspection():
+    return httpx.Response(200, json={"data": {"__schema": {"types": [
+        {"kind": "OBJECT", "name": name, "fields": [
+            {"name": "id", "type": {"kind": "SCALAR", "name": "ID"}},
+        ]} for name in ("Item", "Parent")
+    ]}}})
 
 
 class Endpoint:
@@ -32,6 +49,11 @@ class Endpoint:
         self.case = case
         self.calls = []
         self.tool = mcp.Tool(name="change", inputSchema={"type": "object"})
+
+    async def list_resources(self):
+        return mcp.ListResourcesResult(resources=[
+            mcp.Resource(name=name, uri=f"test:///{name}") for name in ("Item", "Parent")
+        ])
 
     async def list_tools(self):
         return mcp.ListToolsResult(
@@ -63,6 +85,8 @@ class Endpoint:
 
     def respond(self, request):
         q = json.loads(request.content)["query"]
+        if "IntrospectionQuery" in q:
+            return introspection()
         self.calls.append(q)
         op = "updateItem" if "updateItem" in q else "deleteItem"
         if self.case == "cycle":
@@ -133,10 +157,23 @@ def db(tmp_path):
     conn.close()
 
 
-def seed(path, cycle=False):
+def seed(path, cycle=False, *, target=None):
     store = StateStore(path)
     store.upsert_run(run_id="r", state=RunState.COMPLETED, source_name="src", target_name="dst")
     names = ["Item", "Parent"] if cycle else ["Item"]
+    if target is None:
+        # The synthetic cyclic REST fixture has two collections using the same
+        # Item schema, each with its own string primary key and creation log.
+        identities = {
+            name: DestinationIdentity.from_schema(
+                "openapi3", original_catalog().entities[name],
+                fingerprint("https://93.184.216.34", None, "/" + name, "Item", "string", None),
+            ) for name in names
+        }
+    else:
+        catalog = getattr(target, "_catalog", None) or original_catalog()
+        identities = destination_identities(target, catalog, set(names))
+    store.pin_destinations("r", identities)
     for name in names:
         store.append_wal(
             run_id="r",
@@ -173,8 +210,8 @@ FAILURES = ["mcp_missing", "mcp_error", "errors", "endpoint"]
 async def test_delete(tmp_path, db, case):
     endpoint = Endpoint(db, case)
     path = tmp_path / "ledger.db"
-    store, mapping = seed(path)
     target = await endpoint.connector()
+    store, mapping = seed(path, target=target)
     result = await MigrationRunner(store).rollback(run_id="r", target=target, mapping=mapping)
     store.close()
     store = StateStore(path)
@@ -216,8 +253,8 @@ async def test_patch(db, case):
 async def test_cycle(tmp_path, db, case):
     endpoint = Endpoint(db, case)
     path = tmp_path / "ledger.db"
-    store, mapping = seed(path, cycle=True)
     target = await endpoint.connector()
+    store, mapping = seed(path, cycle=True, target=target)
     for attempt in range(2):
         if attempt:
             store = StateStore(path)
@@ -238,9 +275,9 @@ async def test_cycle(tmp_path, db, case):
 @pytest.mark.parametrize("case", ["mcp_success", "cycle"])
 async def test_verified_cycle(tmp_path, db, case):
     path = tmp_path / "ledger.db"
-    store, mapping = seed(path, cycle=True)
     endpoint = Endpoint(db, case)
     target = await endpoint.connector()
+    store, mapping = seed(path, cycle=True, target=target)
     result = await MigrationRunner(store).rollback(run_id="r", target=target, mapping=mapping)
     assert result.state == RunState.ROLLED_BACK and result.compensated_count == 3
     assert len(endpoint.calls) == 3
@@ -328,6 +365,12 @@ async def test_mcp_conflict_and_drift(db, text):
 )
 async def test_native_membership(tmp_path, db, fault):
     class BadBatch:
+        def destination_address(self, schema):
+            return "test"
+
+        async def discover_schema(self):
+            return original_catalog()
+
         async def compensate_batch(self, entity, *, action, target_ids, on_chunk_done, **kwargs):
             result = CompensateBatchResult()
             receipt = compensation_request(entity, action, "A").with_evidence(
@@ -350,7 +393,7 @@ async def test_native_membership(tmp_path, db, fault):
                 result.receipts[0] = receipt.model_copy(update={fault: "wrong"})
             return result
 
-    store, mapping = seed(tmp_path / "ledger.db")
+    store, mapping = seed(tmp_path / "ledger.db", target=BadBatch())
     result = await MigrationRunner(store).rollback(run_id="r", target=BadBatch(), mapping=mapping)
     assert result.state != RunState.ROLLED_BACK and result.compensated_count == 0
     assert store.rollback_preflight("r")[1]
@@ -363,8 +406,8 @@ async def test_native_membership(tmp_path, db, fault):
 async def test_restart_after_effect(tmp_path, db, failure, monkeypatch):
     endpoint = Endpoint(db, "lost" if failure == "lost" else "success")
     path = tmp_path / "ledger.db"
-    store, mapping = seed(path)
     target = await endpoint.connector()
+    store, mapping = seed(path, target=target)
 
     def interrupt(*args):
         if failure == "interrupt":
@@ -398,7 +441,7 @@ async def test_restart_after_effect(tmp_path, db, failure, monkeypatch):
 @pytest.mark.parametrize("refusal", [True, False])
 async def test_manager_mixed_retry(tmp_path, db, monkeypatch, refusal):
     path = tmp_path / "ledger.db"
-    store, mapping = seed(path)
+    store, mapping = seed(path, target=await Endpoint(db, "success").connector())
     store.append_wal(
         run_id="r", action=WALAction.CREATED, target_entity="Item", target_id="B", source_id="other"
     )
@@ -407,6 +450,8 @@ async def test_manager_mixed_retry(tmp_path, db, monkeypatch, refusal):
     calls = []
 
     def handler(request):
+        if "IntrospectionQuery" in json.loads(request.content)["query"]:
+            return introspection()
         tid = "B" if '"B"' in json.loads(request.content)["query"] else "A"
         calls.append(tid)
         if tid == "B" and calls.count("B") == 1:
@@ -455,8 +500,8 @@ async def test_manager_mixed_retry(tmp_path, db, monkeypatch, refusal):
 @pytest.mark.parametrize("case", ["legacy", "tamper"])
 async def test_untrusted_historical_checkpoint(tmp_path, db, case):
     path = tmp_path / "ledger.db"
-    store, mapping = seed(path)
     endpoint = Endpoint(db, "success")
+    store, mapping = seed(path, target=await endpoint.connector())
     if case == "legacy":
         with store.conn:
             store.conn.execute("UPDATE wal_entries SET status='COMPENSATED'")
@@ -577,11 +622,6 @@ async def test_sql_postconditions(tmp_path, db):
 
 async def test_interrupted_after_verified_chunk(tmp_path, db):
     path = tmp_path / "ledger.db"
-    store, mapping = seed(path)
-    db.execute("INSERT INTO Item VALUES ('B',NULL)")
-    store.append_wal(
-        run_id="r", action=WALAction.CREATED, target_entity="Item", target_id="B", source_id="other"
-    )
     calls = []
 
     def handler(request):
@@ -596,10 +636,19 @@ async def test_interrupted_after_verified_chunk(tmp_path, db):
         dict(
             system_name="dst",
             base_url="https://93.184.216.34",
-            entities={"Item": {"batch_delete": {"path": "/items", "chunk_size": 1}}},
+            entities={"Item": {
+                "fields": [{"name": "id", "field_type": "string"}],
+                "batch_delete": {"path": "/items", "chunk_size": 1},
+            }},
         )
     )
     target = YAMLSpecConnector(spec, inner_transport=httpx.MockTransport(handler))
+    await target.discover_schema()
+    store, mapping = seed(path, target=target)
+    db.execute("INSERT INTO Item VALUES ('B',NULL)")
+    store.append_wal(
+        run_id="r", action=WALAction.CREATED, target_entity="Item", target_id="B", source_id="other"
+    )
     with pytest.raises(asyncio.CancelledError):
         await MigrationRunner(store).rollback(run_id="r", target=target, mapping=mapping)
     store.close()

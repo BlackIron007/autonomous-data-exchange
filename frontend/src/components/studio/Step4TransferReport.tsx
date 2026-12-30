@@ -133,12 +133,12 @@ function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }
       return "Prepared an automatic fix for paused records";
     case "PARITY_VERIFIED":
       return p.passed
-        ? "Accuracy check verified — 100% match"
+        ? "Accuracy check verified — 100% match at migration time"
         : "Accuracy check completed — review paused records";
     case "ROLLBACK_COMPLETED":
       return "Transfer undone and destination restored";
     case "RUN_COMPLETED":
-      return "Transfer completed and verified";
+      return "Migration completed";
     case "RUN_FAILED":
       return String(p.plain_english_reason ?? p.title ?? "Transfer stopped before completing");
     default:
@@ -519,13 +519,13 @@ export function Step4TransferReport({
       if (res.status === "ROLLING_BACK" || res.state === "ROLLING_BACK") {
         setRunSummary((prev) =>
           prev
-            ? { ...prev, state: "ROLLING_BACK", rollback_error: null }
+            ? { ...prev, state: "ROLLING_BACK", rollback_error: null, reconciliation: null }
             : {
                 run_id: runId,
                 state: "ROLLING_BACK",
                 record_counts: {},
                 decisions: [],
-                reconciliation: { passed: true, entities: [] },
+                reconciliation: null,
               }
         );
         onToast?.("Undoing transfer in the background...", "info");
@@ -577,12 +577,13 @@ export function Step4TransferReport({
       ? "Undone"
       : runSummary?.state === "ROLLING_BACK"
         ? "Undoing..."
-        : runSummary?.state === "FAILED" || rollbackError
+        : runSummary?.state === "FAILED" || rollbackError || runSummary?.rollback_error ||
+          (runSummary?.record_counts?.COMPENSATED ?? 0) > 0
           ? "Review Required"
           : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
             ? "Paused"
             : runSummary?.state === "COMPLETED"
-              ? runSummary?.reconciliation?.passed === false
+              ? runSummary?.reconciliation?.passed !== true
                 ? "Review Required"
                 : "100% Match"
               : "Pending";

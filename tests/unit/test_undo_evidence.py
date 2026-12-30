@@ -8,13 +8,14 @@ import pytest
 
 from gtadx.api.manager import ControlPlaneManager
 from gtadx.connectors.base import CompensationEvidence, WriteOperationResult, compensation_request
+from gtadx.connectors.identity import destination_identities
 from gtadx.connectors.sql import SQLConnector
 from gtadx.connectors.yaml_spec import YAMLConnectorSpec, YAMLSpecConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher, BulkRetryPolicy
 from gtadx.engine.runner import MigrationRunner
 from gtadx.engine.state import StateStore, WALAction
 from gtadx.hitl.gates import RunState
-from gtadx.schema.ir import EntityMapping, FieldMapping, MappingSpec
+from gtadx.schema.ir import EntityMapping, EntitySchema, FieldMapping, MappingSpec, SchemaCatalog
 
 
 def mapping(*names):
@@ -136,6 +137,16 @@ async def test_real_mixed_writes_after_restart(tmp_path, route, monkeypatch):
 
 
 class Tree:
+    def destination_address(self, schema):
+        return "tree"
+
+    async def discover_schema(self):
+        return SchemaCatalog(system_name="tree", protocol="test", entities={
+            name: EntitySchema(name=name, primary_key="id",
+                               fields=[dict(name="id", field_type="string")])
+            for name in self.records
+        })
+
     def __init__(self):
         self.records = {"Parent": {"p"}, "Child": {"c", "d"}}
         self.calls = []
@@ -219,6 +230,10 @@ async def test_pending_legacy_parent_blocks_even_verified_child_and_patch():
 async def test_checkpointed_child_failure_holds_parent_until_resume(tmp_path):
     path = tmp_path / "resume.db"
     store = StateStore(path)
+    target = Tree()
+    store.pin_destinations("tree", destination_identities(
+        target, await target.discover_schema(), set(target.records),
+    ))
     store.append_wal_bulk(
         run_id="tree",
         entries=[
@@ -228,7 +243,6 @@ async def test_checkpointed_child_failure_holds_parent_until_resume(tmp_path):
             (WALAction.PATCH_CYCLE_FK, "Parent", "p", "p", {"child": "c"}),
         ],
     )
-    target = Tree()
     spec = mapping("Parent", "Child")
     target.fail = "p"
     first = await MigrationRunner(store).rollback(run_id="tree", target=target, mapping=spec)

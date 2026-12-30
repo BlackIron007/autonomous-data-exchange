@@ -247,6 +247,12 @@ def create_target_app() -> tuple[FastAPI, TargetSystemState]:
                     "description": "Mints immutable EMP-XXXX badge_number sequence",
                 }
             ]
+        # These aliases explicitly select the output primary key.
+        for route in ("/departments/{dept_id}", "/employees/{emp_id}"):
+            for method in ("delete", "patch"):
+                for parameter in schema["paths"][route][method]["parameters"]:
+                    if parameter["in"] == "path":
+                        parameter["x-primary-key"] = "id"
         app.openapi_schema = schema
         return schema
 

@@ -49,6 +49,7 @@ from gtadx.connectors.http_resilience import (
     resource_segment,
     write_headers,
 )
+from gtadx.connectors.identity import active_destination, fingerprint
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.connectors.yaml_receipts import receipt_paths
 from gtadx.schema.arrow_codec import (
@@ -293,6 +294,29 @@ class YAMLSpecConnector:
         self._object_meta: dict[str, dict[str, Any]] = {}
         self._described_cache: dict[str, EntitySchema] = {}
         self._supports_idempotency_key: bool = bool(spec.supports_idempotency_key)
+
+    def destination_address(self, schema: EntitySchema) -> str:
+        spec = self._resolve_entity_spec(schema.name)
+        batch = spec.batch_delete
+        return fingerprint(
+            str(self._client.base_url), self.spec.auth_profile, schema.name,
+            [(op.method, op.path, op.id_jmespath) if op else None
+             for op in (spec.insert, spec.upsert, spec.patch, spec.delete)],
+            batch.model_dump(mode="json", exclude={"chunk_size", "absent_codes", "refusal_codes"})
+            if batch else None,
+            sorted(batch.absent_codes) if batch else [],
+            sorted(batch.refusal_codes) if batch else [],
+        )
+
+    async def refresh_destination_catalog(self, entities: set[str]) -> SchemaCatalog:
+        self._catalog_seeded = False
+        self._described_cache.clear()
+        catalog = await self.discover_schema()
+        missing = [e for e in entities
+                   if e in catalog.entities and not catalog.entities[e].is_described]
+        if missing:
+            await self.describe_entities(missing)
+        return catalog
 
     def seed_catalog(self, catalog: SchemaCatalog) -> None:
         """Pre-seed a hydrated SchemaCatalog (avoids re-running discovery/describe HTTP calls)."""
@@ -1914,6 +1938,19 @@ class YAMLSpecConnector:
         spec = self._resolve_entity_spec(entity)
         if len(target_ids) != len(set(target_ids)):
             raise ValueError("Duplicate Undo selector")
+        identity = active_destination.get()
+        if identity is not None and (
+            not self._catalog or entity not in self._catalog.entities
+            or identity.resource != self.destination_address(self._catalog.entities[entity])
+            or len(identity.keys) != 1 or spec.primary_key != identity.keys[0][0]
+        ):
+            result = CompensateBatchResult()
+            result.extend([
+                compensation_request(
+                    entity, action, tid, (patch_fields_by_id or {}).get(tid),
+                ).with_evidence(CompensationEvidence.UNSUPPORTED) for tid in target_ids
+            ], on_chunk_done)
+            return result
         batch = spec.batch_delete if action == "delete" else None
         if not batch:
             return await compensate_singly(

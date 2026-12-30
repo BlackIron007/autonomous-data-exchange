@@ -11,6 +11,7 @@ import httpx
 import pyarrow as pa
 import pytest
 import sqlalchemy as sa
+from http_destination import serve_catalog
 
 from gtadx.api.manager import ControlPlaneManager, RunConflictError
 from gtadx.connectors.base import WriteEffect, WriteEvidence, WriteOperationResult
@@ -191,7 +192,8 @@ async def test_http_patch_evidence(tmp_path, monkeypatch, protocol, code, body, 
                 non_application_statuses={409, 429}, guaranteed_keyed_replay=True,
             )},
         )
-        wire._catalog = await dest.discover_schema()
+        serve_catalog(wire, await dest.discover_schema())
+        await wire.discover_schema()
     else:
         spec = YAMLConnectorSpec.from_yaml("""
 system_name: test

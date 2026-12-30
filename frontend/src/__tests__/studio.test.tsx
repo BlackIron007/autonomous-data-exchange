@@ -5059,6 +5059,45 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(techPre).toHaveTextContent("COALESCE");
   });
 
+  it.each(["partial", "interrupted", "missing"])(
+    "withholds parity when Undo evidence is %s",
+    async (caseName) => {
+      const transport = new MockStudioTransport();
+      const summary: RunSummary = {
+        run_id: "partial",
+        state: "COMPLETED",
+        record_counts: { SUCCEEDED: 1, COMPENSATED: caseName === "missing" ? 0 : 1 },
+        decisions: [],
+        reconciliation: caseName === "missing" ? null : { passed: true, entities: [] },
+        rollback_error: caseName === "partial" ? {
+          code: "ROLLBACK_PARTIAL",
+          title: "Undo paused",
+          plain_english_reason: "One deletion was refused.",
+          suggested_fix: "Check permissions.",
+        } : null,
+      };
+      vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+      render(
+        <Step4TransferReport
+          transport={transport}
+          runId="partial"
+          targetConnId="tgt"
+          targetProtocol="sql"
+          targetExportFormat="xlsx"
+          events={[]}
+          wsStatus="connected"
+          initialRunSummary={summary}
+          onBack={vi.fn()}
+          onRunSummaryChange={vi.fn()}
+        />
+      );
+      expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+      if (caseName === "partial") {
+        expect(await screen.findByTestId("undo-transfer-btn")).toHaveTextContent("Retry Undo");
+      }
+    }
+  );
+
   it("shows a blocked Undo without offering a retry", async () => {
     const transport = new MockStudioTransport();
     const summary = {

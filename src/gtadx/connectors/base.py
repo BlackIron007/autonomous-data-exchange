@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol, Self, runtime_checkable
 import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
+from gtadx.connectors.identity import DestinationIdentity, active_destination
 from gtadx.schema.ir import (
     EntitySchema,
     ForeignKeyEdge,
@@ -496,6 +497,7 @@ class CompensationReceipt(BaseModel):
     target_id: str
     fields: frozenset[str] = frozenset()
     evidence: CompensationEvidence
+    destination: DestinationIdentity | None = None
 
     def with_evidence(self, evidence: CompensationEvidence) -> Self:
         return self.model_copy(update={"evidence": evidence})
@@ -533,7 +535,9 @@ def compensation_request(
         or any(not k.strip() for k in fields or {})
     ):
         raise ValueError("Invalid Undo selector or field set")
+    identity = active_destination.get()
     return CompensationReceipt(
+        destination=identity,
         entity=entity, action=action, target_id=tid, fields=frozenset(fields or {}),
         evidence=CompensationEvidence.UNCERTAIN,
     )

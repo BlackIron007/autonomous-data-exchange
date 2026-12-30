@@ -23,6 +23,7 @@ from gtadx.connectors.base import (
     check_atomic_results,
     uncertain_write,
 )
+from gtadx.connectors.identity import DestinationIdentity, active_destination, fingerprint
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState, compute_artifact_hash
 from gtadx.strict_json import strict_json
@@ -172,11 +173,12 @@ class WALEntry(BaseModel):
     patch_fields: dict[str, Any]
     status: str
     undo_evidence: str | None = None
+    address_binding: str | None = None
 
     def undo_binding(self, evidence: str) -> str:
         return compute_artifact_hash([
             self.id, self.run_id, self.seq_no, self.action.value, self.target_entity,
-            self.target_id, self.source_id, self.patch_fields, evidence,
+            self.target_id, self.source_id, self.patch_fields, self.address_binding, evidence,
         ])
 
 
@@ -326,6 +328,10 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS idx_dispatching ON write_intents(run_id)
                     WHERE status='DISPATCHING';
 
+                CREATE TABLE IF NOT EXISTS destination_identities (
+                    run_id TEXT NOT NULL, entity TEXT NOT NULL, contract TEXT NOT NULL,
+                    PRIMARY KEY(run_id, entity)
+                );
                 CREATE TABLE IF NOT EXISTS wal_entries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL,
@@ -394,6 +400,10 @@ class StateStore:
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
+            if "address_binding" not in {
+                r["name"] for r in self.conn.execute("PRAGMA table_info(wal_entries)")
+            }:
+                self.conn.execute("ALTER TABLE wal_entries ADD COLUMN address_binding TEXT")
             if "undo_evidence" not in {
                 r["name"] for r in self.conn.execute("PRAGMA table_info(wal_entries)")
             }:
@@ -1875,8 +1885,70 @@ class StateStore:
                 (run_id,),
             ).fetchone()[0]
 
+    def destinations(self, run_id: str) -> dict[str, DestinationIdentity]:
+        with self._lock:
+            return {
+                name: DestinationIdentity.model_validate_json(data)
+                for name, data in self.conn.execute(
+                    "SELECT entity, contract FROM destination_identities WHERE run_id=?", (run_id,),
+                )
+            }
+
+    def pin_destinations(self, run_id: str, identities: dict[str, DestinationIdentity]) -> None:
+        """Seal before the first write. Never infer authority from a replacement catalog."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            existing = self.destinations(run_id)
+            if existing:
+                if existing != identities:
+                    raise PermissionError("Destination identity changed. Review the original run.")
+                return
+            if self.conn.execute(
+                "SELECT 1 FROM wal_entries WHERE run_id=? LIMIT 1", (run_id,),
+            ).fetchone():
+                return
+            self.conn.executemany(
+                "INSERT INTO destination_identities VALUES (?,?,?)",
+                ((run_id, name, value.model_dump_json()) for name, value in identities.items()),
+            )
+
+    def _addresses(self, run_id: str) -> dict[str, str]:
+        try:
+            return {name: value.digest() for name, value in self.destinations(run_id).items()}
+        except ValueError:
+            return {}
+
     @staticmethod
-    def _valid_undo(row: sqlite3.Row) -> bool:
+    def _address_matches(entry: WALEntry, addresses: dict[str, str]) -> bool:
+        digest = addresses.get(entry.target_entity)
+        return bool(digest) and entry.address_binding == fingerprint(
+            digest, entry.run_id, entry.seq_no, entry.action.value, entry.target_entity,
+            entry.target_id, entry.source_id, entry.patch_fields,
+        )
+
+    def reconciliation_current(self, run_id: str) -> bool:
+        """An attempted Undo retires migration parity, including after restart."""
+        with self._lock:
+            info = self.get_run_info(run_id)
+            if not info or info["state"] in (RunState.ROLLING_BACK, RunState.ROLLED_BACK):
+                return False
+            if (info["error_detail"] or {}).get("code") in ("ROLLBACK_PARTIAL", "ROLLBACK_BLOCKED"):
+                return False
+            return not self.has_undo_attempt(run_id)
+
+    def has_undo_attempt(self, run_id: str) -> bool:
+        """A preflight refusal alone must still allow source and patch revalidation."""
+        with self._lock:
+            return self.conn.execute(
+                """SELECT 1 FROM wal_entries WHERE run_id=? AND
+                   (status!='APPLIED' OR undo_evidence IS NOT NULL OR undo_binding IS NOT NULL)
+                   UNION ALL SELECT 1 FROM record_states WHERE run_id=? AND status='COMPENSATED'
+                   LIMIT 1""", (run_id, run_id),
+            ).fetchone() is not None
+
+    @staticmethod
+    def _valid_undo(row: sqlite3.Row, addresses: dict[str, str]) -> bool:
+        entry = StateStore._wal_entry(row)
         evidence = row["undo_evidence"]
         return (
             (row["status"] == "APPLIED" and evidence in ("UNSUPPORTED", "NOT_APPLIED"))
@@ -1884,26 +1956,33 @@ class StateStore:
                 evidence == "VERIFIED" or
                 (evidence == "ABSENT" and row["action"] == "CREATED")
             ))
-        ) and StateStore._wal_entry(row).undo_binding(evidence) == row["undo_binding"]
+        ) and entry.undo_binding(evidence) == row["undo_binding"] and StateStore._address_matches(
+            entry, addresses,
+        )
 
     def verified_compensations(self, run_id: str) -> Iterable[WALEntry]:
         with self._lock:
+            addresses = self._addresses(run_id)
             for row in self.conn.execute(
                 "SELECT * FROM wal_entries WHERE run_id=? AND status='COMPENSATED'", (run_id,),
             ):
-                if self._valid_undo(row):
+                if self._valid_undo(row, addresses):
                     yield self._wal_entry(row)
 
-    def undo_blocker(self, run_id: str) -> dict[str, str] | None:
+    def undo_blocker(
+        self, run_id: str, *, addresses: dict[str, str] | None = None,
+    ) -> dict[str, str] | None:
         """Never promote an old checkpoint or release an interrupted dispatch."""
         with self._lock:
+            if addresses is None:
+                addresses = self._addresses(run_id)
             rows = self.conn.execute(
                 """SELECT * FROM wal_entries WHERE run_id=? AND
                    (status!='APPLIED' OR undo_evidence IS NOT NULL OR undo_binding IS NOT NULL)""",
                 (run_id,),
             )
             for row in rows:
-                if self._valid_undo(row):
+                if self._valid_undo(row, addresses):
                     continue
                 return {
                     "code": "ROLLBACK_BLOCKED",
@@ -1922,7 +2001,8 @@ class StateStore:
         with self._lock, self.conn:
             self.conn.execute("BEGIN")
             entries = self.get_applied_wal_reverse(run_id)
-            blocker = self.undo_blocker(run_id) or rollback_blocker(
+            addresses = self._addresses(run_id)
+            blocker = self.undo_blocker(run_id, addresses=addresses) or rollback_blocker(
                 entries, self.dispatching_count(run_id),
             )
             if blocker is None:
@@ -1936,7 +2016,19 @@ class StateStore:
                     + len(self.repair_conflicts(run_id, undo=True))
                     + len(self.pending_sources(run_id)),
                 )
+            if not blocker and not all(self._address_matches(e, addresses) for e in entries):
+                blocker = self.identity_blocker()
             return entries, blocker
+
+    @staticmethod
+    def identity_blocker() -> dict[str, str]:
+        return {
+            "code": "ROLLBACK_BLOCKED",
+            "title": "Destination identity needs review",
+            "plain_english_reason": "Undo could not verify the original destination and key.",
+            "suggested_fix": "Review the original connection, schema and destination records.",
+            "technical_detail": "Missing or incompatible destination selector evidence.",
+        }
 
     def unresolved_writes(
         self, run_id: str, *, for_repair: bool = False,
@@ -2044,39 +2136,19 @@ class StateStore:
         patch_fields: dict[str, Any] | None = None,
         repair_patch: bool = False,
     ) -> int:
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM wal_entries WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            next_seq = int(row["max_seq"]) + 1
-            self.conn.execute(
-                """
-                INSERT INTO wal_entries
-                    (run_id, seq_no, action, target_entity, target_id,
-                     source_id, patch_fields_json, status, patch_origin)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?)
-                """,
-                (
-                    run_id,
-                    next_seq,
-                    action.value,
-                    target_entity,
-                    str(target_id),
-                    str(source_id),
-                    json.dumps(patch_fields or {}, default=str),
-                    "repair" if repair_patch else None,
-                ),
+        with self._lock, self.conn:
+            return self._insert_wal_bulk(
+                run_id=run_id,
+                entries=[(action, target_entity, target_id, source_id, patch_fields)],
+                patch_origin="repair" if repair_patch else None,
             )
-            self.conn.commit()
-        return next_seq
 
     def get_applied_wal_reverse(self, run_id: str) -> list[WALEntry]:
         with self._lock:
             rows = self.conn.execute(
                 """
                 SELECT id, run_id, seq_no, action, target_entity, target_id,
-                       source_id, patch_fields_json, status, undo_evidence
+                       source_id, patch_fields_json, status, undo_evidence, address_binding
                 FROM wal_entries
                 WHERE run_id = ? AND status = 'APPLIED'
                 ORDER BY seq_no DESC
@@ -2092,7 +2164,7 @@ class StateStore:
             action=WALAction(row["action"]), target_entity=row["target_entity"],
             target_id=row["target_id"], source_id=row["source_id"],
             patch_fields=_patch_fields(row["patch_fields_json"]), status=row["status"],
-            undo_evidence=row["undo_evidence"],
+            undo_evidence=row["undo_evidence"], address_binding=row["address_binding"],
         )
 
     def append_wal_bulk(
@@ -2120,6 +2192,7 @@ class StateStore:
                 (run_id,),
             ).fetchone()
             base_seq = int(row["max_seq"])
+            addresses = self._addresses(run_id)
             rows_to_insert = [
                 (
                     run_id,
@@ -2130,6 +2203,10 @@ class StateStore:
                     str(src_id),
                     json.dumps(patch_fields or {}, default=str),
                     patch_origin,
+                    fingerprint(
+                        addresses[tgt_entity], run_id, base_seq + idx, action.value,
+                        tgt_entity, str(tgt_id), str(src_id), patch_fields or {},
+                    ) if tgt_entity in addresses else None,
                 )
                 for idx, (action, tgt_entity, tgt_id, src_id, patch_fields) in enumerate(
                     entries, start=1
@@ -2139,8 +2216,8 @@ class StateStore:
                 """
                 INSERT INTO wal_entries
                     (run_id, seq_no, action, target_entity, target_id,
-                     source_id, patch_fields_json, status, patch_origin)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?)
+                     source_id, patch_fields_json, status, patch_origin, address_binding)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?, ?)
                 """,
                 rows_to_insert,
             )
@@ -2168,7 +2245,12 @@ class StateStore:
                 entry = expected[row["id"]]
                 evidence = "DISPATCHING" if dispatching else entry.undo_evidence
                 if (
-                    entry.model_copy(update={"undo_evidence": evidence}) != self._wal_entry(row)
+                    entry.run_id != row["run_id"] or entry.seq_no != row["seq_no"]
+                    or entry.action != row["action"] or entry.target_entity != row["target_entity"]
+                    or entry.target_id != row["target_id"] or entry.source_id != row["source_id"]
+                    or entry.patch_fields != _patch_fields(row["patch_fields_json"])
+                    or entry.address_binding != row["address_binding"]
+                    or entry.status != row["status"] or evidence != row["undo_evidence"]
                     or row["undo_binding"] != (entry.undo_binding(evidence) if evidence else None)
                 ):
                     raise RuntimeError("Undo membership changed. Review destination history.")
@@ -2177,6 +2259,9 @@ class StateStore:
         self, entries: list[WALEntry], receipts: list[CompensationReceipt], source: str | None,
     ) -> int:
         """Commit a complete partition and its record states in one transaction."""
+        identity = active_destination.get()
+        if identity is None or any(r.destination != identity for r in receipts):
+            raise ValueError("Inconsistent Undo resource")
         by_id = {r.target_id: r for r in receipts}
         if len(by_id) != len(receipts) or by_id.keys() != {e.target_id for e in entries}:
             raise ValueError("Inconsistent Undo membership")

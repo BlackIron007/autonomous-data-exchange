@@ -11,6 +11,7 @@ import httpx
 import pyarrow as pa
 import pytest
 import sqlalchemy as sa
+from http_destination import serve_catalog
 
 from gtadx.connectors.base import WriteDispatchError
 from gtadx.connectors.openapi import OpenAPIConnector
@@ -506,17 +507,6 @@ async def test_echo(root, protocol, echo, monkeypatch):
         target = OpenAPIConnector(
             "https://example.com", allow_private_network=True, inner_transport=transport
         )
-        target._catalog = catalog
-        target._entity_paths = {name: f"/{name}" for name in catalog.entities}
-        target._raw_spec = {"paths": {
-            f"/{name}/{{id}}": {"delete": {"responses": {"204": {}}}}
-            for name in catalog.entities
-        }}
-
-        async def discover():
-            return catalog
-
-        monkeypatch.setattr(target, "discover_schema", discover)
     else:
         target = YAMLSpecConnector(
             YAMLConnectorSpec.from_yaml("""
@@ -540,7 +530,7 @@ default_entity:
 """),
             inner_transport=transport,
         )
-        target.seed_catalog(catalog)
+    serve_catalog(target, catalog)
     valid = echo in ("omit", 8)
     async with aclosing(target):
         result = await run(root, target, spec)
