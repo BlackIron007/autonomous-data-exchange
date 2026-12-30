@@ -525,6 +525,7 @@ class SchemaReadinessValidator:
                 summary = f"{target_ent}.{fld_name}: {cnt} {verb} invalid reference IDs"
             issues.append(
                 {
+                    "source_entity": entity_mapping.source_entity,
                     "entity": target_ent,
                     "field": fld_name,
                     "issue_type": issue_type,

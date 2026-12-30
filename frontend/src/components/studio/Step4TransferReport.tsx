@@ -101,6 +101,7 @@ function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
 function formatPlainEvent(ev: RunEvent, options?: {
   isRunActivePause?: boolean;
   unverified?: boolean;
+  incomplete?: boolean;
   undoBlocked?: boolean;
 }): string {
   const p = ev.payload ?? {};
@@ -136,6 +137,7 @@ function formatPlainEvent(ev: RunEvent, options?: {
     case "SELF_HEAL_PROPOSED":
       return "Prepared an automatic fix for paused records";
     case "PARITY_VERIFIED":
+      if (options?.incomplete || p.execution_status === "INCOMPLETE") return "Transfer incomplete";
       if (options?.undoBlocked) return "Destination evidence requires review";
       if (options?.unverified || p.verification_status === "UNAVAILABLE") {
         return "Destination verification unavailable";
@@ -148,7 +150,7 @@ function formatPlainEvent(ev: RunEvent, options?: {
       if (options?.undoBlocked) return "Previous Undo requires review";
       return "Transfer undone and destination restored";
     case "RUN_COMPLETED":
-      return "Migration completed";
+      return options?.incomplete ? "Previous completion requires review" : "Migration completed";
     case "RUN_FAILED":
       return String(p.plain_english_reason ?? p.title ?? "Transfer stopped before completing");
     default:
@@ -582,6 +584,8 @@ export function Step4TransferReport({
     (runSummary?.record_counts?.QUARANTINED ?? 0) +
     (runSummary?.record_counts?.BLOCKED_ON_PARENT ?? 0);
 
+  const incomplete = runSummary?.reconciliation?.execution_status === "INCOMPLETE" ||
+    runSummary?.failure_detail?.code === "EXECUTION_INCOMPLETE";
   const unverified = runSummary?.reconciliation?.verification_status === "UNAVAILABLE" ||
     runSummary?.reconciliation?.entities.some((e) => e.actual_target_rows === null);
   const undoBlocked = runSummary?.rollback_error?.code === "ROLLBACK_BLOCKED";
@@ -590,7 +594,7 @@ export function Step4TransferReport({
       ? "Undone"
       : runSummary?.state === "ROLLING_BACK"
         ? "Undoing..."
-        : runSummary?.state === "FAILED" || rollbackError || runSummary?.rollback_error ||
+        : incomplete || runSummary?.state === "FAILED" || rollbackError || runSummary?.rollback_error ||
           (runSummary?.record_counts?.COMPENSATED ?? 0) > 0
           ? "Review Required"
           : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
@@ -691,7 +695,7 @@ export function Step4TransferReport({
           const isZeroRowDone =
             runSummary?.state === "COMPLETED" && transferredCount === 0 && pausedCount === 0;
           const denom = Math.max(1, transferredCount + pausedCount);
-          const pct = isRolledBack
+          const pct = isRolledBack || incomplete
             ? 0
             : isTransferRunning
               ? liveProg && liveProg.total_tables > 0
@@ -725,6 +729,8 @@ export function Step4TransferReport({
               <span className="text-gt-slate font-medium whitespace-nowrap">
                 {isRolledBack
                   ? "0% — Transfer undone"
+                  : incomplete
+                    ? "Transfer incomplete"
                   : isFailed
                     ? `${pct}% transferred before stopping`
                     : runSummary?.state === "ROLLING_BACK"
@@ -1372,7 +1378,7 @@ export function Step4TransferReport({
                     <div className="flex items-center gap-2.5 min-w-0">
                       <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} strokeWidth={1.75} />
                       <span className="text-gt-ink truncate">
-                        {formatPlainEvent(ev, { isRunActivePause, unverified, undoBlocked })}
+                        {formatPlainEvent(ev, { isRunActivePause, unverified, incomplete, undoBlocked })}
                       </span>
                     </div>
                     <span className="text-[11px] text-gt-slate shrink-0">

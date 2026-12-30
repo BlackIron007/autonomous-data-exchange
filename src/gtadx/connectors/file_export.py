@@ -378,12 +378,19 @@ class FileExportConnector:
     async def inspect_side_effects(self) -> list[SideEffectDescriptor]:
         return []
 
+    verification_key = "__target_id"
+
+    def read_verification_batches(self, entity: str, *, batch_size: int) -> AsyncIterator[pa.Table]:
+        """Expose the hidden physical selector exclusively to the reconciliation stream."""
+        return self.read_batches(entity, batch_size=batch_size, _verification=True)
+
     async def read_batches(
         self,
         entity: str,
         *,
         batch_size: int = 1000,
         max_rows: int | None = None,
+        _verification: bool = False,
     ) -> AsyncIterator[pa.Table]:
         if entity not in self._catalog.entities:
             raise KeyError(f"Entity {entity!r} not found in file_export {self.system_name!r}")
@@ -410,6 +417,8 @@ class FileExportConnector:
                 user_cols = [
                     c for c in all_names if c not in {"__source_id", "__target_id", "__row_id"}
                 ]
+                if _verification:
+                    user_cols.append(self.verification_key)
                 if not user_cols:
                     return
                 select_sql = ", ".join(_quote_ident(c) for c in user_cols)
@@ -579,7 +588,7 @@ class FileExportConnector:
                     target_id = (
                         str(raw_pk)
                         if raw_pk is not None and str(raw_pk) != ""
-                        else (src_id or f"exp-{self._row_seq}")
+                        else f"exp-{self._row_seq}"
                     )
                     valid_indices.append(i)
                     valid_src_ids.append(src_id)

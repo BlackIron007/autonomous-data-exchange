@@ -649,6 +649,7 @@ export type ReadinessIssueAction =
   | "unmap_field";
 
 export interface DataReadinessIssue {
+  source_entity?: string;
   entity: string;
   field: string;
   issue_type: string;
@@ -659,6 +660,7 @@ export interface DataReadinessIssue {
 }
 
 export interface ReadinessFixItem {
+  source_entity?: string;
   entity: string;
   field: string;
   issue_type: string;
@@ -756,6 +758,7 @@ export interface RunSummary {
     artifact_hash: string;
   }>;
   reconciliation: {
+    execution_status?: "COMPLETE" | "HELD" | "INCOMPLETE" | null;
     verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
     passed: boolean;
     entities: Array<{
@@ -766,6 +769,7 @@ export interface RunSummary {
       quarantined_or_blocked_count: number;
       expected_target_rows: number;
       actual_target_rows: number | null;
+      execution_status?: "COMPLETE" | "HELD" | "INCOMPLETE" | null;
       verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
       orphaned_fk_count: number;
       passed: boolean;

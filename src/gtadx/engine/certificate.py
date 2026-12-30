@@ -56,7 +56,12 @@ class AuditCertificate(BaseModel):
             or self.run_state in (RunState.ROLLING_BACK, RunState.ROLLED_BACK)
         ):
             return None
-        return self.reconciliation
+        report = self.reconciliation
+        if report and report.execution_status is None and (
+            len({e.target_entity for e in report.entities}) != len(report.entities)
+        ):
+            return report.model_copy(update={"execution_status": "INCOMPLETE", "passed": False})
+        return report
 
 
 def _format_utc_timestamp(raw_ts: str) -> str:
@@ -78,7 +83,10 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
         report.verification_status == "UNAVAILABLE"
         or any(e.actual_target_rows is None for e in report.entities)
     ))
-    parity_passed = bool(report and report.passed and not unavailable)
+    parity_passed = bool(
+        report and report.passed and not unavailable
+        and report.execution_status in (None, "COMPLETE") and cert.run_state == RunState.COMPLETED
+    )
     paused_cnt = int(cert.record_status_counts.get("QUARANTINED", 0)) + int(
         cert.record_status_counts.get("BLOCKED_ON_PARENT", 0)
     )
@@ -91,6 +99,9 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
     elif paused_cnt > 0 or cert.run_state == RunState.QUARANTINE_REVIEW:
         status_label = "Paused"
         fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
+    elif report and report.execution_status == "INCOMPLETE":
+        status_label = "Transfer Incomplete"
+        fg, bg, border = "#c81e1e", "#fff1f0", "#fca5a5"
     elif report and report.verification_status == "UNAVAILABLE":
         status_label = "Verification Unavailable"
         fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
@@ -110,7 +121,7 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
         match_rate = "0%"
     else:
         transferred = int(cert.record_status_counts.get("SUCCEEDED", 0))
-        if unavailable or (report and not report.passed):
+        if unavailable or (report and not parity_passed):
             match_rate = "N/A"
         elif parity_passed and paused_cnt == 0:
             match_rate = "100%"
@@ -215,7 +226,7 @@ class AuditCertificateGenerator:
             "SELECT COUNT(*) FROM wal_entries WHERE run_id=?", (run_id,),
         ).fetchone()[0]
         wal_comp = sum(1 for _ in state_store.verified_compensations(run_id))
-        state = RunState(run_row["state"])
+        state = state_store.get_run_state(run_id) or RunState.FAILED
         if state_store.undo_blocker(run_id):
             # A pre-Undo reconciliation cannot attest to the current destination.
             reconciliation = None

@@ -7,7 +7,7 @@ from typing import Literal
 import networkx as nx
 from pydantic import BaseModel, Field
 
-from gtadx.schema.ir import ForeignKeyEdge, SchemaCatalog
+from gtadx.schema.ir import EntityMapping, ForeignKeyEdge, MappingSpec, SchemaCatalog
 
 
 class WritePhase(BaseModel):
@@ -21,6 +21,12 @@ class WritePhase(BaseModel):
     depends_on_entities: list[str] = Field(default_factory=list)
 
 
+class ExecutionPhase(WritePhase):
+    """One target barrier with ordered source obligations. Atomic members stay together."""
+
+    mappings: list[EntityMapping]
+
+
 class MigrationPlan(BaseModel):
     """Topologically ordered migration plan with cyclic SCC breaks and Gate 1 warnings."""
 
@@ -28,6 +34,24 @@ class MigrationPlan(BaseModel):
     phases: list[WritePhase] = Field(default_factory=list)
     rollback_order: list[str] = Field(default_factory=list)
     blocking_warnings: list[str] = Field(default_factory=list)
+
+    def bind(self, mapping: MappingSpec) -> list[ExecutionPhase]:
+        """Bind the approved graph after physical field resolution, also for Gate 4."""
+        if len({m.source_entity for m in mapping.entities}) != len(mapping.entities):
+            raise ValueError("Each source namespace requires one unambiguous mapping.")
+        by_target: dict[str, list[EntityMapping]] = {}
+        for em in mapping.entities:
+            by_target.setdefault(em.target_entity, []).append(em)
+        return [
+            ExecutionPhase(
+                **phase.model_dump(),
+                mappings=[
+                    em for target in phase.cluster_entities or [phase.entity]
+                    for em in by_target[target]
+                ],
+            )
+            for phase in self.phases
+        ]
 
 
 class CycleBreakingPlanner:
@@ -48,7 +72,7 @@ class CycleBreakingPlanner:
             graph.add_node(name)
 
         edges_by_child: dict[str, list[ForeignKeyEdge]] = {name: [] for name in included}
-        for name in included:
+        for name in sorted(included):
             entity = target_catalog.entities.get(name)
             if entity is None:
                 continue

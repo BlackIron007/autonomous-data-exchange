@@ -201,6 +201,7 @@ class BulkDispatcher:
         id_field: str = "id",
         source_id_field: str = "__source_id",
         external_id_field: str | None = None,
+        source_entity: str | None = None,
     ) -> list[WriteOperationResult]:
         """Write batch with Recycle Bin guard, External-ID routing, Retry-After, and bisection."""
         if batch.num_rows == 0:
@@ -208,6 +209,9 @@ class BulkDispatcher:
 
         results: list[WriteOperationResult] = []
         filtered_batch = batch
+        # The physical ID and the entire serialized row may match another source.
+        if source_entity is not None:
+            run_id = json.dumps([run_id, source_entity], separators=(",", ":"))
 
         if mode in {"insert", "upsert"} and external_id_field:
             probe = await self.probe_target_collisions(

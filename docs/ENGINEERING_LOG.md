@@ -1,5 +1,84 @@
 # GT-ADX engineering log
 
+## 2026-12-30 | M8.1 Slice 4 | Shared-Target Execution Closure
+
+Local HEAD, main, origin/main and an independent live main query agreed on `5037cd9fcefdeab2eb6af7e6c10280764ac46a43`. The supplied `tests/unit/test_shared_target_review.py` was the only untracked file and retains Git blob `98cf07da5801d4511d057be7af71a5b8b51d3706`. FRD v3.39 archives the exact v3.38 document at Git blob `8b744833254966defbb9f2a5adc307fba1c03ad3`. The preceding full suite recorded 1,322 backend and 46 frontend passes. Deployment requirements, dependencies and financial rules are unchanged.
+
+### Phase 0 and physical evidence
+
+Separate SQLite source tables held East ID 1 and West ID 2 or 1. The physical destination started with Z / unrelated. A production YAML profile used an isolated HTTP transport. Each POST inserted the submitted code and returned HTTP 201 and its stored key. Every case ran twice across reopened connectors and persistent state. The unchanged review suite initially passed all eight single-source controls and failed all eight shared cases. Reversal changed the omitted mapping.
+
+| Approved sources | Original physical IDs | Original result after both attempts | Corrected result after both attempts |
+| --- | --- | --- | --- |
+| East alone or West alone | A,Z or B,Z | One POST and one settled record | One POST and one settled record |
+| East then West | A,Z | One POST, one success | A,B,Z with two POSTs and two successes |
+| West then East | B,Z | One POST, one success | A,B,Z with two POSTs and two successes |
+
+Gate 1 retained both mappings. Each raw count was one. A single target phase looked up only the first mapping. Only that source had a write intent, canonical publication, successful record and creation entry. Readable runs failed after a partial write. Write-only runs emitted completion with unavailable verification. Neither dispatched the second source on restart. Native SQL against a separate SQLite destination also failed in both orders and retained only the first row and Z.
+
+Corrected runs retained exactly A / east, B / west and Z / unrelated. Each source has its own settled intent, canonical crosswalk and creation owner. Readable observations cover one row per mapping. Write-only observations remain null with verification unavailable. Deliberately dropping a mapping, a phase, a projected row or deferred work prevents completion. Direct and managed paths expose incomplete execution separately from a failed readback. Current events, summaries, Studio and assurance reports withhold unsupported success.
+
+### Design and recovery
+
+* `schema/ir.py`, `engine/planner.py`, `engine/runner.py` and `preflight/blast_radius.py` retain target dependency order and bind each phase to all approved sources. Siblings serialize within a resource. Independent waves retain their concurrency. Source-specific idempotency in `bulk_resilience.py` separates otherwise identical submissions.
+* `engine/execution.py` and `state.py` freeze canonical membership before dispatch and compare sorted, bounded identity streams with bulk SQLite publication and hold evidence. The intent join uses all primary-key columns. Cyclic work also checks that supplied references have an intent or a hold. A fresh visit is required even for an empty or previously settled source. `reconcile.py` records execution and observation separately and streams shared destination rows once for per-source membership.
+* `relationships.py`, `cycle_patch.py`, `repair.py` and `self_heal.py` use the source namespace for parent and alias resolution, repair and replay. Ambiguous supplied references stay held. The connector base, YAML and OData drivers correlate shared atomic groups without exposing internal references as source IDs. File export exposes hidden selectors only to verification.
+* `hitl/ledger.py`, `engine/certificate.py`, API manager and models, hygiene readiness, Studio types and steps 3 and 4 preserve the source on fixes and project incomplete histories safely. `test_shared_execution.py`, the supplied suite and Studio tests cover physical outcomes, omission, alternate-key collisions, filtering, aliases, rejection, repair, cancellation, process exit, duplicate creation, updates, export, graph and cursor evidence.
+
+All eight preserved v3.38 shared YAML histories, including four false write-only completions, opened as failed with incomplete execution in the manager and certificate. Opening the copies left the destinations unchanged. Explicit resume dispatched only B after East or A after West. A second restart sent no writes. For each history two Undo attempts removed A and B once in total, recorded two compensations and preserved Z. Replaying all 16 histories with the final completion events hidden also withheld the four stale write-only parity successes and preserved the single-source controls. The native SQL histories also recovered both rows in both orders and verified again without a third creation. A process exit inside the second settlement left East settled and West dispatching despite both physical rows existing. Reopening held replay and Undo.
+
+The old Gate 3 list and last-source estimate are recognized only when the rest of the risk assessment agrees. An independently discovered blocking trigger on resume stopped all dispatch. Removing settlement rows and progress events together once caused a retry of both inputs. Recovery now checks the first source of each target against the preserved report. A lost alias, intent, receipt, record or canonical publication withholds success from the current views even when the original report remains intact. SQLite change counters invalidate cached evidence across connections.
+
+A missing intent alone cannot establish non-dispatch on damaged storage. Recovery requires compatible original evidence, retained staging and a trustworthy write-ahead history. Earlier ledgers lack the new stage-content digests. Changed approvals, missing or contradictory publications and unresolved effects require review. Old audit data stays available. Automatic Undo requires independently supported creations and owned patches. Shared selectors with competing creation claims or updates cannot authorize deletion. Indivisible graph requests retain their existing memory and endpoint limits. Incompatible supplied shapes hold the group. A source namespace still requires one unambiguous mapping.
+
+### Local performance
+
+`tests/unit/benchmark_shared_execution.py` used separate physical SQLite databases with the native SQL connector. Each timed pair ran the approved revision and the working implementation in fresh Python processes, reversing order on the second of three rounds. The tables show median elapsed seconds. An additional process per case measured peak traced Python allocations. The 72 results include retained baseline traces and original failing cases. Each process verified the loaded source path, physical counts, run state and destination sentinel where applicable. Fixture preparation and initial interrupted execution were outside timing. These are local execution costs. No network latency was measured.
+
+Every dispatch had one bulk intent begin and one bulk settlement. Read counts show collection scans / scoped existence checks. Physical Item totals include the unrelated Z. The mixed test merged one of three parents, resolved the approved alias, excluded 1,000 of 10,000 children and blocked 1,000. Both revisions retained two parents and exactly 8,000 linked children in review. The other rows below completed. The split controls executed two independent single-source run IDs against one destination and ledger. Each had the same writes as a complete shared run. Restart reopened the connectors and ledger after the first 10,000 settlements and timed only recovery.
+
+| Workload | Baseline s | Current s | Change | Physical rows | Rows dispatched | Batches | Reads | Python peak MiB old / new | Stage MiB each | Ledger MiB old / new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single 10k | 1.8751 | 1.9464 | +3.80% | 10,001 | 10,000 | 1 | 0 / 1 | 27.51 / 27.51 | 1.76 | 5.13 / 5.21 |
+| Single 100k | 17.5149 | 18.0360 | +2.98% | 100,001 | 100,000 | 10 | 0 / 1 | 39.79 / 39.80 | 3.01 | 48.15 / 48.86 |
+| Mixed | 1.7205 | 1.7811 | +3.52% | 2 + 8,000 | 8,002 | 2 | 1 / 2 | 23.42 / 23.43 | 2.26 | 4.02 / 4.06 |
+| Split, distinct IDs | 3.6978 | 3.8268 | +3.49% | 20,001 | 20,000 | 2 | 0 / 2 | 27.97 / 27.98 | 3.52 | 10.50 / 10.61 |
+| Split, equal IDs | 3.6324 | 3.8636 | +6.36% | 20,001 | 20,000 | 2 | 0 / 2 | 27.95 / 27.96 | 3.52 | 10.42 / 10.51 |
+| Split restart | 2.1643 | 2.2406 | +3.53% | 20,001 | 10,000 | 1 | 0 / 2 | 27.15 / 27.33 | 3.52 | 10.42 / 10.51 |
+
+The following rows separate observed failures from complete work. A failed baseline left half the migration missing. Its elapsed time provides no measure of overhead.
+
+| Shared run, 10k per source | Result | Seconds | Physical rows | Rows dispatched | Batches | Reads | Peak MiB | Stage MiB | Ledger MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline, distinct IDs | Failed | 2.0260 | 10,001 | 10,000 | 1 | 1 / 1 | 27.56 | 2.26 | 5.14 |
+| Current, distinct IDs | Completed | 3.7864 | 20,001 | 20,000 | 2 | 1 / 0 | 27.89 | 2.26 | 10.01 |
+| Baseline, equal IDs | Failed | 2.1630 | 10,001 | 10,000 | 1 | 1 / 1 | 27.56 | 2.26 | 5.14 |
+| Current, equal IDs | Completed | 3.7749 | 20,001 | 20,000 | 2 | 1 / 0 | 27.87 | 2.26 | 9.94 |
+| Baseline restart | Failed | 0.3690 | 10,001 | 0 | 0 | 1 / 1 | 7.36 | 2.26 | 5.14 |
+| Current restart | Completed | 2.1172 | 20,001 | 10,000 | 1 | 1 / 0 | 27.09 | 2.26 | 9.95 |
+
+Against the complete baseline split controls, current shared execution took 2.40% more time for distinct IDs, 3.92% more for equal IDs and 2.18% less for restart. Shared execution pays for staged content digests and publication checks, and saves a separate run and a second destination read. Split controls also include two separate approval sequences. Single-source runs avoid the shared content digest. The 100k median increased by 0.52 s and the ledger grew by 0.71 MiB. Tracing excludes native Arrow, DuckDB and operating system allocations. Stage size measures retained DuckDB files after execution. Temporary peak disk use can be higher. Three pairs establish local costs only.
+
+A separate SQLite trace reopened shared ledgers with 20 and 20,000 canonical records. The initial state read used 12 statements at both sizes. Five rounds of state, report and event reads plus certificate generation shared one bulk publication join. Removing a single intent through another connection caused a second join and withdrew completion. The number of statements is bounded. The join still examines the published rows.
+
+After strengthening the recovery checks, eight more fresh processes paired the final shared restart directly with the complete baseline split restart. Three untraced pairs gave medians of 2.1102 s and 2.0908 s respectively (+0.93%). Each sent only the remaining 10,000 rows in one batch, with one intent begin and settlement, and ended with 20,001 physical rows. The shared restart scanned the destination once. The split control issued two scoped checks. Separate traces measured 27.09 / 27.15 MiB of peak Python allocations, 2.26 / 3.52 MiB of retained staging and 9.95 / 10.42 MiB of ledger storage. This comparison supersedes the restart comparison above for the final recovery path.
+
+### Final verification on 2026-12-31
+
+During development, the 100k regression exposed a partial index lookup on the intent join. Adding the operation predicate restored use of all five key columns. Seven older patch controls also required compatibility with unscoped, uniquely matched single-source creations. The first full run had five failures across cached merge lineage, parity for the acknowledged subset of a held transfer and the Pass 2 summary shape. The fixes preserved the original assertions. A subsequent run passed 1,392 tests. The final suite below includes the additional recovery and reporting cases.
+
+| Check | Result | Exit |
+| --- | --- | ---: |
+| `uv run pytest -q --tb=short` | 1,395 passed in 600.88 s | 0 |
+| `uv run ruff check src tests` | Passed | 0 |
+| `pnpm.cmd typecheck` in frontend | Passed | 0 |
+| `pnpm.cmd test` in frontend | 48 passed in two files | 0 |
+| `pnpm.cmd build` in frontend | Production build and four static pages generated | 0 |
+| `git diff --check` | Passed | 0 |
+| `git diff --cached --check` | Passed | 0 |
+
+The backend total includes all 16 supplied shared-target cases, 57 additional shared execution cases and the 21 previous independent Slice 4 cases. The frontend tests emitted nonfatal React `act` and jsdom navigation diagnostics. Staged file review confirmed the supplied test and the v3.38 archive match their original Git blobs. No deployment changes were needed.
+
 ## 2026-12-30 | M8.1 Slice 4 Targeted Closure | Bulk receipts and destination coverage
 
 HEAD, main, origin/main and independent live main agreed on `81f1f1e4350068266444ce9c6e2d365da02ac984`. Only the two supplied review suites were untracked. FRD v3.38 archives v3.37 at Git blob `1b364229593bfd76b9953a14845094c93ae37c27`. Deployment settings, dependencies and financial rules are unchanged.

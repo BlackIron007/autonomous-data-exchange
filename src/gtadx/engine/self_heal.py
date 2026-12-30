@@ -500,10 +500,9 @@ class QuarantineSelfHealer:
             r for r in state_store.list_quarantined_records(run_id) if int(r["heal_attempt"]) < 1
         ]
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        unresolved = state_store.unresolved_writes(run_id, for_repair=True)
         for rec in quarantined:
             mapped = mapping.by_source(rec["entity"])
-            if mapped and (mapped.target_entity, rec["source_id"]) in unresolved:
+            if mapped and rec["source_id"] in context.excluded[rec["entity"]]:
                 continue
             raw_err = rec.get("error_message")
             if classify_quarantine_error(raw_err) == "system_protocol":
@@ -521,7 +520,7 @@ class QuarantineSelfHealer:
             tgt_schema = target_catalog.entities.get(emap.target_entity)
             if tgt_schema is None:
                 continue
-            cache_key = (emap.target_entity, sig)
+            cache_key = (src_entity, sig)
             if cache_key in repair_cache:
                 raw_fix = repair_cache[cache_key]
             else:

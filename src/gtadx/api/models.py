@@ -463,6 +463,7 @@ class RemoveRuleResponse(BaseModel):
 class DataReadinessIssue(BaseModel):
     """Full-dataset pre-transfer readiness warning computed in staged DuckDB."""
 
+    source_entity: str | None = None
     entity: str
     field: str
     issue_type: Literal[
@@ -486,6 +487,7 @@ class DataReadinessIssue(BaseModel):
 class ReadinessFixItem(BaseModel):
     """Single deterministic pre-transfer readiness fix instruction."""
 
+    source_entity: str | None = None
     entity: str
     field: str
     issue_type: str

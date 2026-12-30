@@ -21,9 +21,11 @@ from gtadx.connectors.base import (
     WriteEffect,
     WriteOperationResult,
     check_atomic_results,
+    graph_namespace,
     uncertain_write,
 )
 from gtadx.connectors.identity import DestinationIdentity, active_destination, fingerprint
+from gtadx.engine import execution
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState, compute_artifact_hash
 from gtadx.strict_json import strict_json
@@ -83,7 +85,26 @@ class WriteGroup:
 
     @property
     def group_id(self) -> str:
-        return self.identity(b.intent.target_entity for b in self.batches)
+        return self.identity({b.intent.target_entity for b in self.batches})
+
+    @staticmethod
+    def reference(source: str, sid: str, shared: bool) -> str:
+        if not shared:
+            return sid
+        return f"{graph_namespace(source)}_{hashlib.sha256(sid.encode()).hexdigest()}"
+
+    def expected(self) -> dict[str, tuple[str, ...]]:
+        """Connector receipts are keyed by target and reference, ledger rows by source."""
+        targets: dict[str, list[WriteIntent]] = {}
+        for batch in self.batches:
+            targets.setdefault(batch.intent.target_entity, []).append(batch.intent)
+        return {
+            entity: tuple(
+                self.reference(i.source_entity, sid, len(intents) > 1)
+                for i in intents for sid in i.source_ids
+            )
+            for entity, intents in targets.items()
+        }
 
     @property
     def run_id(self) -> str:
@@ -93,17 +114,17 @@ class WriteGroup:
         digest = hashlib.sha256()
         if self.relationships:
             digest.update(json.dumps(sorted(self.relationships)).encode())
-        targets: set[str] = set()
+        sources: set[str] = set()
         seen: set[tuple[str, str]] = set()
         for batch in sorted(self.batches, key=lambda b: b.intent.scope):
             intent = batch.intent
             if (
-                intent.run_id != self.run_id or intent.target_entity in targets
+                intent.run_id != self.run_id or intent.source_entity in sources
                 or len(intent.source_ids) != len(batch.payloads)
                 or set(intent.source_ids) != batch.payloads.keys()
             ):
                 raise ValueError("Invalid atomic membership")
-            targets.add(intent.target_entity)
+            sources.add(intent.source_entity)
             digest.update(json.dumps(intent.scope).encode())
             for sid in sorted(intent.source_ids):
                 aliases = sorted(set(batch.aliases.get(sid, [])) | {sid})
@@ -174,6 +195,12 @@ class WALEntry(BaseModel):
     status: str
     undo_evidence: str | None = None
     address_binding: str | None = None
+    source_entity: str | None = None
+    legacy_source: str | None = None
+
+    @property
+    def owner(self) -> str | None:
+        return self.source_entity or self.legacy_source
 
     def undo_binding(self, evidence: str) -> str:
         return compute_artifact_hash([
@@ -201,7 +228,7 @@ def _patch_binding(
 def rollback_blocker(entries: list[WALEntry], dispatching: int = 0) -> dict[str, str] | None:
     """Validate the entire pending set, including ownership of every cycle patch."""
     creations = {
-        (e.target_entity, e.target_id, e.source_id): e.seq_no
+        (e.target_entity, e.target_id, e.source_id): e
         for e in entries
         if e.action == WALAction.CREATED and e.target_entity.strip() and e.target_id.strip()
     }
@@ -209,15 +236,20 @@ def rollback_blocker(entries: list[WALEntry], dispatching: int = 0) -> dict[str,
     unresolved = dispatching
     seen_creations: set[tuple[str, str]] = set()
     for entry in entries:
-        created_at = creations.get((entry.target_entity, entry.target_id, entry.source_id))
-        if entry.action == WALAction.CREATED and created_at is not None:
+        creation = creations.get((entry.target_entity, entry.target_id, entry.source_id))
+        if entry.action == WALAction.CREATED and creation is not None:
             key = (entry.target_entity, entry.target_id)
             if key in seen_creations:
                 unresolved += 1
             seen_creations.add(key)
             continue
         if entry.action == WALAction.PATCH_CYCLE_FK:
-            if created_at is None or created_at >= entry.seq_no or not entry.patch_fields:
+            # An older single-source creation may lack a namespace. Shared runs
+            # additionally require scoped publication evidence in rollback_preflight.
+            if (
+                not creation or creation.seq_no >= entry.seq_no or not entry.patch_fields
+                or (creation.owner is not None and creation.owner != entry.owner)
+            ):
                 unsafe_patches += 1
         elif entry.action == WALAction.UPDATED:
             updated += 1
@@ -257,6 +289,8 @@ class StateStore:
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._history_version: tuple[int, int] | None = None
+        self._history_gaps: dict[str, bool] = {}
         with self._lock:
             self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA synchronous=FULL;")
@@ -400,6 +434,21 @@ class StateStore:
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
+            if "source_entity" not in {
+                r["name"] for r in self.conn.execute("PRAGMA table_info(wal_entries)")
+            }:
+                self.conn.execute("ALTER TABLE wal_entries ADD COLUMN source_entity TEXT")
+            # Old receipts have no source column. Infer only a unique canonical publication
+            # for this exact key, leaving the original signed bytes unchanged.
+            self.conn.execute(
+                """CREATE VIEW IF NOT EXISTS scoped_wal AS
+                   SELECT w.*, COALESCE(w.source_entity, (
+                     SELECT MIN(k.source_entity) FROM key_map k
+                     WHERE k.run_id=w.run_id AND k.target_entity=w.target_entity
+                       AND k.target_id=w.target_id AND k.source_id=w.source_id
+                       AND k.is_canonical=1 HAVING COUNT(*)=1
+                   )) AS owner FROM wal_entries w"""
+            )
             if "address_binding" not in {
                 r["name"] for r in self.conn.execute("PRAGMA table_info(wal_entries)")
             }:
@@ -472,6 +521,7 @@ class StateStore:
                     self.conn.execute("PRAGMA user_version=4")
                     self.conn.execute("RELEASE upgrade_sources")
             self.conn.commit()
+            execution.initialize(self.conn)
             self._upgrade_creation_claims()
 
     def _upgrade_creation_claims(self) -> None:
@@ -489,7 +539,7 @@ class StateStore:
             conflicts = self.conn.execute(
                 """SELECT run_id, target_entity, target_id FROM wal_entries
                    WHERE action='CREATED' AND status='APPLIED'
-                   GROUP BY run_id, target_entity, target_id HAVING MIN(source_id)<>MAX(source_id)
+                   GROUP BY run_id, target_entity, target_id HAVING COUNT(*)>1
                    ORDER BY run_id, target_entity"""
             ).fetchall()
             for (run_id, entity), rows in groupby(conflicts, key=lambda row: row[:2]):
@@ -589,7 +639,24 @@ class StateStore:
             ).fetchone()
         return self._reported_state(run_id, row["state"]) if row else None
 
+    def execution_gap(self, run_id: str) -> bool:
+        """Reuse one bulk evidence check across projections until either writer changes data."""
+        with self._lock:
+            if self.conn.in_transaction:
+                return execution.historical_gap(self.conn, run_id)
+            # total_changes observes local writes, data_version observes other connections.
+            remote = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            version = self.conn.total_changes, remote
+            if version != self._history_version:
+                self._history_gaps.clear()
+                self._history_version = version
+            if run_id not in self._history_gaps:
+                self._history_gaps[run_id] = execution.historical_gap(self.conn, run_id)
+            return self._history_gaps[run_id]
+
     def _reported_state(self, run_id: str, state: str) -> RunState:
+        if state == RunState.COMPLETED and self.execution_gap(run_id):
+            return RunState.FAILED
         if state == RunState.ROLLED_BACK and self.undo_blocker(run_id):
             return RunState.FAILED
         return RunState(state)
@@ -606,6 +673,10 @@ class StateStore:
         out = dict(row)
         raw_err = out.pop("error_detail_json", None)
         out["error_detail"] = json.loads(raw_err) if raw_err else None
+        if out["state"] == RunState.COMPLETED and self._reported_state(
+            run_id, out["state"],
+        ) == RunState.FAILED:
+            out.update(state=RunState.FAILED.value, error_detail=execution.failure_detail())
         return out
 
     def get_run_failure_detail(self, run_id: str) -> dict[str, Any] | None:
@@ -871,8 +942,8 @@ class StateStore:
         with self._lock:
             for sid, canonical, key, flag, receipt in self.conn.execute(
                 """WITH receipts AS (
-                       SELECT source_id, target_id FROM wal_entries
-                       WHERE run_id=? AND target_entity=? AND action!='PATCH_CYCLE_FK'
+                       SELECT source_id, target_id FROM scoped_wal
+                       WHERE run_id=? AND target_entity=? AND owner=? AND action!='PATCH_CYCLE_FK'
                        GROUP BY source_id
                        HAVING COUNT(*)=1 AND status='APPLIED'
                          AND action IN ('CREATED','UPDATED','UNKNOWN')
@@ -880,7 +951,7 @@ class StateStore:
                    SELECT k.source_id,k.merged_into_source_id,k.target_id,k.is_canonical,w.target_id
                    FROM key_map k LEFT JOIN receipts w ON w.source_id=k.merged_into_source_id
                    WHERE k.run_id=? AND k.source_entity=? AND k.target_entity=?""",
-                (run_id, target, run_id, source, target),
+                (run_id, target, source, run_id, source, target),
             ):
                 valid = (
                     flag == int(sid == canonical) and keys.get(canonical) == key == receipt
@@ -889,6 +960,14 @@ class StateStore:
                 )
                 lineage[sid] = canonical if valid else ""
         return lineage
+
+    def shared_selectors(self, run_id: str, target: str) -> set[str]:
+        """Two canonical inputs cannot both own a deferred update to the same row."""
+        with self._lock:
+            return {r[0] for r in self.conn.execute(
+                """SELECT target_id FROM key_map WHERE run_id=? AND target_entity=?
+                   AND is_canonical=1 GROUP BY target_id HAVING COUNT(*)>1""", (run_id, target),
+            )}
 
     def lookup_target_ids_map(self, run_id: str, source_entity: str) -> dict[str, str]:
         with self._lock:
@@ -1085,7 +1164,7 @@ class StateStore:
                 """,
                 (run_id, since_seq),
             ).fetchall()
-        return [
+        events = [
             RunEvent(
                 run_id=str(r["run_id"]),
                 seq_no=int(r["seq_no"]),
@@ -1095,6 +1174,35 @@ class StateStore:
             )
             for r in rows
         ]
+        # Never replay superseded success into Studio. Raw rows remain auditable.
+        # The process can exit between a positive parity event and RUN_COMPLETED.
+        if any(
+            e.event_type == RunEventType.RUN_COMPLETED or (
+                e.event_type == RunEventType.PARITY_VERIFIED
+                and e.payload.get("state") == RunState.COMPLETED
+            )
+            for e in events
+        ):
+            with self._lock:
+                gap = self.execution_gap(run_id)
+                archived = self.conn.execute(
+                    "SELECT 1 FROM execution_history WHERE run_id=?", (run_id,),
+                ).fetchone()
+            if gap or archived:
+                events = [
+                    e for e in events if e.event_type != RunEventType.RUN_COMPLETED
+                    or (not gap and e.payload.get("execution_status") == "COMPLETE")
+                ]
+                for event in events:
+                    if event.event_type == RunEventType.PARITY_VERIFIED and (
+                        "execution_status" not in event.payload or
+                        (gap and event.payload.get("state") == RunState.COMPLETED)
+                    ):
+                        event.payload.update(
+                            execution_status="INCOMPLETE", state=RunState.FAILED.value,
+                            passed=False,
+                        )
+        return events
 
     def get_record_status(self, run_id: str, entity: str, source_id: str) -> RecordStatus | None:
         with self._lock:
@@ -1169,14 +1277,14 @@ class StateStore:
         return out
 
     def list_patched_cycle_fk_map(
-        self, run_id: str, target_entity: str
+        self, run_id: str, target_entity: str, *, source_entity: str | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """Return latest applied Pass-2 cyclic FK patch fields keyed by source_id."""
+        """Read one source namespace. A bare ID must never combine sibling patches."""
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT source_id, patch_fields_json
-                FROM wal_entries
+                SELECT owner, source_id, patch_fields_json
+                FROM scoped_wal
                 WHERE run_id = ?
                   AND target_entity = ?
                   AND action = ?
@@ -1185,8 +1293,12 @@ class StateStore:
                 """,
                 (run_id, target_entity, WALAction.PATCH_CYCLE_FK.value),
             ).fetchall()
+        if source_entity is None and len({r["owner"] for r in rows}) > 1:
+            raise ValueError("Specify a source entity for shared destination patches.")
         merged: dict[str, dict[str, Any]] = {}
         for r in rows:
+            if source_entity is not None and r["owner"] != source_entity:
+                continue
             sid = str(r["source_id"])
             parsed = _patch_fields(r["patch_fields_json"])
             if parsed:
@@ -1226,7 +1338,7 @@ class StateStore:
             ).fetchall()
 
         verified = {
-            (e.target_entity, e.source_id, e.target_id)
+            (e.owner, e.target_entity, e.source_id, e.target_id)
             for e in self.verified_compensations(run_id) if e.action == WALAction.CREATED
         }
         tgt_lookup = entity_to_target or {}
@@ -1246,7 +1358,8 @@ class StateStore:
                 display_status = "REVIEW_REQUIRED"
             if raw_status == RecordStatus.COMPENSATED.value:
                 key = tgt_ent, str(r["source_id"]), str(r["resolved_target_id"])
-                display_status = "ROLLED_BACK" if key in verified else "REVIEW_REQUIRED"
+                proven = (src_ent, *key) in verified or (None, *key) in verified
+                display_status = "ROLLED_BACK" if proven else "REVIEW_REQUIRED"
             if ent_filter and src_ent.lower() != ent_filter and tgt_ent.lower() != ent_filter:
                 continue
             if (
@@ -1424,16 +1537,16 @@ class StateStore:
             conflicts = self._patch_conflicts(run_id, operation="repair_patch", undo=undo)
             if not self.has_repairs(run_id):
                 return conflicts
-            receipts: dict[tuple[str, str], list[Any]] = {}
-            for entity, sid, seq, action, key, status in self.conn.execute(
-                """SELECT target_entity,source_id,seq_no,action,target_id,status
-                   FROM wal_entries WHERE run_id=? AND action!='PATCH_CYCLE_FK'""", (run_id,),
+            receipts: dict[tuple[str, str, str], list[Any]] = {}
+            for owner, entity, sid, seq, action, key, status in self.conn.execute(
+                """SELECT owner,target_entity,source_id,seq_no,action,target_id,status
+                   FROM scoped_wal WHERE run_id=? AND action!='PATCH_CYCLE_FK'""", (run_id,),
             ):
-                if (entity, sid) in receipts or (
+                if (owner, entity, sid) in receipts or (
                     status != "APPLIED" and not (undo and status == "COMPENSATED")
                 ):
                     conflicts.add((entity, sid))
-                receipts[entity, sid] = [seq, action, key]
+                receipts[owner, entity, sid] = [seq, action, key]
             aliases: dict[tuple[str, str, str, str], list[str]] = {}
             for src, entity, sid, canonical, key, flag in self.conn.execute(
                 """SELECT source_entity,target_entity,source_id,merged_into_source_id,
@@ -1449,7 +1562,7 @@ class StateStore:
             ):
                 src, entity, sid = row["source_entity"], row["target_entity"], row["source_id"]
                 scope = run_id, src, entity, row["operation"]
-                receipt = receipts.get((entity, sid))
+                receipt = receipts.get((src, entity, sid))
                 key = row["target_id"]
                 success = row["status"] == "SUCCEEDED"
                 if (
@@ -1629,7 +1742,7 @@ class StateStore:
         self, group: WriteGroup, results: object,
     ) -> dict[str, list[WriteOperationResult]]:
         """Only a complete, consistent atomic response can publish any member's key."""
-        expected = {b.intent.target_entity: b.intent.source_ids for b in group.batches}
+        expected = group.expected()
         checked = check_atomic_results(expected, results)
         group_id, digest = group.group_id, group.digest()
         with self._lock, self.conn:
@@ -1646,18 +1759,29 @@ class StateStore:
                 for entity, rows in checked.items() for row in rows
             ):
                 checked = check_atomic_results(expected, None)
-            for entity in expected:
-                checked[entity] = self._append_write_results(
-                    group.run_id, entity, checked[entity], addresses,
+            # check_atomic_results returns exact submitted order, even for reordered receipts.
+            ordered = {entity: iter(rows) for entity, rows in checked.items()}
+            settled = {}
+            for batch in group.batches:
+                intent = batch.intent
+                rows = [
+                    next(ordered[intent.target_entity]).model_copy(update={"source_id": sid})
+                    for sid in intent.source_ids
+                ]
+                settled[intent.source_entity] = self._append_write_results(
+                    group.run_id, intent.target_entity, rows, addresses,
+                    source=intent.source_entity,
                 )
             # A disputed creation discovered in the ledger also holds the entire group.
-            if any(r.status == "UNCERTAIN" for rows in checked.values() for r in rows):
-                checked = check_atomic_results(expected, None)
+            if any(r.status == "UNCERTAIN" for rows in settled.values() for r in rows):
+                settled = check_atomic_results(
+                    {b.intent.source_entity: b.intent.source_ids for b in group.batches}, None,
+                )
             for batch in group.batches:
                 self._publish_write(
-                    batch, checked[batch.intent.target_entity], group_id=group_id, digest=digest,
+                    batch, settled[batch.intent.source_entity], group_id=group_id, digest=digest,
                 )
-        return checked
+        return settled
 
     def settle_write(
         self,
@@ -1676,7 +1800,9 @@ class StateStore:
             raise ValueError("Incomplete write settlement")
         with self._lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
-            checked = self._append_write_results(intent.run_id, intent.target_entity, results)
+            checked = self._append_write_results(
+                intent.run_id, intent.target_entity, results, source=intent.source_entity,
+            )
             batch = WriteBatch(intent, payloads, aliases)
             self._publish_write(batch, checked, compact_fields)
             if intent.operation in ("repair", "dependent"):
@@ -1782,19 +1908,19 @@ class StateStore:
                FROM write_intents WHERE run_id=? AND operation=?
                AND (? IS NULL OR target_entity=?)""", (run_id, operation, target, target),
         ):
-            key = entity, sid
+            key = src, sid
             if key in expected or (status == "SUCCEEDED") != bool(binding) or (
                 operation == "repair_patch" and status in ("DISPATCHING", "UNCERTAIN")
             ):
                 conflicts.add(key)
-            expected[key] = (src, digest, binding)
+            expected[key] = (entity, digest, binding)
         seen = set()
-        for entity, sid, selector, seq, raw, status, origin in self.conn.execute(
-            """SELECT target_entity,source_id,target_id,seq_no,patch_fields_json,status,patch_origin
-               FROM wal_entries WHERE run_id=? AND action='PATCH_CYCLE_FK'
+        for src, entity, sid, selector, seq, raw, status, origin in self.conn.execute(
+            """SELECT owner,target_entity,source_id,target_id,seq_no,patch_fields_json,status,
+                      patch_origin FROM scoped_wal WHERE run_id=? AND action='PATCH_CYCLE_FK'
                AND (? IS NULL OR target_entity=?)""", (run_id, target, target),
         ):
-            key = entity, sid
+            key = src, sid
             if operation == "repair_patch" and origin != operation:
                 if key in expected:
                     conflicts.add(key)
@@ -1805,10 +1931,11 @@ class StateStore:
                 if origin is not None or target is not None:
                     conflicts.add(key)
                 continue
-            src, digest, binding = expected[key]
+            expected_target, digest, binding = expected[key]
             fields = _patch_fields(raw)
             if (
-                key in seen or origin != operation or not fields or not digest
+                key in seen or entity != expected_target or origin != operation
+                or not fields or not digest
                 or (status != "APPLIED" and (not undo or status != "COMPENSATED"))
                 or binding != _patch_binding(
                     (run_id, src, entity, operation), sid, digest, seq, selector, fields,
@@ -1837,10 +1964,11 @@ class StateStore:
                    WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?""",
                 intent.scope,
             )}
-            for _, sid in self._patch_conflicts(
+            for owner, sid in self._patch_conflicts(
                 intent.run_id, intent.target_entity, intent.operation,
             ):
-                issues[sid] = "Patch compensation unverifiable. Review destination history."
+                if owner is None or owner == intent.source_entity:
+                    issues[sid] = "Patch compensation unverifiable. Review destination history."
             conflicts = [
                 sid for sid, (status, digest) in prior.items()
                 if status not in ("SUCCEEDED", "REJECTED") or sid in issues
@@ -1892,7 +2020,7 @@ class StateStore:
             last = self._insert_wal_bulk(run_id=intent.run_id, entries=[
                 (WALAction.PATCH_CYCLE_FK, intent.target_entity, key, sid, fields)
                 for sid, (key, fields) in verified.items()
-            ], patch_origin=intent.operation, addresses=addresses)
+            ], patch_origin=intent.operation, source=intent.source_entity, addresses=addresses)
             bindings = {
                 sid: _patch_binding(intent.scope, sid, digests[sid], seq, key, fields)
                 for seq, (sid, (key, fields)) in enumerate(
@@ -1962,6 +2090,7 @@ class StateStore:
         return identity.accepts(entry.target_id) and entry.address_binding == fingerprint(
             identity.binding, entry.run_id, entry.seq_no, entry.action.value, entry.target_entity,
             entry.target_id, entry.source_id, entry.patch_fields,
+            *([entry.source_entity] if entry.source_entity is not None else []),
         )
 
     def reconciliation_current(self, run_id: str) -> bool:
@@ -1970,7 +2099,8 @@ class StateStore:
             info = self.get_run_info(run_id)
             if not info or info["state"] in (RunState.ROLLING_BACK, RunState.ROLLED_BACK):
                 return False
-            if (info["error_detail"] or {}).get("code") in ("ROLLBACK_PARTIAL", "ROLLBACK_BLOCKED"):
+            code = (info["error_detail"] or {}).get("code")
+            if code in ("ROLLBACK_PARTIAL", "ROLLBACK_BLOCKED"):
                 return False
             return not self.has_undo_attempt(run_id)
 
@@ -2002,7 +2132,7 @@ class StateStore:
         with self._lock:
             addresses = self._addresses(run_id)
             for row in self.conn.execute(
-                "SELECT * FROM wal_entries WHERE run_id=? AND status='COMPENSATED'", (run_id,),
+                "SELECT * FROM scoped_wal WHERE run_id=? AND status='COMPENSATED'", (run_id,),
             ):
                 if self._valid_undo(row, addresses):
                     yield self._wal_entry(row)
@@ -2086,6 +2216,16 @@ class StateStore:
                 )
             if not blocker and not all(self._address_matches(e, addresses) for e in entries):
                 blocker = self.identity_blocker()
+            if not blocker and (
+                self.conn.execute(
+                    "SELECT 1 FROM execution_scopes WHERE run_id=? AND inputs IS NOT NULL LIMIT 1",
+                    (run_id,),
+                ).fetchone() or execution.historical_gap(self.conn, run_id)
+            ) and (
+                any(e.owner is None for e in entries)
+                or not execution.consistent_publications(self.conn, run_id)
+            ):
+                blocker = self.identity_blocker()
             return entries, blocker
 
     @staticmethod
@@ -2098,9 +2238,24 @@ class StateStore:
             "technical_detail": "Missing or incompatible destination selector evidence.",
         }
 
-    def unresolved_writes(
-        self, run_id: str, *, for_repair: bool = False,
-    ) -> set[tuple[str, str]]:
+    def repair_exclusions(self, run_id: str, source: str, target: str) -> set[str]:
+        """An unscoped, unresolved old receipt cannot safely release either namespace."""
+        with self._lock:
+            return {r[0] for r in self.conn.execute(
+                """WITH held AS (
+                     SELECT source_id FROM record_states WHERE run_id=? AND entity=?
+                       AND status IN ('QUARANTINED','BLOCKED_ON_PARENT')
+                   )
+                   SELECT source_id FROM write_intents WHERE run_id=? AND source_entity=?
+                   AND (status IN ('UNCERTAIN','DISPATCHING') OR group_id IS NOT NULL
+                        OR operation!='migration') AND source_id IN held
+                   UNION ALL SELECT source_id FROM scoped_wal
+                   WHERE run_id=? AND target_entity=? AND status='APPLIED'
+                   AND (owner IS NULL OR owner=?) AND source_id IN held""",
+                (run_id, source, run_id, source, run_id, target, source),
+            )}
+
+    def unresolved_writes(self, run_id: str) -> set[tuple[str, str]]:
         """Return target entity and canonical source ID pairs requiring manual review."""
         with self._lock:
             return {
@@ -2117,12 +2272,8 @@ class StateStore:
                        WHERE run_id=? AND status='DISPATCHING'
                        UNION ALL
                        SELECT target_entity, source_id FROM write_intents
-                       WHERE run_id=? AND (status='UNCERTAIN' OR
-                         (? AND (group_id IS NOT NULL OR operation!='migration')))
-                       UNION ALL
-                       SELECT target_entity,source_id FROM wal_entries
-                       WHERE run_id=? AND ? AND status='APPLIED'""",
-                    (run_id, run_id, run_id, run_id, for_repair, run_id, for_repair),
+                       WHERE run_id=? AND status='UNCERTAIN'""",
+                    (run_id, run_id, run_id, run_id),
                 )
             }
 
@@ -2145,7 +2296,7 @@ class StateStore:
 
     def _append_write_results(
         self, run_id: str, entity: str, results: list[WriteOperationResult],
-        addresses: dict[str, DestinationIdentity] | None = None,
+        addresses: dict[str, DestinationIdentity] | None = None, *, source: str | None = None,
     ) -> list[WriteOperationResult]:
         if addresses is None:
             addresses = self.destinations(run_id)
@@ -2162,7 +2313,7 @@ class StateStore:
         ]
         ids = {tid for _, _, tid, _, _ in entries if tid}
         disputed: set[str] = set()
-        self._insert_wal_bulk(run_id=run_id, entries=entries, addresses=addresses)
+        self._insert_wal_bulk(run_id=run_id, entries=entries, addresses=addresses, source=source)
         for chunk in batched(ids, 900):
             marks = ",".join("(?)" for _ in chunk)
             rows = self.conn.execute(
@@ -2175,7 +2326,7 @@ class StateStore:
                         SELECT 1 FROM wal_entries
                         WHERE run_id=? AND target_entity=? AND target_id=submitted.id
                           AND action='CREATED' AND status='APPLIED'
-                        GROUP BY target_id HAVING MIN(source_id)<>MAX(source_id)
+                        GROUP BY target_id HAVING COUNT(*)>1
                     )""",
                 (*chunk, run_id, entity, run_id, entity),
             )
@@ -2208,6 +2359,14 @@ class StateStore:
                 )""",
             (datetime.now(UTC).isoformat(), *params),
         )
+        self.conn.execute(
+            f"""UPDATE write_intents SET status='UNCERTAIN' WHERE status='SUCCEEDED'
+                AND (run_id,source_entity,target_entity,source_id) IN (
+                    SELECT run_id,source_entity,target_entity,source_id FROM key_map
+                    WHERE {scope} AND is_canonical=1
+                )""",
+            params,
+        )
         self.conn.execute(f"DELETE FROM key_map WHERE {scope}", params)
 
     def append_wal(
@@ -2233,8 +2392,9 @@ class StateStore:
             rows = self.conn.execute(
                 """
                 SELECT id, run_id, seq_no, action, target_entity, target_id,
-                       source_id, patch_fields_json, status, undo_evidence, address_binding
-                FROM wal_entries
+                       source_id, patch_fields_json, status, undo_evidence, address_binding,
+                       source_entity, owner
+                FROM scoped_wal
                 WHERE run_id = ? AND status = 'APPLIED'
                 ORDER BY seq_no DESC
                 """,
@@ -2250,6 +2410,8 @@ class StateStore:
             target_id=row["target_id"], source_id=row["source_id"],
             patch_fields=_patch_fields(row["patch_fields_json"]), status=row["status"],
             undo_evidence=row["undo_evidence"], address_binding=row["address_binding"],
+            source_entity=row["source_entity"],
+            legacy_source=dict(row).get("owner") if not row["source_entity"] else None,
         )
 
     def append_wal_bulk(
@@ -2267,6 +2429,7 @@ class StateStore:
         run_id: str,
         entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]],
         patch_origin: str | None = None,
+        source: str | None = None,
         addresses: dict[str, DestinationIdentity] | None = None,
     ) -> int:
         """Append within the caller's transaction."""
@@ -2290,9 +2453,11 @@ class StateStore:
                     str(src_id),
                     json.dumps(patch_fields or {}, default=str),
                     patch_origin,
+                    source,
                     fingerprint(
                         addresses[tgt_entity].binding, run_id, base_seq + idx, action.value,
                         tgt_entity, str(tgt_id), str(src_id), patch_fields or {},
+                        *([source] if source is not None else []),
                     ) if tgt_entity in addresses and addresses[tgt_entity].resource else None,
                 )
                 for idx, (action, tgt_entity, tgt_id, src_id, patch_fields) in enumerate(
@@ -2303,8 +2468,9 @@ class StateStore:
                 """
                 INSERT INTO wal_entries
                     (run_id, seq_no, action, target_entity, target_id,
-                     source_id, patch_fields_json, status, patch_origin, address_binding)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?, ?)
+                     source_id, patch_fields_json, status, patch_origin, source_entity,
+                     address_binding)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?, ?, ?)
                 """,
                 rows_to_insert,
             )
@@ -2336,6 +2502,7 @@ class StateStore:
                     or entry.action != row["action"] or entry.target_entity != row["target_entity"]
                     or entry.target_id != row["target_id"] or entry.source_id != row["source_id"]
                     or entry.patch_fields != _patch_fields(row["patch_fields_json"])
+                    or entry.source_entity != row["source_entity"]
                     or entry.address_binding != row["address_binding"]
                     or entry.status != row["status"] or evidence != row["undo_evidence"]
                     or row["undo_binding"] != (entry.undo_binding(evidence) if evidence else None)
@@ -2370,9 +2537,10 @@ class StateStore:
             updates.append((status, evidence, entry.undo_binding(evidence), entry.id))
             if receipt.verified:
                 resolved += 1
-                if delete and source:
+                if delete and (entry.owner or source):
                     records.append(dict(
-                        run_id=entry.run_id, entity=source, source_id=entry.source_id,
+                        run_id=entry.run_id, entity=entry.owner or source,
+                        source_id=entry.source_id,
                         status=RecordStatus.COMPENSATED, target_id=entry.target_id,
                     ))
         if any(r.fields != fields[r.target_id] for r in receipts):

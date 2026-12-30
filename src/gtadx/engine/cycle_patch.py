@@ -1,6 +1,6 @@
 """Verified Pass 2 updates."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from itertools import batched
@@ -41,7 +41,7 @@ def _outcome(result: WriteOperationResult, selector: str) -> str:
 
 
 async def execute_patches(
-    *, state: StateStore, run_id: str, entity: str, deferred: list[str],
+    *, state: StateStore, run_id: str, src: str, deferred: list[str],
     rows: dict[str, dict[str, Any]], mapping: MappingSpec, source: SchemaCatalog,
     destination: SchemaCatalog,
     parent_pairs: Callable[..., Awaitable[list[tuple[Any, Any]] | None]],
@@ -49,9 +49,9 @@ async def execute_patches(
     approval: str | None = None,
     approved_merges: dict[str, dict[str, list[str]]] | None = None,
 ) -> int:
-    em = mapping.by_target(entity)
+    em = mapping.by_source(src)
     assert em is not None
-    src = em.source_entity
+    entity = em.target_entity
     schema = destination.entities[entity]
     pk = schema.primary_key
     key_field = schema.get_field(pk)
@@ -62,11 +62,11 @@ async def execute_patches(
         and source.entities[src].scalar_id_represents(source.entities[src].primary_key)
     ) else None
     statuses = state.get_record_statuses_map(run_id, src)
-    published = {entity: state.verified_parent_keys(run_id, src, entity)}
-    selectors = Counter(published[entity].values())
+    published = {src: state.verified_parent_keys(run_id, src, entity)}
+    ambiguous = state.shared_selectors(run_id, entity)
     fields = sorted(set(deferred))
     bindings, plan = await relationship_bindings(
-        state=state, run_id=run_id, entity=entity, fields=fields, mapping=mapping,
+        state=state, run_id=run_id, em=em, fields=fields, mapping=mapping,
         source=source, destination=destination, parent_pairs=parent_pairs,
         held=held, patch=True, repair=bool(approval),
         indexes=ParentIndexes(keys=published, approved_merges=approved_merges or {}),
@@ -84,9 +84,9 @@ async def execute_patches(
         supplied = tuple(f for f in fields if row.get(f) is not None)
         if not supplied or statuses.get(sid) not in (None, RecordStatus.SUCCEEDED):
             continue
-        key = published[entity].get(sid)
+        key = published[src].get(sid)
         value = selector(key) if selector and key is not None else None
-        if value is None or selectors[key] != 1 or not sid.strip():
+        if value is None or key in ambiguous or not sid.strip():
             issues[sid] = f"Verify the published scalar selector for {entity}.{pk}."
         payload = {"__source_id": sid, pk: value}
         evidence = []
@@ -109,7 +109,7 @@ async def execute_patches(
             table = pa.Table.from_pylist(list(chunk))
             results = await dispatcher.dispatch_batch(
                 run_id=f"{run_id}-repair-patch" if approval else run_id,
-                connector=target, entity=entity, batch=table,
+                connector=target, entity=entity, batch=table, source_entity=src,
                 mode="patch", id_field=pk,
             )
             outcomes = {}

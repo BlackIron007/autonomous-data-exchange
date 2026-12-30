@@ -453,9 +453,11 @@ class MappingSpec(BaseModel):
                 return mapping
         return None
 
+    def for_target(self, target_entity: str) -> list[EntityMapping]:
+        """Return every approved source in declaration order."""
+        return [m for m in self.entities if m.target_entity == target_entity]
+
     def by_target(self, target_entity: str) -> EntityMapping | None:
-        """Lookup mapping by target entity name."""
-        for mapping in self.entities:
-            if mapping.target_entity == target_entity:
-                return mapping
-        return None
+        """Only a unique destination binding can identify a source."""
+        matches = self.for_target(target_entity)
+        return matches[0] if len(matches) == 1 else None

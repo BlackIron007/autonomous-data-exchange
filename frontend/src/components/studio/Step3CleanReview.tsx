@@ -344,6 +344,7 @@ export function Step3CleanReview({
     try {
       const payload: ReadinessFixItem[] = issuesToFix.map((issue) => ({
         entity: issue.entity,
+        source_entity: issue.source_entity,
         field: issue.field,
         issue_type: issue.issue_type,
         action: issue.suggested_action ?? "clear_invalid",
@@ -1238,7 +1239,11 @@ export function Step3CleanReview({
                     >
                       <span className="flex items-start gap-2">
                         <span className="text-gt-amber font-bold">·</span>
-                        <span>{issue.summary}</span>
+                        <span>
+                          {issue.source_entity && issue.source_entity !== issue.entity
+                            ? `${issue.source_entity} → ` : ""}
+                          {issue.summary}
+                        </span>
                       </span>
                       {transport.quickFixReadiness && (
                         <button

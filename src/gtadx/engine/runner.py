@@ -32,6 +32,7 @@ from gtadx.connectors.base import (
     call_compensate_batch,
     call_inspect_side_effects,
     graph_relationships,
+    uncertain_write,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.connectors.identity import (
@@ -39,18 +40,21 @@ from gtadx.connectors.identity import (
     destination_identities,
     live_destinations,
 )
+from gtadx.engine import execution
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.field_binding import bind_catalog, bind_mapping
-from gtadx.engine.planner import CycleBreakingPlanner, MigrationPlan, WritePhase
+from gtadx.engine.planner import CycleBreakingPlanner, ExecutionPhase, MigrationPlan, WritePhase
 from gtadx.engine.reconcile import ParityReconciler, ReconciliationReport
 from gtadx.engine.relationships import (
     ParentIndexes,
     alternate_index,
+    ambiguous_deferred_fields,
     checked_insert_results,
     homogeneous_batches,
+    parent_mapping,
     relationship_bindings,
     resolve_insert,
     source_keys,
@@ -103,7 +107,13 @@ from gtadx.preflight.blast_radius import BlastRadiusAnalyzer, BlastRadiusReport
 from gtadx.preflight.sequence_guard import SequenceGuard
 from gtadx.schema.ai_mapper import resolve_dedup_config
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, identity_scope, source_presence
-from gtadx.schema.ir import EntitySchema, MappingSpec, SchemaCatalog, identity_converter
+from gtadx.schema.ir import (
+    EntityMapping,
+    EntitySchema,
+    MappingSpec,
+    SchemaCatalog,
+    identity_converter,
+)
 from gtadx.security.redactor import redact_text
 from gtadx.strict_json import SourceEvidenceError
 
@@ -229,8 +239,6 @@ def _compute_in_scope_links(
 ) -> list[dict[str, str]]:
     """Compute complete deduplicated FK links across all selected entities in mapping."""
     in_scope_sources = {em.source_entity for em in mapping.entities}
-    target_to_source = {em.target_entity: em.source_entity for em in mapping.entities}
-    em_by_source = {em.source_entity: em for em in mapping.entities}
 
     seen: set[tuple[str, str, str, str]] = set()
     for em in mapping.entities:
@@ -252,19 +260,17 @@ def _compute_in_scope_links(
                 fm.target_field: fm.source_field for fm in em.field_mappings if fm.source_field
             }
             for fk in tgt_ent.foreign_keys:
-                parent_src = target_to_source.get(fk.target_entity)
-                if parent_src is None:
+                parent_em = parent_mapping(mapping, src_ent, em, fk) if src_ent else None
+                if parent_em is None:
                     continue
+                parent_src = parent_em.source_entity
                 child_field = tgt_to_src_field.get(fk.source_field, fk.source_field)
-                parent_em = em_by_source.get(parent_src)
-                parent_fld = fk.target_field
-                if parent_em is not None:
-                    p_rev = {
-                        fm.target_field: fm.source_field
-                        for fm in parent_em.field_mappings
-                        if fm.source_field
-                    }
-                    parent_fld = p_rev.get(fk.target_field, fk.target_field)
+                p_rev = {
+                    fm.target_field: fm.source_field
+                    for fm in parent_em.field_mappings
+                    if fm.source_field
+                }
+                parent_fld = p_rev.get(fk.target_field, fk.target_field)
                 seen.add((em.source_entity, child_field, parent_src, parent_fld))
 
     return [
@@ -278,10 +284,10 @@ def _compute_in_scope_links(
     ]
 
 
-def _split_phases_into_waves(phases: list[WritePhase]) -> list[list[WritePhase]]:
+def _split_phases_into_waves(phases: list[ExecutionPhase]) -> list[list[ExecutionPhase]]:
     """Group independent insert phases into parallel waves while keeping topological/patch order."""
-    waves: list[list[WritePhase]] = []
-    cur_wave: list[WritePhase] = []
+    waves: list[list[ExecutionPhase]] = []
+    cur_wave: list[ExecutionPhase] = []
     cur_wave_entities: set[str] = set()
     completed_insert_entities: set[str] = set()
 
@@ -511,7 +517,7 @@ class MigrationRunner:
     ) -> None:
         self.state = state_store
         self.ledger = HITLLedger(
-            state_store.conn, lock=state_store._lock,
+            state_store.conn, lock=state_store._lock, execution_gap=state_store.execution_gap,
             pending_repair=lambda run: (
                 bool(state_store.pending_sources(run)) or state_store.incomplete_repairs(run)
                 or (state_store.has_repairs(run)
@@ -726,6 +732,22 @@ class MigrationRunner:
                 auto_approve=auto_approve,
                 session_id=session_id,
             )
+        except execution.ExecutionReviewError as exc:
+            previous = self.state.get_run_info(active_run_id) or {}
+            detail = {**execution.failure_detail(), "technical_detail": str(exc)}
+            self.state.upsert_run(
+                run_id=active_run_id, state=RunState.QUARANTINE_REVIEW,
+                source_name=previous.get("source_name", source_label),
+                target_name=previous.get("target_name", target_label), error_detail=detail,
+            )
+            self._emit(active_run_id, RunEventType.RUN_FAILED, detail)
+            counts = self.state.count_record_statuses(active_run_id)
+            return MigrationResult(
+                run_id=active_run_id, state=RunState.QUARANTINE_REVIEW, error_message=str(exc),
+                succeeded_count=counts.get(RecordStatus.SUCCEEDED, 0),
+                blocked_count=counts.get(RecordStatus.BLOCKED_ON_PARENT, 0),
+                quarantined_count=counts.get(RecordStatus.QUARANTINED, 0),
+            )
         except CredentialExpiredError as exc:
             run_info = self.state.get_run_info(active_run_id)
             if run_info:
@@ -789,6 +811,7 @@ class MigrationRunner:
         auto_approve: bool,
         session_id: str | None,
     ) -> MigrationResult:
+        resuming_shared = execution.shared_resume(self.state, self.ledger, active_run_id, mapping)
         # --- Stage 1: DISCOVERING -> Gate 1 (SCHEMA_APPROVAL) ---
         self.state.upsert_run(
             run_id=active_run_id,
@@ -816,17 +839,15 @@ class MigrationRunner:
             if src_needed:
                 await source.describe_entities(src_needed)
                 source_catalog = await source.discover_schema()
+        target_entities = list(dict.fromkeys(em.target_entity for em in mapping.entities))
         if isinstance(target, LazyDescribingConnector):
             tgt_needed = [
-                em.target_entity
-                for em in mapping.entities
-                if em.target_entity in target_catalog.entities
-                and not target_catalog.entities[em.target_entity].is_described
+                name for name in target_entities if name in target_catalog.entities
+                and not target_catalog.entities[name].is_described
             ]
             if tgt_needed:
                 await target.describe_entities(tgt_needed)
                 target_catalog = await target.discover_schema()
-        target_entities = [em.target_entity for em in mapping.entities]
         source_catalog = bind_catalog(source_catalog, {em.source_entity for em in mapping.entities})
         target_catalog = bind_catalog(target_catalog, set(target_entities))
         side_effects = await call_inspect_side_effects(target, entities=target_entities)
@@ -848,6 +869,10 @@ class MigrationRunner:
         )
 
         schema_artifact = build_schema_gate_artifact(source_catalog, target_catalog, mapping, plan)
+        if resuming_shared:
+            prior_schema = self.ledger.get_gate_artifact(active_run_id, GateName.SCHEMA_APPROVAL)
+            if prior_schema["artifact_hash"] != compute_artifact_hash(schema_artifact):
+                raise execution.ExecutionReviewError("Review changed shared mappings.")
         paused = self._check_or_auto_approve(
             run_id=active_run_id,
             gate=GateName.SCHEMA_APPROVAL,
@@ -863,12 +888,19 @@ class MigrationRunner:
             raise ValueError("; ".join(plan.blocking_warnings))
 
         mapping = bind_mapping(mapping, source_catalog, target_catalog)
+        phases = plan.bind(mapping)
+        if [(m.source_entity, m.target_entity) for m in mapping.entities] != [
+            (m["source_entity"], m["target_entity"]) for m in schema_artifact["mapping"]["entities"]
+        ]:
+            raise execution.ExecutionReviewError("Review incomplete source bindings.")
         _preflight_validate_mappings(source_catalog, mapping)
 
         # --- Stage 2: PROFILING (Single-Pass Disk-Staged DuckDB) -> Gate 2 ---
         cfg = RuntimeSettings.from_env()
         cfg.temp_dir.mkdir(parents=True, exist_ok=True)
         stage_db_path = get_run_stage_db_path(active_run_id, cfg)
+        if resuming_shared and not stage_db_path.is_file():
+            raise execution.ExecutionReviewError("Review missing shared source staging.")
         self._stage_paths[active_run_id] = stage_db_path
 
         chunk_size = 10_000
@@ -1032,6 +1064,12 @@ class MigrationRunner:
                 for prop in restored_props:
                     if not prop.excluded:
                         g_to_m[prop.golden_source_id] = list(prop.merged_source_ids)
+                # A cached profile may predate this ledger. Rehydrate its proposals
+                # as on a fresh profile, without replacing any execution history.
+                if g_to_m and not self.state.destinations(active_run_id):
+                    self.state.record_hygiene_lineage(
+                        run_id=active_run_id, entity=s_name, golden_to_merged=g_to_m,
+                    )
                 hygiene_by_source[s_name] = HygieneOutput(
                     cleaned_table=None,
                     staged_table=clean_tbl_name,
@@ -1045,6 +1083,8 @@ class MigrationRunner:
             all_pre_staged_and_clean = bool(mapping.entities) and all(
                 _can_reuse_clean_entry(em)[0] for em in mapping.entities
             )
+            if resuming_shared and not all_pre_staged_and_clean:
+                raise execution.ExecutionReviewError("Review changed shared staging.")
             skip_stage2_profiling = False
             if all_pre_staged_and_clean:
                 for em in mapping.entities:
@@ -1059,6 +1099,11 @@ class MigrationRunner:
                     entity_warnings=entity_warnings,
                 )
                 cached_g2_hash = compute_artifact_hash(cached_hygiene_art)
+                if resuming_shared and not self.ledger.has_valid_approval(
+                    run_id=active_run_id, gate=GateName.HYGIENE_APPROVAL,
+                    expected_hash=cached_g2_hash,
+                ):
+                    raise execution.ExecutionReviewError("Review changed shared hygiene evidence.")
                 if (
                     auto_approve
                     or self.ledger.has_valid_approval(
@@ -1675,11 +1720,16 @@ class MigrationRunner:
                 extra_side_effects=side_effects,
             )
 
+            execution_artifact = blast_report.model_dump(mode="json")
+            if resuming_shared:
+                execution.check_execution_approval(
+                    self.ledger, active_run_id, mapping, estimated_counts, execution_artifact,
+                )
             paused = self._check_or_auto_approve(
                 run_id=active_run_id,
                 gate=GateName.EXECUTION_APPROVAL,
                 paused_state=RunState.AWAITING_EXECUTION_APPROVAL,
-                artifact_payload=blast_report.model_dump(mode="json"),
+                artifact_payload=execution_artifact,
                 auto_approve=auto_approve,
             )
             if paused is not None:
@@ -1697,7 +1747,7 @@ class MigrationRunner:
             )
 
             patch_targets = {p.entity for p in plan.phases if p.mode == "patch"}
-            cached_rows_by_target: dict[str, dict[str, dict[str, Any]]] = {}
+            cached_rows_by_source: dict[str, dict[str, dict[str, Any]]] = {}
             quarantined_or_blocked_counts: dict[str, int] = {
                 em.source_entity: 0 for em in mapping.entities
             }
@@ -1708,6 +1758,23 @@ class MigrationRunner:
                     hold_invalid_rows, stage_con, f"raw_{idx}", identities[src_name], self.state,
                     active_run_id, src_name,
                 )
+            deferred_targets = {
+                p.entity for p in plan.phases if p.mode == "insert" and p.deferred_fk_fields
+            }
+            obligations = [
+                await asyncio.to_thread(
+                    execution.staged_obligation, stage_con, idx_by_source[em.source_entity],
+                    identities[em.source_entity], em.source_entity, em.target_entity,
+                    raw=raw_source_counts[em.source_entity],
+                    excluded=excluded_by_rule_counts[em.source_entity],
+                    merged=merged_duplicate_counts[em.source_entity],
+                    invalid=quarantined_or_blocked_counts[em.source_entity],
+                    shared=len(target_entities) < len(mapping.entities),
+                    deferred=em.target_entity in deferred_targets,
+                )
+                for em in mapping.entities
+            ]
+            execution.register(self.state, active_run_id, obligations)
             expected_numeric_sums: dict[str, dict[str, float]] = {
                 em.source_entity: {fld: 0.0 for fld in em.numeric_reconcile_fields}
                 for em in mapping.entities
@@ -1790,9 +1857,7 @@ class MigrationRunner:
 
                 raise RuntimeError("Source stage unavailable. Review extraction.")
 
-            total_exec_tables = max(
-                1, sum(1 for p in plan.phases if p.mode in {"insert", "atomic_graph"})
-            )
+            total_exec_tables = len(mapping.entities)
             exec_done_lock = asyncio.Lock()
             exec_progress_state = {"done": 0, "rows": 0}
             wave_sem = asyncio.Semaphore(4)
@@ -1878,10 +1943,7 @@ class MigrationRunner:
                         pair_cache[namespace] = await asyncio.to_thread(_fetch_pairs)
                     return pair_cache[namespace]
 
-            async def _run_insert_phase(phase: WritePhase) -> None:
-                entity_map = mapping.by_target(phase.entity)
-                if entity_map is None:
-                    return
+            async def _run_insert_phase(phase: WritePhase, entity_map: EntityMapping) -> None:
                 tgt_schema = target_catalog.entities[phase.entity]
                 src_name = entity_map.source_entity
                 src_schema = source_catalog.entities[src_name]
@@ -1898,8 +1960,11 @@ class MigrationRunner:
                 active_fks = [
                     fk for fk in tgt_schema.foreign_keys if fk.source_field not in deferred_set
                 ]
+                ambiguous_deferred = ambiguous_deferred_fields(
+                    mapping, source_catalog, entity_map, tgt_schema, deferred_set,
+                )
                 bindings, relationship_plan = await relationship_bindings(
-                    state=self.state, run_id=active_run_id, entity=phase.entity,
+                    state=self.state, run_id=active_run_id, em=entity_map,
                     fields=[fk.source_field for fk in active_fks],
                     mapping=mapping, source=source_catalog, destination=target_catalog,
                     parent_pairs=_parent_alt_pairs, held=held_graph_entities,
@@ -1954,12 +2019,14 @@ class MigrationRunner:
                         raw_row = dict(row)
                         golden_sid = str(row["__source_id"])
                         if needs_patch_cache:
-                            patch_cache[golden_sid] = {
+                            supplied = {
                                 f: raw_row[f] for f in deferred_set if raw_row.get(f) is not None
                             }
+                            if supplied:
+                                patch_cache[golden_sid] = supplied
 
                         blocked_reason, evidence = resolve_insert(
-                            row, tgt_schema, active_fks, bindings,
+                            row, tgt_schema, active_fks, bindings, ambiguous_deferred,
                         )
                         for df in deferred_set.intersection(row):
                             row[df] = None
@@ -2025,16 +2092,35 @@ class MigrationRunner:
                             results = await self.dispatcher.dispatch_batch(
                                 run_id=active_run_id,
                                 connector=target,
+                                source_entity=src_name,
                                 entity=phase.entity,
                                 batch=send_table,
                                 mode=write_mode,
                                 id_field=tgt_schema.primary_key,
                                 external_id_field=tgt_schema.external_id_field,
                             )
-                        except WriteDispatchError as exc:
-                            if exc.confirmed_rejected_ids == intent.source_ids:
-                                self.state.reject_write(intent)
-                            raise
+                        except (
+                            WriteDispatchError, TimeoutError, ConnectionError, UpstreamNetworkError,
+                        ) as exc:
+                            refused = (
+                                isinstance(exc, WriteDispatchError)
+                                and exc.confirmed_rejected_ids == intent.source_ids
+                            )
+                            # A credential failure pauses the entire destination session.
+                            if isinstance(exc, CredentialExpiredError) or len(
+                                mapping.for_target(phase.entity)
+                            ) == 1:
+                                if refused:
+                                    self.state.reject_write(intent)
+                                raise
+                            # Settle the affected slice before trying independent siblings.
+                            results = [
+                                WriteOperationResult(
+                                    source_id=sid, status="REJECTED",
+                                    evidence=WriteEvidence.NOT_APPLIED, error="Write refused.",
+                                ) if refused else uncertain_write(sid)
+                                for sid in intent.source_ids
+                            ]
                         results = checked_insert_results(
                             send_table, results, tgt_schema, list(chunk),
                         )
@@ -2076,6 +2162,7 @@ class MigrationRunner:
                             RunEventType.BATCH_PROGRESS,
                             {
                                 "entity": phase.entity,
+                                "source_entity": src_name,
                                 "mode": write_mode,
                                 "succeeded": chunk_succeeded,
                                 "total": len(chunk),
@@ -2087,7 +2174,7 @@ class MigrationRunner:
                     self.state.dispute_migrations(active_run_id, src_name, history)
                 if quarantined_or_blocked_counts[src_name]:
                     for fk in tgt_schema.foreign_keys:
-                        parent = mapping.by_target(fk.target_entity)
+                        parent = parent_mapping(mapping, src_schema, entity_map, fk)
                         if parent is None:
                             continue
                         pairs = await _parent_alt_pairs(
@@ -2099,8 +2186,9 @@ class MigrationRunner:
                                 active_run_id, src_name, fk.source_field, pairs,
                             )
                 self.state.finish_source_check(active_run_id, src_name)
+                execution.visited(self.state, active_run_id, src_name)
                 if needs_patch_cache and patch_cache:
-                    cached_rows_by_target[phase.entity] = patch_cache
+                    cached_rows_by_source[src_name] = patch_cache
                 async with exec_done_lock:
                     exec_progress_state["done"] += 1
                     exec_progress_state["rows"] += entity_rows_processed
@@ -2111,7 +2199,7 @@ class MigrationRunner:
                             "phase": "transferring",
                             "completed_tables": exec_progress_state["done"],
                             "total_tables": total_exec_tables,
-                            "current_entity": phase.entity,
+                            "current_entity": src_name,
                             "rows_processed": exec_progress_state["rows"],
                         },
                     )
@@ -2120,7 +2208,7 @@ class MigrationRunner:
                 members: list[WriteBatch], tables: dict[str, pa.Table],
                 bindings: list[tuple[str, ...]],
             ) -> str | None:
-                internal = {b.intent.target_entity: b.payloads for b in members}
+                internal = {b.intent.source_entity: b.payloads for b in members}
                 parents: dict[str, dict[str, str]] = {}
                 lineage: dict[str, dict[str, str]] = {}
                 for batch in members:
@@ -2128,29 +2216,36 @@ class MigrationRunner:
                     if not batch.payloads:
                         continue
                     schema = target_catalog.entities[ent]
-                    em = mapping.by_target(ent)
-                    for fk in graph_relationships(schema, mapping):
+                    child = batch.intent.source_entity
+                    em = mapping.by_source(child)
+                    assert em is not None
+                    for fk in graph_relationships(schema, mapping, em):
                         field, parent = fk.source_field, fk.target_entity
-                        parent_map = mapping.by_target(parent)
-                        assert parent_map is not None
+                        parent_map = parent_mapping(mapping, source_catalog.entities[child], em, fk)
                         edge = f"Atomic graph blocked on parent {ent}.{field} -> {parent}"
-                        if field not in tables[ent].column_names:
+                        if field not in tables[child].column_names:
                             if fk.nullable:
                                 continue
                             return f"{edge}. Map the required relationship."
+                        if parent_map is None:
+                            if fk.nullable and all(
+                                r[field] is None for r in batch.payloads.values()
+                            ):
+                                continue
+                            return f"{edge}. Verify the source parent namespace."
                         src = parent_map.source_entity
                         if src not in lineage:
                             lineage[src] = self.state.get_hygiene_lineage_map(active_run_id, src)
                         parent_schema = target_catalog.entities[parent]
                         convert = None
-                        if parent not in internal and parent_schema.scalar_id_represents(
+                        if src not in internal and parent_schema.scalar_id_represents(
                             fk.target_field
                         ):
                             convert = identity_converter(
                                 parent_schema.get_field(fk.target_field), schema.get_field(field),
                             )
-                        if convert is not None and parent not in parents:
-                            parents[parent] = self.state.verified_parent_keys(
+                        if convert is not None and src not in parents:
+                            parents[src] = self.state.verified_parent_keys(
                                 active_run_id, src, parent,
                             )
                         aliases = lineage[src]
@@ -2174,15 +2269,17 @@ class MigrationRunner:
                                 alternate.get(ref) if alternate is not None
                                 else aliases.get(ref, ref)
                             )
-                            if parent in internal:
-                                value = golden if golden in internal[parent] else None
+                            if src in internal:
+                                value = WriteGroup.reference(
+                                    src, golden, len(mapping.for_target(parent)) > 1,
+                                ) if golden in internal[src] else None
                             elif convert is None:
                                 return (
                                     f"{edge}.{fk.target_field}. The published parent ID cannot "
                                     "verify this destination field."
                                 )
                             else:
-                                value = parents[parent].get(golden)
+                                value = parents[src].get(golden)
                             if not value or parent in held_graph_entities:
                                 return (
                                     f"{edge}. Check the parent key, merged aliases and successful "
@@ -2200,24 +2297,29 @@ class MigrationRunner:
                                     )
                             row[field] = value
                             values.append(row[field])
-                        table = tables[ent]
-                        tables[ent] = table.set_column(
+                        table = tables[child]
+                        tables[child] = table.set_column(
                             table.schema.get_field_index(field), field, pa.array(values),
                         )
                 return None
 
-            async def _run_atomic_phase(phase: WritePhase) -> None:
+            async def _run_atomic_phase(phase: ExecutionPhase) -> None:
+                expected_sources = {
+                    m.source_entity for m in mapping.entities
+                    if m.target_entity in phase.cluster_entities
+                }
+                if {m.source_entity for m in phase.mappings} != expected_sources:
+                    held_graph_entities.update(phase.cluster_entities)
+                    return
                 cluster_fn = getattr(target, "write_atomic_graph_cluster", None)
                 if not callable(cluster_fn):
                     raise RuntimeError(
                         f"Target lacks write_atomic_graph_cluster for {phase.cluster_entities}"
                     )
-                cluster_batches: dict[str, pa.Table] = {}
+                tables: dict[str, pa.Table] = {}
                 members = []
-                for ent in phase.cluster_entities:
-                    emap = mapping.by_target(ent)
-                    if emap is None:
-                        raise ValueError("Missing mapping for atomic group")
+                for emap in phase.mappings:
+                    ent = emap.target_entity
                     t_schema = target_catalog.entities[ent]
                     s_schema = source_catalog.entities[emap.source_entity]
                     p_fk = t_schema.foreign_keys[0].source_field if t_schema.foreign_keys else None
@@ -2233,12 +2335,11 @@ class MigrationRunner:
                         async for c in _iter_clean_chunks(emap.source_entity, t_schema)
                     ]
                     non_empty = [c for c in chunks if c.num_rows > 0]
-                    if non_empty:
-                        cluster_batches[ent] = pa.concat_tables(non_empty)
-
                     src = emap.source_entity
+                    if non_empty:
+                        tables[src] = pa.concat_tables(non_empty)
                     hygiene = hygiene_by_source.get(src)
-                    rows = cluster_batches[ent].to_pylist() if non_empty else []
+                    rows = tables[src].to_pylist() if non_empty else []
                     ids = tuple(row["__source_id"] for row in rows)
                     if any(not isinstance(sid, str) for sid in ids):
                         raise ValueError("Missing atomic source ID")
@@ -2252,8 +2353,32 @@ class MigrationRunner:
                 if any(quarantined_or_blocked_counts[b.intent.source_entity] for b in members):
                     reason = "Correct unsupported source identities before atomic dispatch."
                 else:
-                    reason = await _resolve_graph(members, cluster_batches, bindings)
+                    reason = await _resolve_graph(members, tables, bindings)
                 group = WriteGroup(tuple(members), tuple(bindings))
+                cluster_batches: dict[str, pa.Table] = {}
+                if not reason:
+                    for entity, references in group.expected().items():
+                        parts = [
+                            tables[b.intent.source_entity] for b in members
+                            if b.intent.target_entity == entity and b.intent.source_entity in tables
+                        ]
+                        if not parts:
+                            continue
+                        columns = parts[0].column_names
+                        if any(set(t.column_names) != set(columns) for t in parts):
+                            reason = "Atomic resource batches require the same supplied fields."
+                            break
+                        try:
+                            table = pa.concat_tables(
+                                [t.select(columns) for t in parts], promote_options="default",
+                            )
+                        except (pa.ArrowInvalid, pa.ArrowTypeError):
+                            reason = "Verify compatible field types in the atomic resource batch."
+                            break
+                        cluster_batches[entity] = table.set_column(
+                            table.schema.get_field_index("__source_id"), "__source_id",
+                            pa.array(references, type=pa.string()),
+                        )
                 if reason:
                     self.state.block_group(group, reason)
                     held_graph_entities.update(phase.cluster_entities)
@@ -2267,14 +2392,14 @@ class MigrationRunner:
                         if exc.evidence is not WriteEvidence.NOT_APPLIED:
                             raise
                         response = {
-                            b.intent.target_entity: [
+                            entity: [
                                 WriteOperationResult(
                                     source_id=sid, status="REJECTED", evidence=exc.evidence,
                                     status_code=exc.status_code, error="Atomic write refused.",
                                 )
-                                for sid in b.intent.source_ids
+                                for sid in references
                             ]
-                            for b in members
+                            for entity, references in group.expected().items()
                         }
                     settled = self.state.settle_group(group, response)
                     self.state.checkpoint_wal()
@@ -2284,6 +2409,7 @@ class MigrationRunner:
                 for batch in members:
                     src = batch.intent.source_entity
                     self.state.finish_source_check(active_run_id, src)
+                    execution.visited(self.state, active_run_id, src)
                     entity = batch.intent.target_entity
                     if entity in held_graph_entities:
                         quarantined_or_blocked_counts[src] += len(batch.payloads)
@@ -2293,7 +2419,8 @@ class MigrationRunner:
                             if row.get(field) is not None:
                                 expected_numeric_sums[src][field] += float(row[field])
                 async with exec_done_lock:
-                    exec_progress_state["done"] += 1
+                    exec_progress_state["done"] += len(members)
+                    exec_progress_state["rows"] += sum(len(b.payloads) for b in members)
                     self._emit(
                         active_run_id,
                         RunEventType.PROGRESS_UPDATED,
@@ -2306,36 +2433,40 @@ class MigrationRunner:
                         },
                     )
 
-            async def _run_patch_phase(phase: WritePhase) -> None:
+            async def _patch_mapping(phase: WritePhase, src: str) -> int:
+                deferred = cached_rows_by_source.pop(src, {})
                 patched_count = await execute_patches(
-                    state=self.state, run_id=active_run_id, entity=phase.entity,
-                    deferred=phase.deferred_fk_fields,
-                    rows=cached_rows_by_target.pop(phase.entity, {}),
+                    state=self.state, run_id=active_run_id, src=src,
+                    deferred=phase.deferred_fk_fields, rows=deferred,
                     mapping=mapping, source=source_catalog, destination=target_catalog,
                     parent_pairs=_parent_alt_pairs, held=held_graph_entities,
                     dispatcher=self.dispatcher, target=target, chunk_size=chunk_size,
                     approved_merges=indexes.approved_merges,
                 )
-                if patched_count > 0:
-                    self._emit(
-                        active_run_id,
-                        RunEventType.PASS2_PATCHED,
-                        {
-                            "entity": phase.entity,
-                            "records_patched": patched_count,
-                        },
-                    )
+                execution.visited(self.state, active_run_id, src, deferred=deferred)
+                return patched_count
 
-            async def _guarded_wave_phase(phase: WritePhase) -> None:
+            async def _guarded_wave_phase(phase: ExecutionPhase) -> None:
                 async with wave_sem:
-                    if phase.mode == "insert":
-                        await _run_insert_phase(phase)
-                    elif phase.mode == "atomic_graph":
+                    if phase.mode == "atomic_graph":
                         await _run_atomic_phase(phase)
+                    elif phase.mode == "insert":
+                        for em in phase.mappings:
+                            await _run_insert_phase(phase, em)
                     else:
-                        await _run_patch_phase(phase)
+                        patched = {
+                            em.source_entity: await _patch_mapping(phase, em.source_entity)
+                            for em in phase.mappings
+                        }
+                        if count := sum(patched.values()):
+                            summary: dict[str, Any] = {
+                                "entity": phase.entity, "records_patched": count,
+                            }
+                            if len(patched) > 1:
+                                summary["by_source"] = patched
+                            self._emit(active_run_id, RunEventType.PASS2_PATCHED, summary)
 
-            for wave in _split_phases_into_waves(plan.phases):
+            for wave in _split_phases_into_waves(phases):
                 if len(wave) == 1:
                     await _guarded_wave_phase(wave[0])
                     if wave[0].mode == "patch" and self.state.incomplete_patches(
@@ -2355,6 +2486,7 @@ class MigrationRunner:
             target_catalog=target_catalog,
             target_connector=target,
             expected_source_tables={},
+            execution=execution.execution_status(self.state, active_run_id, mapping),
             raw_source_counts=raw_source_counts,
             merged_duplicate_counts=merged_duplicate_counts,
             quarantined_or_blocked_counts=quarantined_or_blocked_counts,
@@ -2370,47 +2502,10 @@ class MigrationRunner:
         blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
         succeeded_cnt = counts.get(RecordStatus.SUCCEEDED.value, 0)
 
-        if (
-            quarantined_cnt > 0 or blocked_cnt > 0 or self.state.unresolved_writes(active_run_id)
-            or self.state.incomplete_patches(active_run_id)
-            or self.state.incomplete_repairs(active_run_id)
-        ):
-            final_state = RunState.QUARANTINE_REVIEW
-        elif reconcile_report.passed or reconcile_report.verification_status == "UNAVAILABLE":
-            final_state = RunState.COMPLETED
-        else:
-            final_state = RunState.FAILED
-
-        parity_error_detail: dict[str, str] | None = (
-            _build_parity_error_detail(reconcile_report)
-            if final_state == RunState.FAILED
-            else None
+        final_state = self._finish_execution(
+            active_run_id, reconcile_report, counts,
+            source_catalog.system_name, target_catalog.system_name,
         )
-
-        self.state.upsert_run(
-            run_id=active_run_id,
-            state=final_state,
-            source_name=source_catalog.system_name,
-            target_name=target_catalog.system_name,
-            error_detail=parity_error_detail,
-        )
-        self._emit(
-            active_run_id,
-            RunEventType.PARITY_VERIFIED,
-            {
-                "verification_status": reconcile_report.verification_status,
-                "passed": bool(reconcile_report.passed and final_state == RunState.COMPLETED),
-                "state": final_state.value,
-            },
-        )
-        if final_state == RunState.COMPLETED:
-            self._emit(
-                active_run_id,
-                RunEventType.RUN_COMPLETED,
-                {"state": RunState.COMPLETED.value},
-            )
-        elif parity_error_detail is not None:
-            self._emit(active_run_id, RunEventType.RUN_FAILED, parity_error_detail)
 
         return MigrationResult(
             run_id=active_run_id,
@@ -2426,6 +2521,59 @@ class MigrationRunner:
                 blast_report.sequence_findings
             ),
         )
+
+    def _finish_execution(
+        self, active_run_id: str, reconcile_report: ReconciliationReport, counts: dict[str, int],
+        source_name: str, target_name: str,
+    ) -> RunState:
+        """One completion decision and event contract for migration, resume and Gate 4."""
+        quarantined_cnt = counts.get(RecordStatus.QUARANTINED.value, 0)
+        blocked_cnt = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
+        if (
+            quarantined_cnt > 0 or blocked_cnt > 0 or self.state.unresolved_writes(active_run_id)
+            or self.state.incomplete_patches(active_run_id)
+            or self.state.incomplete_repairs(active_run_id)
+        ):
+            final_state = RunState.QUARANTINE_REVIEW
+        elif reconcile_report.can_complete:
+            final_state = RunState.COMPLETED
+        else:
+            final_state = RunState.FAILED
+
+        parity_error_detail: dict[str, str] | None = (
+            _build_parity_error_detail(reconcile_report)
+            if final_state == RunState.FAILED
+            else None
+        )
+
+        self.state.upsert_run(
+            run_id=active_run_id,
+            state=final_state,
+            source_name=source_name,
+            target_name=target_name,
+            error_detail=parity_error_detail,
+            clear_error_detail=final_state == RunState.COMPLETED,
+        )
+        self._emit(
+            active_run_id,
+            RunEventType.PARITY_VERIFIED,
+            {
+                "verification_status": reconcile_report.verification_status,
+                "execution_status": reconcile_report.execution_status,
+                "passed": bool(reconcile_report.passed and final_state == RunState.COMPLETED),
+                "state": final_state.value,
+            },
+        )
+        if final_state == RunState.COMPLETED:
+            self._emit(
+                active_run_id,
+                RunEventType.RUN_COMPLETED,
+                {"state": RunState.COMPLETED.value, "execution_status": "COMPLETE"},
+            )
+        elif parity_error_detail is not None:
+            self._emit(active_run_id, RunEventType.RUN_FAILED, parity_error_detail)
+
+        return final_state
 
     def record_blocked_rollback(
         self, run_id: str, detail: dict[str, str], pending: int, warnings: list[str]
@@ -2736,47 +2884,46 @@ class MigrationRunner:
         ):
             return summary
 
-        # Refresh ParityReconciler telemetry from Gate 2 artifact + persisted record states.
-        records = self.state.list_record_states(run_id)
-        hygiene_art = self.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
-        if hygiene_art is not None:
-            h_payload = hygiene_art["payload"]
-            if h_payload.get("entity_warnings"):
-                # A source row without a usable primary has no record_states key.
-                # Gate 4 cannot establish its identity from successful siblings.
-                return summary
-            raw_source_counts = {str(k): int(v) for k, v in h_payload.get("raw_counts", {}).items()}
-            excluded_by_rule_counts = {
-                str(k): int(v) for k, v in h_payload.get("excluded_by_rule", {}).items()
-            }
-            merged_duplicate_counts = {
-                str(k): int(v) for k, v in h_payload.get("merged_duplicates", {}).items()
-            }
-        else:
-            raw_source_counts = {}
-            for rec in records:
-                ent = str(rec["entity"])
-                raw_source_counts[ent] = raw_source_counts.get(ent, 0) + 1
-            excluded_by_rule_counts = {em.source_entity: 0 for em in mapping.entities}
-            merged_duplicate_counts = {em.source_entity: 0 for em in mapping.entities}
-
+        # Use the actual post-approval exclusions and merge vetoes, including Gate 2
+        # overrides. A subset of published records cannot define the expected population.
+        hygiene = self.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)
+        if not hygiene or hygiene["payload"].get("entity_warnings"):
+            return summary
+        if (
+            compute_artifact_hash(hygiene["payload"]) != hygiene["artifact_hash"]
+            or not self.ledger.has_valid_approval(
+                run_id=run_id, gate=GateName.HYGIENE_APPROVAL,
+                expected_hash=hygiene["artifact_hash"],
+            )
+        ):
+            raise PermissionError("Review changed hygiene evidence before final verification.")
+        raw_source_counts = hygiene["payload"]["raw_counts"]
+        excluded_by_rule_counts = hygiene["payload"]["excluded_by_rule"]
+        merged_duplicate_counts = hygiene["payload"]["merged_duplicates"].copy()
         expected_sums = {
             em.source_entity: dict.fromkeys(em.numeric_reconcile_fields, 0.0)
             for em in mapping.entities if em.numeric_reconcile_fields
         }
-        for rec in records:
-            sums = expected_sums.get(rec["entity"])
-            if sums:
-                payload = json.loads(rec["payload_json"])
-                for field in sums:
-                    if payload.get(field) is not None:
-                        sums[field] += float(payload[field])
+        with self.state._lock:
+            merged_duplicate_counts.update(self.state.conn.execute(
+                "SELECT source,merged FROM execution_scopes WHERE run_id=?", (run_id,),
+            ))
+            for src, sums in expected_sums.items():
+                for (raw,) in self.state.conn.execute(
+                    "SELECT payload_json FROM record_states WHERE run_id=? AND entity=?",
+                    (run_id, src),
+                ):
+                    payload = json.loads(raw)
+                    for field in sums:
+                        if payload.get(field) is not None:
+                            sums[field] += float(payload[field])
         reconcile_report = await self.reconciler.reconcile(
             run_id=run_id,
             mapping=mapping,
             target_catalog=target_catalog,
             target_connector=target,
             expected_source_tables={},
+            execution=execution.execution_status(self.state, run_id, mapping),
             expected_numeric_sums=expected_sums,
             raw_source_counts=raw_source_counts,
             merged_duplicate_counts=merged_duplicate_counts,
@@ -2787,51 +2934,17 @@ class MigrationRunner:
         )
 
         counts = self.state.count_record_statuses(run_id)
-        remaining_q = counts.get(RecordStatus.QUARANTINED.value, 0)
-        remaining_b = counts.get(RecordStatus.BLOCKED_ON_PARENT.value, 0)
-        run_info = self.state.get_run_info(run_id)
-        source_name = str(run_info["source_name"]) if run_info else target_catalog.system_name
-        target_name = str(run_info["target_name"]) if run_info else target_catalog.system_name
-        if remaining_q == 0 and remaining_b == 0 and not self.state.unresolved_writes(run_id):
-            if reconcile_report.passed or reconcile_report.verification_status == "UNAVAILABLE":
-                self.state.upsert_run(
-                    run_id=run_id,
-                    state=RunState.COMPLETED,
-                    source_name=source_name,
-                    target_name=target_name,
-                    clear_error_detail=True,
-                )
-                self._emit(
-                    run_id,
-                    RunEventType.PARITY_VERIFIED,
-                    {"passed": reconcile_report.passed, "state": RunState.COMPLETED.value,
-                     "verification_status": reconcile_report.verification_status},
-                )
-                self._emit(
-                    run_id,
-                    RunEventType.RUN_COMPLETED,
-                    {"state": RunState.COMPLETED.value},
-                )
-            else:
-                parity_err = _build_parity_error_detail(reconcile_report)
-                self.state.upsert_run(
-                    run_id=run_id,
-                    state=RunState.FAILED,
-                    source_name=source_name,
-                    target_name=target_name,
-                    error_detail=parity_err,
-                )
-                self._emit(
-                    run_id,
-                    RunEventType.PARITY_VERIFIED,
-                    {"passed": False, "state": RunState.FAILED.value,
-                     "verification_status": reconcile_report.verification_status},
-                )
-                self._emit(run_id, RunEventType.RUN_FAILED, parity_err)
+        info = self.state.get_run_info(run_id) or {}
+        self._finish_execution(
+            run_id, reconcile_report, counts, info.get("source_name", "source"),
+            info.get("target_name", target_catalog.system_name),
+        )
         return summary
 
 
 def _build_parity_error_detail(reconcile_report: Any) -> dict[str, str]:
+    if reconcile_report.execution_status == "INCOMPLETE":
+        return execution.failure_detail()
     mismatched = [
         f"{er.target_entity} (expected {er.expected_target_rows}, found {er.actual_target_rows}"
         + (", repeated destination IDs)" if er.repeated_destination_ids else ")")

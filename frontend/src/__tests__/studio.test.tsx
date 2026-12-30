@@ -5059,6 +5059,86 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(techPre).toHaveTextContent("COALESCE");
   });
 
+  it("sends a readiness fix only for the selected source of a shared destination", async () => {
+    const transport = new MockStudioTransport();
+    const safety = {
+      affected_entities: ["Item"],
+      estimated_inserts: { Item: 2 },
+      sequence_findings: [],
+      side_effects: [],
+      parent_lock_order_applied: false,
+      irreversible_risk_score: 0,
+      warnings: [],
+    };
+    vi.spyOn(transport, "getSafetyPreview").mockResolvedValue({
+      ...safety,
+      data_readiness_issues: ["East", "West"].map((source_entity) => ({
+        source_entity, entity: "Item", field: "code", issue_type: "REQUIRED_BLANK",
+        affected_rows: 1, summary: "Item.code is blank", suggested_action: "fill_default",
+      })),
+    });
+    const fix = vi.spyOn(transport, "quickFixReadiness").mockResolvedValue({
+      ...safety, data_readiness_issues: [],
+    });
+    render(
+      <Step3CleanReview
+        transport={transport}
+        runId="two-sources"
+        sourceConnId="src"
+        entityNames={["East", "West"]}
+        onBack={vi.fn()}
+        onFixInStep2={vi.fn()}
+        onCompleteStep3={vi.fn()}
+      />
+    );
+    const card = await screen.findByTestId("data-readiness-warnings-card");
+    expect(card).toHaveTextContent("East → Item.code");
+    expect(card).toHaveTextContent("West → Item.code");
+    fireEvent.click(screen.getByTestId("quick-fix-issue-1"));
+    await waitFor(() => expect(fix).toHaveBeenCalledWith("two-sources", [
+      expect.objectContaining({ source_entity: "West", entity: "Item", field: "code" }),
+    ]));
+  });
+
+  it("withholds completion for a partially acknowledged historical transfer", async () => {
+    const transport = new MockStudioTransport();
+    const onSummary = vi.fn();
+    const summary: RunSummary = {
+      run_id: "shared-incomplete",
+      state: "FAILED",
+      record_counts: { SUCCEEDED: 1 },
+      decisions: [],
+      reconciliation: {
+        execution_status: "INCOMPLETE",
+        verification_status: "UNAVAILABLE",
+        passed: false,
+        entities: [],
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    render(
+      <Step4TransferReport
+        transport={transport}
+        runId={summary.run_id}
+        targetConnId="tgt"
+        targetProtocol="yaml_profile"
+        targetExportFormat="xlsx"
+        events={[{
+          run_id: summary.run_id, event_type: "RUN_COMPLETED", seq_no: 1, payload: {},
+          timestamp_utc: "2026-01-01T00:00:00Z",
+        }]}
+        wsStatus="connected"
+        initialRunSummary={summary}
+        onBack={vi.fn()}
+        onRunSummaryChange={onSummary}
+      />
+    );
+    await waitFor(() => expect(onSummary).toHaveBeenCalledWith(summary));
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    expect(screen.getByTestId("step4-live-progress")).toHaveTextContent("Transfer incomplete");
+    expect(screen.queryByText(/100%|Migration completed/)).toBeNull();
+  });
+
   it("separates acknowledged writes from unavailable destination verification", () => {
     const transport = new MockStudioTransport();
     const summary: RunSummary = {

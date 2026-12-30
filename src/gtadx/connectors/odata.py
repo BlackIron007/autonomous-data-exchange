@@ -31,7 +31,7 @@ from gtadx.connectors.base import (
     conflicting_echo,
     destination_id,
     filter_writable_batch_columns,
-    graph_relationships,
+    graph_edges_by_member,
     uncertain_write,
 )
 from gtadx.connectors.http_receipts import compensation_response
@@ -671,12 +671,12 @@ class ODataConnector:
 
         for ent in cluster_entities:
             ent_schema = target_catalog.entities[ent]
-            relationships = graph_relationships(ent_schema, mapping)
+            relationships = graph_edges_by_member(ent_schema, mapping)
             key_fields = ent_schema.effective_key_fields()
             for row in cluster_batches.get(ent, pa.table({})).to_pylist():
                 sid = str(row.get("__source_id", ""))
                 body = {k: v for k, v in row.items() if k != "__source_id"}
-                for fk in relationships:
+                for fk in relationships(sid):
                     raw_ref = body.get(fk.source_field)
                     if raw_ref is None:
                         continue

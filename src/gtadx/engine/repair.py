@@ -21,6 +21,7 @@ from gtadx.engine.field_binding import bind_catalog, bind_mapping
 from gtadx.engine.planner import CycleBreakingPlanner, WritePhase
 from gtadx.engine.relationships import (
     ParentIndexes,
+    ambiguous_deferred_fields,
     checked_insert_results,
     homogeneous_batches,
     relationship_bindings,
@@ -89,6 +90,10 @@ class RepairContext:
                 raise PermissionError("Review changed schema approval.")
             self.source = SchemaCatalog.model_validate(schema["payload"]["source_catalog"])
             approved = MappingSpec.model_validate(schema["payload"]["mapping"])
+            if {e.source_entity for e in approved.entities} != {
+                e.source_entity for e in mapping.entities
+            }:
+                raise PermissionError("Repair scope differs from schema approval.")
             for em in mapping.entities:
                 original = approved.by_source(em.source_entity)
                 if (
@@ -101,6 +106,21 @@ class RepairContext:
                 destination, {em.target_entity for em in mapping.entities}
             )
             self.mapping = bind_mapping(mapping, self.source, self.destination)
+        if len({em.target_entity for em in mapping.entities}) != len(mapping.entities):
+            with state._lock:
+                scopes = state.conn.execute(
+                    """SELECT source,target FROM execution_scopes
+                       WHERE run_id=? AND inputs IS NOT NULL""",
+                    (run_id,),
+                )
+                if not schema or set(map(tuple, scopes)) != {
+                    (em.source_entity, em.target_entity) for em in mapping.entities
+                }:
+                    raise PermissionError("Revalidate the shared source obligations before repair.")
+        self.excluded = {
+            em.source_entity: state.repair_exclusions(run_id, em.source_entity, em.target_entity)
+            for em in mapping.entities
+        }
         self.history = state.repair_history(run_id)
         self.prior = {
             (i["source_entity"], i["source_id"]): i
@@ -210,7 +230,6 @@ class RepairContext:
 
         rows = defaultdict(dict)
         seen = set()
-        excluded = self.state.unresolved_writes(self.run_id, for_repair=True)
         for rule in plan.proposals:
             src, entity = rule.source_entity, rule.target_entity
             em = self.mapping.by_source(src)
@@ -238,7 +257,7 @@ class RepairContext:
                 ):
                     raise PermissionError("Duplicate, missing or noncanonical repair input.")
                 seen.add(key)
-                if key in self.prior or (entity, sid) in excluded or entity in held:
+                if key in self.prior or sid in self.excluded[src] or entity in held:
                     continue
                 rec = self.records[key]
                 migration = self.migrations.get(key)
@@ -274,7 +293,7 @@ class RepairContext:
             if rec["status"] != RecordStatus.BLOCKED_ON_PARENT or (src, sid) in self.prior:
                 continue
             em = self.mapping.by_source(src)
-            if not em or (em.target_entity, sid) in excluded or em.target_entity in held:
+            if not em or sid in self.excluded[src] or em.target_entity in held:
                 continue
             if rec["heal_attempt"] or (src, sid) in self.migrations:
                 continue
@@ -306,9 +325,7 @@ class RepairContext:
             raise PermissionError("Repair unavailable in the current run state.")
         if state.repair_conflicts(run_id):
             raise PermissionError("Repair evidence requires review against destination history.")
-        entities = [em.target_entity for em in self.mapping.entities]
-        if len(set(entities)) != len(entities) or len(self.lineage) != len(entities):
-            raise PermissionError("Repair requires unambiguous entity mappings.")
+        entities = list(dict.fromkeys(em.target_entity for em in self.mapping.entities))
         phases = (
             CycleBreakingPlanner()
             .build_plan(
@@ -316,7 +333,7 @@ class RepairContext:
                 entities,
                 supports_atomic_graph=True,
             )
-            .phases
+            .bind(self.mapping)
         )
         pending = {src for src, _ in self.records}
         held = set()
@@ -351,19 +368,17 @@ class RepairContext:
             if prior["patch_required"] == "yes" and prior["status"] == "SUCCEEDED":
                 patches[src][sid] = strict_json(self.records[src, sid]["payload_json"])
         counts = {"repair": 0, "dependent": 0}
-        for phase in phases:
-            entity = phase.entity
-            em = self.mapping.by_target(entity)
-            assert em
+        for phase, em in ((p, m) for p in phases for m in p.mappings):
+            entity = em.target_entity
             src = em.source_entity
-            if entity in held:
+            if entity in held or phase.mode == "atomic_graph":
                 continue
             if phase.mode == "patch":
                 if patches[src]:
                     await execute_patches(
                         state=state,
                         run_id=run_id,
-                        entity=entity,
+                        src=src,
                         deferred=phase.deferred_fk_fields,
                         rows=patches[src],
                         mapping=self.mapping,
@@ -382,7 +397,8 @@ class RepairContext:
             if not rows[src]:
                 continue
             await self._insert_phase(
-                phase, rows[src], held, issues, patches[src], counts, approval, target, dispatcher,
+                phase, src, rows[src], held, issues, patches[src], counts,
+                approval, target, dispatcher,
             )
         if issues:
             state.hold_repairs(run_id, issues)
@@ -395,21 +411,21 @@ class RepairContext:
         return result
 
     async def _insert_phase(
-        self, phase: WritePhase, rows: dict[str, Row], held: set[str],
+        self, phase: WritePhase, src: str, rows: dict[str, Row], held: set[str],
         issues: list[tuple[str, str, str]], patches: dict[str, Row], counts: dict[str, int],
         approval: str, target: ProtocolConnector, dispatcher: BulkDispatcher,
     ) -> None:
         state, run_id, entity = self.state, self.run_id, phase.entity
-        em = self.mapping.by_target(entity)
+        em = self.mapping.by_source(src)
         assert em
-        src = em.source_entity
         schema = self.destination.entities[entity]
         deferred = set(phase.deferred_fk_fields)
         active = [e for e in schema.foreign_keys if e.source_field not in deferred]
+        ambiguous = ambiguous_deferred_fields(self.mapping, self.source, em, schema, deferred)
         bindings, _ = await relationship_bindings(
             state=state,
             run_id=run_id,
-            entity=entity,
+            em=em,
             fields=[e.source_field for e in active],
             mapping=self.mapping,
             source=self.source,
@@ -423,7 +439,7 @@ class RepairContext:
         ready = defaultdict(list)
         for sid, row in rows.items():
             payload = dict(row)
-            issue, _ = resolve_insert(payload, schema, active, bindings)
+            issue, _ = resolve_insert(payload, schema, active, bindings, ambiguous)
             if issue:
                 issues.append((issue, src, sid))
             else:
@@ -512,6 +528,7 @@ class RepairContext:
                 run_id=f"{self.run_id}-{intent.operation}",
                 connector=target,
                 entity=intent.target_entity,
+                source_entity=intent.source_entity,
                 batch=table,
                 mode=mode,
                 id_field=schema.primary_key,

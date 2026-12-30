@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from gtadx.connectors.identity import DestinationIdentity
+from gtadx.engine.execution import historical_gap
 from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision
 from gtadx.strict_json import strict_json
 
@@ -20,9 +21,11 @@ class HITLLedger:
     def __init__(
         self, conn: sqlite3.Connection, lock: threading.RLock | None = None, *,
         pending_repair: Callable[[str], bool] | None = None,
+        execution_gap: Callable[[str], bool] | None = None,
     ) -> None:
         self._conn = conn
         self._pending_repair = pending_repair
+        self._execution_gap = execution_gap or (lambda run: historical_gap(conn, run))
         self._lock = lock or threading.RLock()
         self._init_tables()
 
@@ -248,6 +251,12 @@ class HITLLedger:
     def current_verification(self, run_id: str) -> dict[str, Any] | None:
         """Older reports did not distinguish observations from acknowledgements."""
         report = self.get_reconciliation_report(run_id)
+        if report and report.get("execution_status") in (None, "COMPLETE"):
+            with self._lock:
+                if self._execution_gap(run_id):
+                    report.update(execution_status="INCOMPLETE", passed=False)
+                    for entity in report.get("entities", []):
+                        entity.update(execution_status="INCOMPLETE", passed=False)
         if not report or report.get("coverage_version") == 1:
             return report
         # Historical stream counts contain no distinctness evidence. Preserve

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from gtadx.connectors.identity import DestinationIdentity, active_destination
 from gtadx.schema.ir import (
+    EntityMapping,
     EntitySchema,
     ForeignKeyEdge,
     MappingSpec,
@@ -22,16 +24,35 @@ from gtadx.schema.ir import (
 )
 
 
-def graph_relationships(schema: EntitySchema, mapping: MappingSpec) -> list[ForeignKeyEdge]:
+def graph_namespace(source: str) -> str:
+    """Safe, deterministic prefix for multiple sources in one atomic resource batch."""
+    return hashlib.sha256(source.encode()).hexdigest()
+
+
+def graph_relationships(
+    schema: EntitySchema, mapping: MappingSpec, entity: EntityMapping | None = None,
+) -> list[ForeignKeyEdge]:
     """Constants and references outside the migration already use destination values."""
-    entity = mapping.by_target(schema.name)
+    entity = entity or mapping.by_target(schema.name)
     constants = {
         f.target_field for f in entity.field_mappings if f.mapping_kind == "constant"
     } if entity else set()
     return [
         edge for edge in schema.foreign_keys
-        if edge.source_field not in constants and mapping.by_target(edge.target_entity) is not None
+        if edge.source_field not in constants and mapping.for_target(edge.target_entity)
     ]
+
+
+def graph_edges_by_member(schema: EntitySchema, mapping: MappingSpec):
+    """Select the original source-specific constant fields even in a combined request."""
+    members = mapping.for_target(schema.name)
+    if len(members) < 2:
+        edges = graph_relationships(schema, mapping)
+        return lambda _: edges
+    indexed = {
+        graph_namespace(m.source_entity): graph_relationships(schema, mapping, m) for m in members
+    }
+    return lambda reference: indexed[reference.partition("_")[0]]
 
 
 class WriteEffect(StrEnum):

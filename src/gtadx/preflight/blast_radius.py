@@ -54,8 +54,10 @@ class BlastRadiusAnalyzer:
 
         for entity_map in mapping.entities:
             target_name = entity_map.target_entity
-            affected_entities.append(target_name)
-            estimated_inserts[target_name] = estimated_row_counts.get(
+            if target_name not in estimated_inserts:
+                affected_entities.append(target_name)
+                estimated_inserts[target_name] = 0
+            estimated_inserts[target_name] += estimated_row_counts.get(
                 entity_map.source_entity,
                 estimated_row_counts.get(target_name, 0),
             )

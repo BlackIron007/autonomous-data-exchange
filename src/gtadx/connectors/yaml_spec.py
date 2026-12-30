@@ -38,7 +38,7 @@ from gtadx.connectors.base import (
     compensation_request,
     destination_id,
     filter_writable_batch_columns,
-    graph_relationships,
+    graph_edges_by_member,
     http_create_effect,
     uncertain_write,
 )
@@ -444,12 +444,12 @@ class YAMLSpecConnector:
             ent_spec = self.spec.entities[ent]
             assert ent_spec.insert is not None
             tgt_schema = target_catalog.entities[ent]
-            relationships = graph_relationships(tgt_schema, mapping)
+            relationships = graph_edges_by_member(tgt_schema, mapping)
             for row in rows_by_ent.get(ent, []):
                 sid = str(row.get("__source_id", ""))
                 ref_id = f"{cg.reference_prefix}{ent}_{sid}"
                 body = {k: v for k, v in row.items() if k != "__source_id"}
-                for fk in relationships:
+                for fk in relationships(sid):
                     raw_ref = body.get(fk.source_field)
                     if raw_ref is None:
                         continue

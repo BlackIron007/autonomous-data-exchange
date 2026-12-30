@@ -1778,7 +1778,7 @@ class ControlPlaneManager:
                 )
                 await self.ensure_entities_described(
                     target_conn_id,
-                    [em.target_entity for em in mapping.entities],
+                    list(dict.fromkeys(em.target_entity for em in mapping.entities)),
                     session_id=sid,
                 )
                 source = self.build_connector(source_conn_id)
@@ -2157,9 +2157,9 @@ class ControlPlaneManager:
             )
             else None
         )
-        failure_detail = (
-            raw_err_detail if state == RunState.FAILED else None
-        )
+        failure_detail = raw_err_detail if (
+            state == RunState.FAILED or (raw_err_detail or {}).get("code") == "EXECUTION_INCOMPLETE"
+        ) else None
         if state == RunState.FAILED and failure_detail is None and last_error is not None:
             failure_detail = {
                 "code": "TRANSFER_FAILED",
@@ -2449,7 +2449,7 @@ class ControlPlaneManager:
         target_catalog = await self.get_catalog(cfg["target_conn_id"], session_id=run_sid)
         mapping: MappingSpec = cfg["mapping"]
         target_conn = self.build_connector(cfg["target_conn_id"])
-        target_entities = [em.target_entity for em in mapping.entities]
+        target_entities = list(dict.fromkeys(em.target_entity for em in mapping.entities))
         source_catalog = bind_catalog(source_catalog, {em.source_entity for em in mapping.entities})
         target_catalog = bind_catalog(target_catalog, set(target_entities))
         plan = self.runner.planner.build_plan(
@@ -3493,7 +3493,7 @@ class ControlPlaneManager:
 
         target_catalog = await self.get_catalog(target_conn_id, session_id=sid)
         target = self.build_connector(target_conn_id)
-        target_entities = [em.target_entity for em in mapping.entities]
+        target_entities = list(dict.fromkeys(em.target_entity for em in mapping.entities))
         side_effects = await call_inspect_side_effects(target, entities=target_entities)
 
         readiness_raw = self.runner._readiness_cache.get(run_id)
@@ -3668,14 +3668,14 @@ class ControlPlaneManager:
         rules_changed_sources: set[str] = set()
 
         for fix in req.fixes:
-            em = next(
-                (
-                    e
-                    for e in mapping.entities
-                    if e.target_entity == fix.entity or e.source_entity == fix.entity
-                ),
-                None,
-            )
+            if fix.source_entity:
+                em = mapping.by_source(fix.source_entity)
+                if not em or em.target_entity != fix.entity:
+                    raise ValueError("The readiness fix no longer matches the source mapping.")
+            elif len(mapping.for_target(fix.entity)) > 1:
+                raise ValueError("Specify the source entity for this shared destination fix.")
+            else:
+                em = mapping.by_target(fix.entity) or mapping.by_source(fix.entity)
             if em is None:
                 continue
             tgt_schema = target_catalog.entities.get(em.target_entity)

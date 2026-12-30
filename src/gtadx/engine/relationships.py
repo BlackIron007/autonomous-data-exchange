@@ -14,6 +14,7 @@ from gtadx.connectors.base import (
     check_write_results,
     conflicting_echo,
     destination_id,
+    graph_relationships,
     uncertain_write,
 )
 from gtadx.engine.state import StateStore
@@ -45,6 +46,38 @@ def alternate_index(
         if index.setdefault(str(alt), canonical) != canonical:
             index[str(alt)] = None
     return index
+
+
+def parent_mapping(
+    mapping: MappingSpec, child: EntitySchema, em: EntityMapping, edge: ForeignKeyEdge,
+) -> EntityMapping | None:
+    """A shared target needs a unique source edge through the mapped child fields."""
+    candidates = mapping.for_target(edge.target_entity)
+    if len(candidates) == 1:
+        return candidates[0]
+    columns = {
+        column for fm in em.field_mappings if fm.target_field == edge.source_field
+        for column in fm.effective_source_fields()
+    }
+    parents = {fk.target_entity for fk in child.foreign_keys if fk.source_field in columns}
+    if len(parents) != 1:
+        return None
+    return next((m for m in candidates if m.source_entity in parents), None)
+
+
+def ambiguous_deferred_fields(
+    mapping: MappingSpec, source: SchemaCatalog, em: EntityMapping,
+    schema: EntitySchema, deferred: set[str],
+) -> set[str]:
+    """Do not create the child on Pass 1 if Pass 2 would have to guess its parent."""
+    if not deferred:
+        return set()
+    child = source.entities.get(em.source_entity)
+    return {
+        fk.source_field for fk in graph_relationships(schema, mapping, em)
+        if fk.source_field in deferred
+        and (not child or parent_mapping(mapping, child, em, fk) is None)
+    }
 
 
 def source_keys(
@@ -108,7 +141,7 @@ async def relationship_bindings(
     *,
     state: StateStore,
     run_id: str,
-    entity: str,
+    em: EntityMapping,
     fields: list[str],
     mapping: MappingSpec,
     source: SchemaCatalog,
@@ -119,8 +152,7 @@ async def relationship_bindings(
     patch: bool,
     repair: bool,
 ) -> tuple[dict[str, Binding], list[Any]]:
-    em = mapping.by_target(entity)
-    assert em is not None
+    entity = em.target_entity
     src = em.source_entity
     schema = destination.entities[entity]
     pk = schema.primary_key
@@ -141,9 +173,10 @@ async def relationship_bindings(
             continue
         edge = edges[0]
         parent = edge.target_entity
-        pm = mapping.by_target(parent)
+        child = source.entities.get(src)
+        pm = parent_mapping(mapping, child, em, edge) if child else None
         fm = next((f for f in em.field_mappings if f.target_field == field), None)
-        native = pm is None or (fm and fm.mapping_kind == "constant")
+        native = not mapping.for_target(parent) or (fm and fm.mapping_kind == "constant")
         plan.append([edge.model_dump(), fm.model_dump() if fm else None])
         if native:
             bindings[field] = Binding(identity_converter(receiver, receiver), {}, None, None)
@@ -158,11 +191,11 @@ async def relationship_bindings(
             or not source.entities[ps].scalar_id_represents(source.entities[ps].primary_key)
         ):
             continue
-        if parent not in published:
-            published[parent] = state.verified_parent_keys(run_id, ps, parent)
+        if ps not in published:
+            published[ps] = state.verified_parent_keys(run_id, ps, parent)
         if ps not in lineage:
             lineage[ps] = state.published_lineage(
-                run_id, ps, parent, published[parent], merges=indexes.approved_merges.get(ps),
+                run_id, ps, parent, published[ps], merges=indexes.approved_merges.get(ps),
             )
         child = source.entities[src]
         columns = set(source_keys(child, em, field, ps))
@@ -202,7 +235,7 @@ async def relationship_bindings(
             identity_converter(parent_schema.get_field(edge.target_field), receiver),
             lineage[ps],
             alternate,
-            published[parent],
+            published[ps],
             hashed=repair,
         )
     return bindings, plan
@@ -223,8 +256,12 @@ def resolve_insert(
     schema: EntitySchema,
     active: list[ForeignKeyEdge],
     bindings: dict[str, Binding],
+    ambiguous: set[str],
 ) -> tuple[str | None, list[tuple[str, Any, str | None]]]:
     """Translate a working copy. The original stays available for Gate 4."""
+    for field in ambiguous:
+        if row.get(field) is not None:
+            return f"Verify the source parent namespace for {field}.", []
     evidence = []
     for edge in active:
         name = edge.source_field
