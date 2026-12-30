@@ -5167,7 +5167,12 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
         targetConnId="tgt"
         targetProtocol="sql"
         targetExportFormat="xlsx"
-        events={[]}
+        events={[
+          { run_id: "blocked", seq_no: 1, event_type: "PARITY_VERIFIED",
+            payload: { passed: true }, timestamp_utc: "2026-12-29T00:00:00Z" },
+          { run_id: "blocked", seq_no: 2, event_type: "ROLLBACK_COMPLETED",
+            payload: {}, timestamp_utc: "2026-12-29T00:00:01Z" },
+        ]}
         wsStatus="connected"
         initialRunSummary={summary}
         onBack={vi.fn()}
@@ -5178,6 +5183,12 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
       "Review destination records manually."
     );
     expect(screen.queryByText(/retry undo/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("transfer-timeline-scroll")).toHaveTextContent(
+      "Previous Undo requires review"
+    );
+    expect(screen.getByTestId("transfer-timeline-scroll")).not.toHaveTextContent(
+      /100% match|destination restored/i
+    );
     expect(screen.getByTestId("undo-transfer-btn")).toBeDisabled();
     expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
     fireEvent.click(await screen.findByTestId("crosswalk-toggle-btn"));

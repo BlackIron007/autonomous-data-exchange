@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,7 +13,8 @@ import pyarrow as pa
 from pydantic import BaseModel, Field
 
 from gtadx.config import RuntimeSettings
-from gtadx.connectors.base import ProtocolConnector, call_verify_records_exist
+from gtadx.connectors.base import ProtocolConnector, call_verify_records_exist, destination_id
+from gtadx.connectors.identity import DestinationCoverage, DuplicateObservationError
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
@@ -32,6 +34,7 @@ class EntityReconciliation(BaseModel):
     quarantined_or_blocked_count: int
     expected_target_rows: int
     actual_target_rows: int | None
+    repeated_destination_ids: bool = False
     verification_status: Literal["VERIFIED", "FAILED", "UNAVAILABLE"] = "VERIFIED"
     source_numeric_sums: dict[str, float] = Field(default_factory=dict)
     target_numeric_sums: dict[str, float] = Field(default_factory=dict)
@@ -48,6 +51,7 @@ class ReconciliationReport(BaseModel):
     """Full post-migration parity report persisted in the SQLite audit ledger."""
 
     run_id: str
+    coverage_version: int | None = None
     passed: bool
     verification_status: Literal["VERIFIED", "FAILED", "UNAVAILABLE"] = "VERIFIED"
     entities: list[EntityReconciliation]
@@ -69,7 +73,7 @@ async def _stream_target_to_duckdb(
     connector: ProtocolConnector,
     entity: str,
     duck_table: str,
-    scope: tuple[str, set[str]] | None = None,
+    scope: tuple[str, DestinationCoverage] | None = None,
 ) -> tuple[int, list[str]]:
     """Stream target batches directly into a disk-backed DuckDB table without RAM buffering."""
     total_rows = 0
@@ -80,12 +84,12 @@ async def _stream_target_to_duckdb(
         if batch.num_rows == 0:
             continue
         if scope is not None:
-            key, wanted = scope
+            key, coverage = scope
             if key not in batch.column_names:
                 raise NotImplementedError("Destination key is not readable")
             # Keep only independent observations of this run's exact keys.
             batch = batch.filter(pa.array([
-                type(v) in (str, int) and str(v) in wanted
+                coverage.observe(destination_id(v))
                 for v in batch.column(key).to_pylist()
             ]))
             if not batch.num_rows:
@@ -98,7 +102,7 @@ async def _stream_target_to_duckdb(
                 con.execute(f"CREATE OR REPLACE TABLE {tbl_q} AS SELECT * FROM _m7_rec_chunk")
                 created = True
             else:
-                con.execute(f"INSERT INTO {tbl_q} SELECT * FROM _m7_rec_chunk")
+                con.execute(f"INSERT INTO {tbl_q} BY NAME SELECT * FROM _m7_rec_chunk")
         finally:
             con.unregister("_m7_rec_chunk")
         total_rows += batch.num_rows
@@ -147,9 +151,10 @@ class ParityReconciler:
         con = open_duckdb(rec_db, settings=cfg)
         entity_reports: list[EntityReconciliation] = []
         # Count parity over the published subset cannot resolve a disputed write.
-        all_passed = state_store is None or not (
-            state_store.unresolved_writes(run_id) or state_store.pending_sources(run_id)
-        )
+        unresolved = {
+            entity for entity, _ in state_store.unresolved_writes(run_id)
+        } if state_store is not None else set()
+        all_passed = not unresolved and not (state_store and state_store.pending_sources(run_id))
 
         tgt_table_map: dict[str, str] = {}
         tgt_row_counts: dict[str, int | None] = {}
@@ -161,24 +166,30 @@ class ParityReconciler:
         scoped = not is_ephemeral_export and state_store is not None
         can_verify_by_id = scoped and _connector_supports_verify(target_connector)
         minted_ids_by_target: dict[str, list[str]] = {}
+        shared_counts: dict[int, int] = {}
+        target_counts = Counter(em.target_entity for em in mapping.entities)
         migrated_target_entities = {em.target_entity for em in mapping.entities}
         verified_by_id_targets: set[str] = set()
         inconsistent_reads: set[str] = set()
+        repeated: set[str] = set()
 
         try:
             if scoped and state_store is not None:
-                for entity_map in mapping.entities:
+                for idx, entity_map in enumerate(mapping.entities):
                     tgt_name = entity_map.target_entity
                     src_ids = state_store.list_succeeded_target_ids(
                         run_id, entity_map.source_entity
                     )
-                    if src_ids:
-                        minted_ids_by_target.setdefault(tgt_name, [])
-                        seen_t = set(minted_ids_by_target[tgt_name])
-                        for tid in src_ids:
-                            if tid not in seen_t:
-                                seen_t.add(tid)
-                                minted_ids_by_target[tgt_name].append(tid)
+                    if target_counts[tgt_name] > 1:
+                        shared_counts[idx] = len(src_ids)
+                        con.register("_keys", pa.table({"id": pa.array(src_ids, pa.string())}))
+                        try:
+                            con.execute(f"CREATE TEMP TABLE keys_{idx} AS SELECT id FROM _keys")
+                        finally:
+                            con.unregister("_keys")
+                        minted_ids_by_target.setdefault(tgt_name, []).extend(src_ids)
+                    else:
+                        minted_ids_by_target[tgt_name] = src_ids
 
             for idx, entity_map in enumerate(mapping.entities):
                 tgt_name = entity_map.target_entity
@@ -186,6 +197,10 @@ class ParityReconciler:
                     continue
 
                 minted_ids = minted_ids_by_target.get(tgt_name, [])
+                shared = target_counts[tgt_name] > 1
+                if shared:
+                    minted_ids = list(dict.fromkeys(minted_ids))
+                    minted_ids_by_target[tgt_name] = minted_ids
                 can_read = getattr(target_connector, "can_read_destination", None)
                 if callable(can_read) and not can_read(tgt_name):
                     tgt_row_counts[tgt_name] = None
@@ -193,12 +208,17 @@ class ParityReconciler:
                 if can_verify_by_id:
                     # An unavailable scoped check must never fall back to a collection
                     # count. An unrelated record could satisfy that comparison.
-                    tgt_row_counts[tgt_name] = await call_verify_records_exist(
-                        target_connector, tgt_name, minted_ids
-                    )
+                    try:
+                        tgt_row_counts[tgt_name] = await call_verify_records_exist(
+                            target_connector, tgt_name, minted_ids
+                        )
+                    except DuplicateObservationError as exc:
+                        tgt_row_counts[tgt_name] = exc.distinct
+                        repeated.add(tgt_name)
+                        continue
                     verified_by_id_targets.add(tgt_name)
                     schema = target_catalog.entities.get(tgt_name)
-                    check_fields = entity_map.numeric_reconcile_fields or (
+                    check_fields = shared or entity_map.numeric_reconcile_fields or (
                         schema and any(
                             fk.target_entity in migrated_target_entities
                             for fk in schema.foreign_keys
@@ -212,7 +232,7 @@ class ParityReconciler:
                     if not schema or not schema.scalar_id_represents(schema.primary_key):
                         tgt_row_counts[tgt_name] = None
                         continue
-                    scope = schema.primary_key, set(minted_ids)
+                    scope = schema.primary_key, DestinationCoverage(minted_ids)
                 if not callable(getattr(target_connector, "read_batches", None)):
                     tgt_row_counts[tgt_name] = None
                     continue
@@ -223,25 +243,29 @@ class ParityReconciler:
                         con, target_connector, tgt_name, duck_name, scope
                     )
                 except NotImplementedError:
+                    if scope and scope[1].duplicate:
+                        repeated.add(tgt_name)
                     tgt_row_counts[tgt_name] = None
                     continue
                 tgt_table_map[tgt_name] = duck_name
+                if scope and scope[1].duplicate:
+                    repeated.add(tgt_name)
                 if tgt_name in verified_by_id_targets and cnt != tgt_row_counts[tgt_name]:
-                    # Preserve the independent ID count, but do not certify changed rows.
                     inconsistent_reads.add(tgt_name)
-                else:
-                    tgt_row_counts[tgt_name] = cnt
+                tgt_row_counts[tgt_name] = cnt
                 tgt_col_map[tgt_name] = cols
 
             for src_name, src_tbl in expected_source_tables.items():
                 if src_tbl is not None and src_tbl.num_rows > 0:
                     con.register(f"src_{src_name}", src_tbl)
 
+            disputed = inconsistent_reads | repeated
             observed_ids = {
                 entity: set(ids) for entity, ids in minted_ids_by_target.items()
                 if entity in verified_by_id_targets and tgt_row_counts[entity] == len(ids)
+                and entity not in disputed
             }
-            for entity_map in mapping.entities:
+            for idx, entity_map in enumerate(mapping.entities):
                 src_name = entity_map.source_entity
                 tgt_name = entity_map.target_entity
                 src_tbl = expected_source_tables.get(src_name)
@@ -249,6 +273,17 @@ class ParityReconciler:
                 tgt_duck_q = f'"{tgt_duck.replace(chr(34), chr(34) * 2)}"'
                 tgt_cols = tgt_col_map.get(tgt_name, [])
                 actual_rows = tgt_row_counts[tgt_name]
+                expected_keys = shared_counts.get(idx, len(minted_ids_by_target.get(tgt_name, [])))
+                if idx in shared_counts and actual_rows and tgt_duck:
+                    # Scope sums and outgoing references to this mapping. Incoming
+                    # references can still select any observed parent in the union.
+                    key = target_catalog.entities[tgt_name].primary_key.replace('"', '""')
+                    con.execute(
+                        f'CREATE TEMP TABLE mapped_{idx} AS SELECT t.* FROM {tgt_duck_q} t '
+                        f'SEMI JOIN keys_{idx} k ON CAST(t."{key}" AS VARCHAR) = k.id'
+                    )
+                    tgt_duck_q = f"mapped_{idx}"
+                    actual_rows = con.execute(f"SELECT COUNT(*) FROM {tgt_duck_q}").fetchall()[0][0]
 
                 raw_total = raw_source_counts.get(src_name, 0)
                 excluded_cnt = (excluded_by_rule_counts or {}).get(src_name, 0)
@@ -258,6 +293,9 @@ class ParityReconciler:
 
                 notes: list[str] = []
                 passed = True
+                if tgt_name in unresolved:
+                    notes.append("Unresolved destination write evidence.")
+                    passed = False
                 if identity_issues and src_name in identity_issues:
                     notes.append(identity_issues[src_name])
                     passed = False
@@ -265,7 +303,14 @@ class ParityReconciler:
                 if tgt_name in inconsistent_reads:
                     passed = False
                     notes.append("Destination observations changed during verification.")
+                if tgt_name in repeated:
+                    passed = False
+                    notes.append("Repeated destination identity. Row evidence withheld.")
                 unavailable = actual_rows is None
+                if scoped and actual_rows is not None and actual_rows < expected_keys:
+                    passed = False
+                    missing = expected_keys - actual_rows
+                    notes.append(f"Missing destination identities: {missing}.")
                 if unavailable:
                     notes.append("Independent destination verification unavailable.")
                 elif expected_rows != actual_rows:
@@ -278,7 +323,7 @@ class ParityReconciler:
                 tgt_sums: dict[str, float] = {}
                 if (
                     actual_rows is not None and entity_map.numeric_reconcile_fields
-                    and tgt_name not in inconsistent_reads
+                    and tgt_name not in disputed
                 ):
                     streamed_sums = (expected_numeric_sums or {}).get(src_name)
                     for fld in entity_map.numeric_reconcile_fields:
@@ -317,9 +362,13 @@ class ParityReconciler:
                 # Check zero orphaned foreign keys for in-scope destination tables only.
                 orphan_count = 0
                 tgt_schema = target_catalog.entities.get(tgt_name)
-                if tgt_schema and actual_rows and tgt_name not in inconsistent_reads:
+                if tgt_schema and actual_rows and tgt_name not in disputed:
                     for fk in tgt_schema.foreign_keys:
                         if fk.target_entity not in migrated_target_entities:
+                            continue
+                        if fk.target_entity in disputed:
+                            unavailable = True
+                            notes.append("Parent destination observations are disputed.")
                             continue
                         if fk.source_field not in tgt_cols:
                             unavailable = True
@@ -338,9 +387,14 @@ class ParityReconciler:
                             ]
                             if missing_candidates:
                                 unique_missing = list(dict.fromkeys(missing_candidates))
-                                confirmed = await call_verify_records_exist(
-                                    target_connector, fk.target_entity, unique_missing
-                                )
+                                try:
+                                    confirmed = await call_verify_records_exist(
+                                        target_connector, fk.target_entity, unique_missing
+                                    )
+                                except DuplicateObservationError:
+                                    passed = False
+                                    notes.append("Repeated parent destination identity.")
+                                    continue
                                 if confirmed == len(unique_missing):
                                     orphans = 0
                                 elif confirmed is not None:
@@ -397,6 +451,7 @@ class ParityReconciler:
                         quarantined_or_blocked_count=q_or_b_cnt,
                         expected_target_rows=expected_rows,
                         actual_target_rows=actual_rows,
+                        repeated_destination_ids=tgt_name in repeated,
                         source_numeric_sums=src_sums,
                         target_numeric_sums=tgt_sums,
                         orphaned_fk_count=orphan_count,
@@ -414,6 +469,7 @@ class ParityReconciler:
         unavailable = any(e.verification_status == "UNAVAILABLE" for e in entity_reports)
         report = ReconciliationReport(
             run_id=run_id,
+            coverage_version=1,
             passed=all_passed and not unavailable,
             verification_status=(
                 "FAILED" if not all_passed else "UNAVAILABLE" if unavailable else "VERIFIED"

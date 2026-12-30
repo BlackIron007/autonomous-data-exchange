@@ -98,7 +98,11 @@ function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
   return out;
 }
 
-function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean; unverified?: boolean }): string {
+function formatPlainEvent(ev: RunEvent, options?: {
+  isRunActivePause?: boolean;
+  unverified?: boolean;
+  undoBlocked?: boolean;
+}): string {
   const p = ev.payload ?? {};
   if ((ev.event_type as string) === EMPTY_TABLES_SUMMARY_TYPE) {
     const cnt = Number(p.count ?? 0);
@@ -132,13 +136,16 @@ function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean; 
     case "SELF_HEAL_PROPOSED":
       return "Prepared an automatic fix for paused records";
     case "PARITY_VERIFIED":
+      if (options?.undoBlocked) return "Destination evidence requires review";
       if (options?.unverified || p.verification_status === "UNAVAILABLE") {
         return "Destination verification unavailable";
       }
+      if (p.verification_status === "FAILED") return "Destination verification failed";
       return p.passed
         ? "Accuracy check verified — 100% match at migration time"
         : "Accuracy check completed — review paused records";
     case "ROLLBACK_COMPLETED":
+      if (options?.undoBlocked) return "Previous Undo requires review";
       return "Transfer undone and destination restored";
     case "RUN_COMPLETED":
       return "Migration completed";
@@ -577,6 +584,7 @@ export function Step4TransferReport({
 
   const unverified = runSummary?.reconciliation?.verification_status === "UNAVAILABLE" ||
     runSummary?.reconciliation?.entities.some((e) => e.actual_target_rows === null);
+  const undoBlocked = runSummary?.rollback_error?.code === "ROLLBACK_BLOCKED";
   const accuracyLabel =
     runSummary?.state === "ROLLED_BACK"
       ? "Undone"
@@ -729,6 +737,8 @@ export function Step4TransferReport({
                               liveProg.current_entity ? ` (${liveProg.current_entity})` : ""
                             }`
                           : "Transferring records..."
+                        : undoBlocked
+                          ? "Destination evidence requires review"
                         : unverified
                           ? "Destination verification unavailable"
                           : isZeroRowDone
@@ -1362,7 +1372,7 @@ export function Step4TransferReport({
                     <div className="flex items-center gap-2.5 min-w-0">
                       <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} strokeWidth={1.75} />
                       <span className="text-gt-ink truncate">
-                        {formatPlainEvent(ev, { isRunActivePause, unverified })}
+                        {formatPlainEvent(ev, { isRunActivePause, unverified, undoBlocked })}
                       </span>
                     </div>
                     <span className="text-[11px] text-gt-slate shrink-0">

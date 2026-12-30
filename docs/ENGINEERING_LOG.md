@@ -1,5 +1,79 @@
 # GT-ADX engineering log
 
+## 2026-12-30 | M8.1 Slice 4 Targeted Closure | Bulk receipts and destination coverage
+
+HEAD, main, origin/main and independent live main agreed on `81f1f1e4350068266444ce9c6e2d365da02ac984`. Only the two supplied review suites were untracked. FRD v3.38 archives v3.37 at Git blob `1b364229593bfd76b9953a14845094c93ae37c27`. Deployment settings, dependencies and financial rules are unchanged.
+
+### Phase 0 and physical evidence
+
+The supplied tests on that commit gave 12 failures and four controls for CSV and two failures and three controls for cursor readback (combined exit 1). Each run used the migration runner, Arrow, disk-backed DuckDB, file SQLite state, isolated HTTP and an independent SQLite destination. The table uses A-space for the two-character TEXT key ending in one ASCII space. Both readable and write-only profiles ran each case. Every job sent POST, PUT and PATCH followed by polling and result reads. The old destination contained A with code old. PATCH added the listed key with code fresh.
+
+| CSV case | Added | Original claim and DELETE | Original rows left | Corrected DELETE | Corrected rows left |
+| --- | --- | --- | --- | --- | --- |
+| Plain | B | B | A | B | A |
+| Quoted space | A-space | A-space | A | A-space | A |
+| Bare space | A-space | A | A-space | A-space | A |
+| Repeated ID B,A | B | A | B | None | A and B |
+| Repeated ID A,B | B | B | A | None | A and B |
+| Repeated created false,true | B | B | A | None | A and B |
+| Extra cell | B | Exception | A and B | None | A and B |
+| Open quote | B | A | B | None | A and B |
+
+The original extra-cell cases raised validation errors after remote execution and left FAILED, DISPATCHING, no WAL and no report. The other original cases returned COMPLETED with one CREATED entry. Readable cases passed parity after a collection GET, even when the key pointed to the old row. Write-only cases returned UNAVAILABLE. Each first Undo marked COMPENSATED and VERIFIED and returned ROLLED_BACK. Each reopened second Undo repeated that state without another DELETE.
+
+The corrected valid cases kept those completion and verification semantics with exact keys. All ten ambiguous cases persisted UNCERTAIN, one UNRESOLVED entry, zero crosswalk keys and FAILED parity. Both attempts stayed in QUARANTINE_REVIEW with no DELETE. Separate SQLite inspection checked actual rows, intents, ownership, reports and WAL.
+
+One GraphQL mutation acknowledged A and B. A separate deletion removed absent keys before the first cursor observation. The destination stayed static. A,B and B,A verified with two physical rows in both versions. A alone failed with one. A,A and B,B originally returned COMPLETED, VERIFIED, passed and two rows with just one physical key. Both now return FAILED with one observed identity and a missing-key diagnostic. The supplied files passed all 21 cases unchanged (exit 0).
+
+### Design and recovery
+
+* `connectors/yaml_spec.py` validates the complete stream before correlation. Structural ambiguity holds a job chunk. Independent chunks and uniquely correlated siblings retain their own outcomes. A separate writer round trip preserved all fields in 20,000 randomized rows under minimal and full quoting. Windows-1252 and UTF-16 controls also passed. Tests cover duplicate metadata and correlation headers, invalid bytes, inconsistent widths, empty streams, embedded newlines, commas, escaped quotes, failed jobs and contradictory outcomes.
+* `connectors/identity.py`, `yaml_spec.py`, `openapi.py`, `odata.py` and `engine/reconcile.py` track exact membership across pages. One flag per expected key replaces the collection membership set. Any repetition disqualifies the target for sums and relationship evidence. DuckDB semi joins isolate shared mappings. A focused test caught an unfinished DuckDB count result before the next registration. Consuming that result fixed the multi-mapping path.
+* `engine/state.py`, `hitl/ledger.py`, `engine/runner.py`, `engine/certificate.py` and Studio's `Step4TransferReport.tsx` carry evidence into restart, events, manager views and assurance outputs. Failed parity cannot display a rounded 100% match. The two independent suites, `test_receipt_coverage.py` and `studio.test.tsx` cover the changes. A spawned process exited inside settlement before commit. Neither result leaked into the WAL, both intents remained dispatching, and replay and Undo were blocked.
+* Before editing production code, saved the real pre-Undo claim for A, the compensated claim after A was deleted and the false A,A report. Reopened copies with corrected code twice in separate processes. Runner and manager blocked both YAML histories with zero verified credit. Pending storage still held A and A-space. Previously damaged storage still held A-space alone. The historical GraphQL execution remained recorded as completed with only A present. Its current verification became UNAVAILABLE. Raw reports and WAL evidence remained intact.
+* Old YAML fingerprints cannot distinguish a bulk CSV receipt from a single-resource receipt. A replacement profile cannot remove that uncertainty. Unmarked YAML operations require review, including otherwise valid ones. Unrelated protocols retain their Undo bindings. A real baseline SQL run preserved verified parity when reopened. Undo removed both new rows and retained the pre-existing row across two fresh processes. Count-only page history cannot identify which key was absent. The projection retains independently proven checks. Recovery of deleted records requires separate backups or destination audit history. Independent reads can observe different snapshots. Exhausting all pages can require additional reads after early matches.
+
+### Paired measurements
+
+Identical local harnesses asserted module paths under the approved Git archive or the working source tree in fresh processes. Pairs below show baseline / corrected. Untraced times are medians of five runs per version. One separate run per version measured elapsed time and peak Python allocations with tracemalloc. These peaks exclude native Arrow and DuckDB memory, process overhead and fixture setup.
+
+| Workload and size | Median ms | Traced ms | Python peak MiB | Requests / ledger reads |
+| --- | --- | --- | --- | --- |
+| CSV parse 1,000 | 8.3 / 8.2 | 40.0 / 42.5 | 1.78 / 1.76 | 0 / 0 |
+| CSV parse 10,000 | 106.7 / 105.5 | 429.8 / 493.7 | 17.59 / 17.44 | 0 / 0 |
+| Ordered 10,000 | 73.9 / 74.4 | 122.4 / 123.1 | 3.16 / 2.28 | 1 / 1 |
+| Reverse 10,000 | 61.0 / 63.3 | 102.8 / 114.3 | 3.16 / 2.27 | 1 / 1 |
+| Repeated 10,000 | 95.2 / 69.6 | 167.4 / 118.7 | 2.00 / 2.00 | 10 / 1 |
+| One missing 10,000 | 63.7 / 59.9 | 119.2 / 116.1 | 3.16 / 2.27 | 1 / 1 |
+| Ordered 100,000 | 319.2 / 313.2 | 867.0 / 825.6 | 20.81 / 20.81 | 10 / 1 |
+| Reverse 100,000 | 308.1 / 312.8 | 817.6 / 823.0 | 20.81 / 20.81 | 10 / 1 |
+| Repeated 100,000 | 310.7 / 259.8 | 759.6 / 695.5 | 20.81 / 20.81 | 10 / 1 |
+| One missing 100,000 | 326.1 / 320.0 | 777.7 / 838.3 | 20.81 / 20.81 | 10 / 1 |
+| CSV job 1,000 | 99.2 / 98.0 | 240.7 / 246.7 | 2.53 / 2.51 | 6 / 5 |
+| CSV job 10,000 | 932.1 / 923.9 | 2312.8 / 2375.6 | 22.93 / 22.93 | 6 / 15 |
+
+CSV parse covers response decoding and correlation with no I/O. CSV job covers intent registration, YAML dispatch through an isolated HTTP transport, SQLite insertion at close, both streams and atomic settlement. The request and ledger columns count HTTP calls and SELECT or WITH statements for the job. Both versions published all 1,000 or 10,000 distinct keys and preserved the independent old record. Neither CSV path needs DuckDB staging.
+
+Verification used SQLite-backed Arrow pages of up to 10,000 IDs and the production reconciler. Request counts here mean local pages delivered, with one bulk succeeded-ID query per workload and no HTTP calls or destination mutations. Ordered and reverse passed with all keys. Missing runs read 9,999 or 99,999 physical keys and failed. Ten passes over 1,000 or 10,000 physical keys produced 10,000 or 100,000 observations. Baseline passed at the inflated count. Corrected reports failed at the distinct count. Closed DuckDB files before cleanup were 536,576 bytes for the smaller workloads and both repeated workloads, 798,720 bytes for the other large workloads in both versions.
+
+The first two pairs included spikes on both sides, including a 568 ms corrected reverse scan and a 263 ms baseline small ordered scan. Three additional pairs brought the large reverse median within 2% of baseline. The traced large parser sample cost about 15% more time, while untraced parsing and whole-job medians did not regress. Duplicate-heavy scans stage fewer rows. These local measurements exclude network latency and cannot predict remote page costs.
+
+### Verification
+
+The first complete backend run had 1,321 passes and one failure (exit 1). Isolating `test_async_retry_preserves_prior_job_and_blocks_uncorrelated_success` reproduced the failure. A legitimate header-only companion echoed the submitted key with a different error label. Permit that empty stream while requiring the result column when rows exist. The retry control and 45 additional cases then passed. The final complete sequence used the corrected production and test tree.
+
+| Check | Result | Exit |
+| --- | --- | --- |
+| `uv run pytest -q --tb=short` | 1,322 passed in 540.72 s | 0 |
+| `uv run ruff check src tests` | Clean | 0 |
+| `pnpm.cmd typecheck` | Clean | 0 |
+| `pnpm.cmd test` | 46 passed in two files | 0 |
+| `pnpm.cmd build` | Four static pages | 0 |
+| `git diff --check` | Clean | 0 |
+| `git diff --cached --check` | Clean, including the byte-identical v3.37 archive | 0 |
+
+Frontend tests retained non-failing React act warnings and jsdom navigation diagnostics. Git reported Windows LF to CRLF conversion notices.
+
 ## 2026-12-30 | M8.1 Slice 4 Closure | Lossless identities and unavailable verification
 
 Started on clean `main`. Local HEAD, origin/main and independently queried live main matched `2e469a1dfe7eb80758ff193e08b1d121da9bb07b`. The original FRD and the v3.36 archive have Git blob `70ccdb3a7668b938f7c51a7d3cdadabb593bf5e4`. The optional independent test file was absent. The new `tests/unit/test_yaml_undo_key.py` used the production runner, SQL source, Arrow batches, isolated HTTP service, independent SQLite destination and a reopened file ledger and connector for each Undo.

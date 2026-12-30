@@ -49,7 +49,12 @@ from gtadx.connectors.http_resilience import (
     resource_segment,
     write_headers,
 )
-from gtadx.connectors.identity import active_destination, fingerprint, validate_local_selectors
+from gtadx.connectors.identity import (
+    DestinationCoverage,
+    active_destination,
+    fingerprint,
+    validate_local_selectors,
+)
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.connectors.yaml_receipts import receipt_paths
 from gtadx.schema.arrow_codec import (
@@ -1280,8 +1285,7 @@ class YAMLSpecConnector:
         catalog = self._catalog or await self.discover_schema()
         pk_name = catalog.entities[entity].primary_key
 
-        wanted_set = set(clean_ids)
-        found_ids: set[str] = set()
+        coverage = DestinationCoverage(clean_ids)
         if read_op.query_param and read_op.query_template:
             path = read_op.path.format(entity=entity)
             max_url_chars = 5500
@@ -1331,9 +1335,7 @@ class YAMLSpecConnector:
                     records = jmespath.search(read_op.items_jmespath, payload) or []
                     for rec in records:
                         if isinstance(rec, dict) and pk_name in rec and rec[pk_name] is not None:
-                            rid = destination_id(rec[pk_name])
-                            if rid in wanted_set:
-                                found_ids.add(rid)
+                            coverage.observe(destination_id(rec[pk_name]))
                     next_url = (
                         jmespath.search(read_op.next_url_jmespath, payload)
                         if read_op.next_url_jmespath
@@ -1346,19 +1348,14 @@ class YAMLSpecConnector:
                     cursor = jmespath.search(read_op.next_cursor_jmespath, payload)
                     if not cursor:
                         break
-            return len(found_ids)
+            return coverage.count()
 
         async for batch in self.read_batches(entity, batch_size=2000, columns=[pk_name]):
             if pk_name not in batch.column_names:
                 continue
             for val in batch.column(pk_name).to_pylist():
-                if val is not None:
-                    s_val = str(val)
-                    if s_val in wanted_set:
-                        found_ids.add(s_val)
-            if len(found_ids) >= len(wanted_set):
-                break
-        return len(found_ids)
+                coverage.observe(destination_id(val))
+        return coverage.count()
 
     async def probe_soft_deleted(
         self, entity: str, key_field: str, key_values: list[str]
@@ -1647,6 +1644,9 @@ class YAMLSpecConnector:
                     explicit_external_id_field=explicit_external_id_field,
                     force_insert=force_insert,
                 )
+            except _InvalidBulkStreamError:
+                # The job may have committed. Keep other chunks independently settled.
+                chunk_res = [uncertain_write(sid) for sid in chunk_sids]
             except BatchRetryableError as exc:
                 exc.completed_results = all_results
                 exc.completed_requests = chunk_idx
@@ -1800,8 +1800,16 @@ class YAMLSpecConnector:
                     job_id=job_id,
                     job_spec=job_spec,
                     headers=base_extra,
+                    submitted_fields=fieldnames,
                     ignore_errors=True,
                 )
+                count = (
+                    jmespath.search(job_spec.processed_count_jmespath, poll_json)
+                    if job_spec.processed_count_jmespath else None
+                )
+                confirmed_empty = type(count) is int and count == 0
+                if confirmed_empty and succ_rows:
+                    return [uncertain_write(sid) for sid in source_ids]
                 if fail_rows or succ_rows:
                     return _correlate_bulk_results(
                         source_ids=source_ids,
@@ -1822,10 +1830,8 @@ class YAMLSpecConnector:
                     or f"Async bulk job failed with state {final_status!r}",
                     entity=entity,
                 )
-                if job_spec.processed_count_jmespath:
-                    count = jmespath.search(job_spec.processed_count_jmespath, poll_json)
-                    if type(count) is int and count == 0:
-                        failure.confirmed_rejected_ids = tuple(source_ids)
+                if confirmed_empty:
+                    failure.confirmed_rejected_ids = tuple(source_ids)
                 raise failure
             await self._sleep(min(5.0, job_spec.poll_interval_seconds * (1.5**attempt)))
         else:
@@ -1837,6 +1843,7 @@ class YAMLSpecConnector:
             job_id=job_id,
             job_spec=job_spec,
             headers=base_extra,
+            submitted_fields=fieldnames,
             ignore_errors=False,
         )
 
@@ -1860,11 +1867,13 @@ class YAMLSpecConnector:
         job_id: str,
         job_spec: AsyncBulkJobSpec,
         headers: dict[str, str],
+        submitted_fields: list[str],
         ignore_errors: bool,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Fetch succeeded and failed async bulk result streams cleanly."""
         succ_rows: list[dict[str, Any]] = []
         fail_rows: list[dict[str, Any]] = []
+        missing = 0
         for is_fail, tpl in (
             (False, job_spec.succeeded_results_path_template),
             (True, job_spec.failed_results_path_template),
@@ -1875,19 +1884,26 @@ class YAMLSpecConnector:
                     tpl.format(job_id=job_id, entity=entity),
                     headers=headers,
                 )
-                if ignore_errors and resp.status_code >= 400:
+                if ignore_errors and resp.status_code == 404:
+                    missing += 1
                     continue
                 resp.raise_for_status()
-            except Exception:
-                if not ignore_errors:
-                    raise
-                continue
+            except (httpx.HTTPError, BatchRetryableError) as exc:
+                raise _InvalidBulkStreamError from exc
             # A malformed result stream cannot prove an empty failed job.
-            parsed = _parse_bulk_result_stream(resp, job_spec.result_format)
+            try:
+                required = job_spec.result_error_field if is_fail else job_spec.result_id_field
+                parsed = _parse_bulk_result_stream(
+                    resp, job_spec.result_format, required, submitted_fields,
+                )
+            except (ValueError, csv.Error, LookupError) as exc:
+                raise _InvalidBulkStreamError from exc
             if is_fail:
                 fail_rows = parsed
             else:
                 succ_rows = parsed
+        if missing == 1:
+            raise _InvalidBulkStreamError
         return succ_rows, fail_rows
 
     @staticmethod
@@ -2321,18 +2337,51 @@ def _infer_semantic_hint(fname: str, raw_ftype: str) -> str | None:
     return None
 
 
-def _parse_bulk_result_stream(resp: httpx.Response, fmt: str) -> list[dict[str, Any]]:
-    text = resp.text.strip()
-    if not text:
+class _InvalidBulkStreamError(ValueError):
+    """Neither stream can settle the job when its companion is unreadable."""
+
+
+def _parse_bulk_result_stream(
+    resp: httpx.Response, fmt: str, required: str | None = None,
+    submitted_fields: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    if not resp.content:
         return []
     if fmt == "json":
+        if not resp.content.strip():
+            return []
         parsed = receipt_body(resp)
         rows = parsed.get("items") if isinstance(parsed, dict) else parsed
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise ValueError("Invalid bulk result evidence")
         return rows
-    reader = csv.DictReader(io.StringIO(text))
-    return [dict(row) for row in reader]
+
+    # httpx.Response.text replaces undecodable bytes. Decode strictly and preserve
+    # line endings inside fields, including the final unquoted field's spaces.
+    text = resp.content.decode(resp.charset_encoding or "utf-8").removeprefix("\ufeff")
+    if not text or text.isspace():
+        return []
+    # Even strict csv.reader accepts bare quotes inside unquoted fields. Consume
+    # entire quoted fields (including doubled quotes) before checking boundaries.
+    if '"' in text:
+        for quoted in re.finditer(r'"[^"]*+(?:""[^"]*+)*+"|"', text):
+            if (
+                quoted.end() == quoted.start() + 1
+                or (quoted.start() and text[quoted.start() - 1] not in ",\r\n")
+                or (quoted.end() < len(text) and text[quoted.end()] not in ",\r\n")
+            ):
+                raise ValueError("Invalid bulk CSV quoting")
+    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+    header = next(reader)
+    if not header or not all(k.strip() for k in header) or len(set(header)) != len(header):
+        raise ValueError("Invalid bulk CSV header")
+    if required and required not in header:
+        # Empty companion streams may echo submitted column names without
+        # an outcome field. An arbitrary diagnostic line cannot prove emptiness.
+        if set(header).intersection(submitted_fields or ()) and next(reader, None) is None:
+            return []
+        raise ValueError("Missing bulk CSV result column")
+    return [dict(zip(header, row, strict=True)) for row in reader]
 
 
 def infer_fields_from_samples(samples: list[dict[str, Any]]) -> list[FieldSchema]:

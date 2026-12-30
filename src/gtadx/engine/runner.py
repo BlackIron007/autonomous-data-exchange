@@ -2824,7 +2824,8 @@ class MigrationRunner:
                 self._emit(
                     run_id,
                     RunEventType.PARITY_VERIFIED,
-                    {"passed": False, "state": RunState.FAILED.value},
+                    {"passed": False, "state": RunState.FAILED.value,
+                     "verification_status": reconcile_report.verification_status},
                 )
                 self._emit(run_id, RunEventType.RUN_FAILED, parity_err)
         return summary
@@ -2832,7 +2833,8 @@ class MigrationRunner:
 
 def _build_parity_error_detail(reconcile_report: Any) -> dict[str, str]:
     mismatched = [
-        f"{er.target_entity} (expected {er.expected_target_rows}, found {er.actual_target_rows})"
+        f"{er.target_entity} (expected {er.expected_target_rows}, found {er.actual_target_rows}"
+        + (", repeated destination IDs)" if er.repeated_destination_ids else ")")
         for er in getattr(reconcile_report, "entities", [])
         if not er.passed and er.actual_target_rows is not None
     ]
@@ -2840,7 +2842,7 @@ def _build_parity_error_detail(reconcile_report: Any) -> dict[str, str]:
         "code": "PARITY_CHECK_FAILED",
         "title": "Destination verification did not match",
         "plain_english_reason": (
-            "Post-transfer verification found row-count differences on "
+            "Post-transfer verification found inconsistent destination evidence on "
             + (", ".join(mismatched) if mismatched else "one or more tables")
             + "."
         ),

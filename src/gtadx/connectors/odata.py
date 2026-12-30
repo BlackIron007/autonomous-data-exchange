@@ -42,7 +42,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     write_headers,
 )
-from gtadx.connectors.identity import fingerprint, validate_local_selectors
+from gtadx.connectors.identity import DestinationCoverage, fingerprint, validate_local_selectors
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -881,18 +881,14 @@ class ODataConnector:
         catalog = self._catalog or await self.discover_schema()
         ent_schema = catalog.entities[entity]
         keys = ent_schema.effective_key_fields()
-        wanted_set = set(clean_ids)
-        found_ids: set[str] = set()
+        coverage = DestinationCoverage(clean_ids)
         async for batch in self.read_batches(entity, batch_size=2000, columns=keys):
             for row in batch.select(keys).to_pylist():
                 if any(destination_id(row[k]) is None for k in keys):
                     continue
                 key = EntitySchema.encode_key(row, keys)
-                if key in wanted_set:
-                    found_ids.add(key)
-            if found_ids == wanted_set:
-                break
-        return len(found_ids)
+                coverage.observe(key)
+        return coverage.count()
 
     async def write_batch(
         self,

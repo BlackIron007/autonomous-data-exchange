@@ -110,7 +110,7 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
         match_rate = "0%"
     else:
         transferred = int(cert.record_status_counts.get("SUCCEEDED", 0))
-        if unavailable:
+        if unavailable or (report and not report.passed):
             match_rate = "N/A"
         elif parity_passed and paused_cnt == 0:
             match_rate = "100%"

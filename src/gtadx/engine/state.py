@@ -846,7 +846,10 @@ class StateStore:
             published = {}
             for sid, key, contract in rows:
                 if contract and accepts is None:
-                    accepts = DestinationIdentity.model_validate_json(contract).accepts
+                    identity = DestinationIdentity.model_validate_json(contract)
+                    if identity.ambiguous_receipts:
+                        return {}
+                    accepts = identity.accepts
                 if sid.strip() and key.strip() and (accepts is None or accepts(key)):
                     published[sid] = key
             return published
@@ -1227,6 +1230,9 @@ class StateStore:
             for e in self.verified_compensations(run_id) if e.action == WALAction.CREATED
         }
         tgt_lookup = entity_to_target or {}
+        ambiguous = {
+            name for name, item in self._addresses(run_id).items() if item.ambiguous_receipts
+        }
         ent_filter = entity.strip().lower() if entity and entity.strip() else None
         stat_filter = status.strip().upper() if status and status.strip() else None
 
@@ -1236,6 +1242,8 @@ class StateStore:
             tgt_ent = str(r["mapped_target_entity"] or tgt_lookup.get(src_ent) or src_ent)
             raw_status = str(r["status"])
             display_status = raw_status
+            if raw_status == RecordStatus.SUCCEEDED.value and tgt_ent in ambiguous:
+                display_status = "REVIEW_REQUIRED"
             if raw_status == RecordStatus.COMPENSATED.value:
                 key = tgt_ent, str(r["source_id"]), str(r["resolved_target_id"])
                 display_status = "ROLLED_BACK" if key in verified else "REVIEW_REQUIRED"
@@ -1946,7 +1954,10 @@ class StateStore:
     @staticmethod
     def _address_matches(entry: WALEntry, addresses: dict[str, DestinationIdentity]) -> bool:
         identity = addresses.get(entry.target_entity)
-        if not identity or not identity.resource or identity.entity != entry.target_entity:
+        if (
+            not identity or identity.ambiguous_receipts or not identity.resource
+            or identity.entity != entry.target_entity
+        ):
             return False
         return identity.accepts(entry.target_id) and entry.address_binding == fingerprint(
             identity.binding, entry.run_id, entry.seq_no, entry.action.value, entry.target_entity,
@@ -2034,6 +2045,16 @@ class StateStore:
                 addresses = self._addresses(run_id)
             if not addresses:
                 return False
+            # A subsequent DELETE acknowledgement cannot attest to the original receipt.
+            ambiguous = {name for name, item in addresses.items() if item.ambiguous_receipts}
+            if ambiguous and any(
+                entity in ambiguous for (entity,) in self.conn.execute(
+                    """SELECT target_entity FROM write_intents WHERE run_id=?
+                       UNION SELECT target_entity FROM wal_entries WHERE run_id=?""",
+                    (run_id, run_id),
+                )
+            ):
+                return True
             return any(
                 entity in addresses and not addresses[entity].accepts(key)
                 for entity, key in self.conn.execute(

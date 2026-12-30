@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -21,6 +21,39 @@ def fingerprint(*parts: Any) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+class DuplicateObservationError(ValueError):
+    def __init__(self, distinct: int):
+        super().__init__("Repeated destination identity")
+        self.distinct = distinct
+
+
+class DestinationCoverage:
+    """One slot per expected key, independent of the volume and order of observations."""
+
+    def __init__(self, keys: Iterable[str]):
+        self._seen = dict.fromkeys(keys, False)
+        self.distinct = 0
+        self.duplicate = False
+
+    def observe(self, key: str | None) -> bool:
+        if key is None:
+            return False
+        seen = self._seen.get(key)
+        if seen is None:
+            return False
+        if seen:
+            self.duplicate = True
+            return False
+        self._seen[key] = True
+        self.distinct += 1
+        return True
+
+    def count(self) -> int:
+        if self.duplicate:
+            raise DuplicateObservationError(self.distinct)
+        return self.distinct
+
+
 class DestinationIdentity(BaseModel):
     """Immutable schema projection. Only adapters can attest to a resource address."""
 
@@ -29,6 +62,21 @@ class DestinationIdentity(BaseModel):
     entity: str
     keys: tuple[tuple[str, FieldType, int | None], ...]
     resource: str
+    strict_receipts: Literal[True] | None = None
+
+    @property
+    def ambiguous_receipts(self) -> bool:
+        # Older YAML fingerprints did not distinguish async CSV from other routes.
+        return self.protocol == "yaml_spec" and self.strict_receipts is None
+
+    def legacy_coverage(self, rows: int, *, numeric: bool) -> bool:
+        # A SQL primary key is unique in the table as well as in the key probe.
+        # HTTP probes counted distinct IDs but separate field scans did not.
+        if self.ambiguous_receipts:
+            return False
+        return rows <= 1 or self.protocol == "sql" or (
+            self.protocol in {"openapi3", "odata"} and not numeric
+        )
 
     @classmethod
     def from_schema(
@@ -46,6 +94,7 @@ class DestinationIdentity(BaseModel):
             return None
         return cls(
             protocol=protocol, entity=schema.name, resource=resource,
+            strict_receipts=True if protocol == "yaml_spec" else None,
             keys=tuple((k, fields[k].field_type, fields[k].max_length) for k in names),
         )
 
@@ -85,7 +134,7 @@ class DestinationIdentity(BaseModel):
         return self.digest()
 
     def digest(self) -> str:
-        return fingerprint(self.model_dump(mode="json"))
+        return fingerprint(self.model_dump(mode="json", exclude_none=True))
 
 
 def destination_identities(

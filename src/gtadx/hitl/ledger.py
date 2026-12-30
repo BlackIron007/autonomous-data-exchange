@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from gtadx.connectors.identity import DestinationIdentity
 from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision
 from gtadx.strict_json import strict_json
 
@@ -247,13 +248,42 @@ class HITLLedger:
     def current_verification(self, run_id: str) -> dict[str, Any] | None:
         """Older reports did not distinguish observations from acknowledgements."""
         report = self.get_reconciliation_report(run_id)
-        if report and "verification_status" not in report:
-            report.update(passed=False, verification_status="UNAVAILABLE")
-            for entity in report.get("entities", []):
+        if not report or report.get("coverage_version") == 1:
+            return report
+        # Historical stream counts contain no distinctness evidence. Preserve
+        # independent key probes and the original JSON, including known failures.
+        contracts = {}
+        with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='destination_identities'"
+            ).fetchone():
+                for name, data in self._conn.execute(
+                    "SELECT entity, contract FROM destination_identities WHERE run_id=?", (run_id,)
+                ):
+                    try:
+                        contracts[name] = DestinationIdentity.model_validate_json(data)
+                    except ValueError:
+                        continue
+        legacy = "verification_status" not in report
+        unavailable = legacy
+        for entity in report.get("entities", []):
+            identity = contracts.get(entity.get("target_entity"))
+            if legacy or (
+                entity.get("passed") and (
+                    not identity or not identity.legacy_coverage(
+                        entity.get("actual_target_rows") or 0,
+                        numeric=bool(entity.get("target_numeric_sums")),
+                    )
+                )
+            ):
+                unavailable = True
                 entity.update(
                     passed=False, verification_status="UNAVAILABLE",
-                    actual_target_rows=None, target_numeric_sums={},
+                    actual_target_rows=None, target_numeric_sums={}, orphaned_fk_count=0,
                 )
+                entity.setdefault("notes", []).append("Historical identity coverage unavailable.")
+        if unavailable and report.get("verification_status") != "FAILED":
+            report.update(passed=False, verification_status="UNAVAILABLE")
         return report
 
     def get_reconciliation_report(self, run_id: str) -> dict[str, Any] | None:
