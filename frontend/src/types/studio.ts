@@ -756,6 +756,7 @@ export interface RunSummary {
     artifact_hash: string;
   }>;
   reconciliation: {
+    verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
     passed: boolean;
     entities: Array<{
       source_entity: string;
@@ -764,7 +765,8 @@ export interface RunSummary {
       merged_duplicates_count: number;
       quarantined_or_blocked_count: number;
       expected_target_rows: number;
-      actual_target_rows: number;
+      actual_target_rows: number | null;
+      verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
       orphaned_fk_count: number;
       passed: boolean;
     }>;

@@ -98,7 +98,7 @@ function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
   return out;
 }
 
-function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }): string {
+function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean; unverified?: boolean }): string {
   const p = ev.payload ?? {};
   if ((ev.event_type as string) === EMPTY_TABLES_SUMMARY_TYPE) {
     const cnt = Number(p.count ?? 0);
@@ -132,6 +132,9 @@ function formatPlainEvent(ev: RunEvent, options?: { isRunActivePause?: boolean }
     case "SELF_HEAL_PROPOSED":
       return "Prepared an automatic fix for paused records";
     case "PARITY_VERIFIED":
+      if (options?.unverified || p.verification_status === "UNAVAILABLE") {
+        return "Destination verification unavailable";
+      }
       return p.passed
         ? "Accuracy check verified — 100% match at migration time"
         : "Accuracy check completed — review paused records";
@@ -572,6 +575,8 @@ export function Step4TransferReport({
     (runSummary?.record_counts?.QUARANTINED ?? 0) +
     (runSummary?.record_counts?.BLOCKED_ON_PARENT ?? 0);
 
+  const unverified = runSummary?.reconciliation?.verification_status === "UNAVAILABLE" ||
+    runSummary?.reconciliation?.entities.some((e) => e.actual_target_rows === null);
   const accuracyLabel =
     runSummary?.state === "ROLLED_BACK"
       ? "Undone"
@@ -583,9 +588,11 @@ export function Step4TransferReport({
           : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
             ? "Paused"
             : runSummary?.state === "COMPLETED"
-              ? runSummary?.reconciliation?.passed !== true
-                ? "Review Required"
-                : "100% Match"
+              ? unverified
+                ? "Unavailable"
+                : runSummary?.reconciliation?.passed !== true
+                  ? "Review Required"
+                  : "100% Match"
               : "Pending";
 
   const hasPausedRecords =
@@ -610,7 +617,7 @@ export function Step4TransferReport({
       <div className="space-y-3">
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4" data-testid="summary-metrics-grid">
           <div className="bg-white border border-gt-border rounded-lg p-5">
-            <div className="text-xs font-medium text-gt-slate">Transferred</div>
+            <div className="text-xs font-medium text-gt-slate">{unverified ? "Writes acknowledged" : "Transferred"}</div>
             <div
               data-testid="metric-transferred"
               className="text-2xl font-semibold text-gt-ink mt-1"
@@ -722,9 +729,11 @@ export function Step4TransferReport({
                               liveProg.current_entity ? ` (${liveProg.current_entity})` : ""
                             }`
                           : "Transferring records..."
-                        : isZeroRowDone
-                          ? "0 rows needed transfer (excluded by filters)"
-                          : `${pct}% transferred cleanly`}
+                        : unverified
+                          ? "Destination verification unavailable"
+                          : isZeroRowDone
+                            ? "0 rows needed transfer (excluded by filters)"
+                            : `${pct}% transferred cleanly`}
               </span>
             </div>
           );
@@ -1156,7 +1165,7 @@ export function Step4TransferReport({
               <ChevronRight className="w-4 h-4 shrink-0 text-gt-slate" strokeWidth={1.75} />
             )}
             <span>
-              Transferred Records &amp; Destination IDs (
+              {unverified ? "Acknowledged Writes" : "Transferred Records"} &amp; Destination IDs (
               {(recordsData?.total ?? transferredCount + pausedCount).toLocaleString()})
             </span>
           </button>
@@ -1194,7 +1203,7 @@ export function Step4TransferReport({
           });
           const formatCrosswalkStatus = (st: string) => {
             if (st === "REVIEW_REQUIRED") return "Review required";
-            if (st === "SUCCEEDED") return "Transferred";
+            if (st === "SUCCEEDED") return unverified ? "Acknowledged" : "Transferred";
             if (st === "ROLLED_BACK" || st === "COMPENSATED") return "Undone";
             if (st === "QUARANTINED" || st === "REJECTED") return "Paused";
             if (st === "BLOCKED_ON_PARENT") return "Waiting on parent";
@@ -1225,7 +1234,7 @@ export function Step4TransferReport({
                   className="px-2.5 py-1.5 rounded-md border border-gt-border bg-white text-xs text-gt-ink focus:outline-none focus:ring-1 focus:ring-gt-purple"
                 >
                   <option value="all">All statuses</option>
-                  <option value="SUCCEEDED">Transferred</option>
+                  <option value="SUCCEEDED">{unverified ? "Acknowledged" : "Transferred"}</option>
                   <option value="QUARANTINED">Paused</option>
                   <option value="BLOCKED_ON_PARENT">Waiting on parent</option>
                   <option value="ROLLED_BACK">Undone</option>
@@ -1353,7 +1362,7 @@ export function Step4TransferReport({
                     <div className="flex items-center gap-2.5 min-w-0">
                       <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} strokeWidth={1.75} />
                       <span className="text-gt-ink truncate">
-                        {formatPlainEvent(ev, { isRunActivePause })}
+                        {formatPlainEvent(ev, { isRunActivePause, unverified })}
                       </span>
                     </div>
                     <span className="text-[11px] text-gt-slate shrink-0">

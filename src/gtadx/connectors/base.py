@@ -536,6 +536,10 @@ def compensation_request(
     ):
         raise ValueError("Invalid Undo selector or field set")
     identity = active_destination.get()
+    if identity and (
+        not identity.resource or identity.entity != entity or not identity.accepts(tid)
+    ):
+        raise ValueError("Undo selector violates the original destination identity")
     return CompensationReceipt(
         destination=identity,
         entity=entity, action=action, target_id=tid, fields=frozenset(fields or {}),
@@ -681,7 +685,15 @@ async def call_verify_records_exist(
             return None
         fn = getattr(type(cur), "verify_records_exist", None)
         if fn is not None and callable(fn):
-            return int(await cur.verify_records_exist(entity, target_ids))
+            try:
+                count = await cur.verify_records_exist(entity, target_ids)
+            except NotImplementedError:
+                return None
+            if count is None:
+                return None
+            if type(count) is not int or not 0 <= count <= len(set(target_ids)):
+                raise ValueError("Invalid destination observation count")
+            return count
         cur = getattr(cur, "_inner", None)
     return None
 

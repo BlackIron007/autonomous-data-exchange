@@ -28,11 +28,23 @@ def strict_json(raw: bytes | str) -> Any:
     return _decode(raw, _unique_fields)
 
 
-def _decode(raw: bytes | str, hook: Callable) -> Any:
+def receipt_json(raw: bytes | str) -> Any:
+    """Decode write evidence without normalizing a signed zero resource selector."""
+    return _decode(raw, _unique_fields, parse_int=_signed_integer)
+
+
+def _signed_integer(raw: str) -> int | float:
+    # JSON permits -0. Preserve its sign as a number that cannot be mistaken
+    # for a canonical integer ID. Other fields and sibling receipts stay usable.
+    return -0.0 if raw == "-0" else int(raw)
+
+
+def _decode(raw: bytes | str, hook: Callable, *, parse_int: Callable = int) -> Any:
     try:
         return json.loads(
             raw, object_pairs_hook=hook,
             parse_constant=_invalid_number, parse_float=_finite_number,
+            parse_int=parse_int,
         )
     except RecursionError as exc:
         raise ValueError("Excessive JSON nesting") from exc

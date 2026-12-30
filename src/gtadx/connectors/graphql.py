@@ -30,7 +30,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     write_headers,
 )
-from gtadx.connectors.identity import fingerprint
+from gtadx.connectors.identity import fingerprint, validate_local_selectors
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -519,6 +519,8 @@ class GraphQLConnector:
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
     ) -> CompensationReceipt:
+        if self._catalog and entity in self._catalog.entities:
+            validate_local_selectors(self._catalog.entities[entity], [target_id])
         request = compensation_request(entity, action, target_id, patch_fields)
         if "id" in request.fields or self.payload_error_field in (
             "deletedId", entity[0].lower() + entity[1:],

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import cached_property
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from gtadx.schema.ir import EntitySchema, FieldType, SchemaCatalog, identity_converter
+from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, SchemaCatalog, identity_converter
 
 
 def fingerprint(*parts: Any) -> str:
@@ -35,7 +37,7 @@ class DestinationIdentity(BaseModel):
         names = schema.effective_key_fields()
         fields = {f.name: f for f in schema.fields}
         if (
-            not resource or not names or names[0] != schema.primary_key
+            not names or names[0] != schema.primary_key
             or len(set(names)) != len(names) or len(fields) != len(schema.fields)
             or any(f.is_primary_key and f.name not in names for f in schema.fields)
             or any(not k or k not in fields or identity_converter(fields[k], fields[k]) is None
@@ -46,6 +48,41 @@ class DestinationIdentity(BaseModel):
             protocol=protocol, entity=schema.name, resource=resource,
             keys=tuple((k, fields[k].field_type, fields[k].max_length) for k in names),
         )
+
+    @cached_property
+    def accepts(self) -> Callable[[str], bool]:
+        """Compile once per contract, including contracts restored from the ledger."""
+        converters = []
+        names = set()
+        for name, kind, limit in self.keys:
+            field = FieldSchema(name=name, field_type=kind, max_length=limit)
+            convert = identity_converter(field, field)
+            if not name or name in names or convert is None:
+                return lambda _: False
+            names.add(name)
+            converters.append((name, convert))
+        if len(converters) == 1:
+            scalar = converters[0][1]
+            return lambda value: scalar(value) is not None
+
+        def structured(value: str) -> bool:
+            # EntitySchema.encode_key uses an ordered, unescaped name=value list.
+            if not converters or not isinstance(value, str):
+                return False
+            parts = value.split("|")
+            if len(parts) != len(converters):
+                return False
+            for part, (name, convert) in zip(parts, converters, strict=True):
+                key, sep, component = part.partition("=")
+                if key != name or not sep or convert(component) is None:
+                    return False
+            return True
+
+        return structured
+
+    @cached_property
+    def binding(self) -> str:
+        return self.digest()
 
     def digest(self) -> str:
         return fingerprint(self.model_dump(mode="json"))
@@ -58,18 +95,27 @@ def destination_identities(
     address = getattr(target, "destination_address", None)
     project = getattr(target, "compensation_schema", None)
     result = {}
-    if callable(address):
-        for name in entities:
-            schema = catalog.entities.get(name)
-            if schema is None or schema.name != name:
-                continue
-            selector = project(schema) if callable(project) else schema
-            identity = DestinationIdentity.from_schema(
-                catalog.protocol, selector, address(schema),
-            )
-            if identity is not None:
-                result[name] = identity
+    for name in entities:
+        schema = catalog.entities.get(name)
+        if schema is None or schema.name != name:
+            continue
+        selector = project(schema) if callable(project) else schema
+        # Even without a destructive address, validate the declared publication key.
+        identity = DestinationIdentity.from_schema(
+            catalog.protocol, selector, address(schema) if callable(address) else "",
+        )
+        if identity is not None and identity.entity == name:
+            result[name] = identity
     return result
+
+
+def validate_local_selectors(schema: EntitySchema, ids: Iterable[str]) -> None:
+    """Guard direct adapter calls too. Runner calls use the sealed contract instead."""
+    if active_destination.get() is not None:
+        return
+    identity = DestinationIdentity.from_schema("local", schema, "")
+    if identity and not all(identity.accepts(key) for key in ids):
+        raise ValueError("Invalid destination selector")
 
 
 async def live_destinations(target: Any, entities: set[str]) -> dict[str, DestinationIdentity]:

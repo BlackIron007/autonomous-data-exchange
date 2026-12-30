@@ -49,7 +49,7 @@ from gtadx.connectors.http_resilience import (
     resource_segment,
     write_headers,
 )
-from gtadx.connectors.identity import active_destination, fingerprint
+from gtadx.connectors.identity import active_destination, fingerprint, validate_local_selectors
 from gtadx.connectors.probe import DISCOVERY_TIMEOUT
 from gtadx.connectors.yaml_receipts import receipt_paths
 from gtadx.schema.arrow_codec import (
@@ -1264,20 +1264,21 @@ class YAMLSpecConnector:
             rows = [merged_by_pk[key] for key in merged_order[i : i + batch_size]]
             yield source_records(rows, arrow_schema, decode=decode)
 
-    async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
+    def can_read_destination(self, entity: str) -> bool:
+        return self._resolve_entity_spec(entity).read is not None
+
+    async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int | None:
         """Verify how many of this run's target_ids exist in destination in bounded chunks."""
         clean_ids = list(
-            dict.fromkeys(str(i).strip() for i in target_ids if i is not None and str(i).strip())
+            dict.fromkeys(str(i) for i in target_ids if i is not None and str(i).strip())
         )
+        read_op = self._resolve_entity_spec(entity).read
+        if read_op is None:
+            return None
         if not clean_ids:
             return 0
         catalog = self._catalog or await self.discover_schema()
-        ent_schema = catalog.entities.get(entity)
-        pk_name = ent_schema.primary_key if ent_schema is not None else "Id"
-        ent_spec = self._resolve_entity_spec(entity)
-        read_op = ent_spec.read
-        if read_op is None:
-            return len(clean_ids)
+        pk_name = catalog.entities[entity].primary_key
 
         wanted_set = set(clean_ids)
         found_ids: set[str] = set()
@@ -1330,7 +1331,7 @@ class YAMLSpecConnector:
                     records = jmespath.search(read_op.items_jmespath, payload) or []
                     for rec in records:
                         if isinstance(rec, dict) and pk_name in rec and rec[pk_name] is not None:
-                            rid = str(rec[pk_name]).strip()
+                            rid = destination_id(rec[pk_name])
                             if rid in wanted_set:
                                 found_ids.add(rid)
                     next_url = (
@@ -1352,7 +1353,7 @@ class YAMLSpecConnector:
                 continue
             for val in batch.column(pk_name).to_pylist():
                 if val is not None:
-                    s_val = str(val).strip()
+                    s_val = str(val)
                     if s_val in wanted_set:
                         found_ids.add(s_val)
             if len(found_ids) >= len(wanted_set):
@@ -1939,6 +1940,11 @@ class YAMLSpecConnector:
         if len(target_ids) != len(set(target_ids)):
             raise ValueError("Duplicate Undo selector")
         identity = active_destination.get()
+        if identity is None:
+            validate_local_selectors(
+                EntitySchema(name=entity, primary_key=spec.primary_key, fields=spec.fields),
+                target_ids,
+            )
         if identity is not None and (
             not self._catalog or entity not in self._catalog.entities
             or identity.resource != self.destination_address(self._catalog.entities[entity])
@@ -1995,6 +2001,12 @@ class YAMLSpecConnector:
                 entity, action=action, target_ids=target_ids,
                 patch_fields_by_id=(dict.fromkeys(target_ids, patch_fields)
                                     if patch_fields else None),
+            )
+        if active_destination.get() is None:
+            spec = self._resolve_entity_spec(entity)
+            validate_local_selectors(
+                EntitySchema(name=entity, primary_key=spec.primary_key, fields=spec.fields),
+                [target_id or ""],
             )
         return await self._compensate_single(
             entity, action=action, target_id=target_id or "", patch_fields=patch_fields,

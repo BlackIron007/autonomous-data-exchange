@@ -5059,6 +5059,44 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(techPre).toHaveTextContent("COALESCE");
   });
 
+  it("separates acknowledged writes from unavailable destination verification", () => {
+    const transport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "write-only",
+      state: "COMPLETED",
+      record_counts: { SUCCEEDED: 1 },
+      decisions: [],
+      reconciliation: {
+        verification_status: "UNAVAILABLE",
+        passed: false,
+        entities: [{
+          source_entity: "Item", target_entity: "Item", source_total_rows: 1,
+          merged_duplicates_count: 0, quarantined_or_blocked_count: 0,
+          expected_target_rows: 1, actual_target_rows: null, orphaned_fk_count: 0,
+          verification_status: "UNAVAILABLE", passed: false,
+        }],
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    render(
+      <Step4TransferReport
+        transport={transport}
+        runId={summary.run_id}
+        targetConnId="tgt"
+        targetProtocol="yaml_profile"
+        targetExportFormat="xlsx"
+        events={[]}
+        wsStatus="connected"
+        initialRunSummary={summary}
+        onBack={vi.fn()}
+        onRunSummaryChange={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Unavailable");
+    expect(screen.getByTestId("summary-metrics-grid")).toHaveTextContent("Writes acknowledged");
+    expect(screen.getByTestId("step4-live-progress")).not.toHaveTextContent("100%");
+  });
+
   it.each(["partial", "interrupted", "missing"])(
     "withholds parity when Undo evidence is %s",
     async (caseName) => {

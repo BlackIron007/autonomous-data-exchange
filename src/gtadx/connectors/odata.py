@@ -42,7 +42,7 @@ from gtadx.connectors.http_resilience import (
     request_with_transient_retry,
     write_headers,
 )
-from gtadx.connectors.identity import fingerprint
+from gtadx.connectors.identity import fingerprint, validate_local_selectors
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -53,7 +53,7 @@ from gtadx.schema.ir import (
     SideEffectDescriptor,
 )
 from gtadx.security.ssrf import create_guarded_async_client
-from gtadx.strict_json import SourceEvidenceError, SourcePage, strict_json
+from gtadx.strict_json import SourceEvidenceError, SourcePage, receipt_json
 
 _ODATA_DATE_RE = re.compile(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$")
 
@@ -455,7 +455,7 @@ def _parse_single_http_part(part_text: str, content_id: str | None) -> dict[str,
     body_str = body_block.strip()
     if body_str:
         try:
-            parsed_body = strict_json(body_str)
+            parsed_body = receipt_json(body_str)
         except ValueError:
             # Preserve non-JSON HTTP errors, but never discard conflicting JSON.
             if body_str.startswith(("{", "[")):
@@ -475,7 +475,7 @@ def _contradicts_refusal(resp: httpx.Response, keys: list[str] | None = None) ->
     if not resp.content.lstrip().startswith((b"{", b"[")):
         return False
     try:
-        body = strict_json(resp.content)
+        body = receipt_json(resp.content)
     except ValueError:
         return True
     if not isinstance(body, dict):
@@ -496,7 +496,7 @@ def _batch_items(resp: httpx.Response, batch_format: str) -> list[dict[str, Any]
     if batch_format != "json":
         return parse_multipart_batch_response(resp.headers.get("content-type", ""), resp.content)
     try:
-        body = strict_json(resp.content)
+        body = receipt_json(resp.content)
     except ValueError:
         return []
     rows = body.get("responses") if isinstance(body, dict) else None
@@ -874,24 +874,23 @@ class ODataConnector:
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
         """Verify how many of this run's target_ids exist on the OData EntitySet."""
         clean_ids = list(
-            dict.fromkeys(str(i).strip() for i in target_ids if i is not None and str(i).strip())
+            dict.fromkeys(str(i) for i in target_ids if i is not None and str(i).strip())
         )
         if not clean_ids:
             return 0
         catalog = self._catalog or await self.discover_schema()
         ent_schema = catalog.entities[entity]
-        pk_name = ent_schema.primary_key
+        keys = ent_schema.effective_key_fields()
         wanted_set = set(clean_ids)
         found_ids: set[str] = set()
-        async for batch in self.read_batches(entity, batch_size=2000, columns=[pk_name]):
-            if pk_name not in batch.column_names:
-                continue
-            for val in batch.column(pk_name).to_pylist():
-                if val is not None:
-                    s_val = str(val).strip()
-                    if s_val in wanted_set:
-                        found_ids.add(s_val)
-            if len(found_ids) >= len(wanted_set):
+        async for batch in self.read_batches(entity, batch_size=2000, columns=keys):
+            for row in batch.select(keys).to_pylist():
+                if any(destination_id(row[k]) is None for k in keys):
+                    continue
+                key = EntitySchema.encode_key(row, keys)
+                if key in wanted_set:
+                    found_ids.add(key)
+            if found_ids == wanted_set:
                 break
         return len(found_ids)
 
@@ -1092,6 +1091,7 @@ class ODataConnector:
     ) -> CompensateBatchResult:
         catalog = self._catalog or await self.discover_schema()
         schema = catalog.entities[entity]
+        validate_local_selectors(schema, target_ids)
         csrf = await self._ensure_csrf_token()
         headers = {"x-csrf-token": csrf} if csrf else {}
 

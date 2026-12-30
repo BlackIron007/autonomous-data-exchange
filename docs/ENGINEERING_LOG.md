@@ -1,5 +1,52 @@
 # GT-ADX engineering log
 
+## 2026-12-30 | M8.1 Slice 4 Closure | Lossless identities and unavailable verification
+
+Started on clean `main`. Local HEAD, origin/main and independently queried live main matched `2e469a1dfe7eb80758ff193e08b1d121da9bb07b`. The original FRD and the v3.36 archive have Git blob `70ccdb3a7668b938f7c51a7d3cdadabb593bf5e4`. The optional independent test file was absent. The new `tests/unit/test_yaml_undo_key.py` used the production runner, SQL source, Arrow batches, isolated HTTP service, independent SQLite destination and a reopened file ledger and connector for each Undo.
+
+### Phase 0 and physical results
+
+The first 13 cases on the approved tree produced seven failures and six passing controls (exit 1). A POST inserted (8, fresh) alongside (7, old). With a declared read there was one GET after the POST on the baseline. Without a read there was none. Each line below ran both ways. Paths list DELETE requests in dispatch order.
+
+| Receipt | Route | Baseline requests | Corrected requests | Baseline rows left | Corrected rows left |
+| --- | --- | --- | --- | --- | --- |
+| 007 | Individual | /Item/007 | None | (8, fresh) | (7, old), (8, fresh) |
+| 007 | Batch | /bulk?ids=007 | None | (8, fresh) | (7, old), (8, fresh) |
+| 007 | Empty 405 | /bulk?ids=007 then /Item/007 | None | (8, fresh) | (7, old), (8, fresh) |
+| 8 | Individual | /Item/8 | /Item/8 | (7, old) | (7, old) |
+| 8 | Batch | /bulk?ids=8 | /bulk?ids=8 | (7, old) | (7, old) |
+| 8 | Empty 405 | /bulk?ids=8 then /Item/8 | Same | (7, old) | (7, old) |
+
+On the baseline, 007 failed parity with a read and falsely passed without it. All twelve attempts reported ROLLED_BACK. Corrected disputed cases made only the POST, persisted UNCERTAIN and UNRESOLVED without ownership, and stayed in QUARANTINE_REVIEW with zero credit. Canonical controls rolled back exactly one record. Reopening and repeating Undo sent no additional mutation in any case.
+
+A separate write-only POST acknowledged 8 without persisting it. Only (7, old) existed. The baseline reported COMPLETED, expected 1, actual 1 and passed. The corrected result is COMPLETED with one acknowledged write, expected 1, actual null, UNAVAILABLE and passed false. The readable missing-row control observed zero and failed. Its otherwise valid creation evidence remained independently eligible for Undo.
+
+### Recovery and implementation
+
+A writer imported from the baseline Git archive created two real ledgers with original integer contracts. The pending ledger held CREATED, 007, APPLIED. The other had already deleted 7 via a 405 fallback and held CREATED, 007, COMPENSATED, VERIFIED. The corrected reader reported a blocked Undo on the first and FAILED with review guidance on the second. Two attempts on each sent no requests and earned zero credit. Both retained the original compensation entries and report. The pending destination kept 7 and 8. The previously damaged destination kept only 8. Review requires independent destination audit evidence or backups.
+
+* `connectors/identity.py` compiles exact scalar and ordered structured checks with the existing schema converter. `engine/state.py` applies these before publication, alias release, atomic group claims, Gate 4 recovery, Undo and checkpoint credit. `engine/runner.py` checks historical publications before resumption. A missing resource cannot authorize compensation.
+* `connectors/base.py` guards scoped compensation requests and preserves unavailable observations. `yaml_spec.py`, `openapi.py`, `odata.py`, `sql.py`, `graphql.py` and `mcp.py` retain protocol-specific selection and observation rules. File exports retain their hidden text selector. Review also reproduced bare JSON -0 decoding to the selector 0. `strict_json.py` now preserves its sign in receipt evidence for `http_receipts.py`, OData and MCP text results. Normal source and audit decoding are unchanged.
+* `engine/reconcile.py` separates missing observations from measured counts and uses destination reads for scoped field checks. `hitl/ledger.py`, `api/manager.py`, `engine/certificate.py`, Studio types and `Step4TransferReport.tsx` keep acknowledged writes separate from destination parity. Reports without an availability marker remain intact in storage and appear unverified in current views. Tests in `test_destination_values.py`, `test_yaml_undo_key.py`, `test_repair_intent.py` and `studio.test.tsx` cover these boundaries, including decoded PDF streams.
+* The FRD is now v3.37. Architecture documents the contract and recovery. Deployment, schema storage, external dependencies and currency policy are unchanged. Independent field reads can scan a collection and are not a shared remote snapshot. An internally consistent but wrong acknowledgement, prior key reuse or normalization upstream of the adapter may be undetectable. An Undo hold cannot repair historical damage.
+
+### Compensation measurements
+
+Eight fresh processes imported the archived baseline or working modules. Each seeded integer creations and successful records, reopened the ledger and dispatched YAML DELETE batches of at most 200 against separate SQLite storage. Mixed endpoints deleted even IDs and returned unverified errors for odd IDs. Every process asserted the exact remaining IDs, pending set, verified set and request sizes. Counts agreed in both versions. Times include Python allocation tracing. Peak values are Python allocations, excluding native storage and process overhead.
+
+| Rows and policy | Left / verified | DELETEs | Ledger SELECTs / commits | Seconds baseline / corrected | Peak MiB baseline / corrected |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 all | 0 / 1,000 | 5 | 38 / 15 | 0.4704 / 0.5026 | 3.61 / 3.61 |
+| 1,000 mixed | 500 / 500 | 5 | 29 / 14 | 0.4133 / 0.4128 | 3.70 / 3.70 |
+| 10,000 all | 0 / 10,000 | 50 | 128 / 105 | 4.5511 / 4.6771 | 28.36 / 28.36 |
+| 10,000 mixed | 5,000 / 5,000 | 50 | 119 / 104 | 3.9602 / 4.0795 | 28.51 / 28.51 |
+
+The static catalog required no remote probes or per-row reads. These single samples characterize the measured workloads only.
+
+### Verification
+
+The first focused check passed 287 tests with the write-only failure still open. Subsequent overlapping sets passed 270, 45, 38 and 105 cases, covering integration, relationship, graph, cyclic, repair, compensation, API and assurance behavior. All thirteen original regressions passed. Ten focused Studio tests passed. The complete `uv run pytest -q --tb=short` passed 1,248 tests in 522.88 seconds before the final receipt-only signed-zero check and eight additional cases. The latter eight passed independently. The final receipt, adapter, graph, retry, repair, cycle, compensation and cross-protocol run passed 599 tests in 141.64 seconds (exit 0). `uv run ruff check src tests`, `pnpm.cmd typecheck`, `pnpm.cmd test` (46 tests, two files) and `pnpm.cmd build` (four static pages) all exited 0. Frontend tests emitted non-fatal React act warnings.
+
 ## 2026-12-30 | M8.1 Slice 4 Corrective | Destination identity and current verification
 
 Branch `main`, HEAD, origin/main and independently queried live main matched `c5d9c395a90570c8dfa1a5e906345e0ca7ab564f`. The v3.35 archive has the original Git blob `86ea3835ab0bf9edea37838356c7a0cfb6601e19`. The only initial worktree entry was the supplied combined `tests/unit/test_undo_identity.py`. Its Git hash remains `e45b8fd6094fcec8c9a3f0e7d745fbd54554604a`. The two separately named files were absent.

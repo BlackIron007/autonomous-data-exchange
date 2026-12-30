@@ -311,7 +311,8 @@ async def test_repeated_approval_and_alias(root):
 
 @pytest.mark.parametrize(
     "fault",
-    ["missing", "duplicate", "contradict", "refused", "unknown", "updated", "identity", "claim"],
+    ["missing", "duplicate", "contradict", "refused", "unknown", "updated", "identity", "claim",
+     "noncanonical"],
 )
 async def test_mixed_receipts(root, fault):
     with sqlite3.connect(root / "src.db") as db:
@@ -329,6 +330,8 @@ async def test_mixed_receipts(root, fault):
                 results[1].evidence = WriteEvidence.NOT_APPLIED
             if fault == "identity":
                 results[1].created_payload["id"] = 999
+            if fault == "noncanonical":
+                results[1].target_id = "002"
             if fault == "claim":
                 results[1].target_id = results[0].target_id
             if fault == "unknown":
@@ -548,6 +551,13 @@ async def test_binding_guards(root, case):
     dest = BadKey(root)
     await apply(dest, mapping)
     with closing(StateStore(root / "state.db")) as store:
+        if case in ("selector", "lossy"):
+            entity = "C" if case == "selector" else "P"
+            assert not store.lookup_target_ids_map("r", entity)
+            assert any(
+                e.target_entity == entity and e.action == "UNRESOLVED"
+                for e in store.get_applied_wal_reverse("r")
+            )
         if case == "alias":
             assert store.get_run_state("r") == RunState.COMPLETED
             assert dest.read("SELECT p FROM C") == [(1,), (1,)]

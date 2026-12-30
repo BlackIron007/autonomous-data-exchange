@@ -73,7 +73,12 @@ def _format_utc_timestamp(raw_ts: str) -> str:
 
 
 def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
-    parity_passed = bool(cert.current_report and cert.current_report.passed)
+    report = cert.current_report
+    unavailable = bool(report and (
+        report.verification_status == "UNAVAILABLE"
+        or any(e.actual_target_rows is None for e in report.entities)
+    ))
+    parity_passed = bool(report and report.passed and not unavailable)
     paused_cnt = int(cert.record_status_counts.get("QUARANTINED", 0)) + int(
         cert.record_status_counts.get("BLOCKED_ON_PARENT", 0)
     )
@@ -85,6 +90,9 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
         fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
     elif paused_cnt > 0 or cert.run_state == RunState.QUARANTINE_REVIEW:
         status_label = "Paused"
+        fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
+    elif report and report.verification_status == "UNAVAILABLE":
+        status_label = "Verification Unavailable"
         fg, bg, border = "#92400e", "#fffbeb", "#fcd34d"
     elif parity_passed:
         status_label = "Verified — 100% Match"
@@ -102,11 +110,15 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
         match_rate = "0%"
     else:
         transferred = int(cert.record_status_counts.get("SUCCEEDED", 0))
-        if parity_passed and paused_cnt == 0:
+        if unavailable:
+            match_rate = "N/A"
+        elif parity_passed and paused_cnt == 0:
             match_rate = "100%"
         elif entities:
             exp_sum = sum(e.expected_target_rows for e in entities)
-            act_sum = sum(e.actual_target_rows for e in entities)
+            act_sum = sum(
+                e.actual_target_rows for e in entities if e.actual_target_rows is not None
+            )
             pct = 100 if exp_sum == 0 and paused_cnt == 0 else (
                 round((act_sum / max(1, exp_sum)) * 100) if exp_sum > 0 else 0
             )
@@ -120,6 +132,7 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
         "status_fg": fg,
         "status_bg": bg,
         "status_border": border,
+        "transfer_label": "Writes Acknowledged" if unavailable else "Records Transferred",
         "transferred": transferred,
         "tables_count": len(entities),
         "duplicates_merged": dups_merged,
@@ -193,7 +206,7 @@ class AuditCertificateGenerator:
             raise KeyError(f"Unknown run_id={run_id!r}")
 
         current = state_store.reconciliation_current(run_id)
-        rec_dict = ledger.get_reconciliation_report(run_id) if current else None
+        rec_dict = ledger.current_verification(run_id) if current else None
         reconciliation = ReconciliationReport.model_validate(rec_dict) if rec_dict else None
         decisions = ledger.list_decisions(run_id)
         counts = state_store.count_record_statuses(run_id)
@@ -254,7 +267,7 @@ class AuditCertificateGenerator:
                 f"<td class='num'>{esc(f'{ent.source_total_rows:,}')}</td>"
                 f"<td class='num'>{esc(f'{ent.merged_duplicates_count:,}')}</td>"
                 f"<td class='num'>{esc(f'{ent.quarantined_or_blocked_count:,}')}</td>"
-                f"<td class='num'>{esc(f'{ent.actual_target_rows:,}')}</td>"
+                f"<td class='num'>{esc(ent.observed_count)}</td>"
                 "<td>"
                 + (
                     "<span class='row-status ok'>Matched</span>"
@@ -537,7 +550,7 @@ class AuditCertificateGenerator:
 
     <div class="kpi-strip">
       <div class="kpi">
-        <div class="kpi-label">Records Transferred</div>
+        <div class="kpi-label">{esc(summary["transfer_label"])}</div>
         <div class="kpi-val">{esc(f'{summary["transferred"]:,}')}</div>
       </div>
       <div class="kpi">
@@ -768,7 +781,7 @@ class AuditCertificateGenerator:
 
         # 5-Metric KPI strip
         kpis = [
-            ("RECORDS TRANSFERRED", f"{summary['transferred']:,}"),
+            (summary["transfer_label"].upper(), f"{summary['transferred']:,}"),
             ("TABLES", f"{summary['tables_count']:,}"),
             ("DUPLICATES MERGED", f"{summary['duplicates_merged']:,}"),
             ("EXCEPTIONS", f"{summary['exceptions']:,}"),
@@ -811,7 +824,7 @@ class AuditCertificateGenerator:
                 ent.source_total_rows > 0
                 or ent.merged_duplicates_count > 0
                 or ent.quarantined_or_blocked_count > 0
-                or ent.actual_target_rows > 0
+                or ent.actual_target_rows is None or ent.actual_target_rows > 0
                 or not ent.passed
             )
         ]
@@ -829,7 +842,7 @@ class AuditCertificateGenerator:
                         f"{ent.source_total_rows:,}",
                         f"{ent.merged_duplicates_count:,}",
                         f"{ent.quarantined_or_blocked_count:,}",
-                        f"{ent.actual_target_rows:,}",
+                        ent.observed_count,
                         "Matched" if ent.passed else "Review",
                     ]
                 )

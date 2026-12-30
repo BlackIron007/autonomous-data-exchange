@@ -527,7 +527,7 @@ class OpenAPIConnector:
     async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
         """Verify how many of this run's target_ids exist on the OpenAPI collection."""
         clean_ids = list(
-            dict.fromkeys(str(i).strip() for i in target_ids if i is not None and str(i).strip())
+            dict.fromkeys(str(i) for i in target_ids if i is not None and str(i).strip())
         )
         if not clean_ids:
             return 0
@@ -541,7 +541,7 @@ class OpenAPIConnector:
                 continue
             for val in batch.column(pk_name).to_pylist():
                 if val is not None:
-                    s_val = str(val).strip()
+                    s_val = str(val)
                     if s_val in wanted_set:
                         found_ids.add(s_val)
             if len(found_ids) >= len(wanted_set):

@@ -703,7 +703,9 @@ class MigrationRunner:
                 state=self.state.get_run_state(active_run_id) or RunState.QUARANTINE_REVIEW,
                 error_message="Use the approved Gate 4 plan to resume repair work.",
             )
-        if self.state.unresolved_writes(active_run_id):
+        if self.state.unresolved_writes(active_run_id) or (
+            prior and self.state.disputed_publication(active_run_id)
+        ):
             counts = self.state.count_record_statuses(active_run_id)
             return MigrationResult(
                 run_id=active_run_id,
@@ -2374,7 +2376,7 @@ class MigrationRunner:
             or self.state.incomplete_repairs(active_run_id)
         ):
             final_state = RunState.QUARANTINE_REVIEW
-        elif reconcile_report.passed:
+        elif reconcile_report.passed or reconcile_report.verification_status == "UNAVAILABLE":
             final_state = RunState.COMPLETED
         else:
             final_state = RunState.FAILED
@@ -2396,6 +2398,7 @@ class MigrationRunner:
             active_run_id,
             RunEventType.PARITY_VERIFIED,
             {
+                "verification_status": reconcile_report.verification_status,
                 "passed": bool(reconcile_report.passed and final_state == RunState.COMPLETED),
                 "state": final_state.value,
             },
@@ -2709,6 +2712,8 @@ class MigrationRunner:
         ):
             raise PermissionError("Review Undo history before repair.")
         original = self.state.destinations(run_id)
+        if self.state.disputed_publication(run_id, original):
+            raise PermissionError("Review disputed destination identities before repair.")
         if original and (
             await live_destinations(target, set(original)) != original
             or destination_identities(target, target_catalog, set(original)) != original
@@ -2788,7 +2793,7 @@ class MigrationRunner:
         source_name = str(run_info["source_name"]) if run_info else target_catalog.system_name
         target_name = str(run_info["target_name"]) if run_info else target_catalog.system_name
         if remaining_q == 0 and remaining_b == 0 and not self.state.unresolved_writes(run_id):
-            if reconcile_report.passed:
+            if reconcile_report.passed or reconcile_report.verification_status == "UNAVAILABLE":
                 self.state.upsert_run(
                     run_id=run_id,
                     state=RunState.COMPLETED,
@@ -2799,7 +2804,8 @@ class MigrationRunner:
                 self._emit(
                     run_id,
                     RunEventType.PARITY_VERIFIED,
-                    {"passed": True, "state": RunState.COMPLETED.value},
+                    {"passed": reconcile_report.passed, "state": RunState.COMPLETED.value,
+                     "verification_status": reconcile_report.verification_status},
                 )
                 self._emit(
                     run_id,
@@ -2828,7 +2834,7 @@ def _build_parity_error_detail(reconcile_report: Any) -> dict[str, str]:
     mismatched = [
         f"{er.target_entity} (expected {er.expected_target_rows}, found {er.actual_target_rows})"
         for er in getattr(reconcile_report, "entities", [])
-        if not er.passed
+        if not er.passed and er.actual_target_rows is not None
     ]
     return {
         "code": "PARITY_CHECK_FAILED",

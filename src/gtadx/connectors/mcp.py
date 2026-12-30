@@ -24,7 +24,7 @@ from gtadx.connectors.base import (
     destination_id,
     uncertain_write,
 )
-from gtadx.connectors.identity import fingerprint
+from gtadx.connectors.identity import fingerprint, validate_local_selectors
 from gtadx.schema.arrow_codec import entity_to_arrow_schema, source_records
 from gtadx.schema.ir import (
     EntitySchema,
@@ -34,7 +34,7 @@ from gtadx.schema.ir import (
     SideEffectDescriptor,
 )
 from gtadx.security.ssrf import validate_url
-from gtadx.strict_json import SourceEvidenceError, SourcePage, source_rows, strict_json
+from gtadx.strict_json import SourceEvidenceError, SourcePage, receipt_json, source_rows
 
 _MUTATION_VERBS = frozenset(
     {
@@ -318,6 +318,12 @@ class MCPBridgeConnector:
             )
         return await session.call_tool(tool_name, arguments)
 
+    def can_read_destination(self, entity: str) -> bool:
+        # Never invoke a state-changing tool as a verification fallback.
+        name = self.entity_tool_bindings.get(entity, {}).get("read", entity)
+        tool = self.tool_descriptors.get(name)
+        return tool is not None and tool.risk == MCPRiskLevel.READ_ONLY
+
     async def read_batches(
         self,
         entity: str,
@@ -405,6 +411,8 @@ class MCPBridgeConnector:
         target_id: str,
         patch_fields: dict[str, Any] | None = None,
     ) -> CompensationReceipt:
+        if self._catalog and entity in self._catalog.entities:
+            validate_local_selectors(self._catalog.entities[entity], [target_id])
         request = compensation_request(entity, action, target_id, patch_fields)
         bindings = self.entity_tool_bindings.get(entity, {})
         tool_name = bindings.get("delete" if action == "delete" else "patch")
@@ -432,7 +440,7 @@ class MCPBridgeConnector:
             if block.type != "text":
                 return request
             try:
-                bodies.append(strict_json(block.text))
+                bodies.append(receipt_json(block.text))
             except ValueError:
                 return request
         if bodies and all(body == expected for body in bodies):
@@ -460,7 +468,7 @@ def _extract_tool_json_records(res: mcp_types.CallToolResult) -> list[dict[str, 
     if not text:
         return []
     try:
-        parsed = strict_json(text)
+        parsed = receipt_json(text)
     except ValueError:
         return []
     if isinstance(parsed, list):

@@ -244,6 +244,18 @@ class HITLLedger:
             )
             self._conn.commit()
 
+    def current_verification(self, run_id: str) -> dict[str, Any] | None:
+        """Older reports did not distinguish observations from acknowledgements."""
+        report = self.get_reconciliation_report(run_id)
+        if report and "verification_status" not in report:
+            report.update(passed=False, verification_status="UNAVAILABLE")
+            for entity in report.get("entities", []):
+                entity.update(
+                    passed=False, verification_status="UNAVAILABLE",
+                    actual_target_rows=None, target_numeric_sums={},
+                )
+        return report
+
     def get_reconciliation_report(self, run_id: str) -> dict[str, Any] | None:
         """Keep the migration snapshot intact but withhold it during repair."""
         with self._lock:

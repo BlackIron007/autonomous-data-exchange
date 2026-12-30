@@ -18,7 +18,7 @@ from gtadx.connectors.base import (
     http_create_effect,
     uncertain_write,
 )
-from gtadx.strict_json import strict_json
+from gtadx.strict_json import receipt_json
 
 if TYPE_CHECKING:
     from gtadx.connectors.http_resilience import HTTPWritePolicy
@@ -34,7 +34,7 @@ def receipt_body(response: httpx.Response) -> Any:
     """Parse once, including when OAuth and the dispatcher inspect the same reply."""
     if "gtadx.receipt" not in response.extensions:
         try:
-            body = strict_json(response.content) if response.content else {}
+            body = receipt_json(response.content) if response.content else {}
         except ValueError:
             body = None
         response.extensions["gtadx.receipt"] = body

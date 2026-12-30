@@ -2183,8 +2183,8 @@ class ControlPlaneManager:
                 d.model_dump(mode="json") for d in self.runner.ledger.list_decisions(run_id)
             ],
             "reconciliation": (
-                self.runner.ledger.get_reconciliation_report(run_id)
-                if self.state.reconciliation_current(run_id) else None
+                self.runner.ledger.current_verification(run_id)
+                if not rollback_error and self.state.reconciliation_current(run_id) else None
             ),
         }
         if latest_progress is not None:

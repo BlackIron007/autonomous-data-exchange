@@ -824,7 +824,9 @@ class StateStore:
         """Only release canonical keys corroborated by successful parent publication."""
         with self._lock:
             rows = self.conn.execute(
-                """SELECT k.source_id, k.target_id FROM key_map k
+                """SELECT k.source_id, k.target_id, d.contract FROM key_map k
+                   LEFT JOIN destination_identities d
+                     ON d.run_id=k.run_id AND d.entity=k.target_entity
                    JOIN record_states r ON r.run_id=k.run_id AND r.entity=k.source_entity
                      AND r.source_id=k.source_id AND r.target_id=k.target_id
                    JOIN write_intents i ON i.run_id=k.run_id AND i.source_entity=k.source_entity
@@ -840,7 +842,14 @@ class StateStore:
                           AND i.repair_approval IS NOT NULL AND r.heal_attempt=1))""",
                 (run_id, source_entity, target_entity),
             )
-            return {sid: key for sid, key in rows if sid.strip() and key.strip()}
+            accepts = None
+            published = {}
+            for sid, key, contract in rows:
+                if contract and accepts is None:
+                    accepts = DestinationIdentity.model_validate_json(contract).accepts
+                if sid.strip() and key.strip() and (accepts is None or accepts(key)):
+                    published[sid] = key
+            return published
 
     def published_lineage(
         self, run_id: str, source: str, target: str, keys: dict[str, str],
@@ -1150,8 +1159,8 @@ class StateStore:
         out: list[str] = []
         seen: set[str] = set()
         for r in rows:
-            tid = str(r["tid"] or "").strip()
-            if tid and tid not in seen:
+            tid = str(r["tid"] or "")
+            if tid.strip() and tid not in seen:
                 seen.add(tid)
                 out.append(tid)
         return out
@@ -1623,8 +1632,16 @@ class StateStore:
             ).fetchone()[0]
             if count != sum(map(len, expected.values())):
                 raise RuntimeError("Incomplete atomic settlement")
+            addresses = self.destinations(group.run_id)
+            if any(
+                not self._valid_publication(row, addresses.get(entity))
+                for entity, rows in checked.items() for row in rows
+            ):
+                checked = check_atomic_results(expected, None)
             for entity in expected:
-                checked[entity] = self._append_write_results(group.run_id, entity, checked[entity])
+                checked[entity] = self._append_write_results(
+                    group.run_id, entity, checked[entity], addresses,
+                )
             # A disputed creation discovered in the ledger also holds the entire group.
             if any(r.status == "UNCERTAIN" for rows in checked.values() for r in rows):
                 checked = check_atomic_results(expected, None)
@@ -1856,10 +1873,18 @@ class StateStore:
             raise ValueError("Incomplete patch settlement")
         with self._lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
+            addresses = self.destinations(intent.run_id)
+            identity = addresses.get(intent.target_entity)
+            if identity:
+                verified = verified.copy()
+                for sid, (key, _) in list(verified.items()):
+                    if not identity.accepts(key):
+                        outcomes[sid] = "UNCERTAIN"
+                        del verified[sid]
             last = self._insert_wal_bulk(run_id=intent.run_id, entries=[
                 (WALAction.PATCH_CYCLE_FK, intent.target_entity, key, sid, fields)
                 for sid, (key, fields) in verified.items()
-            ], patch_origin=intent.operation)
+            ], patch_origin=intent.operation, addresses=addresses)
             bindings = {
                 sid: _patch_binding(intent.scope, sid, digests[sid], seq, key, fields)
                 for seq, (sid, (key, fields)) in enumerate(
@@ -1912,17 +1937,19 @@ class StateStore:
                 ((run_id, name, value.model_dump_json()) for name, value in identities.items()),
             )
 
-    def _addresses(self, run_id: str) -> dict[str, str]:
+    def _addresses(self, run_id: str) -> dict[str, DestinationIdentity]:
         try:
-            return {name: value.digest() for name, value in self.destinations(run_id).items()}
+            return self.destinations(run_id)
         except ValueError:
             return {}
 
     @staticmethod
-    def _address_matches(entry: WALEntry, addresses: dict[str, str]) -> bool:
-        digest = addresses.get(entry.target_entity)
-        return bool(digest) and entry.address_binding == fingerprint(
-            digest, entry.run_id, entry.seq_no, entry.action.value, entry.target_entity,
+    def _address_matches(entry: WALEntry, addresses: dict[str, DestinationIdentity]) -> bool:
+        identity = addresses.get(entry.target_entity)
+        if not identity or not identity.resource or identity.entity != entry.target_entity:
+            return False
+        return identity.accepts(entry.target_id) and entry.address_binding == fingerprint(
+            identity.binding, entry.run_id, entry.seq_no, entry.action.value, entry.target_entity,
             entry.target_id, entry.source_id, entry.patch_fields,
         )
 
@@ -1947,7 +1974,7 @@ class StateStore:
             ).fetchone() is not None
 
     @staticmethod
-    def _valid_undo(row: sqlite3.Row, addresses: dict[str, str]) -> bool:
+    def _valid_undo(row: sqlite3.Row, addresses: dict[str, DestinationIdentity]) -> bool:
         entry = StateStore._wal_entry(row)
         evidence = row["undo_evidence"]
         return (
@@ -1970,12 +1997,14 @@ class StateStore:
                     yield self._wal_entry(row)
 
     def undo_blocker(
-        self, run_id: str, *, addresses: dict[str, str] | None = None,
+        self, run_id: str, *, addresses: dict[str, DestinationIdentity] | None = None,
     ) -> dict[str, str] | None:
         """Never promote an old checkpoint or release an interrupted dispatch."""
         with self._lock:
             if addresses is None:
                 addresses = self._addresses(run_id)
+                if self.disputed_publication(run_id, addresses):
+                    return self.identity_blocker()
             rows = self.conn.execute(
                 """SELECT * FROM wal_entries WHERE run_id=? AND
                    (status!='APPLIED' OR undo_evidence IS NOT NULL OR undo_binding IS NOT NULL)""",
@@ -1995,6 +2024,24 @@ class StateStore:
                     "technical_detail": "Missing, inconsistent or uncertain Undo evidence.",
                 }
         return None
+
+    def disputed_publication(
+        self, run_id: str, addresses: dict[str, DestinationIdentity] | None = None,
+    ) -> bool:
+        """Detect invalid values retained by older writers without rewriting audit history."""
+        with self._lock:
+            if addresses is None:
+                addresses = self._addresses(run_id)
+            if not addresses:
+                return False
+            return any(
+                entity in addresses and not addresses[entity].accepts(key)
+                for entity, key in self.conn.execute(
+                    """SELECT target_entity,target_id FROM wal_entries
+                       WHERE run_id=? AND status='APPLIED' AND target_id!=''
+                       AND action!='UNRESOLVED'""", (run_id,),
+                )
+            )
 
     def rollback_preflight(self, run_id: str) -> tuple[list[WALEntry], dict[str, str] | None]:
         """Read both ledgers from one snapshot, including runs with no compensation log."""
@@ -2065,11 +2112,28 @@ class StateStore:
         with self._lock, self.conn:
             return self._append_write_results(run_id, entity, results)
 
+    @staticmethod
+    def _valid_publication(
+        row: WriteOperationResult, identity: DestinationIdentity | None,
+    ) -> bool:
+        # Preserve a bodyless fulfilment as UNKNOWN. It cannot publish a key.
+        return (
+            row.status != "SUCCEEDED" or row.target_id is None
+            or identity is None or identity.accepts(row.target_id)
+        )
+
     def _append_write_results(
-        self, run_id: str, entity: str, results: list[WriteOperationResult]
+        self, run_id: str, entity: str, results: list[WriteOperationResult],
+        addresses: dict[str, DestinationIdentity] | None = None,
     ) -> list[WriteOperationResult]:
+        if addresses is None:
+            addresses = self.destinations(run_id)
+        identity = addresses.get(entity)
         # Copies and assignments can bypass model validation after dispatch.
-        results = [r.classify() for r in results]
+        results = [
+            r if self._valid_publication(r.classify(), identity) else uncertain_write(r.source_id)
+            for r in results
+        ]
         entries = [
             (WALAction.from_write(r), entity, r.target_id or "", r.source_id, None)
             for r in results
@@ -2077,7 +2141,7 @@ class StateStore:
         ]
         ids = {tid for _, _, tid, _, _ in entries if tid}
         disputed: set[str] = set()
-        self._insert_wal_bulk(run_id=run_id, entries=entries)
+        self._insert_wal_bulk(run_id=run_id, entries=entries, addresses=addresses)
         for chunk in batched(ids, 900):
             marks = ",".join("(?)" for _ in chunk)
             rows = self.conn.execute(
@@ -2182,6 +2246,7 @@ class StateStore:
         run_id: str,
         entries: list[tuple[WALAction, str, str, str, dict[str, Any] | None]],
         patch_origin: str | None = None,
+        addresses: dict[str, DestinationIdentity] | None = None,
     ) -> int:
         """Append within the caller's transaction."""
         if not entries:
@@ -2192,7 +2257,8 @@ class StateStore:
                 (run_id,),
             ).fetchone()
             base_seq = int(row["max_seq"])
-            addresses = self._addresses(run_id)
+            if addresses is None:
+                addresses = self._addresses(run_id)
             rows_to_insert = [
                 (
                     run_id,
@@ -2204,9 +2270,9 @@ class StateStore:
                     json.dumps(patch_fields or {}, default=str),
                     patch_origin,
                     fingerprint(
-                        addresses[tgt_entity], run_id, base_seq + idx, action.value,
+                        addresses[tgt_entity].binding, run_id, base_seq + idx, action.value,
                         tgt_entity, str(tgt_id), str(src_id), patch_fields or {},
-                    ) if tgt_entity in addresses else None,
+                    ) if tgt_entity in addresses and addresses[tgt_entity].resource else None,
                 )
                 for idx, (action, tgt_entity, tgt_id, src_id, patch_fields) in enumerate(
                     entries, start=1

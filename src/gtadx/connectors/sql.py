@@ -36,6 +36,7 @@ from gtadx.schema.ir import (
     ForeignKeyEdge,
     SchemaCatalog,
     SideEffectDescriptor,
+    identity_converter,
 )
 from gtadx.security.ssrf import normalize_sql_uri
 
@@ -498,9 +499,12 @@ class SQLConnector:
                 return unsupported
             ids = {r.target_id for r in requests}
             if isinstance(key.type, sa.Integer):
-                if any(not re.fullmatch(r"0|-?[1-9][0-9]*", tid) for tid in ids):
+                field = FieldSchema(name=key.name, field_type=FieldType.INT64)
+                convert = identity_converter(field, field)
+                assert convert is not None
+                values = [convert(tid) for tid in ids]
+                if None in values:
                     return unsupported
-                values = [int(tid) for tid in ids]
             elif isinstance(key.type, sa.String):
                 values = list(ids)
             else:
@@ -578,47 +582,40 @@ class SQLConnector:
         )
         return result if target_ids is not None else result.receipts[0]
 
-    async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int:
+    async def verify_records_exist(self, entity: str, target_ids: list[str]) -> int | None:
         """Count verified destination rows for this run's target_ids via parameterized SQL IN."""
         clean_ids = list(
-            dict.fromkeys(str(i).strip() for i in target_ids if i is not None and str(i).strip())
+            dict.fromkeys(str(i) for i in target_ids if i is not None and str(i).strip())
         )
         if not clean_ids:
             return 0
         catalog = self._catalog or await self.discover_schema()
         ent_schema = catalog.entities.get(entity)
 
-        def _count_chunks() -> int:
+        def _count_chunks() -> int | None:
             metadata = MetaData()
             table = Table(entity, metadata, autoload_with=self._engine)
             pk_cols = [c.name for c in table.primary_key.columns]
-            pk_col = pk_cols[0] if pk_cols else (ent_schema.primary_key if ent_schema else "id")
-            if pk_col not in table.c:
-                return 0
-            pk_field = ent_schema.get_field(pk_col) if ent_schema is not None else None
-            is_int_pk = pk_field is not None and pk_field.field_type == FieldType.INT64
-            typed_ids: list[Any] = []
-            for raw_id in clean_ids:
-                if is_int_pk:
-                    try:
-                        typed_ids.append(int(raw_id))
-                        continue
-                    except ValueError:
-                        pass
-                typed_ids.append(raw_id)
-
-            total = 0
+            if (
+                len(pk_cols) != 1 or not ent_schema
+                or not ent_schema.scalar_id_represents(pk_cols[0])
+            ):
+                return None
+            key = table.c[pk_cols[0]]
+            field = ent_schema.get_field(key.name)
+            convert = identity_converter(field, field)
+            if not convert:
+                return None
+            typed_ids = [convert(tid) for tid in clean_ids]
+            if None in typed_ids:
+                return None
+            found = set()
             with self._engine.connect() as conn:
                 for start in range(0, len(typed_ids), 500):
                     chunk = typed_ids[start : start + 500]
-                    stmt = (
-                        sa.select(sa.func.count())
-                        .select_from(table)
-                        .where(table.c[pk_col].in_(chunk))
-                    )
-                    cnt = conn.execute(stmt).scalar()
-                    total += int(cnt or 0)
-            return total
+                    found.update(str(v) for v in conn.scalars(sa.select(key).where(key.in_(chunk))))
+            # A permissive database collation may have selected a different spelling.
+            return len(found.intersection(clean_ids))
 
         return await asyncio.to_thread(_count_chunks)
 
