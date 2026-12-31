@@ -27,6 +27,7 @@ import {
   EntitySchema,
   FieldMappingProposal,
   FieldSchema,
+  FinancialControl,
   InScopeFkLink,
   MappingKind,
   MappingPreviewResponse,
@@ -38,7 +39,26 @@ import {
   StaleArtifactHashError,
   StudioTransport,
 } from "@/types/studio";
+import { FinancialControls } from "./FinancialControls";
 import { FooterErrorBanner, splitErrorMessage } from "./FooterErrorBanner";
+
+function financialBindings(mapping: CompiledMappingProposal["mapping_spec"]) {
+  return JSON.stringify(mapping.entities.flatMap(entity => {
+    const field = (name?: string | null) => {
+      if (!name) return null;
+      const rule = entity.field_mappings.find(item => item.target_field === name);
+      if (!rule) return null;
+      return [
+        name, rule.source_fields?.length ? rule.source_fields : [rule.source_field],
+        rule.mapping_kind ?? "direct", Object.entries(rule.picklist_map ?? {}).sort(),
+      ];
+    };
+    return (entity.financial_controls ?? []).map(check => [
+      entity.source_entity, entity.target_entity, field(check.amount_field),
+      check.precision, check.scale, field(check.currency_field), check.fixed_currency ?? null,
+    ]);
+  }));
+}
 
 interface Step2MatchFieldsProps {
   transport: StudioTransport;
@@ -168,6 +188,8 @@ export function Step2MatchFields({
   const activeEntitySpec = initialMappingSpec.entities[selectedIdx] ?? initialMappingSpec.entities[0];
   const activeSourceName = activeEntitySpec?.source_entity ?? "";
   const activeTargetName = activeEntitySpec?.target_entity ?? "";
+  const [checks, setChecks] = useState<Record<string, FinancialControl[]>>({});
+  const activeChecks = checks[activeSourceName] ?? activeEntitySpec?.financial_controls;
 
   const activeHistory = historyByEntity[activeSourceName] ?? { stack: [[]], index: 0 };
   const activeMappings = activeHistory.stack[activeHistory.index] ?? [];
@@ -370,17 +392,20 @@ export function Step2MatchFields({
         return {
           ...em,
           field_mappings: currentFields,
+          ...(checks[em.source_entity] && { financial_controls: checks[em.source_entity] }),
         };
       }),
     };
-  }, [initialMappingSpec.entities, historyByEntity]);
+  }, [initialMappingSpec.entities, historyByEntity, checks]);
 
   const mappingSignature = useMemo(
     () =>
       JSON.stringify(
         activeMappings.map((m) => [
           m.target_field,
+          m.source_field,
           m.source_fields,
+          m.picklist_map,
           m.mapping_kind,
           m.constant_value,
           m.transform_sql,
@@ -394,7 +419,7 @@ export function Step2MatchFields({
   const runPreview = useCallback(
     async (forceRefresh = false) => {
       if (!activeSourceName || !activeTargetName) return;
-      const cacheKey = `${sourceConnId}::${targetConnId}::${activeSourceName}::${activeTargetName}::${maskPii}::${mappingSignature}`;
+      const cacheKey = `${sourceConnId}::${targetConnId}::${activeSourceName}::${activeTargetName}::${maskPii}::${mappingSignature}::${JSON.stringify(activeChecks)}`;
       if (!forceRefresh) {
         const cached = previewCacheRef.current.get(cacheKey);
         if (cached) {
@@ -411,6 +436,7 @@ export function Step2MatchFields({
           target_conn_id: targetConnId,
           entity_mapping: {
             ...activeEntitySpec,
+            financial_controls: activeChecks,
             field_mappings: activeMappings,
           },
           redact_pii: maskPii,
@@ -432,6 +458,7 @@ export function Step2MatchFields({
       activeSourceName,
       activeTargetName,
       activeEntitySpec,
+      activeChecks,
       activeMappings,
       maskPii,
       mappingSignature,
@@ -532,7 +559,21 @@ export function Step2MatchFields({
     setAdvanceError(null);
     try {
       const updatedSpec = buildCurrentMappingSpec();
-      await transport.updateMapping("studio-active-map", {
+      for (const entity of updatedSpec.entities) {
+        const mapped = new Set(entity.field_mappings.map(field => field.target_field));
+        for (const check of entity.financial_controls ?? []) {
+          if (!mapped.has(check.amount_field) || !Number.isInteger(check.precision) ||
+            !Number.isInteger(check.scale) || check.precision < 1 || check.precision > 38 ||
+            check.scale < 0 || check.scale > check.precision ||
+            (check.fixed_currency != null ? !/^[A-Z]{3}$/.test(check.fixed_currency) :
+              !mapped.has(check.currency_field ?? "") || check.currency_field === check.amount_field)) {
+            throw new Error(`Complete the financial checks for ${entity.source_entity}. Choose mapped fields, precision from 1 to 38 and scale from 0 to precision.`);
+          }
+        }
+      }
+      const financialReview = [...initialMappingSpec.entities, ...updatedSpec.entities]
+        .some(entity => entity.financial_controls?.length);
+      const saved = await transport.updateMapping("studio-active-map", {
         mapping: updatedSpec,
         run_id: runId || null,
       });
@@ -541,6 +582,15 @@ export function Step2MatchFields({
       // Always fetch the latest server artifact hash immediately prior to /approve
       const latestGate1 = await transport.getGateArtifact(runId, "schema_approval");
       if (continueTokenRef.current !== token) return;
+      if (financialReview) {
+        const reviewed = financialBindings(updatedSpec);
+        const pending = latestGate1.payload.mapping as CompiledMappingProposal["mapping_spec"] | undefined;
+        if (!saved.gate1_artifact_hash || saved.gate1_artifact_hash !== latestGate1.artifact_hash ||
+          !pending || financialBindings(saved.mapping) !== reviewed ||
+          financialBindings(pending) !== reviewed) {
+          throw new Error("The saved financial mapping changed. Review the mapping before approval.");
+        }
+      }
       try {
         await transport.approveGate(runId, {
           gate: "schema_approval",
@@ -548,7 +598,7 @@ export function Step2MatchFields({
           expected_artifact_hash: latestGate1.artifact_hash,
         });
       } catch (err) {
-        if (err instanceof StaleArtifactHashError) {
+        if (err instanceof StaleArtifactHashError && !financialReview) {
           const refreshed = await transport.getGateArtifact(runId, "schema_approval");
           await transport.approveGate(runId, {
             gate: "schema_approval",
@@ -1281,6 +1331,12 @@ export function Step2MatchFields({
         {/* TAB 1: Match Fields */}
         {activeTab === "match" && (
           <div className="space-y-4">
+            <FinancialControls
+              key={activeSourceName}
+              controls={activeChecks ?? []}
+              fields={[...new Set(activeMappings.map(m => m.target_field).filter(Boolean))]}
+              onChange={next => setChecks(prev => ({ ...prev, [activeSourceName]: next }))}
+            />
             {/* Compact Column Toolbar */}
             <div
               data-testid="column-toolbar"

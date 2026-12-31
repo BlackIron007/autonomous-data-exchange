@@ -26,7 +26,7 @@ from pydantic import BaseModel
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import WriteOperationResult
 from gtadx.engine.duckdb_config import open_duckdb
-from gtadx.schema.arrow_codec import source_identities, source_scalar
+from gtadx.schema.arrow_codec import exact_text, source_identities, source_scalar
 from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
@@ -35,6 +35,7 @@ from gtadx.schema.ir import (
     SchemaCatalog,
     SideEffectDescriptor,
 )
+from gtadx.strict_json import exact_fields
 
 _EXCEL_ERRORS = {
     "#N/A",
@@ -305,6 +306,7 @@ class FileUploadConnector:
         self._db_path = self._staging_dir / "staging.duckdb"
         self._table_map: dict[str, str] = {}
         self._invalid: dict[str, dict[str, str]] = {}
+        self._lexical: dict[str, dict[str, str]] = {}
         self._lock = threading.RLock()
         self._diagnostics: dict[str, Any] = {
             "filename": filename,
@@ -386,6 +388,7 @@ class FileUploadConnector:
             )
 
         masks = self._invalid[entity_name] = {}
+        lexical = self._lexical[entity_name] = {}
         for i, h in enumerate(headers):
             ft = field_types[i]
             coerced = _coerce_column(col_values[i], ft)
@@ -398,8 +401,7 @@ class FileUploadConnector:
                 coerced = _coerce_column(col_values[i], FieldType.STRING)
 
             arrays[h] = pa.array(coerced, type=_arrow_type(ft))
-            # Discovery precedes mapping. Retain only a bit for cells whose
-            # original representation is not recoverable from the typed column.
+            # Keep the identity loss mask independent from financial reads.
             invalid = []
             for row, value in zip(raw_rows, coerced, strict=True):
                 raw = row[i] if i < len(row) else None
@@ -412,6 +414,20 @@ class FileUploadConnector:
                     raise ValueError("Reserved upload metadata column")
                 masks[h] = marker
                 arrays[marker] = pa.array(invalid)
+                # Numeric inference can lose the exact text in a mixed column.
+                # Only original text and integers can supply that evidence.
+                if ft != FieldType.STRING and any(
+                    lost and type(row[i]) in (str, int)
+                    for lost, row in zip(invalid, raw_rows, strict=True)
+                ):
+                    hidden = f"__gtadx_lexical_{i}"
+                    if hidden in {name.lower() for name in headers}:
+                        raise ValueError("Reserved upload metadata column")
+                    lexical[h] = hidden
+                    arrays[hidden] = pa.array([
+                        exact_text(row[i]) if value is not None else None
+                        for row, value in zip(raw_rows, col_values[i], strict=True)
+                    ], type=pa.string())
             nullable = any(v is None for v in coerced)
             is_pk = h == pk_name
             fields.append(
@@ -979,6 +995,7 @@ class FileUploadConnector:
             pk_name = "__row_id"
 
         cast_exprs: list[str] = []
+        lexical = self._lexical[entity_name] = {}
         fields: list[FieldSchema] = []
         if needs_synthetic_pk:
             cast_exprs.append('CAST(ROW_NUMBER() OVER () AS BIGINT) AS "__row_id"')
@@ -995,6 +1012,14 @@ class FileUploadConnector:
         for i, (c, ft) in enumerate(zip(cols, field_types, strict=True)):
             cq = _q(c)
             dtype = (orig_types or {}).get(c, "VARCHAR")
+            if dtype == "VARCHAR" and ft in (FieldType.FLOAT64, FieldType.INT64):
+                # Discovery precedes mapping. A later exact read must still have
+                # the original CSV spelling, including excess decimal places.
+                hidden = f"__gtadx_lexical_{i}"
+                if hidden in {col.lower() for col in cols}:
+                    raise ValueError("Reserved upload metadata column")
+                lexical[c] = hidden
+                cast_exprs.append(f"{cq} AS {_q(hidden)}")
             if c in masks:
                 marker = _q(masks[c])
                 if ft == FieldType.INT64:
@@ -1142,12 +1167,16 @@ class FileUploadConnector:
             raise ValueError(f"Unknown watermark column {wm_col!r} for entity {entity!r}")
         proj_cols = [c for c in columns if c in valid_fields] if columns else []
         selected = proj_cols or [f.name for f in self._catalog.entities[entity].fields]
-        identities = source_identities.get() or ()
+        exact = exact_fields.get()
+        identities = set(source_identities.get() or ()) | exact
+        lexical = self._lexical.get(entity, {})
         masks = {
-            k: v for k, v in self._invalid[entity].items() if k in identities and k in selected
+            k: v for k, v in self._invalid[entity].items()
+            if k in identities and k in selected and not (k in exact and k in lexical)
         }
         select_expr = ", ".join(
-            f'"{c.replace(chr(34), chr(34) * 2)}"' for c in [*selected, *masks.values()]
+            (f'"{lexical[c]}" AS ' if c in exact and c in lexical else "")
+            + f'"{c.replace(chr(34), chr(34) * 2)}"' for c in [*selected, *masks.values()]
         )
         cap = max(1, int(max_rows)) if max_rows is not None else None
         yielded = 0

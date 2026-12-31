@@ -17,6 +17,7 @@ from gtadx.schema.ir import (
     EntitySchema,
     FieldSchema,
     FieldType,
+    FinancialControl,
     ForeignKeyEdge,
     MappingSpec,
     SideEffectDescriptor,
@@ -258,6 +259,7 @@ class EntityDetailResponse(BaseModel):
 
 
 class CompileMappingRequest(BaseModel):
+    financial_controls: list[FinancialControl] = Field(default_factory=list)
     source_conn_id: str
     source_entity: str
     target_conn_id: str
@@ -266,6 +268,7 @@ class CompileMappingRequest(BaseModel):
 
 
 class BatchCompilePair(BaseModel):
+    financial_controls: list[FinancialControl] = Field(default_factory=list)
     source_entity: str
     target_entity: str
 

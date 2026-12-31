@@ -107,6 +107,7 @@ from gtadx.engine.certificate import AuditCertificate, AuditCertificateGenerator
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.events import EventBus, RunEvent, RunEventType
 from gtadx.engine.field_binding import Fields, bind_catalog, bind_entity, bind_mapping
+from gtadx.engine.financial import prepare_columns
 from gtadx.engine.runner import (
     MigrationResult,
     MigrationRunner,
@@ -155,6 +156,7 @@ from gtadx.schema.ai_mapper import (
     resolve_dedup_config,
     validate_safe_scalar_sql,
 )
+from gtadx.schema.arrow_codec import exact_text
 from gtadx.schema.ddl_export import generate_target_field_snippets
 from gtadx.schema.fk_forensics import ProposedForeignKeyEdge, RelationshipForensicsAnalyzer
 from gtadx.schema.ir import (
@@ -163,6 +165,7 @@ from gtadx.schema.ir import (
     FieldMapping,
     FieldSchema,
     FieldType,
+    FinancialControl,
     ForeignKeyEdge,
     MappingSpec,
     SchemaCatalog,
@@ -183,6 +186,7 @@ from gtadx.security.ssrf import (
     validate_url,
     validate_url_async,
 )
+from gtadx.strict_json import exact_scope
 
 _SQL_SCHEMES = ("sqlite", "postgresql", "postgres", "mysql", "mariadb", "mssql", "oracle")
 
@@ -1580,6 +1584,18 @@ class ControlPlaneManager:
                     )
                 )
 
+    @staticmethod
+    def _apply_financial_controls(
+        spec: MappingSpec, controls: list[FinancialControl],
+        source: EntitySchema, target: EntitySchema,
+    ) -> None:
+        if not controls:
+            return
+        if len(spec.entities) != 1:
+            raise ValueError("Financial controls require one compiled mapping per pair")
+        em = spec.entities[0].model_copy(update={"financial_controls": controls})
+        spec.entities[0] = bind_entity(em, Fields(source), Fields(target))
+
     async def compile_mapping(
         self, req: CompileMappingRequest, *, session_id: str = "default"
     ) -> CompiledMappingProposal:
@@ -1606,7 +1622,10 @@ class ControlPlaneManager:
             protocol="ir",
             entities={tgt_ent.name: tgt_ent},
         )
-        samples = {req.source_entity: req.sample_rows} if req.sample_rows else {}
+        samples = (
+            {req.source_entity: req.sample_rows}
+            if req.sample_rows and not req.financial_controls else {}
+        )
         compiled = await self.compiler.compile_mapping(
             source_catalog=src_sub,
             target_catalog=tgt_sub,
@@ -1617,6 +1636,9 @@ class ControlPlaneManager:
             target_conn_id=req.target_conn_id,
             src_ent=src_ent,
             tgt_ent=tgt_ent,
+        )
+        self._apply_financial_controls(
+            compiled.mapping_spec, req.financial_controls, src_ent, tgt_ent,
         )
         return compiled
 
@@ -1668,7 +1690,7 @@ class ControlPlaneManager:
                     samples = (
                         {source_entity: req.sample_rows_by_entity[source_entity][:3]}
                         if source_entity in req.sample_rows_by_entity
-                        else {}
+                        and not req.pairs[pair_idx].financial_controls else {}
                     )
                     compiled = await self.compiler.compile_mapping(
                         source_catalog=SchemaCatalog(
@@ -1689,6 +1711,10 @@ class ControlPlaneManager:
                         target_conn_id=req.target_conn_id,
                         src_ent=src_ent,
                         tgt_ent=tgt_ent,
+                    )
+                    self._apply_financial_controls(
+                        compiled.mapping_spec, req.pairs[pair_idx].financial_controls,
+                        src_ent, tgt_ent,
                     )
                     return pair_idx, compiled, None
                 except CredentialExpiredError:
@@ -2087,6 +2113,21 @@ class ControlPlaneManager:
         if self.state.get_run_state(run_id) is None:
             raise KeyError(f"Unknown run_id={run_id!r}")
         records = self.state.list_record_states(run_id)
+        gate = self.runner.ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)
+        # A missing policy must never make a protected record visible.
+        legacy = set()
+        if gate and compute_artifact_hash(gate["payload"]) == gate["artifact_hash"] and (
+            self.runner.ledger.has_valid_approval(
+                run_id=run_id, gate=GateName.SCHEMA_APPROVAL, expected_hash=gate["artifact_hash"],
+            )
+        ):
+            legacy = {
+                em["source_entity"] for em in gate["payload"].get("mapping", {}).get("entities", [])
+                if not em.get("financial_controls")
+            }
+        for record in records:
+            if record["entity"] not in legacy:
+                record.pop("payload_json", None)
         quarantined = [
             {
                 **r,
@@ -2596,6 +2637,20 @@ class ControlPlaneManager:
         sid = self._touch_session(session_id)
         if req.run_id:
             self._assert_run_access(req.run_id, sid)
+        cfg = self._run_configs.get(req.run_id) if req.run_id else None
+        if cfg and any(
+            m.financial_controls for spec in (req.mapping, cfg["mapping"]) for m in spec.entities
+        ):
+            if self.state.get_run_state(req.run_id) != RunState.AWAITING_SCHEMA_APPROVAL or (
+                self.runner.ledger.get_latest_decision(req.run_id, GateName.SCHEMA_APPROVAL)
+            ):
+                raise ValueError("Financial mappings are frozen after schema review")
+            for em in req.mapping.entities:
+                old = cfg["mapping"].by_source(em.source_entity)
+                if old and old.financial_controls and (
+                    "financial_controls" not in em.model_fields_set
+                ):
+                    raise ValueError("Include the financial controls or explicitly clear them")
         for em in req.mapping.entities:
             src_ent = await self._resolve_source_entity_for_mapping(
                 mapping_id=mapping_id,
@@ -2603,7 +2658,12 @@ class ControlPlaneManager:
                 source_entity_name=em.source_entity,
                 session_id=sid,
             )
-            bound = bind_entity(em, Fields(src_ent)) if src_ent is not None else em
+            target = None
+            if cfg and em.financial_controls:
+                target = Fields(await self.get_entity_detail(
+                    cfg["target_conn_id"], em.target_entity, session_id=sid,
+                ))
+            bound = bind_entity(em, Fields(src_ent), target) if src_ent is not None else em
             seen_targets: set[str] = set()
             for fm in bound.field_mappings:
                 if fm.target_field in seen_targets:
@@ -2673,7 +2733,8 @@ class ControlPlaneManager:
 
         cache_key = (sid, req.source_conn_id, req.entity_mapping.source_entity)
         rows: list[dict[str, Any]]
-        cached_entry = self._preview_sample_cache.get(cache_key)
+        exact = bound.financial_inputs
+        cached_entry = None if exact else self._preview_sample_cache.get(cache_key)
         if req.sample_rows:
             rows = [dict(r) for r in req.sample_rows[:limit]]
         elif (
@@ -2683,7 +2744,7 @@ class ControlPlaneManager:
             and (cached_entry[0].num_rows >= limit or cached_entry[0].num_rows == 0 or limit <= 10)
         ):
             rows = cached_entry[0].to_pylist()[:limit]
-        elif req.source_conn_id in self._file_connectors:
+        elif not exact and req.source_conn_id in self._file_connectors:
             rows = await asyncio.to_thread(
                 self._file_connectors[req.source_conn_id].sample_rows,
                 req.entity_mapping.source_entity,
@@ -2702,22 +2763,25 @@ class ControlPlaneManager:
             )
             src_conn = self.build_connector(req.source_conn_id)
             rows = []
-            with use_ssrf_resolver(self._resolver):
+            with use_ssrf_resolver(self._resolver), exact_scope(exact):
                 async for batch in src_conn.read_batches(
                     req.entity_mapping.source_entity,
                     batch_size=limit,
                     max_rows=limit,
                     columns=fetch_cols,
                 ):
+                    if exact:
+                        batch = prepare_columns(batch, exact)
                     rows.extend(batch.to_pylist())
                     if len(rows) >= limit:
                         rows = rows[:limit]
                         break
-            tbl = pa.Table.from_pylist(rows) if rows else pa.table({})
-            self._preview_sample_cache[cache_key] = (
-                tbl,
-                frozenset(fetch_cols),
-            )
+            if not exact:
+                tbl = pa.Table.from_pylist(rows) if rows else pa.table({})
+                self._preview_sample_cache[cache_key] = (
+                    tbl,
+                    frozenset(fetch_cols),
+                )
 
         if not rows:
             return MappingPreviewResponse(rows=[], warning_count=0, error_count=0)
@@ -2726,7 +2790,10 @@ class ControlPlaneManager:
         copied_rows = [dict(r) for r in rows[:limit]]
         for fld in src_ent.fields:
             for r in copied_rows:
-                r.setdefault(fld.name, fld.default)
+                if fld.name in exact:
+                    r[fld.name] = exact_text(r.get(fld.name))
+                else:
+                    r.setdefault(fld.name, fld.default)
 
         src_table = pa.Table.from_pylist(copied_rows)
         xray = await asyncio.to_thread(
@@ -3074,7 +3141,7 @@ class ControlPlaneManager:
 
                     raw_tbl = pad_missing_source_fields(raw_tbl, src_schema)
                     loc_raw[src_name] = raw_tbl.num_rows
-                    protected = set(identities[src_name].names)
+                    protected = set(identities[src_name].names) | em.financial_inputs
                     raw_tbl = raw_tbl.filter(raw_tbl[ISSUE].is_null()).drop([ISSUE])
                     if tgt_schema is not None:
                         raw_tbl, ent_clean = standardize_table_for_mapping(
@@ -3684,6 +3751,9 @@ class ControlPlaneManager:
             if fm is None:
                 continue
 
+            if fix.field in em.financial_fields:
+                raise ValueError("Review financial field changes in the approved mapping")
+
             if fix.action == "unmap_field":
                 em.field_mappings = [m for m in em.field_mappings if m.target_field != fix.field]
                 continue
@@ -3820,6 +3890,7 @@ class ControlPlaneManager:
                         self._require_checked_stage(scon, idx, r_em.source_entity)
                         src_sch = source_catalog.entities[r_em.source_entity]
                         protected = set(identities[r_em.source_entity].names)
+                        protected.update(r_em.financial_inputs)
                         tgt_sch = target_catalog.entities.get(r_em.target_entity)
                         raw_tbl = pad_missing_source_fields(
                             scon.sql(

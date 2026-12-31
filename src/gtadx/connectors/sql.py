@@ -39,6 +39,7 @@ from gtadx.schema.ir import (
     identity_converter,
 )
 from gtadx.security.ssrf import normalize_sql_uri
+from gtadx.strict_json import exact_fields
 
 
 def _sa_type_to_field_type(col_type: Any) -> FieldType:
@@ -285,6 +286,13 @@ class SQLConnector:
                 sel = sa.select(table)
         else:
             sel = sa.select(table)
+        if exact := exact_fields.get():
+            # Inspect native driver values before a Numeric result processor can
+            # turn an imprecise binary float into a rounded Decimal.
+            sel = sa.select(*(
+                sa.type_coerce(table.c[name], sa.types.NullType()).label(name)
+                if name in exact else table.c[name] for name in arrow_schema.names
+            ))
         stmt = sel.limit(cap) if cap is not None else sel
         with self._engine.connect() as conn:
             result = conn.execute(stmt)

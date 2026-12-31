@@ -532,6 +532,29 @@ export interface UpdateMappingResponse {
   gate1_artifact_hash: string | null;
 }
 
+export interface FinancialControl {
+  amount_field: string;
+  precision: number;
+  scale: number;
+  currency_field?: string | null;
+  fixed_currency?: string | null;
+}
+
+export interface FinancialCheck extends FinancialControl {
+  verification_status: "VERIFIED" | "FAILED" | "UNAVAILABLE";
+  expected_count: number;
+  observed_count: number | null;
+  mismatch_count: number | null;
+  reasons: string[];
+  buckets: Array<{
+    currency: string;
+    expected_sum: string;
+    expected_count: number;
+    observed_sum: string | null;
+    observed_count: number | null;
+  }>;
+}
+
 export interface CompiledMappingProposal {
   mapping_spec: {
     entities: Array<{
@@ -541,6 +564,7 @@ export interface CompiledMappingProposal {
       match_keys: string[];
       fuzzy_match_fields: string[];
       numeric_reconcile_fields: string[];
+      financial_controls?: FinancialControl[];
       business_rules?: Array<Record<string, unknown>>;
     }>;
   };
@@ -550,6 +574,7 @@ export interface CompiledMappingProposal {
 }
 
 export interface CompileBatchPair {
+  financial_controls?: FinancialControl[];
   source_entity: string;
   target_entity: string;
 }
@@ -771,6 +796,7 @@ export interface RunSummary {
       actual_target_rows: number | null;
       execution_status?: "COMPLETE" | "HELD" | "INCOMPLETE" | null;
       verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
+      financial_checks?: FinancialCheck[];
       orphaned_fk_count: number;
       passed: boolean;
     }>;
@@ -831,11 +857,9 @@ export interface StudioTransport {
     params: { search?: string; limit?: number; offset?: number; writableOnly?: boolean }
   ): Promise<PaginatedEntitiesResponse>;
   getEntityDetail(connId: string, entityName: string): Promise<EntitySchema>;
-  compileMapping(input: {
+  compileMapping(input: CompileBatchPair & {
     source_conn_id: string;
-    source_entity: string;
     target_conn_id: string;
-    target_entity: string;
   }): Promise<CompiledMappingProposal>;
   compileBatch?(input: CompileBatchRequest): Promise<CompileBatchResponse>;
   createRun(input: CreateRunInput): Promise<MigrationResult>;

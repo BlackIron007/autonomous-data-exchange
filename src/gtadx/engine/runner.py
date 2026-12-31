@@ -40,7 +40,7 @@ from gtadx.connectors.identity import (
     destination_identities,
     live_destinations,
 )
-from gtadx.engine import execution
+from gtadx.engine import execution, financial
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
@@ -115,7 +115,7 @@ from gtadx.schema.ir import (
     identity_converter,
 )
 from gtadx.security.redactor import redact_text
-from gtadx.strict_json import SourceEvidenceError
+from gtadx.strict_json import SourceEvidenceError, exact_scope
 
 
 class MigrationResult(BaseModel):
@@ -396,11 +396,22 @@ def build_run_failure_detail(exc: Exception) -> dict[str, str]:
     }
 
 
-def redact_proposals_for_ui(proposals: list[MergeProposal]) -> list[dict[str, Any]]:
+def redact_proposals_for_ui(
+    proposals: list[MergeProposal], financial_sources: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
     """Serialize MergeProposals with capped redacted samples and cluster totals."""
     out: list[dict[str, Any]] = []
     for p in proposals:
         d = p.model_dump(mode="json")
+        if p.entity in financial_sources:
+            # Keep the decision bound to its samples without publishing the
+            # discarded rows or a label derived from a protected field.
+            d.update(
+                sample_digest=compute_artifact_hash(d),
+                before_records=None, golden_record=None, blocking_key="",
+                display_label=f"Record {p.golden_source_id}",
+                reason=f"{p.reason}. Review amounts and currencies at the source.",
+            )
         if d.get("before_records"):
             d["before_records"] = [_mask_pii_fields(r) for r in d["before_records"][:5]]
         if d.get("golden_record"):
@@ -481,7 +492,10 @@ def build_hygiene_gate_artifact(
             em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
         },
         "entity_warnings": list(entity_warnings or []),
-        "proposals": redact_proposals_for_ui(proposals),
+        "proposals": redact_proposals_for_ui(
+            proposals,
+            frozenset(em.source_entity for em in mapping.entities if em.financial_controls),
+        ),
     }
 
 
@@ -868,11 +882,20 @@ class MigrationRunner:
             match_keys=("source_entities", "target_entities"),
         )
 
+        configured = any(em.financial_controls for em in mapping.entities)
+        if configured:
+            bind_mapping(mapping, source_catalog, target_catalog)
         schema_artifact = build_schema_gate_artifact(source_catalog, target_catalog, mapping, plan)
-        if resuming_shared:
+        # Before the first dispatch the approved input mapping is already frozen.
+        # Retain the full gate binding, including source columns and picklist rules.
+        if resuming_shared or (
+            configured and self.ledger.get_latest_decision(active_run_id, GateName.SCHEMA_APPROVAL)
+        ):
             prior_schema = self.ledger.get_gate_artifact(active_run_id, GateName.SCHEMA_APPROVAL)
-            if prior_schema["artifact_hash"] != compute_artifact_hash(schema_artifact):
-                raise execution.ExecutionReviewError("Review changed shared mappings.")
+            if not prior_schema or prior_schema["artifact_hash"] != compute_artifact_hash(
+                schema_artifact
+            ):
+                raise execution.ExecutionReviewError("Review changed approved mappings.")
         paused = self._check_or_auto_approve(
             run_id=active_run_id,
             gate=GateName.SCHEMA_APPROVAL,
@@ -905,6 +928,9 @@ class MigrationRunner:
 
         chunk_size = 10_000
         identities = compile_identities(mapping, source_catalog, target_catalog)
+        exact_inputs = {m.source_entity: m.financial_inputs for m in mapping.entities}
+        if any(fields & identities[src].names for src, fields in exact_inputs.items()):
+            raise ValueError("Financial inputs cannot also supply identity or relationship keys")
         standard = {p.entity for p in plan.phases if p.mode == "insert"}
         presence = {
             em.source_entity: presence_columns(em, target_catalog.entities[em.target_entity])
@@ -986,6 +1012,8 @@ class MigrationRunner:
                      presence.get(em.source_entity)],
                     sort_keys=True, default=str,
                 )
+                if em.financial_controls:
+                    r_json += financial.policy_digest(em)
                 v_json = json.dumps(
                     {
                         "rules": em.business_rules,
@@ -1225,14 +1253,18 @@ class MigrationRunner:
                             stage_con.unregister(reg_name)
 
                     try:
-                        with identity_scope(keys.names):
+                        exact = exact_inputs[src_name]
+                        with identity_scope(keys.names), exact_scope(exact):
                             async for raw_chunk in source.read_batches(
                                 src_name, batch_size=chunk_size
                             ):
                                 if raw_chunk.num_rows == 0 or raw_chunk.num_columns == 0:
                                     continue
                                 padded = _cast_null_columns(
-                                    pad_missing_source_fields(keys.prepare(raw_chunk), src_schema),
+                                    pad_missing_source_fields(
+                                        financial.prepare_columns(keys.prepare(raw_chunk), exact),
+                                        src_schema,
+                                    ),
                                     src_schema,
                                 )
                                 for marker, (column, _) in presence.get(src_name, {}).items():
@@ -1328,7 +1360,7 @@ class MigrationRunner:
                     if f.semantic_hint is not None
                 }
 
-                protected = set(identities[src_name].names)
+                protected = set(identities[src_name].names) | exact_inputs[src_name]
                 norm_created = False
                 read_cur = stage_con.cursor()
                 rel = read_cur.sql(
@@ -1657,6 +1689,10 @@ class MigrationRunner:
                 "clean_row_counts": dict(clean_row_counts),
                 "proposals": [p.model_copy(deep=True) for p in all_proposals],
             }
+            if configured:
+                all_proposals = [
+                    MergeProposal.model_validate(p) for p in hygiene_artifact["proposals"]
+                ]
             paused = self._check_or_auto_approve(
                 run_id=active_run_id,
                 gate=GateName.HYGIENE_APPROVAL,
@@ -1769,18 +1805,12 @@ class MigrationRunner:
                     excluded=excluded_by_rule_counts[em.source_entity],
                     merged=merged_duplicate_counts[em.source_entity],
                     invalid=quarantined_or_blocked_counts[em.source_entity],
-                    shared=len(target_entities) < len(mapping.entities),
+                    shared=configured or len(target_entities) < len(mapping.entities),
                     deferred=em.target_entity in deferred_targets,
                 )
                 for em in mapping.entities
             ]
             execution.register(self.state, active_run_id, obligations)
-            expected_numeric_sums: dict[str, dict[str, float]] = {
-                em.source_entity: {fld: 0.0 for fld in em.numeric_reconcile_fields}
-                for em in mapping.entities
-                if em.numeric_reconcile_fields
-            }
-
             async def _iter_clean_chunks(
                 src_name: str,
                 tgt_schema: EntitySchema,
@@ -1950,6 +1980,8 @@ class MigrationRunner:
                 h_out = hygiene_by_source.get(src_name)
                 g_to_m = h_out.golden_to_merged if h_out is not None else {}
                 num_fields = entity_map.numeric_reconcile_fields
+                compact = [*num_fields, *sorted(entity_map.financial_fields)]
+                policy = financial.policy_digest(entity_map)
                 needs_patch_cache = phase.entity in patch_targets
                 parent_fk_field = (
                     tgt_schema.foreign_keys[0].source_field if tgt_schema.foreign_keys else None
@@ -1988,6 +2020,7 @@ class MigrationRunner:
                 contract = compute_artifact_hash([
                     active_run_id, src_name, phase.entity, write_mode, tgt_schema.primary_key,
                     tgt_schema.external_id_field, relationship_plan, sorted(deferred_set),
+                    *([policy] if policy else []),
                 ])
                 entity_rows_processed = 0
                 patch_cache: dict[str, dict[str, Any]] = {}
@@ -2016,8 +2049,18 @@ class MigrationRunner:
                         for marker, (_, field) in markers.items():
                             if row.pop(marker, True) is False and row.get(field) is None:
                                 row.pop(field, None)
-                        raw_row = dict(row)
                         golden_sid = str(row["__source_id"])
+                        if policy and not financial.canonicalize(row, entity_map, tgt_schema):
+                            if golden_sid in history:
+                                raise execution.ExecutionReviewError("Financial input changed.")
+                            blocked_entries.append(dict(
+                                run_id=active_run_id, entity=src_name, source_id=golden_sid,
+                                status=RecordStatus.BLOCKED_ON_PARENT, payload={},
+                                error_message=financial.INVALID,
+                            ))
+                            quarantined_or_blocked_counts[src_name] += 1
+                            continue
+                        raw_row = dict(row)
                         if needs_patch_cache:
                             supplied = {
                                 f: raw_row[f] for f in deferred_set if raw_row.get(f) is not None
@@ -2048,10 +2091,6 @@ class MigrationRunner:
                             quarantined_or_blocked_counts[src_name] += 1
                             continue
                         if succeeded:
-                            for nf in num_fields:
-                                v = row.get(nf)
-                                if v is not None:
-                                    expected_numeric_sums[src_name][nf] += float(v)
                             continue
 
                         if blocked_reason is not None:
@@ -2085,20 +2124,21 @@ class MigrationRunner:
                             target_entity=phase.entity,
                             operation="migration",
                             source_ids=tuple(str(r["__source_id"]) for r in chunk),
-                            migration_digests=digests,
+                            migration_digests=digests, financial_policy=policy,
                         )
                         self.state.begin_write(intent)
                         try:
-                            results = await self.dispatcher.dispatch_batch(
-                                run_id=active_run_id,
-                                connector=target,
-                                source_entity=src_name,
-                                entity=phase.entity,
-                                batch=send_table,
-                                mode=write_mode,
-                                id_field=tgt_schema.primary_key,
-                                external_id_field=tgt_schema.external_id_field,
-                            )
+                            with financial.protected_dispatch(policy is not None):
+                                results = await self.dispatcher.dispatch_batch(
+                                    run_id=active_run_id,
+                                    connector=target,
+                                    source_entity=src_name,
+                                    entity=phase.entity,
+                                    batch=send_table,
+                                    mode=write_mode,
+                                    id_field=tgt_schema.primary_key,
+                                    external_id_field=tgt_schema.external_id_field,
+                                )
                         except (
                             WriteDispatchError, TimeoutError, ConnectionError, UpstreamNetworkError,
                         ) as exc:
@@ -2133,24 +2173,20 @@ class MigrationRunner:
                                 else original_rows[r.source_id] for r in results
                             },
                             aliases=g_to_m,
-                            compact_fields=num_fields if len(rows) > 5_000 else None,
+                            compact_fields=compact if len(rows) > 5_000 else None,
                         )
                         q_events: list[dict[str, Any]] = []
                         chunk_succeeded = 0
                         for res in results:
                             if res.status == "SUCCEEDED" and res.target_id is not None:
                                 chunk_succeeded += 1
-                                for nf in num_fields:
-                                    v = row_lookup[res.source_id].get(nf)
-                                    if v is not None:
-                                        expected_numeric_sums[src_name][nf] += float(v)
                             else:
                                 quarantined_or_blocked_counts[src_name] += 1
                                 q_events.append(
                                     {
                                         "entity": src_name,
                                         "source_id": res.source_id,
-                                        "error": res.error,
+                                        "error": "Financial write held." if policy else res.error,
                                     }
                                 )
 
@@ -2318,6 +2354,7 @@ class MigrationRunner:
                     )
                 tables: dict[str, pa.Table] = {}
                 members = []
+                invalid_finances = False
                 for emap in phase.mappings:
                     ent = emap.target_entity
                     t_schema = target_catalog.entities[ent]
@@ -2340,17 +2377,27 @@ class MigrationRunner:
                         tables[src] = pa.concat_tables(non_empty)
                     hygiene = hygiene_by_source.get(src)
                     rows = tables[src].to_pylist() if non_empty else []
+                    if emap.financial_controls and rows:
+                        for row in rows:
+                            if not financial.canonicalize(row, emap, t_schema):
+                                invalid_finances = True
+                        tables[src] = pa.Table.from_pylist(rows, schema=tables[src].schema)
                     ids = tuple(row["__source_id"] for row in rows)
                     if any(not isinstance(sid, str) for sid in ids):
                         raise ValueError("Missing atomic source ID")
                     members.append(WriteBatch(
-                        WriteIntent(active_run_id, src, ent, "migration", ids),
+                        WriteIntent(
+                            active_run_id, src, ent, "migration", ids,
+                            financial_policy=financial.policy_digest(emap),
+                        ),
                         dict(zip(ids, rows, strict=True)),
                         hygiene.golden_to_merged if hygiene else {},
                     ))
 
                 bindings: list[tuple[str, ...]] = []
-                if any(quarantined_or_blocked_counts[b.intent.source_entity] for b in members):
+                if invalid_finances:
+                    reason = financial.INVALID
+                elif any(quarantined_or_blocked_counts[b.intent.source_entity] for b in members):
                     reason = "Correct unsupported source identities before atomic dispatch."
                 else:
                     reason = await _resolve_graph(members, tables, bindings)
@@ -2384,10 +2431,13 @@ class MigrationRunner:
                     held_graph_entities.update(phase.cluster_entities)
                 elif self.state.begin_group(group):
                     try:
-                        response = await cluster_fn(
-                            phase.cluster_entities, cluster_batches,
-                            target_catalog=target_catalog, mapping=mapping,
-                        )
+                        with financial.protected_dispatch(any(
+                            m.financial_controls for m in phase.mappings
+                        )):
+                            response = await cluster_fn(
+                                phase.cluster_entities, cluster_batches,
+                                target_catalog=target_catalog, mapping=mapping,
+                            )
                     except BatchAtomicFailureError as exc:
                         if exc.evidence is not WriteEvidence.NOT_APPLIED:
                             raise
@@ -2414,10 +2464,6 @@ class MigrationRunner:
                     if entity in held_graph_entities:
                         quarantined_or_blocked_counts[src] += len(batch.payloads)
                         continue
-                    for field in expected_numeric_sums.get(src, {}):
-                        for row in batch.payloads.values():
-                            if row.get(field) is not None:
-                                expected_numeric_sums[src][field] += float(row[field])
                 async with exec_done_lock:
                     exec_progress_state["done"] += len(members)
                     exec_progress_state["rows"] += sum(len(b.payloads) for b in members)
@@ -2492,7 +2538,6 @@ class MigrationRunner:
             quarantined_or_blocked_counts=quarantined_or_blocked_counts,
             identity_issues={w["entity"]: w["reason"] for w in entity_warnings},
             excluded_by_rule_counts=excluded_by_rule_counts,
-            expected_numeric_sums=expected_numeric_sums,
             ledger=self.ledger,
             state_store=self.state,
         )
@@ -2554,11 +2599,18 @@ class MigrationRunner:
             error_detail=parity_error_detail,
             clear_error_detail=final_state == RunState.COMPLETED,
         )
+        checks = {
+            e.source_entity: [c.model_dump(mode="json") for c in e.financial_checks]
+            for e in reconcile_report.entities if e.financial_checks
+        }
+        snapshot = {"financial_snapshot": compute_artifact_hash(reconcile_report)} if checks else {}
         self._emit(
             active_run_id,
             RunEventType.PARITY_VERIFIED,
             {
                 "verification_status": reconcile_report.verification_status,
+                **snapshot,
+                **({"financial_checks": checks} if checks else {}),
                 "execution_status": reconcile_report.execution_status,
                 "passed": bool(reconcile_report.passed and final_state == RunState.COMPLETED),
                 "state": final_state.value,
@@ -2568,7 +2620,7 @@ class MigrationRunner:
             self._emit(
                 active_run_id,
                 RunEventType.RUN_COMPLETED,
-                {"state": RunState.COMPLETED.value, "execution_status": "COMPLETE"},
+                {"state": RunState.COMPLETED.value, "execution_status": "COMPLETE", **snapshot},
             )
         elif parity_error_detail is not None:
             self._emit(active_run_id, RunEventType.RUN_FAILED, parity_error_detail)
@@ -2900,23 +2952,10 @@ class MigrationRunner:
         raw_source_counts = hygiene["payload"]["raw_counts"]
         excluded_by_rule_counts = hygiene["payload"]["excluded_by_rule"]
         merged_duplicate_counts = hygiene["payload"]["merged_duplicates"].copy()
-        expected_sums = {
-            em.source_entity: dict.fromkeys(em.numeric_reconcile_fields, 0.0)
-            for em in mapping.entities if em.numeric_reconcile_fields
-        }
         with self.state._lock:
             merged_duplicate_counts.update(self.state.conn.execute(
                 "SELECT source,merged FROM execution_scopes WHERE run_id=?", (run_id,),
             ))
-            for src, sums in expected_sums.items():
-                for (raw,) in self.state.conn.execute(
-                    "SELECT payload_json FROM record_states WHERE run_id=? AND entity=?",
-                    (run_id, src),
-                ):
-                    payload = json.loads(raw)
-                    for field in sums:
-                        if payload.get(field) is not None:
-                            sums[field] += float(payload[field])
         reconcile_report = await self.reconciler.reconcile(
             run_id=run_id,
             mapping=mapping,
@@ -2924,7 +2963,6 @@ class MigrationRunner:
             target_connector=target,
             expected_source_tables={},
             execution=execution.execution_status(self.state, run_id, mapping),
-            expected_numeric_sums=expected_sums,
             raw_source_counts=raw_source_counts,
             merged_duplicate_counts=merged_duplicate_counts,
             quarantined_or_blocked_counts={},

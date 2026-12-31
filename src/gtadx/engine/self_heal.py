@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gtadx.connectors.base import ProtocolConnector
 from gtadx.engine.bulk_resilience import BulkDispatcher
+from gtadx.engine.financial import canonicalize, validate_repair
 from gtadx.engine.repair import RepairContext, transform_repair
 from gtadx.engine.state import StateStore
 from gtadx.hitl.gates import GateName, compute_artifact_hash
@@ -35,6 +36,7 @@ _SF_ID_RE = re.compile(r"\b(?:00|01|a0)[a-zA-Z0-9]{13,16}\b")
 ErrorCategory = Literal["data_validation", "system_protocol"]
 
 _SYSTEM_PROTOCOL_TOKENS: tuple[str, ...] = (
+    "financial protocol refusal",
     "idempotency_not_supported",
     "insufficient_access",
     "insufficient access",
@@ -528,7 +530,9 @@ class QuarantineSelfHealer:
                     tgt_schema=tgt_schema, sig=sig, recs=recs
                 )
                 if raw_fix is None:
-                    samples = [redact_dict(r["payload"]) for r in recs[:3]]
+                    samples = [] if emap.financial_controls else [
+                        redact_dict(r["payload"]) for r in recs[:3]
+                    ]
                     try:
                         raw_fix = await self.compiler.propose_repair_rule(
                             entity_schema=tgt_schema,
@@ -575,7 +579,13 @@ class QuarantineSelfHealer:
             )
             preview = [{**r["payload"], "__source_id": str(r["source_id"])} for r in recs]
             try:
+                if target_field in emap.financial_fields:
+                    validate_repair(repair_sql)
                 transform_repair(proposal, preview)
+                if emap.financial_controls and not all(
+                    canonicalize(dict(row), emap, tgt_schema) for row in preview
+                ):
+                    raise ValueError("Invalid financial replacement")
             except Exception:
                 unrepairable_reasons.append(
                     f"{emap.target_entity}.{target_field}: verify scalar repair expression"

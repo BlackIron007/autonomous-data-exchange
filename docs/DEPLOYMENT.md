@@ -4,6 +4,12 @@ GT-ADX uses strictly vendor-neutral configuration (`GTADX_*` and `NEXT_PUBLIC_AP
 
 > **Important Worker Rule:** Always launch the FastAPI backend with `--workers 1`. Uploaded file connectors, ephemeral export staging, and WebSocket event buses live in-process.
 
+### Retaining financial verification evidence
+
+Deploy the backend and Studio together. The optional mapping controls use the existing single worker, SQLite ledger and DuckDB staging directory. They add no service, package or environment setting. Opening the ledger adds a nullable `financial_digest` column to `write_intents` and creates `financial_snapshots` for reports. Existing runs retain their original evidence. New controls require schema approval before transfer.
+
+For restartable runs, retain the ledger and run-specific staging files together on protected storage and follow the existing retention policy. Budget space for retained amount and currency fields and a snapshot per reconciliation. Loss of approved inputs or settlement evidence can require review. A write-only destination cannot supply independent financial verification.
+
 ---
 
 ## Option 1 — Free Cloud Preview (Vercel Frontend + Render Docker Backend)

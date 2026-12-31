@@ -139,10 +139,10 @@ function formatPlainEvent(ev: RunEvent, options?: {
     case "PARITY_VERIFIED":
       if (options?.incomplete || p.execution_status === "INCOMPLETE") return "Transfer incomplete";
       if (options?.undoBlocked) return "Destination evidence requires review";
+      if (p.verification_status === "FAILED") return "Destination verification failed";
       if (options?.unverified || p.verification_status === "UNAVAILABLE") {
         return "Destination verification unavailable";
       }
-      if (p.verification_status === "FAILED") return "Destination verification failed";
       return p.passed
         ? "Accuracy check verified — 100% match at migration time"
         : "Accuracy check completed — review paused records";
@@ -595,6 +595,7 @@ export function Step4TransferReport({
       : runSummary?.state === "ROLLING_BACK"
         ? "Undoing..."
         : incomplete || runSummary?.state === "FAILED" || rollbackError || runSummary?.rollback_error ||
+          runSummary?.reconciliation?.verification_status === "FAILED" ||
           (runSummary?.record_counts?.COMPENSATED ?? 0) > 0
           ? "Review Required"
           : runSummary?.state === "QUARANTINE_REVIEW" || pausedCount > 0
@@ -676,6 +677,47 @@ export function Step4TransferReport({
           </div>
         </div>
 
+        {runSummary?.reconciliation?.entities.flatMap(entity =>
+          entity.financial_checks?.map(check => (
+            <section key={JSON.stringify([entity.source_entity, check.amount_field])}
+              className="p-5 rounded-lg border border-gt-border bg-white text-sm break-words">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="font-semibold">
+                  {entity.source_entity} &rarr; {entity.target_entity} / {check.amount_field}
+                </h2>
+                <strong className={check.verification_status === "FAILED" ? "text-gt-coral" :
+                  check.verification_status === "VERIFIED" ? "text-gt-teal" : "text-gt-amber"}>
+                  {check.verification_status}
+                </strong>
+              </div>
+              <p className="mt-2 text-gt-slate">
+                {check.fixed_currency ? `Fixed currency assumption ${check.fixed_currency}` :
+                  `Currency field ${check.currency_field}`} &middot; Precision {check.precision} &middot; Scale {check.scale}
+              </p>
+              <p>Observed pairs {check.observed_count ?? "N/A"} of {check.expected_count} &middot; Mismatches {check.mismatch_count ?? "N/A"}</p>
+              {check.reasons.map(reason => <p key={reason}>{reason}</p>)}
+              {check.buckets.length > 0 && (
+                <div className="overflow-x-auto mt-3">
+                  <table className="w-full text-right tabular-nums">
+                    <thead><tr>
+                      <th className="text-left">Currency</th>
+                      <th>Expected rows</th><th>Expected total</th>
+                      <th>Observed rows</th><th>Observed total</th>
+                    </tr></thead>
+                    <tbody>{check.buckets.map(bucket => (
+                      <tr key={bucket.currency} className="border-t border-gt-border">
+                        <th className="py-2 text-left">{bucket.currency}</th>
+                        <td>{bucket.expected_count}</td><td>{bucket.expected_sum}</td>
+                        <td>{bucket.observed_count ?? "N/A"}</td><td>{bucket.observed_sum ?? "N/A"}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )) ?? []
+        )}
+
         {/* Sleek Completion Progress Bar */}
         {(() => {
           const isRolledBack = runSummary?.state === "ROLLED_BACK";
@@ -719,7 +761,7 @@ export function Step4TransferReport({
                       ? "bg-gt-coral"
                       : isTransferRunning
                         ? "bg-gt-purple"
-                        : pausedCount > 0
+                        : pausedCount > 0 || unverified
                           ? "bg-gt-amber"
                           : "bg-gt-teal"
                   }`}
@@ -732,7 +774,9 @@ export function Step4TransferReport({
                   : incomplete
                     ? "Transfer incomplete"
                   : isFailed
-                    ? `${pct}% transferred before stopping`
+                    ? runSummary?.reconciliation?.verification_status === "FAILED"
+                      ? "Destination verification failed"
+                      : `${pct}% transferred before stopping`
                     : runSummary?.state === "ROLLING_BACK"
                       ? liveProg?.phase === "rolling_back" && (liveProg.total_rows ?? 0) > 0
                         ? `Undoing transfer (${liveProg.rows_processed ?? 0} of ${liveProg.total_rows} records)...`

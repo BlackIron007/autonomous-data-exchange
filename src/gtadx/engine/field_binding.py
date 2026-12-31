@@ -4,6 +4,7 @@ import json
 from functools import lru_cache
 
 from gtadx.engine.duckdb_config import open_duckdb
+from gtadx.engine.financial import validate_binding
 from gtadx.schema.ai_mapper import validate_safe_scalar_sql
 from gtadx.schema.ir import EntityMapping, EntitySchema, MappingSpec, SchemaCatalog
 from gtadx.strict_json import SourceEvidenceError
@@ -115,7 +116,10 @@ def bind_entity(
                 }
             )
         )
-    return mapping.model_copy(update={"field_mappings": fields})
+    bound = mapping.model_copy(update={"field_mappings": fields})
+    if target:
+        validate_binding(bound, source.schema, target.schema)
+    return bound
 
 
 def bind_catalog(catalog: SchemaCatalog, entities: set[str]) -> SchemaCatalog:

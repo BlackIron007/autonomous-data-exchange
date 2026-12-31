@@ -434,12 +434,7 @@ export class LiveEngineTransport implements StudioTransport {
     return res.entity;
   }
 
-  compileMapping(input: {
-    source_conn_id: string;
-    source_entity: string;
-    target_conn_id: string;
-    target_entity: string;
-  }) {
+  compileMapping(input: Parameters<StudioTransport["compileMapping"]>[0]) {
     return this.request<CompiledMappingProposal>("/mappings/compile", {
       method: "POST",
       body: JSON.stringify(input),

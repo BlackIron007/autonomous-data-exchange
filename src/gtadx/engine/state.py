@@ -25,7 +25,7 @@ from gtadx.connectors.base import (
     uncertain_write,
 )
 from gtadx.connectors.identity import DestinationIdentity, active_destination, fingerprint
-from gtadx.engine import execution
+from gtadx.engine import execution, financial
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState, compute_artifact_hash
 from gtadx.strict_json import strict_json
@@ -41,6 +41,7 @@ class WriteIntent:
     operation: str
     source_ids: tuple[str, ...]
     migration_digests: dict[str, str] | None = None
+    financial_policy: str | None = None
 
     @property
     def scope(self) -> tuple[str, str, str, str]:
@@ -126,6 +127,8 @@ class WriteGroup:
                 raise ValueError("Invalid atomic membership")
             sources.add(intent.source_entity)
             digest.update(json.dumps(intent.scope).encode())
+            if intent.financial_policy:
+                digest.update(intent.financial_policy.encode())
             for sid in sorted(intent.source_ids):
                 aliases = sorted(set(batch.aliases.get(sid, [])) | {sid})
                 for alias in aliases:
@@ -430,7 +433,7 @@ class StateStore:
             for column in (
                 "group_id", "group_digest", "patch_digest", "patch_issue", "patch_binding",
                 "repair_approval", "repair_input", "repair_digest", "repair_binding",
-                "patch_required", "migration_digest",
+                "patch_required", "migration_digest", "financial_digest",
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
@@ -1179,7 +1182,10 @@ class StateStore:
         if any(
             e.event_type == RunEventType.RUN_COMPLETED or (
                 e.event_type == RunEventType.PARITY_VERIFIED
-                and e.payload.get("state") == RunState.COMPLETED
+                and (
+                    e.payload.get("state") == RunState.COMPLETED
+                    or e.payload.get("financial_checks")
+                )
             )
             for e in events
         ):
@@ -1188,6 +1194,16 @@ class StateStore:
                 archived = self.conn.execute(
                     "SELECT 1 FROM execution_history WHERE run_id=?", (run_id,),
                 ).fetchone()
+                snapshot = financial.latest_snapshot(self.conn, run_id)
+            if snapshot:
+                # A newer report may have committed before its event. This also
+                # protects reconnects whose cursor falls between parity and completion.
+                digest = compute_artifact_hash(strict_json(snapshot))
+                events = [
+                    e for e in events if e.event_type not in (
+                        RunEventType.RUN_COMPLETED, RunEventType.PARITY_VERIFIED,
+                    ) or e.payload.get("financial_snapshot") == digest
+                ]
             if gap or archived:
                 events = [
                     e for e in events if e.event_type != RunEventType.RUN_COMPLETED
@@ -1196,12 +1212,19 @@ class StateStore:
                 for event in events:
                     if event.event_type == RunEventType.PARITY_VERIFIED and (
                         "execution_status" not in event.payload or
-                        (gap and event.payload.get("state") == RunState.COMPLETED)
+                        (gap and (
+                            event.payload.get("state") == RunState.COMPLETED
+                            or event.payload.get("financial_checks")
+                        ))
                     ):
-                        event.payload.update(
-                            execution_status="INCOMPLETE", state=RunState.FAILED.value,
-                            passed=False,
-                        )
+                        event.payload.update(execution_status="INCOMPLETE", passed=False)
+                        if event.payload.get("state") != RunState.QUARANTINE_REVIEW:
+                            event.payload["state"] = RunState.FAILED.value
+                        if groups := event.payload.get("financial_checks"):
+                            for checks in groups.values():
+                                financial.withhold(checks)
+                            if event.payload.get("verification_status") != "FAILED":
+                                event.payload["verification_status"] = "UNAVAILABLE"
         return events
 
     def get_record_status(self, run_id: str, entity: str, source_id: str) -> RecordStatus | None:
@@ -1819,6 +1842,7 @@ class StateStore:
         intent, payloads, aliases = batch.intent, batch.payloads, batch.aliases
         mappings = []
         records = []
+        seals = {}
         for result in checked:
             sid = result.source_id
             payload = payloads[sid]
@@ -1838,12 +1862,33 @@ class StateStore:
                 record.update(status=RecordStatus.SUCCEEDED, target_id=result.target_id)
                 if compact_fields is not None:
                     payload = {field: payload.get(field) for field in compact_fields}
+                if intent.financial_policy:
+                    seals[sid] = financial.binding(
+                        intent.financial_policy, intent.scope, sid, result.target_id,
+                        json.dumps(payload, default=str),
+                    )
             else:
-                record.update(status=RecordStatus.QUARANTINED, error_message=result.error)
+                reason = result.error
+                if intent.financial_policy:
+                    # Adapters may echo customer values in validation errors.
+                    # Retain the repair classification and a safe grouping key.
+                    from gtadx.engine.self_heal import (
+                        classify_quarantine_error,
+                        normalize_error_signature,
+                    )
+
+                    if classify_quarantine_error(reason) == "system_protocol":
+                        reason = "Financial protocol refusal."
+                    else:
+                        group = compute_artifact_hash([normalize_error_signature(reason)])
+                        reason = f"Financial validation refusal ({group})."
+                record.update(status=RecordStatus.QUARANTINED, error_message=reason)
             records.append({**record, "payload": payload})
         self._put_key_mappings_bulk(run_id=intent.run_id, entries=mappings)
         self._set_record_states_bulk(records)
-        self._finish_write(intent, ((r.status, r.source_id) for r in checked), group_id, digest)
+        self._finish_write(
+            intent, ((r.status, r.source_id) for r in checked), group_id, digest, seals,
+        )
 
     def reject_write(self, intent: WriteIntent) -> None:
         """A confirmed whole-dispatch refusal can resume without row-level repair."""
@@ -1853,13 +1898,14 @@ class StateStore:
     def _finish_write(
         self, intent: WriteIntent, outcomes: Iterable[tuple[str, str]],
         group_id: str | None = None, digest: str | None = None,
+        seals: dict[str, str] | None = None,
     ) -> None:
         cursor = self.conn.executemany(
-            """UPDATE write_intents SET status=?
+            """UPDATE write_intents SET status=?, financial_digest=?
                WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
                  AND source_id=? AND status='DISPATCHING'
                  AND group_id IS ? AND group_digest IS ? AND migration_digest IS ?""",
-            ((status, *intent.scope, sid, group_id, digest,
+            ((status, (seals or {}).get(sid), *intent.scope, sid, group_id, digest,
               intent.migration_digests[sid] if intent.migration_digests is not None else None)
              for status, sid in outcomes),
         )

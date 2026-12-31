@@ -17,7 +17,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas as pdf_canvas
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from gtadx.engine.reconcile import ReconciliationReport
+from gtadx.engine.reconcile import EntityReconciliation, ReconciliationReport
 from gtadx.engine.state import StateStore
 from gtadx.hitl.gates import GateName, HITLDecision, RunState
 from gtadx.hitl.ledger import HITLLedger
@@ -75,6 +75,36 @@ def _format_utc_timestamp(raw_ts: str) -> str:
         return parsed.strftime("%d %b %Y · %H:%M UTC")
     except ValueError:
         return text[:19]
+
+
+def _financial_lines(entities: list[EntityReconciliation]) -> list[str]:
+    """Use the sealed strings verbatim in both paginated formats."""
+    lines = []
+    for entity in entities:
+        for check in entity.financial_checks:
+            unit = (
+                f"Currency field {check.currency_field}" if check.currency_field
+                else f"Fixed currency assumption {check.fixed_currency}"
+            )
+            covered = check.observed_count if check.observed_count is not None else "N/A"
+            wrong = check.mismatch_count if check.mismatch_count is not None else "N/A"
+            lines.extend([
+                f"{entity.source_entity} to {entity.target_entity} / {check.amount_field}"
+                f" / {check.verification_status}",
+                f"{unit} / Precision {check.precision} / Scale {check.scale}",
+                f"Observed pairs {covered} of {check.expected_count} / Mismatches {wrong}",
+                *check.reasons,
+            ])
+            for bucket in check.buckets:
+                observed = (
+                    f"{bucket.observed_sum} ({bucket.observed_count} rows)"
+                    if bucket.observed_sum is not None else "N/A"
+                )
+                lines.append(
+                    f"{bucket.currency} / Expected {bucket.expected_sum} "
+                    f"({bucket.expected_count} rows) / Observed {observed}"
+                )
+    return lines
 
 
 def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
@@ -309,6 +339,16 @@ class AuditCertificateGenerator:
         else:
             hitl_rows_html = (
                 "<tr><td colspan='5' class='empty'>No manual approvals recorded.</td></tr>"
+            )
+
+        amounts = _financial_lines(entities)
+        financial_html = ""
+        if amounts:
+            financial_html = (
+                '<section style="overflow-wrap:anywhere;break-inside:auto">'
+                '<h2 class="section-heading">Financial verification</h2>'
+                + "".join(f"<div>{esc(line)}</div>" for line in amounts)
+                + "</section>"
             )
 
         return f"""<!DOCTYPE html>
@@ -599,6 +639,7 @@ class AuditCertificateGenerator:
       </table>
     </section>
 
+    {financial_html}
     <section>
       <h2 class="section-heading">2. Governance Sign-Off Trail</h2>
       <table>
@@ -618,7 +659,7 @@ class AuditCertificateGenerator:
     <footer class="doc-footer">
       <div>Certificate ID: {esc(cert.certificate_id)}</div>
       <div>Verification Seal: <span class="mono">{esc(cert.certificate_sha256)}</span></div>
-      <div>Page 1 of 1</div>
+      {"" if amounts else "<div>Page 1 of 1</div>"}
     </footer>
   </main>
 </body>
@@ -915,6 +956,12 @@ class AuditCertificateGenerator:
                 )
             )
         story.append(Spacer(1, 14))
+
+        if amounts := _financial_lines(entities):
+            story.append(Paragraph("Financial verification", h2_style))
+            for line in amounts:
+                story.append(Paragraph(p_esc(line), cell_style))
+            story.append(Spacer(1, 14))
 
         # Section 2: Governance Sign-Off Trail (keep heading attached to its table)
         gov_rows: list[list[Any]] = [

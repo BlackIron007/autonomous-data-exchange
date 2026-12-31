@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from gtadx.connectors.identity import DestinationIdentity
+from gtadx.engine import financial
 from gtadx.engine.execution import historical_gap
 from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision
 from gtadx.strict_json import strict_json
@@ -52,6 +53,13 @@ class HITLLedger:
                     artifact_json TEXT NOT NULL,
                     updated_at_utc TEXT NOT NULL,
                     PRIMARY KEY (run_id, gate)
+                );
+
+                CREATE TABLE IF NOT EXISTS financial_snapshots (
+                    run_id TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    report_json TEXT NOT NULL,
+                    PRIMARY KEY(run_id, created_at_utc)
                 );
 
                 CREATE TABLE IF NOT EXISTS reconciliation_reports (
@@ -234,7 +242,12 @@ class HITLLedger:
     ) -> None:
         """Persist a ReconciliationReport in the SQLite audit ledger."""
         now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._lock, self._conn:
+            if any(e.get("financial_checks") for e in report_payload.get("entities", [])):
+                self._conn.execute(
+                    "INSERT INTO financial_snapshots VALUES (?,?,?)",
+                    (run_id, now, json.dumps(report_payload, default=str)),
+                )
             self._conn.execute(
                 """
                 INSERT INTO reconciliation_reports (run_id, passed, report_json, created_at_utc)
@@ -251,12 +264,24 @@ class HITLLedger:
     def current_verification(self, run_id: str) -> dict[str, Any] | None:
         """Older reports did not distinguish observations from acknowledgements."""
         report = self.get_reconciliation_report(run_id)
-        if report and report.get("execution_status") in (None, "COMPLETE"):
+        if report and (
+            report.get("execution_status") in (None, "COMPLETE")
+            or any(e.get("financial_checks") for e in report.get("entities", []))
+        ):
             with self._lock:
                 if self._execution_gap(run_id):
+                    # Keep the accepted policy even if a projection lost its controls.
+                    snapshot = financial.latest_snapshot(self._conn, run_id)
+                    if snapshot:
+                        report = strict_json(snapshot)
                     report.update(execution_status="INCOMPLETE", passed=False)
                     for entity in report.get("entities", []):
                         entity.update(execution_status="INCOMPLETE", passed=False)
+                        if checks := entity.get("financial_checks"):
+                            financial.withhold(checks)
+                            for item in (entity, report):
+                                if item.get("verification_status") != "FAILED":
+                                    item.update(verification_status="UNAVAILABLE")
         if not report or report.get("coverage_version") == 1:
             return report
         # Historical stream counts contain no distinctness evidence. Preserve

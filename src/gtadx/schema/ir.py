@@ -7,7 +7,14 @@ from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 def normalize_confidence(value: Any, *, default: float = 0.85) -> float:
@@ -419,6 +426,26 @@ class FieldMapping(BaseModel):
         return [self.source_field] if self.source_field else []
 
 
+class FinancialControl(BaseModel):
+    """Exact destination fields and unit approved for one amount."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    amount_field: str = Field(min_length=1)
+    precision: int = Field(ge=1, le=38)
+    scale: int = Field(ge=0, le=38)
+    currency_field: str | None = Field(default=None, min_length=1)
+    fixed_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+
+    @model_validator(mode="after")
+    def validate_contract(self) -> FinancialControl:
+        if self.scale > self.precision:
+            raise ValueError("Scale exceeds amount precision")
+        if (self.fixed_currency is None) == (self.currency_field is None):
+            raise ValueError("Choose one mapped currency field or one fixed currency")
+        return self
+
+
 class EntityMapping(BaseModel):
     """Entity-level mapping specification between source and target entities."""
 
@@ -433,10 +460,92 @@ class EntityMapping(BaseModel):
     fuzzy_blocking_key: str | None = None
     fuzzy_threshold: float = 0.88
     numeric_reconcile_fields: list[str] = Field(default_factory=list)
+    financial_controls: list[FinancialControl] = Field(default_factory=list)
     sequence_strategy: SequenceStrategy = SequenceStrategy.READ_ONLY_SKIP
     business_rules: list[dict[str, Any]] = Field(default_factory=list)
     excluded_cluster_ids: list[str] = Field(default_factory=list)
     included_cluster_ids: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def serialize_policy(self, handler: Any) -> dict[str, Any]:
+        # Existing approval and replay hashes include the complete mapping.
+        data = handler(self)
+        if not self.financial_controls:
+            data.pop("financial_controls", None)
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_text_replacements(cls, data: Any) -> Any:
+        # Keep legacy extension metadata while rejecting misspelled policy names.
+        if isinstance(data, dict) and any(
+            isinstance(key, str) and key.lower().startswith("financial_control")
+            and key != "financial_controls" for key in data
+        ):
+            raise ValueError("Use financial_controls on the entity mapping")
+        # Check before FieldMapping's legacy string coercion can hide a float.
+        if (
+            isinstance(data, dict) and isinstance(data.get("financial_controls"), (tuple, list))
+            and isinstance(data.get("field_mappings"), (tuple, list))
+        ):
+            names = {
+                field for control in data["financial_controls"]
+                for field in (
+                    (control.amount_field, control.currency_field)
+                    if isinstance(control, FinancialControl)
+                    else (control.get("amount_field"), control.get("currency_field"))
+                    if isinstance(control, dict) else ()
+                ) if isinstance(field, str)
+            }
+            for fm in data["field_mappings"]:
+                if isinstance(fm, dict) and isinstance(fm.get("target_field"), str) and (
+                    fm["target_field"] in names
+                ):
+                    choices = fm.get("picklist_map") or {}
+                    if not isinstance(choices, dict) or any(
+                        not isinstance(k, str) or not isinstance(v, str)
+                        for k, v in choices.items()
+                    ):
+                        raise ValueError("Financial replacements must use exact text")
+        return data
+
+    @property
+    def financial_fields(self) -> set[str]:
+        return {
+            name for control in self.financial_controls
+            for name in (control.amount_field, control.currency_field) if name
+        }
+
+    @property
+    def financial_inputs(self) -> frozenset[str]:
+        fields = self.financial_fields
+        return frozenset(
+            name for fm in self.field_mappings if fm.target_field in fields
+            for name in fm.effective_source_fields()
+        )
+
+    @model_validator(mode="after")
+    def validate_controls(self) -> EntityMapping:
+        if not self.financial_controls:
+            return self
+        amounts = {c.amount_field for c in self.financial_controls}
+        units = {c.currency_field for c in self.financial_controls}
+        if len(amounts) != len(self.financial_controls) or amounts & units or (
+            self.financial_fields.intersection(self.numeric_reconcile_fields)
+        ):
+            raise ValueError("Conflicting financial controls")
+        for name in self.financial_fields:
+            matches = [m for m in self.field_mappings if m.target_field == name]
+            if len(matches) != 1 or not name.strip() or "\x00" in name:
+                raise ValueError("A financial field must be mapped exactly once")
+            fm = matches[0]
+            if (
+                fm.mapping_kind not in ("direct", "picklist") or fm.transform_sql
+                or fm.default_if_empty or fm.picklist_default is not None
+                or len(fm.effective_source_fields()) != 1
+            ):
+                raise ValueError("Use a direct or explicit picklist mapping without defaults")
+        return self
 
 
 class MappingSpec(BaseModel):
@@ -445,6 +554,13 @@ class MappingSpec(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     entities: list[EntityMapping]
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_local_controls(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "financial_controls" in data:
+            raise ValueError("Declare financial controls on each entity mapping")
+        return data
 
     def by_source(self, source_entity: str) -> EntityMapping | None:
         """Lookup mapping by source entity name."""

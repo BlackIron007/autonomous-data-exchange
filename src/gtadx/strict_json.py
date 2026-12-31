@@ -2,8 +2,36 @@
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, NoReturn
+
+exact_fields: ContextVar[frozenset[str]] = ContextVar("exact_fields", default=frozenset())
+
+
+@contextmanager
+def exact_scope(names: frozenset[str]) -> Iterator[None]:
+    """Preserve approved columns only within this asynchronous record read."""
+    token = exact_fields.set(names)
+    try:
+        yield
+    finally:
+        exact_fields.reset(token)
+
+
+class _Number(str):
+    """A JSON decimal lexeme awaiting its field name."""
+
+
+def _source_value(value: Any, exact: bool = False) -> Any:
+    if type(value) is _Number:
+        return str(value) if exact else _finite_number(value)
+    if isinstance(value, list):
+        # Array members have no mapped name. Preserve their ordinary JSON type.
+        for i, item in enumerate(value):
+            value[i] = _source_value(item)
+    return value
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -73,11 +101,22 @@ class SourcePage:
     def __init__(self, raw: bytes | str):
         self.disputed: set[int] = set()
         try:
-            self.body = _decode(raw, self._object)
-        except (ValueError, UnicodeError) as exc:
+            if exact_fields.get():
+                self.body = _source_value(json.loads(
+                    raw, object_pairs_hook=self._object, parse_float=_Number,
+                    parse_constant=_invalid_number,
+                ))
+            else:
+                self.body = _decode(raw, self._object)
+        except (ValueError, UnicodeError, RecursionError) as exc:
             raise SourceEvidenceError("Invalid source JSON") from exc
 
     def _object(self, pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        if fields := exact_fields.get():
+            pairs = [
+                (name, _source_value(value, name in fields))
+                for name, value in pairs
+            ]
         row = dict(pairs)
         if len(row) == len(pairs):
             return row

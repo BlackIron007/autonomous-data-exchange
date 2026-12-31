@@ -5139,6 +5139,106 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(screen.queryByText(/100%|Migration completed/)).toBeNull();
   });
 
+  it("submits the operator's explicit amount and currency policy at schema review", async () => {
+    const transport = new MockStudioTransport();
+    const update = vi.spyOn(transport, "updateMapping");
+    const approve = vi.spyOn(transport, "approveGate");
+    render(
+      <Step2MatchFields
+        transport={transport} runId="money" sourceConnId="s" targetConnId="t"
+        initialMappingSpec={{ entities: [{
+          source_entity: "Invoices", target_entity: "Bills", match_keys: [],
+          fuzzy_match_fields: [], numeric_reconcile_fields: [],
+          field_mappings: [
+            {source_field: "Price", target_field: "Amount", mapping_kind: "direct"},
+            {source_field: "Unit", target_field: "Currency", mapping_kind: "direct"},
+          ],
+        }] }}
+        proposalsByEntity={{}} initialPlan={null} onBack={vi.fn()} onCompleteStep2={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByText("Financial verification (0)"));
+    fireEvent.click(screen.getByText("Add amount check"));
+    for (const [label, value] of [
+      ["Amount field", "Amount"], ["Precision", "30"], ["Scale", "8"],
+      ["Currency field", "Currency"],
+    ]) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    transport.simulateGate1Drift = true;
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    expect(await screen.findByText(/saved financial mapping changed/)).toBeInTheDocument();
+    expect(approve).not.toHaveBeenCalled();
+    expect(update.mock.calls[0][1].mapping.entities[0].financial_controls).toEqual([{
+      amount_field: "Amount", currency_field: "Currency", precision: 30, scale: 8,
+    }]);
+  });
+
+  it.each(["same", "omitted", "rebound"])("reviews financial fields in the saved approval (%s)", async mode => {
+    const transport = new MockStudioTransport();
+    const done = vi.fn();
+    const controls = [{ amount_field: "Total", fixed_currency: "GBP", precision: 18, scale: 2 }];
+    const entity = {
+      source_entity: "Invoices", target_entity: "Bills", match_keys: [], fuzzy_match_fields: [],
+      numeric_reconcile_fields: [], financial_controls: controls,
+      field_mappings: [{ source_field: "Price", target_field: "Total" }],
+    };
+    const pending = {
+      ...entity,
+      financial_controls: mode === "omitted" ? [] : controls,
+      field_mappings: mode === "rebound" ? [{ source_field: "Tax", target_field: "Total" }] : entity.field_mappings,
+    };
+    vi.spyOn(transport, "getGateArtifact").mockResolvedValue({
+      run_id: "money", gate: "schema_approval", artifact_hash: "hash_g1_updated", approved: false,
+      payload: { mapping: { entities: [pending] } },
+    });
+    const approve = vi.spyOn(transport, "approveGate");
+    vi.spyOn(transport, "resumeRun").mockResolvedValue({
+      run_id: "money", state: "AWAITING_HYGIENE_APPROVAL", record_counts: {}, decisions: [], reconciliation: null,
+    });
+    render(<Step2MatchFields
+      transport={transport} runId="money" sourceConnId="s" targetConnId="t"
+      initialMappingSpec={{ entities: [entity] }} proposalsByEntity={{}} initialPlan={null}
+      onBack={vi.fn()} onCompleteStep2={done}
+    />);
+    fireEvent.click(screen.getByTestId("continue-to-clean-btn"));
+    if (mode === "same") {
+      await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+      expect(approve).toHaveBeenCalledTimes(1);
+    } else {
+      expect(await screen.findByText(/saved financial mapping changed/)).toBeInTheDocument();
+      expect(approve).not.toHaveBeenCalled();
+      expect(done).not.toHaveBeenCalled();
+    }
+  });
+
+  it("keeps exact financial strings and unknown observations distinct", async () => {
+    const transport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "exact", state: "COMPLETED", record_counts: { SUCCEEDED: 1 }, decisions: [],
+      reconciliation: { passed: false, verification_status: "UNAVAILABLE", entities: [{
+        source_entity: "Invoices", target_entity: "Bills", source_total_rows: 1,
+        merged_duplicates_count: 0, quarantined_or_blocked_count: 0, expected_target_rows: 1,
+        actual_target_rows: 1, orphaned_fk_count: 0, passed: false, financial_checks: [{
+          amount_field: "Total", precision: 38, scale: 2, fixed_currency: "GBP",
+          verification_status: "UNAVAILABLE", expected_count: 1, observed_count: null,
+          mismatch_count: null, reasons: ["Independent amount unavailable."],
+          buckets: [{currency: "GBP", expected_count: 1, expected_sum: "-9007199254740992.01",
+                     observed_count: null, observed_sum: null}],
+        }],
+      }] },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    render(<Step4TransferReport transport={transport} runId={summary.run_id} targetConnId="tgt"
+      targetProtocol="yaml_profile" targetExportFormat="xlsx" events={[]} wsStatus="connected"
+      initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={vi.fn()} />);
+    expect(await screen.findByText("-9007199254740992.01")).toBeInTheDocument();
+    expect(screen.getByText(/Fixed currency assumption GBP/)).toHaveTextContent("Scale 2");
+    expect(screen.getByText(/Observed pairs N\/A/)).toHaveTextContent("Mismatches N/A");
+    expect(screen.getByText("Independent amount unavailable.")).toBeInTheDocument();
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Unavailable");
+  });
+
   it("separates acknowledged writes from unavailable destination verification", () => {
     const transport = new MockStudioTransport();
     const summary: RunSummary = {

@@ -483,6 +483,7 @@ def standardize_table_for_mapping(
     if source_schema:
         customized_src_cols.add(source_schema.primary_key)
     customized_src_cols.update(preserve or ())
+    customized_src_cols.update(mapping.financial_inputs)
 
     for fm in mapping.field_mappings:
         if fm.mapping_kind in {"constant", "picklist", "split", "sql_expr"}:

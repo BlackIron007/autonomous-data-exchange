@@ -8,7 +8,8 @@ import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from gtadx.hitl.gates import GateName, compute_artifact_hash
+from gtadx.engine.financial import approved_settlements, intact, latest_snapshot
+from gtadx.hitl.gates import GateDecisionType, GateName, compute_artifact_hash
 from gtadx.schema.ir import MappingSpec
 
 if TYPE_CHECKING:
@@ -109,12 +110,21 @@ def historical_gap(conn: sqlite3.Connection, run_id: str) -> bool:
     report = conn.execute(
         "SELECT report_json FROM reconciliation_reports WHERE run_id=?", (run_id,),
     ).fetchone()
+    snapshot = latest_snapshot(conn, run_id)
+    if snapshot and (not report or snapshot != report[0]):
+        return True
     data = json.loads(report[0]) if report else {}
     if data.get("execution_status"):
-        if data["execution_status"] != "COMPLETE":
+        recorded = data.get("entities", [])
+        financial = any(e.get("financial_checks") for e in recorded)
+        # A held transfer can verify its settled subset. It can never support
+        # a claim that execution finished, even if someone changes the run state.
+        if data["execution_status"] != "COMPLETE" and not (
+            data["execution_status"] == "HELD" and financial and run
+            and run[0] == "QUARANTINE_REVIEW"
+        ):
             return True
         # A stale success cannot outlive its source obligations or a restarted visit.
-        recorded = data.get("entities", [])
         visits = conn.execute(
             """SELECT source,target,inserted,patched FROM execution_scopes
                WHERE run_id=?""", (run_id,),
@@ -124,12 +134,25 @@ def historical_gap(conn: sqlite3.Connection, run_id: str) -> bool:
             return True
         # A preserved report cannot replace missing settlement evidence on reopen.
         shared = len({e["target_entity"] for e in recorded}) < len(recorded)
-        return shared and not consistent_publications(conn, run_id)
+        if financial or snapshot or conn.execute(
+            "SELECT 1 FROM write_intents WHERE run_id=? AND financial_digest IS NOT NULL LIMIT 1",
+            (run_id,),
+        ).fetchone():
+            if not financial or not snapshot or data.get("coverage_version") != 1:
+                return True
+            if not approved_settlements(conn, run_id, recorded):
+                return True
+        return (shared or financial) and not consistent_publications(conn, run_id)
     schema = conn.execute(
         "SELECT artifact_json FROM hitl_gate_artifacts WHERE run_id=? AND gate=?",
         (run_id, GateName.SCHEMA_APPROVAL),
     ).fetchone()
     entities = json.loads(schema[0]).get("mapping", {}).get("entities", []) if schema else []
+    if any(e.get("financial_checks") for e in data.get("entities", [])) or (
+        (report or (run and run[0] == "COMPLETED"))
+        and any(e.get("financial_controls") for e in entities)
+    ):
+        return True
     if not entities and not run:
         return False
     for group in (entities, data.get("entities", [])):
@@ -228,7 +251,19 @@ def shared_resume(
     shared = len(targets) != len(set(targets)) or len(mapping.entities) != len({
         m.target_entity for m in mapping.entities
     })
-    if not shared:
+    financial = any(e.get("financial_controls") for e in old) or any(
+        em.financial_controls for em in mapping.entities
+    )
+    if financial:
+        decision = ledger.get_latest_decision(run_id, GateName.SCHEMA_APPROVAL)
+        if decision and (
+            not schema or decision.decision == GateDecisionType.REJECTED
+            or compute_artifact_hash(schema["payload"]) != decision.artifact_hash
+            or schema["artifact_hash"] != decision.artifact_hash
+            or not any(em.financial_controls for em in mapping.entities)
+        ):
+            raise ExecutionReviewError("Review changed financial approval.")
+    if not shared and not financial:
         if schema:
             return False
         # A missing approval cannot turn previous shared work into a fresh single-source run.
@@ -273,6 +308,8 @@ def shared_resume(
     with state._lock:
         # A missing intent is proof of non-dispatch only with an intact write-ahead
         # contract and no contradictory crosswalk, compensation or record evidence.
+        if financial and not intact(state.conn, run_id, old):
+            raise ExecutionReviewError("Review changed financial evidence.")
         if not consistent_publications(state.conn, run_id):
             raise ExecutionReviewError("Review inconsistent shared destination history.")
         if state.conn.execute(
@@ -315,7 +352,8 @@ def check_execution_approval(
 def initialize(conn: sqlite3.Connection) -> None:
     conn.executescript("""
         CREATE TEMP VIEW IF NOT EXISTS execution_publications AS
-            SELECT k.run_id,k.source_entity,k.target_entity,k.source_id,w.status
+            SELECT k.run_id,k.source_entity,k.target_entity,k.source_id,w.status,
+                   r.target_id,r.payload_json,i.operation,i.financial_digest,i.repair_approval
             FROM key_map k
             JOIN record_states r ON r.run_id=k.run_id AND r.entity=k.source_entity
               AND r.source_id=k.source_id AND r.target_id=k.target_id

@@ -2,26 +2,108 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 from collections import Counter
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import httpx
 import pyarrow as pa
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import ProtocolConnector, call_verify_records_exist, destination_id
+from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.connectors.identity import DestinationCoverage, DuplicateObservationError
+from gtadx.engine import financial
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.execution import ExecutionStatus
 from gtadx.hitl.ledger import HITLLedger
+from gtadx.schema.arrow_codec import exact_text
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
+from gtadx.strict_json import exact_scope
 
 if TYPE_CHECKING:
     from gtadx.engine.state import StateStore
+
+
+# Legacy non-currency fields keep their existing scalar types, including binary
+# numbers. Compare the values as supplied without assigning a currency or scale.
+_NUMERIC_SCALE = 38
+_READ_INTERRUPTED = (TimeoutError, ConnectionError, httpx.TransportError, UpstreamNetworkError)
+
+
+def _numeric_text(value: Any) -> str | None:
+    if type(value) is float:
+        # Only legacy fields permit an already approximate input.
+        return str(value)
+    return exact_text(value)
+
+
+def _numeric_units(value: Any) -> int:
+    text = _numeric_text(value)
+    try:
+        number = Decimal(text or "")
+    except InvalidOperation as exc:
+        raise ValueError("Invalid numeric value") from exc
+    if not number.is_finite() or abs(number.as_tuple().exponent) > 128:
+        raise ValueError("Unsupported numeric range")
+    n, d = number.as_integer_ratio()
+    units, remainder = divmod(n * 10**_NUMERIC_SCALE, d)
+    if remainder:
+        raise ValueError("Unsupported numeric scale")
+    return units
+
+
+def _numeric_result(value: int) -> int | str:
+    integer, fraction = divmod(value, 10**_NUMERIC_SCALE)
+    if not fraction:
+        return integer
+    return financial.render(value, _NUMERIC_SCALE).rstrip("0")
+
+
+def _expected_totals(
+    fields: list[str], count: int, supplied: dict[str, float] | None,
+    table: pa.Table | None, state: StateStore | None, run: str, source: str,
+) -> dict[str, int]:
+    """Use the final successful record payload for all execution paths."""
+    totals = dict.fromkeys(fields, 0)
+    if supplied is not None:
+        for field in fields:
+            try:
+                totals[field] = _numeric_units(supplied.get(field))
+            except ValueError:
+                totals.pop(field, None)
+        return totals
+    if table is not None:
+        if table.num_rows != count:
+            return {}
+        for field in fields:
+            try:
+                totals[field] = sum(_numeric_units(v.as_py()) for v in table[field])
+            except (ValueError, KeyError):
+                totals.pop(field, None)
+        return totals
+    if not state:
+        return {}
+    with state._lock:
+        seen = 0
+        for (raw,) in state.conn.execute(
+            "SELECT payload_json FROM record_states WHERE run_id=? AND entity=? "
+            "AND status='SUCCEEDED'", (run, source),
+        ):
+            seen += 1
+            row = json.loads(raw)
+            for field in tuple(totals):
+                try:
+                    totals[field] += _numeric_units(row.get(field))
+                except ValueError:
+                    del totals[field]
+        return totals if seen == count else {}
 
 
 class EntityReconciliation(BaseModel):
@@ -36,13 +118,21 @@ class EntityReconciliation(BaseModel):
     expected_target_rows: int
     actual_target_rows: int | None
     repeated_destination_ids: bool = False
+    financial_checks: list[financial.FinancialCheck] = Field(default_factory=list)
     execution_status: ExecutionStatus | None = None
     verification_status: Literal["VERIFIED", "FAILED", "UNAVAILABLE"] = "VERIFIED"
-    source_numeric_sums: dict[str, float] = Field(default_factory=dict)
-    target_numeric_sums: dict[str, float] = Field(default_factory=dict)
+    source_numeric_sums: dict[str, int | str | float] = Field(default_factory=dict)
+    target_numeric_sums: dict[str, int | str | float] = Field(default_factory=dict)
     orphaned_fk_count: int = 0
     passed: bool
     notes: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def serialize_checks(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if not self.financial_checks:
+            data.pop("financial_checks", None)
+        return data
 
     @property
     def observed_count(self) -> str:
@@ -67,32 +157,55 @@ class ReconciliationReport(BaseModel):
         )
 
 
-async def _collect_table(connector: ProtocolConnector, entity: str) -> pa.Table | None:
-    tables: list[pa.Table] = []
-    async for batch in connector.read_batches(entity, batch_size=5000):
-        if batch.num_rows > 0:
-            tables.append(batch)
-    if not tables:
-        return None
-    return pa.concat_tables(tables)
-
-
 async def _stream_target_to_duckdb(
     con: Any,
     connector: ProtocolConnector,
     entity: str,
     duck_table: str,
     scope: tuple[str, DestinationCoverage] | None = None,
+    exact: frozenset[str] = frozenset(),
+    numeric: frozenset[str] = frozenset(),
+    references: frozenset[str] = frozenset(),
+    hidden: frozenset[str] = frozenset(),
 ) -> tuple[int, list[str]]:
     """Stream target batches directly into a disk-backed DuckDB table without RAM buffering."""
     total_rows = 0
     col_names: list[str] = []
     created = False
+    missing_references: set[str] = set()
     tbl_q = f'"{duck_table.replace(chr(34), chr(34) * 2)}"'
     reader = getattr(connector, "read_verification_batches", None) or connector.read_batches
     async for batch in reader(entity, batch_size=10_000):
         if batch.num_rows == 0:
             continue
+        if exact:
+            if "__source_id" in batch.column_names:
+                # The private dispatch identity is never destination evidence.
+                raise NotImplementedError("Submission echo cannot verify amounts")
+            # Project by exact Arrow names before DuckDB can conflate ASCII case.
+            # Carry only keys and evidence, including fields for incoming references.
+            selected = (exact | numeric | references) - hidden
+            if scope:
+                selected = selected | {scope[0]}
+            if len({n.lower() for n in selected}) != len(selected) or any(
+                batch.column_names.count(n) > 1 for n in selected
+            ):
+                raise NotImplementedError("Ambiguous destination field names")
+            batch = batch.select([n for n in batch.column_names if n in selected])
+            batch = financial.prepare_columns(batch, exact, reading=True)
+            if scope and scope[0] in batch.column_names:
+                key = scope[0]
+                ids = [destination_id(v) for v in batch.column(key).to_pylist()]
+                batch = batch.set_column(
+                    batch.schema.get_field_index(key), key, pa.array(ids, pa.string()),
+                )
+        for field in sorted(numeric - exact):
+            index = batch.schema.get_field_index(field)
+            if index < 0:
+                batch = batch.append_column(field, pa.nulls(batch.num_rows, pa.string()))
+            else:
+                values = [_numeric_text(v) for v in batch.column(index).to_pylist()]
+                batch = batch.set_column(index, field, pa.array(values, pa.string()))
         if scope is not None:
             key, coverage = scope
             if key not in batch.column_names:
@@ -104,6 +217,10 @@ async def _stream_target_to_duckdb(
             ]))
             if not batch.num_rows:
                 continue
+        if exact:
+            for name in sorted(references - set(batch.column_names)):
+                batch = batch.append_column(name, pa.nulls(batch.num_rows, pa.string()))
+                missing_references.add(name)
         if not col_names:
             col_names = list(batch.column_names)
         con.register("_m7_rec_chunk", batch)
@@ -116,7 +233,7 @@ async def _stream_target_to_duckdb(
         finally:
             con.unregister("_m7_rec_chunk")
         total_rows += batch.num_rows
-    return total_rows, col_names
+    return total_rows, [n for n in col_names if n not in missing_references]
 
 
 def _connector_supports_verify(connector: Any) -> bool:
@@ -175,6 +292,19 @@ class ParityReconciler:
         shared_counts: dict[int, int] = {}
         target_counts = Counter(em.target_entity for em in mapping.entities)
         migrated_target_entities = {em.target_entity for em in mapping.entities}
+        exact_fields = {
+            target: frozenset(
+                name for em in mapping.for_target(target) for name in em.financial_fields
+            ) for target in target_counts
+        }
+        references = {name: set() for name in target_counts}
+        for name, schema in target_catalog.entities.items():
+            if name in target_counts:
+                for fk in schema.foreign_keys:
+                    if fk.target_entity in target_counts:
+                        references[name].add(fk.source_field)
+                        references[fk.target_entity].add(fk.target_field)
+        interrupted: dict[str, str] = {}
         verified_by_id_targets: set[str] = set()
         inconsistent_reads: set[str] = set()
         repeated: set[str] = set()
@@ -185,12 +315,21 @@ class ParityReconciler:
             name for name in target_counts if callable(can_read) and not can_read(name)
         }
 
+        async def probe(entity: str, ids: list[str]) -> int | None:
+            try:
+                with exact_scope(exact_fields[entity]):
+                    return await call_verify_records_exist(target_connector, entity, ids)
+            except _READ_INTERRUPTED:
+                if not exact_fields[entity]:
+                    raise
+                return None
+
         async def shared_probe(entity: str, ids: list[str]) -> int | None:
             """A partial union count proves a shortfall but cannot attribute it to a source."""
             if not can_verify_by_id or target_counts[entity] <= 1 or entity in repeated:
                 return None
             try:
-                observed = await call_verify_records_exist(target_connector, entity, ids)
+                observed = await probe(entity, ids)
             except DuplicateObservationError:
                 repeated.add(entity)
                 return None
@@ -238,22 +377,25 @@ class ParityReconciler:
                     # An unavailable scoped check must never fall back to a collection
                     # count. An unrelated record could satisfy that comparison.
                     try:
-                        tgt_row_counts[tgt_name] = await call_verify_records_exist(
-                            target_connector, tgt_name, minted_ids
-                        )
+                        tgt_row_counts[tgt_name] = await probe(tgt_name, minted_ids)
                     except DuplicateObservationError as exc:
                         tgt_row_counts[tgt_name] = exc.distinct
                         repeated.add(tgt_name)
                         continue
-                    verified_by_id_targets.add(tgt_name)
+                    if tgt_row_counts[tgt_name] is not None:
+                        verified_by_id_targets.add(tgt_name)
                     schema = target_catalog.entities.get(tgt_name)
-                    check_fields = entity_map.numeric_reconcile_fields or (
+                    check_fields = (
+                        exact_fields[tgt_name] or entity_map.numeric_reconcile_fields
+                    ) or (
                         schema and any(
                             fk.target_entity in migrated_target_entities
                             for fk in schema.foreign_keys
                         )
                     )
-                    if not check_fields or not tgt_row_counts[tgt_name]:
+                    if not check_fields or (
+                        not tgt_row_counts[tgt_name] and not exact_fields[tgt_name]
+                    ):
                         continue
                 scope = None
                 if scoped:
@@ -261,22 +403,40 @@ class ParityReconciler:
                     if not verification_key and (
                         not schema or not schema.scalar_id_represents(schema.primary_key)
                     ):
-                        tgt_row_counts[tgt_name] = await shared_probe(tgt_name, minted_ids)
+                        if tgt_name not in verified_by_id_targets:
+                            tgt_row_counts[tgt_name] = await shared_probe(tgt_name, minted_ids)
                         continue
                     scope = verification_key or schema.primary_key, DestinationCoverage(minted_ids)
                 if not callable(getattr(target_connector, "read_batches", None)):
-                    tgt_row_counts[tgt_name] = await shared_probe(tgt_name, minted_ids)
+                    if tgt_name not in verified_by_id_targets:
+                        tgt_row_counts[tgt_name] = await shared_probe(tgt_name, minted_ids)
                     continue
 
+                schema = target_catalog.entities.get(tgt_name)
+                hidden = frozenset(
+                    f.name for f in schema.fields if not f.readable
+                ) if schema else frozenset()
                 duck_name = f"tgt_{idx}"
                 try:
-                    cnt, cols = await _stream_target_to_duckdb(
-                        con, target_connector, tgt_name, duck_name, scope
-                    )
-                except NotImplementedError:
+                    with exact_scope(exact_fields[tgt_name]):
+                        cnt, cols = await _stream_target_to_duckdb(
+                            con, target_connector, tgt_name, duck_name, scope,
+                            exact_fields[tgt_name], frozenset(
+                                f for m in mapping.for_target(tgt_name)
+                                for f in m.numeric_reconcile_fields
+                            ), frozenset(references[tgt_name]), hidden,
+                        )
+                except (NotImplementedError, *_READ_INTERRUPTED) as exc:
+                    if not exact_fields[tgt_name] and not isinstance(exc, NotImplementedError):
+                        raise
+                    # A partial stream can contradict a settlement, but cannot
+                    # establish complete coverage even if a key probe succeeded.
+                    if scope and scope[1].distinct and exact_fields[tgt_name]:
+                        interrupted[tgt_name] = duck_name
                     if scope and scope[1].duplicate:
                         repeated.add(tgt_name)
-                    tgt_row_counts[tgt_name] = await shared_probe(tgt_name, minted_ids)
+                    if tgt_name not in verified_by_id_targets:
+                        tgt_row_counts[tgt_name] = await shared_probe(tgt_name, minted_ids)
                     continue
                 tgt_table_map[tgt_name] = duck_name
                 if scope and scope[1].duplicate:
@@ -285,10 +445,6 @@ class ParityReconciler:
                     inconsistent_reads.add(tgt_name)
                 tgt_row_counts[tgt_name] = cnt
                 tgt_col_map[tgt_name] = cols
-
-            for src_name, src_tbl in expected_source_tables.items():
-                if src_tbl is not None and src_tbl.num_rows > 0:
-                    con.register(f"src_{src_name}", src_tbl)
 
             disputed = inconsistent_reads | repeated | partial_sets
             observed_ids = {
@@ -357,45 +513,58 @@ class ParityReconciler:
                         f"Row count mismatch: expected={expected_rows}, actual={actual_rows}"
                     )
 
-                src_sums: dict[str, float] = {}
-                tgt_sums: dict[str, float] = {}
-                if (
-                    actual_rows is not None and entity_map.numeric_reconcile_fields
-                    and tgt_name not in disputed
-                ):
-                    streamed_sums = (expected_numeric_sums or {}).get(src_name)
-                    for fld in entity_map.numeric_reconcile_fields:
-                        s_val = 0.0
-                        t_val = 0.0
-                        if streamed_sums is not None and fld in streamed_sums:
-                            s_val = float(streamed_sums[fld])
-                        elif (
-                            src_tbl is not None
-                            and src_tbl.num_rows > 0
-                            and fld in src_tbl.column_names
-                        ):
-                            rows = con.execute(
-                                f'SELECT COALESCE(SUM(CAST("{fld}" AS DOUBLE)), 0.0) '
-                                f'FROM "src_{src_name}"'
-                            ).fetchall()
-                            s_val = float(rows[0][0]) if rows else 0.0
-                        if actual_rows > 0 and fld not in tgt_cols:
+                src_sums: dict[str, int | str] = {}
+                tgt_sums: dict[str, int | str] = {}
+                numeric = entity_map.numeric_reconcile_fields
+                if actual_rows is not None and numeric and tgt_name not in disputed:
+                    expected_values = _expected_totals(
+                        numeric, expected_rows, (expected_numeric_sums or {}).get(src_name),
+                        src_tbl, state_store, run_id, src_name,
+                    )
+                    for field in numeric:
+                        value = expected_values.get(field)
+                        if value is None or (actual_rows and field not in tgt_cols):
                             unavailable = True
-                            notes.append("Destination numeric field unavailable.")
+                            notes.append("Numeric evidence unavailable.")
                             continue
-                        if actual_rows > 0:
-                            rows = con.execute(
-                                f'SELECT COALESCE(SUM(CAST("{fld}" AS DOUBLE)), 0.0) '
-                                f"FROM {tgt_duck_q}"
-                            ).fetchall()
-                            t_val = float(rows[0][0]) if rows else 0.0
-                        src_sums[fld] = round(s_val, 6)
-                        tgt_sums[fld] = round(t_val, 6)
-                        if abs(s_val - t_val) > 1e-6:
+                        observed = 0
+                        if actual_rows:
+                            column = field.replace('"', '""')
+                            cursor = con.execute(f'SELECT "{column}" FROM {tgt_duck_q}')
+                            try:
+                                while batch := cursor.fetchmany(5000):
+                                    observed += sum(_numeric_units(row[0]) for row in batch)
+                            except ValueError:
+                                unavailable = True
+                                notes.append("Destination numeric value unavailable.")
+                                continue
+                        src_sums[field] = _numeric_result(value)
+                        tgt_sums[field] = _numeric_result(observed)
+                        if value != observed:
                             passed = False
-                            notes.append(
-                                f"Numeric sum mismatch on {fld}: source={s_val}, target={t_val}"
-                            )
+                            notes.append(f"Numeric sum mismatch on {field}.")
+
+                checks, supported = financial.reconcile_fields(
+                    con, state_store, run_id, entity_map, expected_rows,
+                    interrupted.get(tgt_name, tgt_duck_q),
+                    verification_key or (
+                        target_catalog.entities[tgt_name].primary_key
+                        if tgt_name in target_catalog.entities else ""
+                    ),
+                    readable=bool(scoped and (tgt_duck or tgt_name in interrupted)),
+                    interrupted=tgt_name in interrupted,
+                    disputed=tgt_name in disputed or (
+                        actual_rows is not None and actual_rows != expected_keys and scoped
+                    ),
+                )
+                if any(c.verification_status == "FAILED" for c in checks):
+                    passed = False
+                    notes.append("Financial verification failed.")
+                if any(c.verification_status == "UNAVAILABLE" for c in checks):
+                    unavailable = True
+                    notes.append("Financial evidence unavailable.")
+                if not supported and execution is not None:
+                    execution[src_name] = "INCOMPLETE"
 
                 # Check zero orphaned foreign keys for in-scope destination tables only.
                 orphan_count = 0
@@ -451,6 +620,12 @@ class ParityReconciler:
                             parent_rows = tgt_row_counts.get(fk.target_entity, 0)
                             parent_duck = tgt_table_map.get(fk.target_entity, "")
                             parent_duck_q = f'"{parent_duck.replace(chr(34), chr(34) * 2)}"'
+                            if parent_rows and fk.target_field not in tgt_col_map.get(
+                                fk.target_entity, []
+                            ):
+                                unavailable = True
+                                notes.append("Parent reference field unavailable.")
+                                continue
                             if parent_rows is None:
                                 unavailable = True
                                 notes.append("Parent verification unavailable.")
@@ -497,6 +672,7 @@ class ParityReconciler:
                         expected_target_rows=expected_rows,
                         actual_target_rows=actual_rows,
                         repeated_destination_ids=tgt_name in repeated,
+                        financial_checks=checks,
                         source_numeric_sums=src_sums,
                         target_numeric_sums=tgt_sums,
                         orphaned_fk_count=orphan_count,

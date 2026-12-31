@@ -14,6 +14,7 @@ from gtadx.connectors.base import (
     WriteEvidence,
     WriteOperationResult,
 )
+from gtadx.engine import financial
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
@@ -85,6 +86,12 @@ class RepairContext:
         self.destination = destination
         schema = ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)
         self.source = SchemaCatalog(system_name="source", protocol="unknown")
+        with state._lock:
+            if any(em.financial_controls for em in mapping.entities):
+                if not schema or not financial.approved_settlements(state.conn, run_id):
+                    raise PermissionError("Review approvals and settlements before repair.")
+            elif not schema and financial.latest_snapshot(state.conn, run_id):
+                raise PermissionError("Restore the financial mapping approval before repair.")
         if schema:
             if compute_artifact_hash(schema["payload"]) != schema["artifact_hash"]:
                 raise PermissionError("Review changed schema approval.")
@@ -99,6 +106,7 @@ class RepairContext:
                 if (
                     not original or original.target_entity != em.target_entity
                     or original.field_mappings != em.field_mappings
+                    or original.financial_controls != em.financial_controls
                 ):
                     raise PermissionError("Repair mapping differs from schema approval.")
             self.source = bind_catalog(self.source, {em.source_entity for em in mapping.entities})
@@ -283,6 +291,8 @@ class RepairContext:
                 candidates.append(row)
                 rows[src][sid] = row
             if candidates:
+                if rule.target_field in em.financial_fields:
+                    financial.validate_repair(rule.repair_sql)
                 transform_repair(rule, candidates)
                 if any(
                     rule.output_digests.get(row["__source_id"]) != compute_artifact_hash(row)
@@ -439,6 +449,9 @@ class RepairContext:
         ready = defaultdict(list)
         for sid, row in rows.items():
             payload = dict(row)
+            if em.financial_controls and not financial.canonicalize(payload, em, schema):
+                issues.append((financial.INVALID, src, sid))
+                continue
             issue, _ = resolve_insert(payload, schema, active, bindings, ambiguous)
             if issue:
                 issues.append((issue, src, sid))
@@ -469,7 +482,10 @@ class RepairContext:
                     for sid, row in saved.items()
                     if any(row.get(f) is not None for f in deferred)
                 }
-                intent = WriteIntent(run_id, src, entity, operation, tuple(saved))
+                intent = WriteIntent(
+                    run_id, src, entity, operation, tuple(saved),
+                    financial_policy=financial.policy_digest(em),
+                )
                 verified = await self._dispatch(
                     intent,
                     approval,
@@ -524,16 +540,17 @@ class RepairContext:
             raise PermissionError("Gate 4 decision changed during execution.")
         self.state.begin_repair(intent, evidence, self.records)
         try:
-            results = await dispatcher.dispatch_batch(
-                run_id=f"{self.run_id}-{intent.operation}",
-                connector=target,
-                entity=intent.target_entity,
-                source_entity=intent.source_entity,
-                batch=table,
-                mode=mode,
-                id_field=schema.primary_key,
-                external_id_field=schema.external_id_field,
-            )
+            with financial.protected_dispatch(intent.financial_policy is not None):
+                results = await dispatcher.dispatch_batch(
+                    run_id=f"{self.run_id}-{intent.operation}",
+                    connector=target,
+                    entity=intent.target_entity,
+                    source_entity=intent.source_entity,
+                    batch=table,
+                    mode=mode,
+                    id_field=schema.primary_key,
+                    external_id_field=schema.external_id_field,
+                )
         except WriteDispatchError as exc:
             if exc.confirmed_rejected_ids != intent.source_ids:
                 raise

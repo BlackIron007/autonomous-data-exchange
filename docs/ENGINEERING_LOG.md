@@ -1,5 +1,63 @@
 # GT-ADX engineering log
 
+## 2026-12-31 | M8.1 Slice 5 | Exact financial reconciliation by currency
+
+The starting local main, origin/main and live main all resolved to `742c6812c174122f13a425b37f624fc40e4420b0`. The previous baseline recorded 1,395 backend and 48 Studio passes. FRD v3.40 preserves v3.39 at Git blob `53e7b5b0beda0a3b641c44f2d57d9b00987ce91c`. M8.1 remains open.
+
+### Reproduction and physical results
+
+Four two-row SQLite transfers used separate source and destination databases, a pre-existing unrelated row and a destination trigger. Each old run used `numeric_reconcile_fields`. Each new run selected the mapped amount, scale, precision and stored currency. Direct queries checked the actual rows independently of the connector responses.
+
+| Destination change | Incorrect stored rows | Baseline | With approved controls |
+| --- | ---: | --- | --- |
+| One cent added above the exact binary integer boundary | 1 | Completed and passed | Failed |
+| One unit added at the eighth decimal place | 1 | Completed and passed | Failed |
+| Opposing one-cent changes within one currency | 2 | Completed and passed | Failed |
+| Equal amounts exchanged between two currencies | 2 | Completed and passed | Failed |
+
+The last two cases keep the same totals within every currency. Comparing each settled pair catches both errors. Independent HTTP tests used a declarative profile and an isolated SQLite store behind the transport. A successful response could echo the request while the stored amount differed. The subsequent read exposed the change. An ID count or unavailable read withheld amount verification. Every run retained the unrelated destination row.
+
+### Design and recovery
+
+* `schema/ir.py`, `engine/field_binding.py`, `api/models.py` and `api/manager.py` bind controls through compilation, preview, edits and schema review. The empty option serializes away to preserve unconfigured hashes. Controlled mappings exclude row samples from compilation. Studio types, `liveClient.ts`, `FinancialControls.tsx` and `Step2MatchFields.tsx` preserve explicit choices and stop on a changed or missing financial binding.
+* `strict_json.py`, `schema/arrow_codec.py`, the SQL and file upload connectors, `hygiene/normalize.py` and `engine/transform.py` retain exact input before inference or cleanup. `engine/financial.py` converts bounded decimals to scaled integers. Addition can exceed the individual precision. This keeps the existing connector interface and ordinary field types. The receiving fields must be writable non-key text. Binary approximations, unsupported conversions, invalid units and out-of-range projected values cannot authorize a write.
+* `engine/runner.py`, `state.py`, `execution.py`, `repair.py` and `self_heal.py` bind the policy and published payload, including compact successes and final Gate 4 replacements. `reconcile.py` joins bounded Arrow batches of canonical settlements to the independent keyed destination scan in disk-backed DuckDB. Aliases, excluded inputs, holds and relationship patches add no extra amounts. Legacy numeric checks continue to compare unitless aggregates.
+* `hitl/ledger.py`, `engine/certificate.py` and `Step4TransferReport.tsx` show exact strings, per-unit counts, coverage, mismatch reasons and unavailable observations. A failed check has priority over missing observations. A completed write-only transfer has no verification credit. Current views withhold unsupported observations while stored reports and events remain available for audit.
+
+`tests/unit/test_financial.py` and `frontend/src/__tests__/studio.test.tsx` exercise ordinary and atomic dispatch, independent storage, both shared-source orders, filtered and merged rows, updates, deferred references, Undo, approval changes, compact payloads at 5,000 and 5,001 rows, interruption and approved repair. The API test recomputes the certificate digest and checks the HTML and native PDF. Further probes exposed a submission echo, later-page schema drift, a timeout after an observed mismatch, stale approval after a repair and a superseded completion event. The fixed cases retain known failures and withhold unsupported totals. A 10,002-row transfer exceeded 38 digits in the total, then detected both a first-page cent change and a final-page overflow without another write.
+
+An additional SQL run combined 5,001 compact successes with two confirmed refusals. A controlled test supplied two explicit Gate 4 corrections, one changing the amount and one changing the currency. One batch published the two repairs. Reopening verified 5,003 records with no writes. Changing one repaired cent then produced one mismatch with no writes. Undo removed the owned records and retained the unrelated row. Independent CSV and workbook reads preserved a negative high-precision amount, a zero and a 38-digit amount before and after reopening the ledger.
+
+A separate seeded integer oracle checked all 10,007 physical records in a two-field run with five stored currencies and one fixed unit. It generated signed values directly from integers at scales 18 and zero. Opposite changes of one unit at the eighteenth decimal place kept all six totals equal. The verifier and the independent row comparison both found two errors. A malformed unrelated row stayed untouched. Neither reopen issued a write.
+
+A separate atomic graph used a local declarative profile with capacity set to 5,100 for this test. One request delivered 5,003 self-referencing records to an isolated SQL store. The transport returned the receipts in reverse order. An independent integer comparison and the certificate both verified all records at scale 38 on initial delivery and reopen. Opposite one-unit changes at that scale then failed two pairs while each currency total and count stayed equal. All three visits used one destination field scan each. There was no second graph request.
+
+Another test changed only the amount source column between schema approval and the first write. An automatic resume had accepted that substitution. The full approved mapping now remains frozen, including input columns and explicit picklist replacements. The same substitution stopped with zero dispatches and the original approval intact. With controls absent, a separate shared transfer against both revisions produced identical mapping, gate, stage, execution, migration and write-ahead log digests.
+
+Workbook tests paired a large decimal stored as text with a binary number in the same column. Type inference had discarded the exact text, and preview had accepted a binary number formatted as text. Both display formats now produce the same preview and physical result. Only the original text amount was written. A separate merge check found both source amounts in the returned sample. Gate 2 now binds the original proposal by digest and exposes the decision without the financial samples.
+
+A partial transfer held one row and delivered another. Removing a publication, report snapshot or any of the three approvals left the successful subset marked verified. Reopened reports, event replay and certificates now withdraw that claim together while retaining the hold and original report. Testing an interruption between saving a failed report and emitting its event exposed an older completion on reconnect. Replay now checks the current report digest, including when the cursor falls just after the old parity event.
+
+Losing a hygiene or execution decision between Gate 4 approval and repair had allowed a write. Repeating each case after the fix dispatched nothing. Missing schema evidence no longer exposes a quarantined payload. Four whole-batch exception tests covered bulk refusal, expired credentials, timeout and unexpected failure. Rejected requests kept their refusal evidence. An exception after commit left one physical row and no repeat write. The returned errors, summaries and events contained no adapter response bodies.
+
+### Local performance
+
+`tests/unit/benchmark_financial.py` used two physical source tables of 6,001 rows each with overlapping source IDs, distinct destination keys and two currencies. Every measurement verified the 12,002 delivered rows and one unrelated destination row. The independent oracle used integer minor units. Five fresh processes per configuration measured median elapsed seconds, with fixture setup outside the timer. Separate traced runs measured peak Python allocations. Sizes use MiB. Ledger sizes include SQLite side files.
+
+| Configuration | Initial s | Reopen s | Python peak initial / reopen | Ledger initial / reopen |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline unitless | 2.4951 | 0.7133 | 18.81 / 6.84 | 6.27 / 6.31 |
+| Current unitless | 2.5945 | 0.7622 | 18.93 / 7.47 | 6.28 / 6.32 |
+| Current exact | 2.9717 | 1.3364 | 19.77 / 7.50 | 7.13 / 7.18 |
+
+Each initial transfer read the two sources once each, dispatched two batches of 6,001 with two bulk settlements, and scanned the destination once with zero separate key probes. Each reopen used one destination scan, zero source reads and zero writes. The retained stage measured 2.26 MiB in every case. The unitless checks took 4.0% longer initially and 6.9% longer on reopen than the baseline. With the additional approval and event checks, exact verification added 19.1% initially and 87.4% on reopen relative to baseline. Recovery validates retained publications and pairs them with fresh observations. Reusing the publication view removed two redundant joins and lets history validation check retained digests without decoding row bodies again. The memory figures exclude native allocations. The existing identity index scales with key count and atomic groups retain their existing size limits. Remote latency and vendor storage guarantees were outside this local benchmark.
+
+### Verification
+
+The first full run passed 1,447 tests before the additional challenges. A later run passed 1,477 and failed one existing compatibility test. Restricting all entity mapping extensions had rejected unrelated legacy metadata. Restoring the existing metadata behavior while keeping financial controls strict fixed the original test. Catalog tests also required pre-dispatch rejection of compound fields, reference fields, hidden inputs and non-writable destinations. A full run then passed 1,490 tests including both workbook variants. The additional evidence, repair, privacy and merge challenges added 16 regression cases after that run.
+
+Final checks all exited 0. From the repository root, `uv run pytest` passed 1,506 tests in 652.99 seconds, including all 111 financial cases. `uv run ruff check src tests` passed. In `frontend/`, `pnpm typecheck` passed, `pnpm test` passed 53 tests in two files and `pnpm build` generated four static pages. The frontend tests emitted the existing nonfatal React `act` and jsdom navigation warnings.
+
 ## 2026-12-30 | M8.1 Slice 4 | Shared-Target Execution Closure
 
 Local HEAD, main, origin/main and an independent live main query agreed on `5037cd9fcefdeab2eb6af7e6c10280764ac46a43`. The supplied `tests/unit/test_shared_target_review.py` was the only untracked file and retains Git blob `98cf07da5801d4511d057be7af71a5b8b51d3706`. FRD v3.39 archives the exact v3.38 document at Git blob `8b744833254966defbb9f2a5adc307fba1c03ad3`. The preceding full suite recorded 1,322 backend and 46 frontend passes. Deployment requirements, dependencies and financial rules are unchanged.

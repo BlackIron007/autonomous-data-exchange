@@ -6,13 +6,14 @@ import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from decimal import Decimal
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from gtadx.schema.ir import EntitySchema, FieldSchema, FieldType, identity_converter
-from gtadx.strict_json import DisputedRow
+from gtadx.strict_json import DisputedRow, exact_fields
 
 COMPETING = b"gtadx.competing."
 
@@ -101,6 +102,20 @@ def entity_to_arrow_schema(entity: EntitySchema) -> pa.Schema:
     return pa.schema(fields)
 
 
+def exact_text(value: Any) -> str | None:
+    """Retain bounded lexical evidence without passing through a floating type."""
+    if type(value) is str and len(value) <= 128:
+        return value
+    if type(value) is int and value.bit_length() <= 426:
+        return str(value)
+    if (
+        isinstance(value, Decimal) and value.is_finite()
+        and abs(value.as_tuple().exponent) <= 76 and len(value.as_tuple().digits) <= 76
+    ):
+        return format(value, "f")
+    return None
+
+
 def source_records(
     rows: list[dict[str, Any]],
     schema: pa.Schema,
@@ -112,6 +127,12 @@ def source_records(
     arrays = []
     conflicts: dict[str, list[bool]] = {}
     competing: dict[str, list[str | int]] = {}
+    exact = exact_fields.get()
+    if exact:
+        schema = pa.schema([
+            pa.field(field.name, pa.string()) if field.name in exact else field
+            for field in schema
+        ], metadata=schema.metadata)
     known = set(schema.names)
     for index, row in enumerate(rows):
         if isinstance(row, DisputedRow):
@@ -134,7 +155,13 @@ def source_records(
     for field in schema:
         name = field.name
         values = [row.get(name) for row in rows]
-        if (field.metadata or {}).get(b"gtadx.identity"):
+        if name in exact:
+            if any(type(v) is float for v in values):
+                masks[b"gtadx.lossy." + name.encode()] = pa.array(
+                    [type(v) is float for v in values]
+                ).buffers()[1].to_pybytes()
+            values = [exact_text(v) for v in values]
+        elif (field.metadata or {}).get(b"gtadx.identity"):
             invalid = None
             text = pa.types.is_string(field.type)
             for i, raw in enumerate(values):

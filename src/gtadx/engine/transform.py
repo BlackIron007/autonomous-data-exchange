@@ -8,6 +8,7 @@ from typing import Any, Literal
 import pyarrow as pa
 from pydantic import BaseModel, Field
 
+from gtadx.engine import financial
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.sql_probe import validate_expression_against_schema
 from gtadx.hygiene.normalize import standardize_table_for_mapping
@@ -441,6 +442,10 @@ class DuckDBTransformer:
 
         from gtadx.hygiene.readiness import SchemaReadinessValidator
 
+        policies = {
+            name: control for control in mapping.financial_controls
+            for name in (control.amount_field, control.currency_field) if name
+        }
         preview_rows: list[XRayPreviewRow] = []
         warning_count = 0
         error_count = 0
@@ -454,8 +459,20 @@ class DuckDBTransformer:
                 if tf_name in auto_readonly:
                     continue
                 val = col_outputs.get(tf_name, [None] * len(raw_sources))[idx]
-                tgt_row[tf_name] = val
                 warns: list[XRayCellWarning] = []
+                if tf_name in policies and tf_name not in col_errors:
+                    try:
+                        val = financial.canonical_cell(
+                            val, tf_name, policies[tf_name], target_schema,
+                        )
+                    except ValueError:
+                        warns.append(XRayCellWarning(
+                            target_field=tf_name, severity="error",
+                            code="invalid_financial_value", message=financial.INVALID,
+                        ))
+                        error_count += 1
+                        val = None
+                tgt_row[tf_name] = val
 
                 if tf_name in col_errors:
                     warns.append(
