@@ -38,9 +38,10 @@ from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.connectors.identity import (
     compensation_scope,
     destination_identities,
+    live_catalog,
     live_destinations,
 )
-from gtadx.engine import execution, financial
+from gtadx.engine import execution, financial, numeric
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
@@ -89,7 +90,6 @@ from gtadx.hitl.gates import (
     RunState,
     compute_artifact_hash,
 )
-from gtadx.hitl.ledger import HITLLedger
 from gtadx.hygiene.dedup import (
     GoldenRecordDeduplicator,
     HygieneOutput,
@@ -448,16 +448,10 @@ def build_schema_gate_artifact(
     plan: MigrationPlan,
 ) -> dict[str, Any]:
     """Build Gate 1 SCHEMA_APPROVAL payload isolated from Gate 2 rules and merge vetoes."""
-    mapping_payload = mapping.model_dump(mode="json")
-    for entity_mapping in mapping_payload.get("entities", []):
-        if isinstance(entity_mapping, dict):
-            entity_mapping.pop("business_rules", None)
-            entity_mapping.pop("excluded_cluster_ids", None)
-            entity_mapping.pop("included_cluster_ids", None)
     return {
         "source_catalog": source_catalog.model_dump(mode="json"),
         "target_catalog": target_catalog.model_dump(mode="json"),
-        "mapping": mapping_payload,
+        "mapping": execution.schema_mapping(mapping),
         "plan": plan.model_dump(mode="json"),
         "in_scope_links": _compute_in_scope_links(source_catalog, target_catalog, mapping),
     }
@@ -530,14 +524,7 @@ class MigrationRunner:
         on_progress: Callable[[RunEvent], None] | None = None,
     ) -> None:
         self.state = state_store
-        self.ledger = HITLLedger(
-            state_store.conn, lock=state_store._lock, execution_gap=state_store.execution_gap,
-            pending_repair=lambda run: (
-                bool(state_store.pending_sources(run)) or state_store.incomplete_repairs(run)
-                or (state_store.has_repairs(run)
-                    and state_store.get_run_state(run) == RunState.QUARANTINE_REVIEW)
-            ),
-        )
+        self.ledger = state_store.ledger
         self.planner = CycleBreakingPlanner()
         self.deduplicator = GoldenRecordDeduplicator()
         self.transformer = DuckDBTransformer()
@@ -697,6 +684,111 @@ class MigrationRunner:
             paused_artifact_hash=artifact_hash,
         )
 
+    def requires_numeric_recheck(self, run_id: str, mapping: MappingSpec) -> bool:
+        """Never send a previously reconciled numeric run back through dispatch."""
+        with self.state._lock:
+            prior = self.state.get_run_info(run_id) or {}
+            code = (prior.get("error_detail") or {}).get("code")
+            report = self.ledger.get_reconciliation_report(run_id) or {}
+            if not report and prior.get("state") != RunState.COMPLETED and code not in (
+                "PARITY_CHECK_FAILED", "EXECUTION_INCOMPLETE",
+            ) and not self.state.conn.execute(
+                """SELECT 1 FROM run_events WHERE run_id=? AND event_type='PARITY_VERIFIED'
+                   UNION ALL SELECT 1 FROM reconciliation_history WHERE run_id=? LIMIT 1""",
+                (run_id, run_id),
+            ).fetchone():
+                return False
+            if (
+                any(em.numeric_reconcile_fields for em in mapping.entities)
+                or any(numeric.has_sums(e) for e in report.get("entities", []))
+                or report.get("numeric_evidence_version")
+            ):
+                return True
+            try:
+                gate = self.ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)
+                approved = gate["payload"]["mapping"]["entities"] if gate else []
+                return any(em.get("numeric_reconcile_fields") for em in approved)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                # An unreadable policy cannot authorize a repeat dispatch.
+                return True
+
+    async def reverify_numeric(
+        self, run_id: str, mapping: MappingSpec, target: ProtocolConnector,
+    ) -> MigrationResult:
+        """Read-only with respect to both endpoints and all approved execution evidence."""
+        state = self.state
+        counts = state.count_record_statuses(run_id)
+        info = state.get_run_info(run_id)
+        if not info:
+            return MigrationResult(
+                run_id=run_id, state=RunState.FAILED,
+                error_message="Missing execution history. Review the original run.",
+            )
+        mapping = mapping.model_copy(deep=True)
+        result = MigrationResult(
+            run_id=run_id, state=info["state"],
+            succeeded_count=counts.get(RecordStatus.SUCCEEDED, 0),
+            quarantined_count=counts.get(RecordStatus.QUARANTINED, 0),
+            blocked_count=counts.get(RecordStatus.BLOCKED_ON_PARENT, 0),
+        )
+        with state._lock:
+            version = state.data_version()
+            retained = numeric.expectations(state, run_id, mapping)
+        if retained:
+            catalog = retained.catalog.model_copy(deep=True)
+            entities = retained.entities
+            addresses = retained.addresses
+            live = await live_catalog(target, set(addresses))
+            if destination_identities(target, live, set(addresses)) == addresses:
+                # A fresh catalog can withdraw readability. It cannot expand the
+                # fields or relationships covered by the original approval.
+                for name in addresses:
+                    readable = {f.name for f in live.entities[name].fields if f.readable}
+                    for field in catalog.entities[name].fields:
+                        if field.name not in readable:
+                            field.readable = False
+                report = await self.reconciler.reconcile(
+                    retained_units=retained.totals, persist=False,
+                    run_id=run_id, mapping=mapping, target_catalog=catalog, target_connector=target,
+                    expected_source_tables={}, state_store=state, ledger=self.ledger,
+                    raw_source_counts={s: e["source_total_rows"] for s, e in entities.items()},
+                    merged_duplicate_counts={
+                        s: e["merged_duplicates_count"] for s, e in entities.items()
+                    },
+                    excluded_by_rule_counts={
+                        s: e["excluded_by_rule_count"] for s, e in entities.items()
+                    },
+                    quarantined_or_blocked_counts={}, execution=dict.fromkeys(entities, "COMPLETE"),
+                )
+                if any(
+                    entities[e.source_entity].get("verification_status") == "FAILED"
+                    and e.verification_status == "UNAVAILABLE" for e in report.entities
+                ):
+                    # Missing observations cannot resolve a known discrepancy.
+                    current = self.ledger.current_verification(run_id)
+                    if current:
+                        result.reconciliation = ReconciliationReport.model_validate(current)
+                    result.error_message = "The previous verification failure remains unresolved."
+                    return result
+                # No database lock spans a destination read. If any writer committed
+                # meanwhile, compare the evidence again before publishing the revision.
+                with state._lock, state.conn:
+                    state.conn.execute("BEGIN IMMEDIATE")
+                    if version == state.data_version() or retained == numeric.expectations(
+                        state, run_id, mapping,
+                    ):
+                        report.save(self.ledger)
+                        result.reconciliation = report
+                        result.state = self._finish_execution(
+                            run_id, report, counts, info["source_name"], info["target_name"],
+                        )
+                        return result
+        result.error_message = "Review retained evidence and destination identity."
+        current = self.ledger.current_verification(run_id)
+        if current:
+            result.reconciliation = ReconciliationReport.model_validate(current)
+        return result
+
     async def run(
         self,
         *,
@@ -735,6 +827,10 @@ class MigrationRunner:
                 succeeded_count=counts.get(RecordStatus.SUCCEEDED.value, 0),
                 error_message="Unresolved writes require review against destination history.",
             )
+        # An interrupted read is an error for the caller. It cannot fail the
+        # original transfer or publish a terminal event without a new report.
+        if self.requires_numeric_recheck(active_run_id, mapping):
+            return await self.reverify_numeric(active_run_id, mapping, target)
         source_label = "source"
         target_label = "target"
         try:
@@ -2017,11 +2113,10 @@ class MigrationRunner:
                     for sid, status in existing_statuses.items()
                 ):
                     raise RuntimeError("Missing migration intent. Review destination history.")
-                contract = compute_artifact_hash([
-                    active_run_id, src_name, phase.entity, write_mode, tgt_schema.primary_key,
-                    tgt_schema.external_id_field, relationship_plan, sorted(deferred_set),
-                    *([policy] if policy else []),
-                ])
+                contract = execution.submission_contract(
+                    active_run_id, src_name, tgt_schema, write_mode,
+                    relationship_plan, deferred_set, policy,
+                )
                 entity_rows_processed = 0
                 patch_cache: dict[str, dict[str, Any]] = {}
 
@@ -2125,6 +2220,7 @@ class MigrationRunner:
                             operation="migration",
                             source_ids=tuple(str(r["__source_id"]) for r in chunk),
                             migration_digests=digests, financial_policy=policy,
+                            numeric_policy=numeric.policy_digest(entity_map),
                         )
                         self.state.begin_write(intent)
                         try:
@@ -2389,6 +2485,7 @@ class MigrationRunner:
                         WriteIntent(
                             active_run_id, src, ent, "migration", ids,
                             financial_policy=financial.policy_digest(emap),
+                            numeric_policy=numeric.policy_digest(emap),
                         ),
                         dict(zip(ids, rows, strict=True)),
                         hygiene.golden_to_merged if hygiene else {},
@@ -2603,7 +2700,11 @@ class MigrationRunner:
             e.source_entity: [c.model_dump(mode="json") for c in e.financial_checks]
             for e in reconcile_report.entities if e.financial_checks
         }
-        snapshot = {"financial_snapshot": compute_artifact_hash(reconcile_report)} if checks else {}
+        snapshot: dict[str, Any] = {"report_revision": reconcile_report.report_revision}
+        if checks:
+            snapshot["financial_snapshot"] = compute_artifact_hash(reconcile_report)
+        if reconcile_report.numeric_evidence_version:
+            snapshot["numeric_evidence_version"] = reconcile_report.numeric_evidence_version
         self._emit(
             active_run_id,
             RunEventType.PARITY_VERIFIED,
@@ -2623,7 +2724,7 @@ class MigrationRunner:
                 {"state": RunState.COMPLETED.value, "execution_status": "COMPLETE", **snapshot},
             )
         elif parity_error_detail is not None:
-            self._emit(active_run_id, RunEventType.RUN_FAILED, parity_error_detail)
+            self._emit(active_run_id, RunEventType.RUN_FAILED, {**parity_error_detail, **snapshot})
 
         return final_state
 

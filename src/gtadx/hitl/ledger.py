@@ -6,13 +6,14 @@ import json
 import sqlite3
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
 from gtadx.connectors.identity import DestinationIdentity
-from gtadx.engine import financial
-from gtadx.engine.execution import historical_gap
-from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision
+from gtadx.engine import execution, financial, numeric
+from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision, compute_artifact_hash
+from gtadx.schema.ir import EntityMapping, EntitySchema
 from gtadx.strict_json import strict_json
 
 
@@ -26,12 +27,13 @@ class HITLLedger:
     ) -> None:
         self._conn = conn
         self._pending_repair = pending_repair
-        self._execution_gap = execution_gap or (lambda run: historical_gap(conn, run))
+        self._execution_gap = execution_gap or (lambda run: execution.historical_gap(conn, run))
         self._lock = lock or threading.RLock()
         self._init_tables()
 
     def _init_tables(self) -> None:
         with self._lock:
+            execution.initialize(self._conn)
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS hitl_decisions (
@@ -56,11 +58,21 @@ class HITLLedger:
                 );
 
                 CREATE TABLE IF NOT EXISTS financial_snapshots (
+                    id INTEGER PRIMARY KEY,
                     run_id TEXT NOT NULL,
                     created_at_utc TEXT NOT NULL,
-                    report_json TEXT NOT NULL,
-                    PRIMARY KEY(run_id, created_at_utc)
+                    report_json TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS reconciliation_history (
+                    id INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    passed INTEGER NOT NULL,
+                    report_json TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    report_digest TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_report_history ON reconciliation_history(run_id);
 
                 CREATE TABLE IF NOT EXISTS reconciliation_reports (
                     run_id TEXT PRIMARY KEY,
@@ -70,7 +82,33 @@ class HITLLedger:
                 );
                 """
             )
-            self._conn.commit()
+            for table in ("reconciliation_reports", "reconciliation_history"):
+                if "report_digest" not in {
+                    r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")
+                }:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN report_digest TEXT")
+            # Older snapshots used the wall clock as a unique key. Preserve insertion
+            # order and the original bytes even when two observations share a clock tick.
+            with self._conn:
+                if "id" not in {
+                    r[1] for r in self._conn.execute("PRAGMA table_info(financial_snapshots)")
+                }:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    self._conn.execute(
+                        """CREATE TABLE ordered_snapshots (
+                           id INTEGER PRIMARY KEY, run_id TEXT NOT NULL,
+                           created_at_utc TEXT NOT NULL, report_json TEXT NOT NULL)"""
+                    )
+                    self._conn.execute(
+                        "INSERT INTO ordered_snapshots SELECT rowid,* FROM financial_snapshots"
+                    )
+                    self._conn.execute("DROP TABLE financial_snapshots")
+                    self._conn.execute(
+                        "ALTER TABLE ordered_snapshots RENAME TO financial_snapshots"
+                    )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_financial_run ON financial_snapshots(run_id)"
+                )
 
     def save_gate_artifact(
         self,
@@ -242,26 +280,156 @@ class HITLLedger:
     ) -> None:
         """Persist a ReconciliationReport in the SQLite audit ledger."""
         now = datetime.now(UTC).isoformat()
-        with self._lock, self._conn:
+        raw = json.dumps(report_payload, default=str)
+        with self._lock, (nullcontext() if self._conn.in_transaction else self._conn):
+            self._conn.execute(
+                """INSERT INTO reconciliation_history
+                   (run_id, passed, report_json, created_at_utc, report_digest)
+                   SELECT run_id, passed, report_json, created_at_utc, report_digest
+                   FROM reconciliation_reports WHERE run_id=?""", (run_id,),
+            )
             if any(e.get("financial_checks") for e in report_payload.get("entities", [])):
                 self._conn.execute(
-                    "INSERT INTO financial_snapshots VALUES (?,?,?)",
-                    (run_id, now, json.dumps(report_payload, default=str)),
+                    "INSERT INTO financial_snapshots (run_id,created_at_utc,report_json) "
+                    "VALUES (?,?,?)",
+                    (run_id, now, raw),
                 )
             self._conn.execute(
                 """
-                INSERT INTO reconciliation_reports (run_id, passed, report_json, created_at_utc)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO reconciliation_reports
+                    (run_id, passed, report_json, created_at_utc, report_digest)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     passed = excluded.passed,
                     report_json = excluded.report_json,
-                    created_at_utc = excluded.created_at_utc
+                    created_at_utc = excluded.created_at_utc,
+                    report_digest = excluded.report_digest
                 """,
-                (run_id, 1 if passed else 0, json.dumps(report_payload, default=str), now),
+                (run_id, int(passed), raw, now, compute_artifact_hash(report_payload)),
             )
-            self._conn.commit()
+
+    def incomplete_repairs(self, run_id: str) -> bool:
+        """Include the crash window after publication but before patch registration."""
+        with self._lock:
+            return self._conn.execute(
+                """SELECT 1 FROM write_intents i WHERE i.run_id=?
+                   AND i.operation IN ('repair','dependent','repair_patch')
+                   AND (i.status!='SUCCEEDED' OR (i.patch_required='yes' AND NOT EXISTS (
+                       SELECT 1 FROM write_intents p WHERE p.run_id=i.run_id
+                       AND p.source_entity=i.source_entity AND p.target_entity=i.target_entity
+                       AND p.source_id=i.source_id AND p.operation='repair_patch'
+                       AND p.status='SUCCEEDED'))) LIMIT 1""", (run_id,),
+            ).fetchone() is not None
+
+    def pending_review(self, run_id: str) -> bool:
+        """Keep every reader behind the same source and repair checks."""
+        with self._lock:
+            if self._pending_repair and self._pending_repair(run_id):
+                return True
+            if not self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='source_revalidation'"
+            ).fetchone():
+                return False
+            return self.incomplete_repairs(run_id) or self._conn.execute(
+                """SELECT 1 FROM source_revalidation WHERE run_id=?
+                   UNION ALL SELECT 1 FROM pipeline_runs r JOIN write_intents i
+                   ON r.run_id=i.run_id WHERE r.run_id=? AND r.state='QUARANTINE_REVIEW'
+                   AND i.operation IN ('repair','dependent','repair_patch') LIMIT 1""",
+                (run_id, run_id),
+            ).fetchone() is not None
+
+    def has_undo_attempt(self, run_id: str) -> bool:
+        """A preflight refusal alone must still allow source and patch revalidation."""
+        with self._lock:
+            return self._conn.execute(
+                """SELECT 1 FROM wal_entries WHERE run_id=? AND
+                   (status!='APPLIED' OR undo_evidence IS NOT NULL OR undo_binding IS NOT NULL)
+                   UNION ALL SELECT 1 FROM record_states WHERE run_id=? AND status='COMPENSATED'
+                   LIMIT 1""", (run_id, run_id),
+            ).fetchone() is not None
+
+    def reconciliation_current(self, run_id: str) -> bool:
+        """An attempted Undo retires migration parity, even for standalone readers."""
+        with self._lock:
+            if not self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='pipeline_runs'"
+            ).fetchone():
+                return True
+            row = self._conn.execute(
+                "SELECT state,error_detail_json FROM pipeline_runs WHERE run_id=?", (run_id,),
+            ).fetchone()
+            if row:
+                code = json.loads(row[1]).get("code") if row[1] else None
+                if row[0] in ("ROLLING_BACK", "ROLLED_BACK") or code in (
+                    "ROLLBACK_PARTIAL", "ROLLBACK_BLOCKED",
+                ):
+                    return False
+            return not self.has_undo_attempt(run_id)
 
     def current_verification(self, run_id: str) -> dict[str, Any] | None:
+        """Project current claims without modifying the stored report or its seal."""
+        with self._lock:
+            if not self.reconciliation_current(run_id):
+                return None
+            report = self._coverage(run_id)
+            if report:
+                self._project_numeric(run_id, report)
+            return report
+
+    def _project_numeric(self, run_id: str, report: dict[str, Any]) -> None:
+        entities = report.get("entities", [])
+        sources = {e.get("source_entity") for e in entities if numeric.has_sums(e)}
+        try:
+            artifact = self.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)
+            schema = artifact["payload"] if artifact else {}
+            configured = {
+                m["source_entity"]: m for m in schema.get("mapping", {}).get("entities", [])
+                if m.get("numeric_reconcile_fields")
+            }
+        except (AttributeError, KeyError, TypeError, ValueError):
+            numeric.withhold(report, sources, numeric.MISSING)
+            return
+        sources.update(configured)
+        if not sources:
+            return
+        if not numeric.proven(report):
+            numeric.withhold(report, sources, numeric.HISTORICAL)
+            report.pop("numeric_evidence_version", None)
+            return
+        digest = self._conn.execute(
+            "SELECT report_digest FROM reconciliation_reports WHERE run_id=?", (run_id,),
+        ).fetchone()
+        if not digest or digest[0] != compute_artifact_hash(report):
+            numeric.withhold(report, sources, numeric.MISSING)
+            return
+        if not report.get("execution_status"):
+            return  # Standalone checks have no migration approvals or settlements.
+        if report.get("execution_status") == "INCOMPLETE" or not financial.approved_settlements(
+            self._conn, run_id,
+        ):
+            numeric.withhold(report, sources, numeric.MISSING)
+            return
+        for entity in entities:
+            source = entity["source_entity"]
+            if source not in sources:
+                continue
+            try:
+                mapping = EntityMapping.model_validate(configured[source])
+                target = schema["target_catalog"]["entities"][mapping.target_entity]
+                totals = numeric.retained_totals(
+                    self._conn, run_id, mapping, EntitySchema.model_validate(target),
+                    entity["expected_target_rows"],
+                )
+                valid = (
+                    totals is not None and mapping.target_entity == entity["target_entity"]
+                    and numeric.consistent(entity, mapping, totals)
+                )
+            except (KeyError, TypeError, ValueError, sqlite3.Error):
+                valid = False
+            if not valid:
+                numeric.withhold(report, {source}, numeric.MISSING)
+
+    def _coverage(self, run_id: str) -> dict[str, Any] | None:
         """Older reports did not distinguish observations from acknowledgements."""
         report = self.get_reconciliation_report(run_id)
         if report and (
@@ -323,7 +491,7 @@ class HITLLedger:
     def get_reconciliation_report(self, run_id: str) -> dict[str, Any] | None:
         """Keep the migration snapshot intact but withhold it during repair."""
         with self._lock:
-            if self._pending_repair and self._pending_repair(run_id):
+            if self.pending_review(run_id):
                 return None
             row = self._conn.execute(
                 "SELECT report_json FROM reconciliation_reports WHERE run_id = ?",

@@ -5212,6 +5212,280 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     }
   });
 
+  it.each(["legacy", "unavailable", "failed"])(
+    "does not replay cached numeric success over a %s report",
+    async (mode) => {
+      const transport = new MockStudioTransport();
+      const summary: RunSummary = {
+        run_id: "history", state: mode === "failed" ? "FAILED" : "COMPLETED",
+        record_counts: { SUCCEEDED: 1 }, decisions: [],
+        reconciliation: {
+          report_revision: mode === "legacy" ? undefined : "current",
+          execution_status: "COMPLETE",
+          verification_status: mode === "legacy" ? "VERIFIED" : mode === "failed" ? "FAILED" : "UNAVAILABLE",
+          passed: mode === "legacy",
+          entities: [{
+            source_entity: "East", target_entity: "Item", source_total_rows: 1,
+            merged_duplicates_count: 0, quarantined_or_blocked_count: 0,
+            expected_target_rows: 1, actual_target_rows: 1, orphaned_fk_count: 0,
+            passed: mode === "legacy",
+            source_numeric_sums: mode === "legacy" ? {amount: 1} : {},
+            target_numeric_sums: mode === "legacy" ? {amount: 1} : {},
+            numeric_reason: mode === "unavailable" ? "Numeric verification unavailable." : undefined,
+          }],
+        },
+      };
+      const onSummary = vi.fn();
+      vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+      const events: RunEvent[] = (["PARITY_VERIFIED", "RUN_COMPLETED"] as const).map((type, i) => ({
+        run_id: "history", seq_no: i + 1, event_type: type, timestamp_utc: "2026-12-31T00:00:00Z",
+        payload: { report_revision: mode === "legacy" ? undefined : "old",
+          verification_status: "VERIFIED", passed: true, state: "COMPLETED" },
+      }));
+      render(<Step4TransferReport transport={transport} runId="history" targetConnId="dst"
+        targetProtocol="sql" targetExportFormat="xlsx" events={events} wsStatus="connected"
+        initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={onSummary} />);
+      await waitFor(() => expect(onSummary).toHaveBeenCalledWith(summary));
+      expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent(
+        mode === "failed" ? "Review Required" : "Unavailable"
+      );
+      if (mode !== "failed") expect(screen.getByText(/East → Item — Numeric verification unavailable/)).toBeInTheDocument();
+      expect(screen.queryByText(/100% match|Migration completed/i)).toBeNull();
+    }
+  );
+
+  it("refreshes a replacement report even when the execution state is unchanged", async () => {
+    const transport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "replacement", state: "COMPLETED", record_counts: { SUCCEEDED: 1 }, decisions: [],
+      reconciliation: { report_revision: "first", verification_status: "VERIFIED", passed: true, entities: [] },
+    };
+    const next: RunSummary = { ...summary, reconciliation: {
+      report_revision: "second", verification_status: "UNAVAILABLE", passed: false, entities: [],
+    } };
+    const cert = await transport.getCertificate(summary.run_id);
+    const details = vi.spyOn(transport, "getCertificate")
+      .mockResolvedValueOnce({ ...cert, json: { ...cert.json, reconciliation: summary.reconciliation } })
+      .mockResolvedValue({ ...cert, json: { ...cert.json, reconciliation: next.reconciliation } });
+    vi.spyOn(transport, "getRunSummary").mockResolvedValueOnce(summary).mockResolvedValue(next);
+    const page = (events: RunEvent[]) => <Step4TransferReport transport={transport}
+      runId={summary.run_id} targetConnId="dst" targetProtocol="sql" targetExportFormat="xlsx"
+      events={events} wsStatus="connected" initialRunSummary={summary} onBack={vi.fn()}
+      onRunSummaryChange={vi.fn()} />;
+    const { rerender } = render(page([]));
+    await screen.findByTestId("view-report-btn");
+    rerender(page([{
+      run_id: summary.run_id, seq_no: 3, event_type: "PARITY_VERIFIED", timestamp_utc: "",
+      payload: { report_revision: "second", passed: false, verification_status: "UNAVAILABLE" },
+    }]));
+    await waitFor(() => expect(details).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Unavailable");
+    expect(screen.getByTestId("view-report-btn")).toBeInTheDocument();
+  });
+
+  it("withdraws a cached completion when the report is missing", async () => {
+    const transport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "lost", state: "COMPLETED", record_counts: { SUCCEEDED: 1 },
+      decisions: [], reconciliation: null,
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    const events: RunEvent[] = [
+      { run_id: "lost", seq_no: 4, event_type: "PARITY_VERIFIED", timestamp_utc: "",
+        payload: { passed: true, state: "COMPLETED", verification_status: "VERIFIED" } },
+      { run_id: "lost", seq_no: 5, event_type: "RUN_COMPLETED", timestamp_utc: "",
+        payload: { execution_status: "COMPLETE", state: "COMPLETED" } },
+    ];
+    const changed = vi.fn();
+    render(<Step4TransferReport transport={transport} runId="lost" targetConnId="dst"
+      targetProtocol="sql" targetExportFormat="xlsx" events={events} wsStatus="connected"
+      initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={changed} />);
+    await waitFor(() => expect(changed).toHaveBeenCalledWith(summary));
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    expect(screen.queryByText(/100%|Migration completed/i)).toBeNull();
+    fireEvent.click(screen.getByText("View raw log"));
+    expect(screen.getByTestId("raw-log-panel")).not.toHaveTextContent(/RUN_COMPLETED|VERIFIED/);
+  });
+
+  it("does not treat navigating back to an existing hold as starting a new transfer", async () => {
+    const transport = new MockStudioTransport();
+    const held: RunSummary = {
+      run_id: "held", state: "QUARANTINE_REVIEW", record_counts: { QUARANTINED: 1 },
+      decisions: [], reconciliation: null,
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(held);
+    const resume = vi.spyOn(transport, "resumeRun");
+    const approve = vi.spyOn(transport, "approveGate");
+    const enter = vi.fn();
+    render(<Step3CleanReview transport={transport} runId="held" sourceConnId="src"
+      entityNames={["Departments"]} onBack={vi.fn()} onCompleteStep3={enter} />);
+    fireEvent.click(await screen.findByTestId("approve-start-transfer-btn"));
+    await waitFor(() => expect(enter).toHaveBeenCalledWith(held, false));
+    expect(resume).not.toHaveBeenCalled();
+    expect(approve).not.toHaveBeenCalled();
+  });
+
+  it("opens a held numeric report without preparing or approving a repair", async () => {
+    const transport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "held", state: "QUARANTINE_REVIEW", record_counts: { QUARANTINED: 1 }, decisions: [],
+      reconciliation: {
+        execution_status: "HELD", verification_status: "UNAVAILABLE", passed: false,
+        entities: [{
+          source_entity: "Departments", target_entity: "Departments", source_total_rows: 1,
+          merged_duplicates_count: 0, quarantined_or_blocked_count: 1, expected_target_rows: 0,
+          actual_target_rows: 0, orphaned_fk_count: 0, passed: false,
+          numeric_reason: "Numeric verification unavailable.",
+        }],
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    const propose = vi.spyOn(transport, "proposeSelfHeal");
+    const approve = vi.spyOn(transport, "approveGate");
+    const apply = vi.spyOn(transport, "applySelfHeal");
+    const page = (status: string) => <Step4TransferReport transport={transport} runId="held"
+      targetConnId="dst" targetProtocol="sql" targetExportFormat="xlsx" events={[]}
+      wsStatus={status} initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={vi.fn()} />;
+    const { rerender } = render(page("connected"));
+    await screen.findByTestId("fix-paused-records-card");
+    expect(propose).not.toHaveBeenCalled();
+    rerender(page("reconnecting"));
+    rerender(page("connected"));
+    await waitFor(() => expect(transport.getRunSummary).toHaveBeenCalledTimes(2));
+    expect(propose).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "Preview fix" }));
+    await screen.findByText("Suggested automatic fix");
+    expect(propose).toHaveBeenCalledTimes(1);
+    expect(approve).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("refreshes on a revision-bound terminal event after a skipped parity frame", async () => {
+    const transport = new MockStudioTransport();
+    const first: RunSummary = {
+      run_id: "cursor", state: "COMPLETED", record_counts: { SUCCEEDED: 1 }, decisions: [],
+      reconciliation: { report_revision: "v1", verification_status: "VERIFIED", passed: true, entities: [] },
+    };
+    const next: RunSummary = { ...first, state: "FAILED", reconciliation: {
+      report_revision: "v2", verification_status: "FAILED", passed: false, entities: [],
+    } };
+    const changed = vi.fn();
+    vi.spyOn(transport, "getRunSummary").mockResolvedValueOnce(first).mockResolvedValue(next);
+    const page = (events: RunEvent[]) => <Step4TransferReport transport={transport} runId="cursor"
+      targetConnId="dst" targetProtocol="sql" targetExportFormat="xlsx" events={events}
+      wsStatus="connected" initialRunSummary={first} onBack={vi.fn()} onRunSummaryChange={changed} />;
+    const { rerender } = render(page([]));
+    await waitFor(() => expect(changed).toHaveBeenCalledWith(first));
+    rerender(page([{
+      run_id: "cursor", seq_no: 7, timestamp_utc: "", event_type: "RUN_FAILED",
+      payload: { report_revision: "v2", code: "PARITY_CHECK_FAILED" },
+    }]));
+    await waitFor(() => expect(changed).toHaveBeenLastCalledWith(next));
+    expect(screen.queryByText(/100% match/i)).toBeNull();
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+  });
+
+  it("withdraws a superseded report when the summary refresh fails", async () => {
+    const transport = new MockStudioTransport();
+    const first: RunSummary = {
+      run_id: "refresh", state: "COMPLETED", record_counts: { SUCCEEDED: 1 }, decisions: [],
+      reconciliation: { report_revision: "v1", verification_status: "VERIFIED", passed: true, entities: [] },
+    };
+    const next: RunSummary = { ...first, state: "FAILED", reconciliation: {
+      report_revision: "v2", verification_status: "FAILED", passed: false, entities: [],
+    } };
+    const cert = await transport.getCertificate(first.run_id);
+    vi.spyOn(transport, "getCertificate").mockResolvedValue({
+      ...cert, json: { ...cert.json, reconciliation: first.reconciliation },
+    });
+    vi.spyOn(transport, "getRunSummary").mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error("Offline")).mockResolvedValue(next);
+    const changed = vi.fn();
+    const page = (events: RunEvent[], status = "connected") => <Step4TransferReport
+      transport={transport} runId="refresh" targetConnId="dst" targetProtocol="sql"
+      targetExportFormat="xlsx" events={events} wsStatus={status} initialRunSummary={first}
+      onBack={vi.fn()} onRunSummaryChange={changed} />;
+    const { rerender } = render(page([]));
+    fireEvent.click(await screen.findByTestId("view-report-btn"));
+    expect(screen.getByTestId("report-preview-modal")).toBeInTheDocument();
+    const events: RunEvent[] = [{
+      run_id: "refresh", seq_no: 8, timestamp_utc: "", event_type: "RUN_FAILED",
+      payload: { report_revision: "v2", code: "PARITY_CHECK_FAILED" },
+    }];
+    rerender(page(events));
+    await waitFor(() => expect(screen.queryByTestId("report-preview-modal")).toBeNull());
+    expect(screen.queryByTestId("view-report-btn")).toBeNull();
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Unavailable");
+    expect(screen.queryByText(/100% match/i)).toBeNull();
+    rerender(page(events, "reconnecting"));
+    rerender(page(events));
+    await waitFor(() => expect(changed).toHaveBeenLastCalledWith(next));
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    expect(screen.queryByTestId("view-report-btn")).toBeNull();
+  });
+
+  it.each(["reconnect", "late response"])("uses durable parity after a %s", async mode => {
+    const transport = new MockStudioTransport();
+    const before: RunSummary = {
+      run_id: "recheck", state: "COMPLETED", record_counts: { SUCCEEDED: 1 }, decisions: [],
+      reconciliation: { report_revision: "first", passed: true, verification_status: "VERIFIED", entities: [] },
+    };
+    const after: RunSummary = {
+      ...before, state: "FAILED",
+      reconciliation: {
+        report_revision: "second", numeric_evidence_version: 1, passed: false, verification_status: "FAILED",
+        entities: [{
+          source_entity: "East", target_entity: "Item", source_total_rows: 1,
+          merged_duplicates_count: 0, quarantined_or_blocked_count: 0, expected_target_rows: 1,
+          actual_target_rows: 1, orphaned_fk_count: 0, passed: false,
+          source_numeric_sums: {amount: "9007199254740993"},
+          target_numeric_sums: {amount: "9007199254740994"},
+        }],
+      },
+    };
+    let finish!: (summary: RunSummary) => void;
+    const loading = new Promise<RunSummary>(resolve => { finish = resolve; });
+    vi.spyOn(transport, "getRunSummary")
+      .mockReturnValueOnce(mode === "reconnect" ? Promise.resolve(before) : loading)
+      .mockResolvedValue(after);
+    const changed = vi.fn();
+    const page = (status: string, events: RunEvent[] = []) => <Step4TransferReport transport={transport}
+      runId={before.run_id} targetConnId="dst" targetProtocol="sql" targetExportFormat="xlsx"
+      events={events} wsStatus={status} initialRunSummary={before} onBack={vi.fn()}
+      onRunSummaryChange={changed} />;
+    const { rerender } = render(page("connected"));
+    if (mode === "reconnect") {
+      await waitFor(() => expect(changed).toHaveBeenCalledWith(before));
+      rerender(page("reconnecting"));
+      rerender(page("connected"));
+    } else {
+      rerender(page("connected", [{
+        event_type: "PARITY_VERIFIED", run_id: before.run_id, timestamp_utc: "", seq_no: 7,
+        payload: {report_revision: "second", passed: false, verification_status: "FAILED"},
+      }]));
+    }
+    await waitFor(() => expect(changed).toHaveBeenCalledWith(after));
+    await act(async () => finish(before));
+    expect(changed).toHaveBeenLastCalledWith(after);
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    expect(screen.getByText("9007199254740993")).toBeInTheDocument();
+    expect(screen.getByText("9007199254740994")).toBeInTheDocument();
+    expect(screen.queryByText(/100% match|Fixed currency/i)).toBeNull();
+  });
+
+  it("rejects a report assembled across different certificate seals", async () => {
+    const transport = new LiveEngineTransport("http://localhost:8000");
+    const cert = { certificate_sha256: "sealed-first", reconciliation: { report_revision: "first" } };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(cert))
+      .mockResolvedValueOnce(new Response("<span>sealed-second</span>"));
+    try {
+      await expect(transport.getCertificate("r")).rejects.toThrow(/changed/i);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
   it("keeps exact financial strings and unknown observations distinct", async () => {
     const transport = new MockStudioTransport();
     const summary: RunSummary = {

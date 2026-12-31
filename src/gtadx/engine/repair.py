@@ -14,7 +14,7 @@ from gtadx.connectors.base import (
     WriteEvidence,
     WriteOperationResult,
 )
-from gtadx.engine import financial
+from gtadx.engine import financial, numeric
 from gtadx.engine.bulk_resilience import BulkDispatcher
 from gtadx.engine.cycle_patch import execute_patches
 from gtadx.engine.duckdb_config import open_duckdb
@@ -485,6 +485,7 @@ class RepairContext:
                 intent = WriteIntent(
                     run_id, src, entity, operation, tuple(saved),
                     financial_policy=financial.policy_digest(em),
+                    numeric_policy=numeric.policy_digest(em),
                 )
                 verified = await self._dispatch(
                     intent,

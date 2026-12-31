@@ -167,9 +167,14 @@ def validate_local_selectors(schema: EntitySchema, ids: Iterable[str]) -> None:
         raise ValueError("Invalid destination selector")
 
 
-async def live_destinations(target: Any, entities: set[str]) -> dict[str, DestinationIdentity]:
+async def live_catalog(target: Any, entities: set[str]) -> SchemaCatalog:
+    """Refresh selector and field metadata together, including lazy descriptions."""
     refresh = getattr(target, "refresh_destination_catalog", None)
-    catalog = await refresh(entities) if callable(refresh) else await target.discover_schema()
+    return await refresh(entities) if callable(refresh) else await target.discover_schema()
+
+
+async def live_destinations(target: Any, entities: set[str]) -> dict[str, DestinationIdentity]:
+    catalog = await live_catalog(target, entities)
     return destination_identities(target, catalog, entities)
 
 

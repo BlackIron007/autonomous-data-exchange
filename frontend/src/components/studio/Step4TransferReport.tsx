@@ -41,6 +41,7 @@ interface Step4TransferReportProps {
   wsStatus: string;
   liveProgress?: RunProgress | null;
   initialRunSummary: RunSummary | null;
+  reviewAfterStart?: boolean;
   aiEnabled?: boolean;
   onStartNewTransfer?: () => void;
   onEditMappings?: () => void;
@@ -51,6 +52,12 @@ interface Step4TransferReportProps {
 
 const PREP_EVENT_TYPES = new Set(["PHASE_STARTED", "SCHEMA_DISCOVERED", "GATE_PAUSED"]);
 const EMPTY_TABLES_SUMMARY_TYPE = "EMPTY_TABLES_SUMMARY";
+
+function reportKey(summary: RunSummary | null) {
+  const report = summary?.reconciliation;
+  return JSON.stringify([summary?.run_id, summary?.state, report?.report_revision,
+    report?.execution_status, report?.verification_status, report?.passed]);
+}
 
 function coalesceTimelineEvents(events: RunEvent[]): RunEvent[] {
   const seenPrep = new Set<string>();
@@ -168,6 +175,7 @@ export function Step4TransferReport({
   wsStatus,
   liveProgress = null,
   initialRunSummary,
+  reviewAfterStart = false,
   aiEnabled = true,
   onStartNewTransfer,
   onEditMappings,
@@ -176,6 +184,8 @@ export function Step4TransferReport({
   onRunSummaryChange,
 }: Step4TransferReportProps) {
   const [runSummary, setRunSummary] = useState<RunSummary | null>(initialRunSummary);
+  const [summaryUnavailable, setSummaryUnavailable] = useState(false);
+  const [reportModalOpen, setReportModalOpen] = useState(false);
   const [duplicatesCleaned, setDuplicatesCleaned] = useState(() =>
     (initialRunSummary?.reconciliation?.entities ?? []).reduce(
       (sum, e) => sum + (e.merged_duplicates_count ?? 0),
@@ -184,6 +194,7 @@ export function Step4TransferReport({
   );
   const [quarantine, setQuarantine] = useState<QuarantineSnapshot | null>(null);
   const [healPlan, setHealPlan] = useState<SelfHealPlan | null>(null);
+  const initialReview = useRef(reviewAfterStart ? runId : null);
   const [rollbackPre, setRollbackPre] = useState<RollbackPreflight | null>(null);
   const [certData, setCertData] = useState<{
     json: AuditCertificatePayload;
@@ -234,7 +245,7 @@ export function Step4TransferReport({
   const openingUndoRef = useRef(false);
   const onRunSummaryChangeRef = useRef(onRunSummaryChange);
   onRunSummaryChangeRef.current = onRunSummaryChange;
-  const detailsInFlightRef = useRef(false);
+  const detailsInFlightRef = useRef<string | null>(null);
   const terminalDetailsKeyRef = useRef<string | null>(null);
   const mountedRunRef = useRef<string | null>(null);
 
@@ -246,8 +257,10 @@ export function Step4TransferReport({
 
   const loadPostRunDetails = useCallback(
     async (summarySnapshot: RunSummary | null) => {
-      if (!runId || detailsInFlightRef.current) return;
-      detailsInFlightRef.current = true;
+      const key = reportKey(summarySnapshot);
+      if (!runId || detailsInFlightRef.current === key) return;
+      detailsInFlightRef.current = key;
+      setCertData(null);
       try {
         const [q, pre, cert, hygieneGate, recs] = await Promise.all([
           transport.getQuarantine(runId).catch(() => null),
@@ -258,9 +271,19 @@ export function Step4TransferReport({
             ? transport.getRunRecords(runId, { limit: 200 }).catch(() => null)
             : Promise.resolve(null),
         ]);
+        if (detailsInFlightRef.current !== key) return;
         setQuarantine(q);
         setRollbackPre(pre);
-        setCertData(cert);
+        const issued = cert?.json.reconciliation;
+        const expected = summarySnapshot?.reconciliation;
+        const unsupported = issued && issued.numeric_evidence_version !== 1 &&
+          issued.entities.some(e => Object.keys(e.source_numeric_sums ?? {}).length ||
+            Object.keys(e.target_numeric_sums ?? {}).length);
+        if (!unsupported && issued?.report_revision === expected?.report_revision &&
+          (!expected?.report_revision || (issued?.verification_status === expected.verification_status &&
+            issued?.passed === expected.passed))) {
+          setCertData(cert);
+        }
         setRecordsData(recs);
 
         const reconMerged = (summarySnapshot?.reconciliation?.entities ?? []).reduce(
@@ -274,64 +297,85 @@ export function Step4TransferReport({
 
         const hasDataValidationRows =
           q?.quarantined.some((item) => item.error_category !== "system_protocol") ?? false;
+        const startedHere = initialReview.current === runId;
+        if (isTerminalRunState(summarySnapshot?.state)) initialReview.current = null;
         if (
+          startedHere && summarySnapshot?.state === "QUARANTINE_REVIEW" &&
           aiEnabled &&
           q &&
           hasDataValidationRows &&
           (q.quarantined.length > 0 || q.blocked_on_parent.length > 0)
         ) {
           const plan = await transport.proposeSelfHeal(runId).catch(() => null);
-          setHealPlan(plan);
+          if (detailsInFlightRef.current === key) setHealPlan(plan);
         } else {
           setHealPlan(null);
         }
       } finally {
-        detailsInFlightRef.current = false;
+        if (detailsInFlightRef.current === key) detailsInFlightRef.current = null;
       }
     },
     [transport, runId, aiEnabled]
   );
 
-  const refreshAll = useCallback(async () => {
-    if (!runId) return;
-    const summary = await transport.getRunSummary(runId).catch(() => null);
-    if (summary) {
-      setRunSummary(summary);
-      onRunSummaryChangeRef.current(summary);
-      if (isTerminalRunState(summary.state)) {
-        terminalDetailsKeyRef.current = `${runId}:${summary.state}`;
-      }
-    }
-    await loadPostRunDetails(summary);
-  }, [transport, runId, loadPostRunDetails]);
-
-  useEffect(() => {
-    if (!runId) return;
-    if (mountedRunRef.current === runId) return;
-    mountedRunRef.current = runId;
+  const withdrawReport = useCallback(() => {
     terminalDetailsKeyRef.current = null;
-    void refreshAll();
-  }, [runId, refreshAll]);
+    detailsInFlightRef.current = null;
+    setSummaryUnavailable(true);
+    setCertData(null);
+    setReportModalOpen(false);
+  }, []);
+  const summaryRequest = useRef(0);
+  const refreshAll = useCallback(async (force = true, fallback: RunSummary | null = null) => {
+    if (!runId) return;
+    const request = ++summaryRequest.current;
+    const summary = await transport.getRunSummary(runId).catch(() => fallback);
+    if (request !== summaryRequest.current || mountedRunRef.current !== runId) return;
+    if (!summary) return withdrawReport();
+    setSummaryUnavailable(false);
+    setRunSummary(summary);
+    onRunSummaryChangeRef.current(summary);
+    const key = reportKey(summary);
+    if (!force && (!isTerminalRunState(summary.state) || terminalDetailsKeyRef.current === key)) return;
+    if (isTerminalRunState(summary.state)) terminalDetailsKeyRef.current = key;
+    await loadPostRunDetails(summary);
+  }, [transport, runId, loadPostRunDetails, withdrawReport]);
 
-  const lastParitySeqRef = useRef<number>(0);
+  const lastReportSeqRef = useRef(0);
+  const previousStatus = useRef(wsStatus);
+  useEffect(() => {
+    const reconnected = previousStatus.current === "reconnecting" && wsStatus === "connected";
+    previousStatus.current = wsStatus;
+    if (!runId) return;
+    if (mountedRunRef.current !== runId) {
+      mountedRunRef.current = runId;
+      lastReportSeqRef.current = 0;
+      terminalDetailsKeyRef.current = null;
+      detailsInFlightRef.current = null;
+      setCertData(null);
+      void refreshAll();
+    } else if (reconnected) {
+      // A report can be durable even when the event publisher stopped before sending it.
+      initialReview.current = null;
+      void refreshAll();
+    }
+  }, [runId, refreshAll, wsStatus]);
+
   useEffect(() => {
     if (!runId) return;
-    const latestParity = [...events].reverse().find((e) => e.event_type === "PARITY_VERIFIED");
-    if (!latestParity || latestParity.seq_no <= lastParitySeqRef.current) return;
-    lastParitySeqRef.current = latestParity.seq_no;
-    void transport
-      .getRunSummary(runId)
-      .then((s) => {
-        setRunSummary(s);
-        onRunSummaryChangeRef.current(s);
-        const termKey = `${runId}:${s.state}`;
-        if (isTerminalRunState(s.state) && terminalDetailsKeyRef.current !== termKey) {
-          terminalDetailsKeyRef.current = termKey;
-          void loadPostRunDetails(s);
-        }
-      })
-      .catch(() => null);
-  }, [events, runId, transport, loadPostRunDetails]);
+    // A cursor or a bounded live queue may deliver only the terminal frame.
+    const latest = [...events].reverse().find(e => e.run_id === runId && (
+      e.event_type === "PARITY_VERIFIED" || e.event_type === "ROLLBACK_COMPLETED" ||
+      (e.payload?.report_revision && (e.event_type === "RUN_COMPLETED" || e.event_type === "RUN_FAILED"))
+    ));
+    if (!latest || latest.seq_no <= lastReportSeqRef.current) return;
+    lastReportSeqRef.current = latest.seq_no;
+    if (latest.event_type === "ROLLBACK_COMPLETED" ||
+        (latest.payload?.report_revision && latest.payload.report_revision !== runSummary?.reconciliation?.report_revision)) {
+      withdrawReport();
+    }
+    void refreshAll(false);
+  }, [events, runId, refreshAll, withdrawReport, runSummary?.reconciliation?.report_revision]);
 
   const isTransferRunning =
     runSummary?.state === "RUNNING" ||
@@ -357,34 +401,16 @@ export function Step4TransferReport({
 
   useEffect(() => {
     if (!runId || !isTransferRunning) return;
-    let active = true;
-    const poll = async () => {
-      try {
-        const s = await transport.getRunSummary(runId);
-        if (!active) return;
-        setRunSummary(s);
-        onRunSummaryChangeRef.current(s);
-        const termKey = `${runId}:${s.state}`;
-        if (isTerminalRunState(s.state) && terminalDetailsKeyRef.current !== termKey) {
-          terminalDetailsKeyRef.current = termKey;
-          void loadPostRunDetails(s);
-        }
-      } catch {
-        // transient poll error ignored cleanly
-      }
-    };
+    let pending = false;
     const timer = setInterval(() => {
-      void poll();
+      if (pending) return;
+      pending = true;
+      void refreshAll(false).finally(() => { pending = false; });
     }, 800);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [runId, isTransferRunning, transport, loadPostRunDetails]);
+    return () => clearInterval(timer);
+  }, [runId, isTransferRunning, refreshAll]);
 
-  const [reportModalOpen, setReportModalOpen] = useState(false);
-
-  const handleApplyFixAndRetry = async () => {
+  const handleApplyFixAndRetry = async (preview: boolean) => {
     if (!runId || fixingRef.current) return;
     fixingRef.current = true;
     setFixing(true);
@@ -392,6 +418,12 @@ export function Step4TransferReport({
     setActionError(null);
     try {
       const activePlan = healPlan ?? (await transport.proposeSelfHeal(runId));
+      if (preview) {
+        if (mountedRunRef.current === runId && terminalDetailsKeyRef.current === reportKey(runSummary)) {
+          setHealPlan(activePlan);
+        }
+        return;
+      }
       await transport.approveGate(runId, {
         gate: "quarantine_resolution",
         approver: "studio-operator",
@@ -406,7 +438,7 @@ export function Step4TransferReport({
       );
       await refreshAll();
     } catch (err) {
-      reportActionError(err, "Could not apply fix.");
+      reportActionError(err, preview ? "Could not prepare a fix." : "Could not apply fix.");
     } finally {
       fixingRef.current = false;
       setFixing(false);
@@ -529,6 +561,9 @@ export function Step4TransferReport({
       const res = await transport.rollbackRun(runId, ackSeqGap, { background: true });
       setUndoModalOpen(false);
       if (res.status === "ROLLING_BACK" || res.state === "ROLLING_BACK") {
+        ++summaryRequest.current;
+        detailsInFlightRef.current = null;
+        setCertData(null);
         setRunSummary((prev) =>
           prev
             ? { ...prev, state: "ROLLING_BACK", rollback_error: null, reconciliation: null }
@@ -586,8 +621,16 @@ export function Step4TransferReport({
 
   const incomplete = runSummary?.reconciliation?.execution_status === "INCOMPLETE" ||
     runSummary?.failure_detail?.code === "EXECUTION_INCOMPLETE";
-  const unverified = runSummary?.reconciliation?.verification_status === "UNAVAILABLE" ||
-    runSummary?.reconciliation?.entities.some((e) => e.actual_target_rows === null);
+  const report = summaryUnavailable ? null : runSummary?.reconciliation;
+  const numericReasons = report?.entities.flatMap((entity) => {
+    const unsupported = report.numeric_evidence_version !== 1 &&
+      (Object.keys(entity.source_numeric_sums ?? {}).length || Object.keys(entity.target_numeric_sums ?? {}).length);
+    const reason = entity.numeric_reason ?? (unsupported
+      ? "Numeric verification unavailable. The original calculation method is unknown." : null);
+    return reason ? [`${entity.source_entity} → ${entity.target_entity} — ${reason}`] : [];
+  }) ?? [];
+  const unverified = summaryUnavailable || numericReasons.length > 0 || report?.verification_status === "UNAVAILABLE" ||
+    report?.entities.some((e) => e.actual_target_rows === null);
   const undoBlocked = runSummary?.rollback_error?.code === "ROLLBACK_BLOCKED";
   const accuracyLabel =
     runSummary?.state === "ROLLED_BACK"
@@ -611,6 +654,25 @@ export function Step4TransferReport({
   const hasPausedRecords =
     (quarantine?.quarantined.length ?? 0) > 0 ||
     (quarantine?.blocked_on_parent.length ?? 0) > 0;
+
+  const currentEvents = events.filter((event) => {
+    if (event.run_id !== runId) return false;
+    const parity = event.event_type === "PARITY_VERIFIED";
+    const completion = event.event_type === "RUN_COMPLETED";
+    const failed = event.event_type === "RUN_FAILED" && (event.payload?.report_revision ||
+      event.payload?.code === "PARITY_CHECK_FAILED" || event.payload?.code === "EXECUTION_INCOMPLETE");
+    if (!parity && !completion && !failed) return true;
+    if (summaryUnavailable) return false;
+    if (runSummary?.state === "ROLLED_BACK" || runSummary?.state === "ROLLING_BACK" ||
+        runSummary?.rollback_error || runSummary?.record_counts.COMPENSATED) return false;
+    if (event.payload?.report_revision !== report?.report_revision) return false;
+    if (!report) return parity && !event.payload?.verification_status &&
+      !event.payload?.execution_status && runSummary?.state === "COMPLETED";
+    if (completion) return runSummary?.state === "COMPLETED" && !incomplete &&
+      !numericReasons.length && report.verification_status !== "FAILED";
+    if (parity && event.payload?.verification_status === "VERIFIED" && unverified) return false;
+    return !parity || !event.payload?.passed || accuracyLabel === "100% Match";
+  });
 
   return (
     <div className="flex-1 flex flex-col gap-8">
@@ -677,7 +739,25 @@ export function Step4TransferReport({
           </div>
         </div>
 
-        {runSummary?.reconciliation?.entities.flatMap(entity =>
+        {numericReasons.map(reason => <p key={reason} className="text-sm text-gt-slate">{reason}</p>)}
+        {report?.numeric_evidence_version === 1 && report.entities.flatMap(entity =>
+          Object.entries(entity.source_numeric_sums ?? {}).map(([field, expected]) => {
+            const observed = entity.target_numeric_sums?.[field];
+            if (observed == null || entity.numeric_reason) return null;
+            return (
+              <section key={JSON.stringify([entity.source_entity, field])}
+                className="p-5 rounded-lg border border-gt-border bg-white text-sm break-words">
+                <h2 className="font-semibold">
+                  {entity.source_entity} &rarr; {entity.target_entity} / Unitless total {field}
+                </h2>
+                <p className="mt-2 tabular-nums">
+                  Expected <strong>{expected}</strong> &middot; Observed <strong>{observed}</strong>
+                </p>
+              </section>
+            );
+          })
+        )}
+        {report?.entities.flatMap(entity =>
           entity.financial_checks?.map(check => (
             <section key={JSON.stringify([entity.source_entity, check.amount_field])}
               className="p-5 rounded-lg border border-gt-border bg-white text-sm break-words">
@@ -722,7 +802,8 @@ export function Step4TransferReport({
         {(() => {
           const isRolledBack = runSummary?.state === "ROLLED_BACK";
           const isFailed =
-            runSummary?.state === "FAILED" || Boolean(runSummary?.failure_detail);
+            runSummary?.state === "FAILED" || report?.verification_status === "FAILED" ||
+            Boolean(runSummary?.failure_detail);
           const latestEvtProg = [...events]
             .reverse()
             .find((e) => e.event_type === "PROGRESS_UPDATED")?.payload as RunProgress | undefined;
@@ -789,7 +870,7 @@ export function Step4TransferReport({
                           : "Transferring records..."
                         : undoBlocked
                           ? "Destination evidence requires review"
-                        : unverified
+                        : unverified || (!report && runSummary?.state === "COMPLETED")
                           ? "Destination verification unavailable"
                           : isZeroRowDone
                             ? "0 rows needed transfer (excluded by filters)"
@@ -863,9 +944,7 @@ export function Step4TransferReport({
                   setActionError(null);
                   try {
                     const res = await transport.resumeRun(runId, { background: true });
-                    const refreshed = await transport.getRunSummary(runId).catch(() => res);
-                    setRunSummary(refreshed);
-                    onRunSummaryChangeRef.current(refreshed);
+                    await refreshAll(false, res);
                     onToast?.("Retrying transfer from last checkpoint.", "info");
                   } catch (err) {
                     reportActionError(err, "Could not retry transfer.");
@@ -1017,6 +1096,7 @@ export function Step4TransferReport({
         const hasOnlyProtocolErrors =
           errorGroups.length > 0 &&
           errorGroups.every((g) => g.category === "system_protocol");
+        const preview = !healPlan && Boolean(report?.report_revision || numericReasons.length);
         const uniqueRawErrors = Array.from(
           new Set(errorGroups.flatMap((g) => g.rawErrors))
         );
@@ -1044,7 +1124,7 @@ export function Step4TransferReport({
               <button
                 type="button"
                 disabled={fixing}
-                onClick={() => void handleApplyFixAndRetry()}
+                onClick={() => void handleApplyFixAndRetry(preview)}
                 data-testid="apply-fix-retry-btn"
                 className="px-4 py-2 rounded-md bg-gt-purple hover:bg-gt-purpleDark text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
               >
@@ -1053,7 +1133,8 @@ export function Step4TransferReport({
                 ) : (
                   <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
                 )}
-                <span>{fixing ? "Applying..." : "Apply Fix & Retry"}</span>
+                <span>{preview ? (fixing ? "Preparing..." : "Preview fix") :
+                  (fixing ? "Applying..." : "Apply Fix & Retry")}</span>
               </button>
             )}
           </div>
@@ -1383,7 +1464,7 @@ export function Step4TransferReport({
 
         {(() => {
           const isRunActivePause = Boolean(runSummary?.state?.startsWith("AWAITING_"));
-          const displayEvents = coalesceTimelineEvents(events);
+          const displayEvents = coalesceTimelineEvents(currentEvents);
           if (displayEvents.length === 0) {
             return (
               <div className="border border-gt-border rounded-md px-4 py-3 text-xs text-gt-slate">
@@ -1444,7 +1525,7 @@ export function Step4TransferReport({
               data-testid="raw-log-panel"
               className="p-3 rounded-md bg-gt-canvas border border-gt-border font-mono text-[11px] text-gt-slate max-h-56 overflow-auto"
             >
-              {events.map((ev) => JSON.stringify(ev)).join("\n")}
+              {currentEvents.map((ev) => JSON.stringify(ev)).join("\n")}
             </pre>
           )}
         </section>

@@ -24,10 +24,11 @@ from gtadx.connectors.base import (
     graph_namespace,
     uncertain_write,
 )
-from gtadx.connectors.identity import DestinationIdentity, active_destination, fingerprint
-from gtadx.engine import execution, financial
+from gtadx.connectors.identity import DestinationIdentity, active_destination
+from gtadx.engine import execution, financial, numeric
 from gtadx.engine.events import RunEvent, RunEventType
 from gtadx.hitl.gates import RunState, compute_artifact_hash
+from gtadx.hitl.ledger import HITLLedger
 from gtadx.strict_json import strict_json
 
 
@@ -42,6 +43,7 @@ class WriteIntent:
     source_ids: tuple[str, ...]
     migration_digests: dict[str, str] | None = None
     financial_policy: str | None = None
+    numeric_policy: str | None = None
 
     @property
     def scope(self) -> tuple[str, str, str, str]:
@@ -299,6 +301,9 @@ class StateStore:
             self.conn.execute("PRAGMA synchronous=FULL;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
             self._init_schema()
+            self.ledger = HITLLedger(
+                self.conn, lock=self._lock, execution_gap=self.execution_gap,
+            )
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -433,7 +438,7 @@ class StateStore:
             for column in (
                 "group_id", "group_digest", "patch_digest", "patch_issue", "patch_binding",
                 "repair_approval", "repair_input", "repair_digest", "repair_binding",
-                "patch_required", "migration_digest", "financial_digest",
+                "patch_required", "migration_digest",
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
@@ -524,7 +529,6 @@ class StateStore:
                     self.conn.execute("PRAGMA user_version=4")
                     self.conn.execute("RELEASE upgrade_sources")
             self.conn.commit()
-            execution.initialize(self.conn)
             self._upgrade_creation_claims()
 
     def _upgrade_creation_claims(self) -> None:
@@ -642,14 +646,17 @@ class StateStore:
             ).fetchone()
         return self._reported_state(run_id, row["state"]) if row else None
 
+    def data_version(self) -> tuple[int, int]:
+        """Observe both changes on this connection and commits by other writers."""
+        with self._lock:
+            return self.conn.total_changes, self.conn.execute("PRAGMA data_version").fetchone()[0]
+
     def execution_gap(self, run_id: str) -> bool:
         """Reuse one bulk evidence check across projections until either writer changes data."""
         with self._lock:
             if self.conn.in_transaction:
                 return execution.historical_gap(self.conn, run_id)
-            # total_changes observes local writes, data_version observes other connections.
-            remote = self.conn.execute("PRAGMA data_version").fetchone()[0]
-            version = self.conn.total_changes, remote
+            version = self.data_version()
             if version != self._history_version:
                 self._history_gaps.clear()
                 self._history_version = version
@@ -1177,55 +1184,116 @@ class StateStore:
             )
             for r in rows
         ]
-        # Never replay superseded success into Studio. Raw rows remain auditable.
-        # The process can exit between a positive parity event and RUN_COMPLETED.
-        if any(
-            e.event_type == RunEventType.RUN_COMPLETED or (
-                e.event_type == RunEventType.PARITY_VERIFIED
-                and (
-                    e.payload.get("state") == RunState.COMPLETED
-                    or e.payload.get("financial_checks")
+        if not any(self._report_event(e) for e in events):
+            return events
+        with self._lock:
+            return self._current_events(run_id, events)
+
+    def current_event(
+        self, event: RunEvent, *, version: tuple[int, int] | None = None,
+    ) -> RunEvent | None:
+        """Recheck a queued or buffered verdict without altering the shared event."""
+        if not self._report_event(event):
+            return event
+        with self._lock:
+            if version is not None and version == self.data_version():
+                return event
+            events = self._current_events(event.run_id, [event.model_copy(deep=True)])
+            return events[0] if events else None
+
+    @staticmethod
+    def _report_event(event: RunEvent) -> bool:
+        return event.event_type in (RunEventType.PARITY_VERIFIED, RunEventType.RUN_COMPLETED) or (
+            event.event_type == RunEventType.RUN_FAILED and (
+                "report_revision" in event.payload or event.payload.get("code") in (
+                    "PARITY_CHECK_FAILED", "EXECUTION_INCOMPLETE",
                 )
             )
-            for e in events
-        ):
-            with self._lock:
-                gap = self.execution_gap(run_id)
-                archived = self.conn.execute(
-                    "SELECT 1 FROM execution_history WHERE run_id=?", (run_id,),
-                ).fetchone()
-                snapshot = financial.latest_snapshot(self.conn, run_id)
-            if snapshot:
-                # A newer report may have committed before its event. This also
-                # protects reconnects whose cursor falls between parity and completion.
-                digest = compute_artifact_hash(strict_json(snapshot))
-                events = [
-                    e for e in events if e.event_type not in (
-                        RunEventType.RUN_COMPLETED, RunEventType.PARITY_VERIFIED,
-                    ) or e.payload.get("financial_snapshot") == digest
-                ]
-            if gap or archived:
-                events = [
-                    e for e in events if e.event_type != RunEventType.RUN_COMPLETED
-                    or (not gap and e.payload.get("execution_status") == "COMPLETE")
-                ]
-                for event in events:
-                    if event.event_type == RunEventType.PARITY_VERIFIED and (
-                        "execution_status" not in event.payload or
-                        (gap and (
-                            event.payload.get("state") == RunState.COMPLETED
-                            or event.payload.get("financial_checks")
-                        ))
-                    ):
-                        event.payload.update(execution_status="INCOMPLETE", passed=False)
-                        if event.payload.get("state") != RunState.QUARANTINE_REVIEW:
-                            event.payload["state"] = RunState.FAILED.value
-                        if groups := event.payload.get("financial_checks"):
-                            for checks in groups.values():
-                                financial.withhold(checks)
-                            if event.payload.get("verification_status") != "FAILED":
-                                event.payload["verification_status"] = "UNAVAILABLE"
-        return events
+        )
+
+    def _current_events(self, run_id: str, events: list[RunEvent]) -> list[RunEvent]:
+        """Bind replay to the durable report even if no new event has arrived yet."""
+        if not self.reconciliation_current(run_id) or self.ledger.pending_review(run_id):
+            return [e for e in events if not self._report_event(e)]
+        report = self.ledger.current_verification(run_id)
+        snapshot = financial.latest_snapshot(self.conn, run_id)
+        if not report and not snapshot:
+            return [e for e in events if not self._report_event(e)]
+        raw = strict_json(snapshot) if snapshot else report
+        revision = raw.get("report_revision")
+        digest = compute_artifact_hash(raw) if snapshot else None
+        reasons = {
+            e["numeric_reason"] for e in (report or {}).get("entities", [])
+            if e.get("numeric_reason")
+        }
+        numeric = bool(reasons or raw.get("numeric_evidence_version"))
+        legacy_seq = None
+        if numeric and not revision:
+            # An old writer could overwrite its report and exit before emitting
+            # parity. Never relabel an earlier success as the latest failure.
+            previous = self.conn.execute(
+                """SELECT seq_no,payload_json FROM run_events
+                   WHERE run_id=? AND event_type='PARITY_VERIFIED'
+                   ORDER BY seq_no DESC LIMIT 1""", (run_id,),
+            ).fetchone()
+            stored = self.ledger.get_reconciliation_report(run_id)
+            if previous and stored:
+                verdict = json.loads(previous[1])
+                if verdict.get("verification_status") == stored.get("verification_status"):
+                    legacy_seq = previous[0]
+        gap = self.execution_gap(run_id)
+        archived = self.conn.execute(
+            "SELECT 1 FROM execution_history WHERE run_id=?", (run_id,),
+        ).fetchone()
+        current = []
+        for event in events:
+            if not self._report_event(event):
+                current.append(event)
+                continue
+            payload = event.payload
+            # Older shared execution recovery keeps completed visits as
+            # acknowledgements. A gap can only project an incomplete visit.
+            legacy_visit = not numeric and not snapshot and (
+                (archived and event.event_type == RunEventType.RUN_COMPLETED)
+                or (gap and not payload.get("report_revision"))
+            )
+            if payload.get("report_revision") != revision and not legacy_visit:
+                continue
+            if numeric and not revision and (legacy_seq is None or event.seq_no < legacy_seq):
+                continue
+            if digest and payload.get("financial_snapshot") != digest and not (
+                not revision and event.event_type == RunEventType.RUN_FAILED
+                and raw.get("verification_status") == "FAILED"
+            ):
+                continue
+            if event.event_type == RunEventType.RUN_COMPLETED:
+                if gap or reasons or raw.get("verification_status") == "FAILED" or (
+                    archived and payload.get("execution_status") != "COMPLETE"
+                ):
+                    continue
+            elif event.event_type == RunEventType.PARITY_VERIFIED:
+                if report:
+                    payload["verification_status"] = report.get("verification_status")
+                    payload["passed"] = bool(payload.get("passed") and report["passed"])
+                if reasons:
+                    payload["numeric_reason"] = " ".join(sorted(reasons))
+                    payload.pop("numeric_evidence_version", None)
+                if ((gap or archived) and "execution_status" not in payload) or (
+                    gap and (
+                        payload.get("state") == RunState.COMPLETED
+                        or payload.get("financial_checks")
+                    )
+                ):
+                    payload.update(execution_status="INCOMPLETE", passed=False)
+                    if payload.get("state") != RunState.QUARANTINE_REVIEW:
+                        payload["state"] = RunState.FAILED.value
+                    if groups := payload.get("financial_checks"):
+                        for checks in groups.values():
+                            financial.withhold(checks)
+                        if payload.get("verification_status") != "FAILED":
+                            payload["verification_status"] = "UNAVAILABLE"
+            current.append(event)
+        return current
 
     def get_record_status(self, run_id: str, entity: str, source_id: str) -> RecordStatus | None:
         with self._lock:
@@ -1452,17 +1520,7 @@ class StateStore:
             ).fetchone() is not None
 
     def incomplete_repairs(self, run_id: str) -> bool:
-        """Include the crash window after publication but before patch registration."""
-        with self._lock:
-            return self.conn.execute(
-                """SELECT 1 FROM write_intents i WHERE i.run_id=?
-                   AND i.operation IN ('repair','dependent','repair_patch')
-                   AND (i.status!='SUCCEEDED' OR (i.patch_required='yes' AND NOT EXISTS (
-                       SELECT 1 FROM write_intents p WHERE p.run_id=i.run_id
-                       AND p.source_entity=i.source_entity AND p.target_entity=i.target_entity
-                       AND p.source_id=i.source_id AND p.operation='repair_patch'
-                       AND p.status='SUCCEEDED'))) LIMIT 1""", (run_id,),
-            ).fetchone() is not None
+        return self.ledger.incomplete_repairs(run_id)
 
     def hold_repairs(self, run_id: str, issues: list[tuple[str, str, str]]) -> None:
         with self._lock, self.conn:
@@ -1843,6 +1901,11 @@ class StateStore:
         mappings = []
         records = []
         seals = {}
+        numeric_seals = {}
+        identity = (
+            numeric.pinned_identity(self.conn, intent.run_id, intent.target_entity)
+            if intent.numeric_policy else None
+        )
         for result in checked:
             sid = result.source_id
             payload = payloads[sid]
@@ -1867,6 +1930,11 @@ class StateStore:
                         intent.financial_policy, intent.scope, sid, result.target_id,
                         json.dumps(payload, default=str),
                     )
+                if intent.numeric_policy and identity:
+                    numeric_seals[sid] = financial.binding(
+                        intent.numeric_policy, (*intent.scope, identity.binding),
+                        sid, result.target_id, json.dumps(payload, default=str),
+                    )
             else:
                 reason = result.error
                 if intent.financial_policy:
@@ -1888,6 +1956,7 @@ class StateStore:
         self._set_record_states_bulk(records)
         self._finish_write(
             intent, ((r.status, r.source_id) for r in checked), group_id, digest, seals,
+            numeric_seals,
         )
 
     def reject_write(self, intent: WriteIntent) -> None:
@@ -1899,13 +1968,15 @@ class StateStore:
         self, intent: WriteIntent, outcomes: Iterable[tuple[str, str]],
         group_id: str | None = None, digest: str | None = None,
         seals: dict[str, str] | None = None,
+        numeric_seals: dict[str, str] | None = None,
     ) -> None:
         cursor = self.conn.executemany(
-            """UPDATE write_intents SET status=?, financial_digest=?
+            """UPDATE write_intents SET status=?, financial_digest=?, numeric_digest=?
                WHERE run_id=? AND source_entity=? AND target_entity=? AND operation=?
                  AND source_id=? AND status='DISPATCHING'
                  AND group_id IS ? AND group_digest IS ? AND migration_digest IS ?""",
-            ((status, (seals or {}).get(sid), *intent.scope, sid, group_id, digest,
+            ((status, (seals or {}).get(sid), (numeric_seals or {}).get(sid),
+              *intent.scope, sid, group_id, digest,
               intent.migration_digests[sid] if intent.migration_digests is not None else None)
              for status, sid in outcomes),
         )
@@ -2130,35 +2201,19 @@ class StateStore:
         identity = addresses.get(entry.target_entity)
         if (
             not identity or identity.ambiguous_receipts or not identity.resource
-            or identity.entity != entry.target_entity
+            or identity.entity != entry.target_entity or not identity.accepts(entry.target_id)
         ):
             return False
-        return identity.accepts(entry.target_id) and entry.address_binding == fingerprint(
-            identity.binding, entry.run_id, entry.seq_no, entry.action.value, entry.target_entity,
-            entry.target_id, entry.source_id, entry.patch_fields,
-            *([entry.source_entity] if entry.source_entity is not None else []),
+        return entry.address_binding == execution.address_binding(
+            identity, entry.run_id, entry.seq_no, entry.action.value, entry.target_entity,
+            entry.target_id, entry.source_id, entry.patch_fields, entry.source_entity,
         )
 
     def reconciliation_current(self, run_id: str) -> bool:
-        """An attempted Undo retires migration parity, including after restart."""
-        with self._lock:
-            info = self.get_run_info(run_id)
-            if not info or info["state"] in (RunState.ROLLING_BACK, RunState.ROLLED_BACK):
-                return False
-            code = (info["error_detail"] or {}).get("code")
-            if code in ("ROLLBACK_PARTIAL", "ROLLBACK_BLOCKED"):
-                return False
-            return not self.has_undo_attempt(run_id)
+        return self.ledger.reconciliation_current(run_id)
 
     def has_undo_attempt(self, run_id: str) -> bool:
-        """A preflight refusal alone must still allow source and patch revalidation."""
-        with self._lock:
-            return self.conn.execute(
-                """SELECT 1 FROM wal_entries WHERE run_id=? AND
-                   (status!='APPLIED' OR undo_evidence IS NOT NULL OR undo_binding IS NOT NULL)
-                   UNION ALL SELECT 1 FROM record_states WHERE run_id=? AND status='COMPENSATED'
-                   LIMIT 1""", (run_id, run_id),
-            ).fetchone() is not None
+        return self.ledger.has_undo_attempt(run_id)
 
     @staticmethod
     def _valid_undo(row: sqlite3.Row, addresses: dict[str, DestinationIdentity]) -> bool:
@@ -2500,10 +2555,9 @@ class StateStore:
                     json.dumps(patch_fields or {}, default=str),
                     patch_origin,
                     source,
-                    fingerprint(
-                        addresses[tgt_entity].binding, run_id, base_seq + idx, action.value,
-                        tgt_entity, str(tgt_id), str(src_id), patch_fields or {},
-                        *([source] if source is not None else []),
+                    execution.address_binding(
+                        addresses[tgt_entity], run_id, base_seq + idx, action.value,
+                        tgt_entity, str(tgt_id), str(src_id), patch_fields or {}, source,
                     ) if tgt_entity in addresses and addresses[tgt_entity].resource else None,
                 )
                 for idx, (action, tgt_entity, tgt_id, src_id, patch_fields) in enumerate(

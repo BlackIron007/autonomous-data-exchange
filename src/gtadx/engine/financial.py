@@ -220,7 +220,7 @@ def binding(policy: str, scope: tuple[str, ...], sid: str, key: str, payload: st
     return compute_artifact_hash([policy, scope, sid, key, payload])
 
 
-def _repair_approval(conn: sqlite3.Connection, run: str) -> str:
+def repair_approval(conn: sqlite3.Connection, run: str) -> str:
     """Validate the decision that authorized the final replacement, once per stream."""
     gate = GateName.QUARANTINE_RESOLUTION
     row = conn.execute(
@@ -264,7 +264,7 @@ def _sealed_payloads(
     for sid, key, raw, operation, seal, decision in cursor:
         if operation != "migration":
             if approved is None:
-                approved = _repair_approval(conn, run)
+                approved = repair_approval(conn, run)
             if approved != decision:
                 raise ValueError("Unapproved financial repair")
         if seal != binding(policy, (*scope, operation), sid, key, raw):

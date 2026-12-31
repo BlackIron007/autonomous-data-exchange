@@ -618,6 +618,9 @@ export class LiveEngineTransport implements StudioTransport {
       { headers }
     );
     const html = htmlResp.ok ? await htmlResp.text() : "<p>Final report unavailable</p>";
+    if (htmlResp.ok && json.certificate_sha256 && !html.includes(json.certificate_sha256)) {
+      throw new Error("The report changed during download. Refresh to load its latest version.");
+    }
     return { json, html };
   }
 

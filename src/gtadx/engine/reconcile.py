@@ -5,25 +5,25 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import uuid
 from collections import Counter
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 import pyarrow as pa
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, Field, field_validator, model_serializer
 
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import ProtocolConnector, call_verify_records_exist, destination_id
 from gtadx.connectors.http_resilience import UpstreamNetworkError
 from gtadx.connectors.identity import DestinationCoverage, DuplicateObservationError
 from gtadx.engine import financial
+from gtadx.engine import numeric as unitless
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.execution import ExecutionStatus
 from gtadx.hitl.ledger import HITLLedger
-from gtadx.schema.arrow_codec import exact_text
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
 from gtadx.strict_json import exact_scope
 
@@ -31,39 +31,7 @@ if TYPE_CHECKING:
     from gtadx.engine.state import StateStore
 
 
-# Legacy non-currency fields keep their existing scalar types, including binary
-# numbers. Compare the values as supplied without assigning a currency or scale.
-_NUMERIC_SCALE = 38
 _READ_INTERRUPTED = (TimeoutError, ConnectionError, httpx.TransportError, UpstreamNetworkError)
-
-
-def _numeric_text(value: Any) -> str | None:
-    if type(value) is float:
-        # Only legacy fields permit an already approximate input.
-        return str(value)
-    return exact_text(value)
-
-
-def _numeric_units(value: Any) -> int:
-    text = _numeric_text(value)
-    try:
-        number = Decimal(text or "")
-    except InvalidOperation as exc:
-        raise ValueError("Invalid numeric value") from exc
-    if not number.is_finite() or abs(number.as_tuple().exponent) > 128:
-        raise ValueError("Unsupported numeric range")
-    n, d = number.as_integer_ratio()
-    units, remainder = divmod(n * 10**_NUMERIC_SCALE, d)
-    if remainder:
-        raise ValueError("Unsupported numeric scale")
-    return units
-
-
-def _numeric_result(value: int) -> int | str:
-    integer, fraction = divmod(value, 10**_NUMERIC_SCALE)
-    if not fraction:
-        return integer
-    return financial.render(value, _NUMERIC_SCALE).rstrip("0")
 
 
 def _expected_totals(
@@ -75,7 +43,7 @@ def _expected_totals(
     if supplied is not None:
         for field in fields:
             try:
-                totals[field] = _numeric_units(supplied.get(field))
+                totals[field] = unitless.units(supplied.get(field))
             except ValueError:
                 totals.pop(field, None)
         return totals
@@ -84,7 +52,7 @@ def _expected_totals(
             return {}
         for field in fields:
             try:
-                totals[field] = sum(_numeric_units(v.as_py()) for v in table[field])
+                totals[field] = sum(unitless.units(v.as_py()) for v in table[field])
             except (ValueError, KeyError):
                 totals.pop(field, None)
         return totals
@@ -100,7 +68,7 @@ def _expected_totals(
             row = json.loads(raw)
             for field in tuple(totals):
                 try:
-                    totals[field] += _numeric_units(row.get(field))
+                    totals[field] += unitless.units(row.get(field))
                 except ValueError:
                     del totals[field]
         return totals if seen == count else {}
@@ -121,6 +89,7 @@ class EntityReconciliation(BaseModel):
     financial_checks: list[financial.FinancialCheck] = Field(default_factory=list)
     execution_status: ExecutionStatus | None = None
     verification_status: Literal["VERIFIED", "FAILED", "UNAVAILABLE"] = "VERIFIED"
+    numeric_reason: str | None = None
     source_numeric_sums: dict[str, int | str | float] = Field(default_factory=dict)
     target_numeric_sums: dict[str, int | str | float] = Field(default_factory=dict)
     orphaned_fk_count: int = 0
@@ -132,6 +101,8 @@ class EntityReconciliation(BaseModel):
         data = handler(self)
         if not self.financial_checks:
             data.pop("financial_checks", None)
+        if not self.numeric_reason:
+            data.pop("numeric_reason", None)
         return data
 
     @property
@@ -144,11 +115,32 @@ class ReconciliationReport(BaseModel):
 
     run_id: str
     coverage_version: int | None = None
+    numeric_evidence_version: int | None = None
+    report_revision: str | None = None
     passed: bool
     execution_status: ExecutionStatus | None = None
     verification_status: Literal["VERIFIED", "FAILED", "UNAVAILABLE"] = "VERIFIED"
     entities: list[EntityReconciliation]
     created_at_utc: str
+
+    @field_validator("numeric_evidence_version", mode="before")
+    @classmethod
+    def arithmetic_version(cls, value: Any) -> int | None:
+        # A deserialized certificate must not coerce true, 1.0 or "1" into proof.
+        return value if type(value) is int else None
+
+    @model_serializer(mode="wrap")
+    def serialize_evidence(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for key in ("numeric_evidence_version", "report_revision"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+    def save(self, ledger: HITLLedger) -> None:
+        ledger.save_reconciliation_report(
+            run_id=self.run_id, passed=self.passed, report_payload=self.model_dump(mode="json"),
+        )
 
     @property
     def can_complete(self) -> bool:
@@ -178,7 +170,7 @@ async def _stream_target_to_duckdb(
     async for batch in reader(entity, batch_size=10_000):
         if batch.num_rows == 0:
             continue
-        if exact:
+        if exact or numeric:
             if "__source_id" in batch.column_names:
                 # The private dispatch identity is never destination evidence.
                 raise NotImplementedError("Submission echo cannot verify amounts")
@@ -204,7 +196,7 @@ async def _stream_target_to_duckdb(
             if index < 0:
                 batch = batch.append_column(field, pa.nulls(batch.num_rows, pa.string()))
             else:
-                values = [_numeric_text(v) for v in batch.column(index).to_pylist()]
+                values = [unitless.text_value(v) for v in batch.column(index).to_pylist()]
                 batch = batch.set_column(index, field, pa.array(values, pa.string()))
         if scope is not None:
             key, coverage = scope
@@ -217,7 +209,7 @@ async def _stream_target_to_duckdb(
             ]))
             if not batch.num_rows:
                 continue
-        if exact:
+        if exact or numeric:
             for name in sorted(references - set(batch.column_names)):
                 batch = batch.append_column(name, pa.nulls(batch.num_rows, pa.string()))
                 missing_references.add(name)
@@ -268,6 +260,8 @@ class ParityReconciler:
         ledger: HITLLedger,
         state_store: StateStore | None = None,
         execution: dict[str, ExecutionStatus] | None = None,
+        retained_units: dict[str, dict[str, int]] | None = None,
+        persist: bool = True,
     ) -> ReconciliationReport:
         """Verify parity via run-scoped ID existence checks and DuckDB without RAM bloat."""
         cfg = RuntimeSettings.from_env()
@@ -297,6 +291,11 @@ class ParityReconciler:
                 name for em in mapping.for_target(target) for name in em.financial_fields
             ) for target in target_counts
         }
+        numeric_fields = {
+            target: frozenset(
+                name for em in mapping.for_target(target) for name in em.numeric_reconcile_fields
+            ) for target in target_counts
+        }
         references = {name: set() for name in target_counts}
         for name, schema in target_catalog.entities.items():
             if name in target_counts:
@@ -320,7 +319,7 @@ class ParityReconciler:
                 with exact_scope(exact_fields[entity]):
                     return await call_verify_records_exist(target_connector, entity, ids)
             except _READ_INTERRUPTED:
-                if not exact_fields[entity]:
+                if not exact_fields[entity] and not numeric_fields[entity]:
                     raise
                 return None
 
@@ -395,6 +394,7 @@ class ParityReconciler:
                     )
                     if not check_fields or (
                         not tgt_row_counts[tgt_name] and not exact_fields[tgt_name]
+                        and not numeric_fields[tgt_name]
                     ):
                         continue
                 scope = None
@@ -421,13 +421,13 @@ class ParityReconciler:
                     with exact_scope(exact_fields[tgt_name]):
                         cnt, cols = await _stream_target_to_duckdb(
                             con, target_connector, tgt_name, duck_name, scope,
-                            exact_fields[tgt_name], frozenset(
-                                f for m in mapping.for_target(tgt_name)
-                                for f in m.numeric_reconcile_fields
-                            ), frozenset(references[tgt_name]), hidden,
+                            exact_fields[tgt_name], numeric_fields[tgt_name],
+                            frozenset(references[tgt_name]), hidden,
                         )
                 except (NotImplementedError, *_READ_INTERRUPTED) as exc:
-                    if not exact_fields[tgt_name] and not isinstance(exc, NotImplementedError):
+                    if not (exact_fields[tgt_name] or numeric_fields[tgt_name]) and not isinstance(
+                        exc, NotImplementedError,
+                    ):
                         raise
                     # A partial stream can contradict a settlement, but cannot
                     # establish complete coverage even if a key probe succeeded.
@@ -517,13 +517,22 @@ class ParityReconciler:
                 tgt_sums: dict[str, int | str] = {}
                 numeric = entity_map.numeric_reconcile_fields
                 if actual_rows is not None and numeric and tgt_name not in disputed:
-                    expected_values = _expected_totals(
-                        numeric, expected_rows, (expected_numeric_sums or {}).get(src_name),
-                        src_tbl, state_store, run_id, src_name,
-                    )
+                    if retained_units is not None:
+                        expected_values = retained_units.get(src_name, {})
+                    elif execution is not None and state_store is not None:
+                        with state_store._lock:
+                            expected_values = unitless.retained_totals(
+                                state_store.conn, run_id, entity_map,
+                                target_catalog.entities[tgt_name], expected_rows,
+                            ) or {}
+                    else:
+                        expected_values = _expected_totals(
+                            numeric, expected_rows, (expected_numeric_sums or {}).get(src_name),
+                            src_tbl, state_store, run_id, src_name,
+                        )
                     for field in numeric:
                         value = expected_values.get(field)
-                        if value is None or (actual_rows and field not in tgt_cols):
+                        if value is None or not tgt_duck or (actual_rows and field not in tgt_cols):
                             unavailable = True
                             notes.append("Numeric evidence unavailable.")
                             continue
@@ -533,13 +542,13 @@ class ParityReconciler:
                             cursor = con.execute(f'SELECT "{column}" FROM {tgt_duck_q}')
                             try:
                                 while batch := cursor.fetchmany(5000):
-                                    observed += sum(_numeric_units(row[0]) for row in batch)
+                                    observed += sum(unitless.units(row[0]) for row in batch)
                             except ValueError:
                                 unavailable = True
                                 notes.append("Destination numeric value unavailable.")
                                 continue
-                        src_sums[field] = _numeric_result(value)
-                        tgt_sums[field] = _numeric_result(observed)
+                        src_sums[field] = unitless.result(value)
+                        tgt_sums[field] = unitless.result(observed)
                         if value != observed:
                             passed = False
                             notes.append(f"Numeric sum mismatch on {field}.")
@@ -700,6 +709,10 @@ class ParityReconciler:
         report = ReconciliationReport(
             run_id=run_id,
             coverage_version=1,
+            numeric_evidence_version=(
+                unitless.EVIDENCE_VERSION if any(numeric_fields.values()) else None
+            ),
+            report_revision=uuid.uuid4().hex,
             execution_status=overall,
             # Parity can hold for the acknowledged subset of a run in review.
             # Only can_complete can promote that observation to completion.
@@ -710,9 +723,6 @@ class ParityReconciler:
             entities=entity_reports,
             created_at_utc=datetime.now(UTC).isoformat(),
         )
-        ledger.save_reconciliation_report(
-            run_id=run_id,
-            passed=report.passed,
-            report_payload=report.model_dump(mode="json"),
-        )
+        if persist:
+            report.save(ledger)
         return report

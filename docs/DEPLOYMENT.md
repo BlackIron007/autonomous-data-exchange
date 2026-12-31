@@ -8,6 +8,8 @@ GT-ADX uses strictly vendor-neutral configuration (`GTADX_*` and `NEXT_PUBLIC_AP
 
 Deploy the backend and Studio together. The optional mapping controls use the existing single worker, SQLite ledger and DuckDB staging directory. They add no service, package or environment setting. Opening the ledger adds a nullable `financial_digest` column to `write_intents` and creates `financial_snapshots` for reports. Existing runs retain their original evidence. New controls require schema approval before transfer.
 
+The v3.41 ledger upgrade adds nullable numeric settlement and report digests, archives replaced reports in `reconciliation_history` and preserves existing financial snapshots in insertion order. Allow local disk space for the snapshot table migration and one archived report per replacement. Use the existing backup procedure before upgrading. No endpoint is contacted to upgrade a ledger or view a report. Historical unitless checks with unknown arithmetic show unavailable verification. An explicit recheck needs retained, verifiable settlements and independent read access to the original destination. It never retries transfer writes.
+
 For restartable runs, retain the ledger and run-specific staging files together on protected storage and follow the existing retention policy. Budget space for retained amount and currency fields and a snapshot per reconciliation. Loss of approved inputs or settlement evidence can require review. A write-only destination cannot supply independent financial verification.
 
 ---

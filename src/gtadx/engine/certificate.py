@@ -17,6 +17,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas as pdf_canvas
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from gtadx.engine import numeric
 from gtadx.engine.reconcile import EntityReconciliation, ReconciliationReport
 from gtadx.engine.state import StateStore
 from gtadx.hitl.gates import GateName, HITLDecision, RunState
@@ -57,6 +58,16 @@ class AuditCertificate(BaseModel):
         ):
             return None
         report = self.reconciliation
+        if report and report.numeric_evidence_version != numeric.EVIDENCE_VERSION:
+            sources = {
+                e.source_entity for e in report.entities
+                if e.source_numeric_sums or e.target_numeric_sums
+            }
+            if sources:
+                # A serialized historical certificate retains its original body and seal.
+                projected = report.model_dump(mode="json")
+                numeric.withhold(projected, sources, numeric.HISTORICAL)
+                report = ReconciliationReport.model_validate(projected)
         if report and report.execution_status is None and (
             len({e.target_entity for e in report.entities}) != len(report.entities)
         ):
@@ -77,10 +88,21 @@ def _format_utc_timestamp(raw_ts: str) -> str:
         return text[:19]
 
 
-def _financial_lines(entities: list[EntityReconciliation]) -> list[str]:
+def _amount_lines(entities: list[EntityReconciliation]) -> list[str]:
     """Use the sealed strings verbatim in both paginated formats."""
     lines = []
     for entity in entities:
+        if entity.numeric_reason:
+            lines.append(
+                f"{entity.source_entity} to {entity.target_entity} / {entity.numeric_reason}"
+            )
+        for field, expected in entity.source_numeric_sums.items():
+            if field in entity.target_numeric_sums:
+                observed = entity.target_numeric_sums[field]
+                lines.extend([
+                    f"{entity.source_entity} to {entity.target_entity} / Unitless total {field}",
+                    f"Expected {expected} / Observed {observed}",
+                ])
         for check in entity.financial_checks:
             unit = (
                 f"Currency field {check.currency_field}" if check.currency_field
@@ -114,7 +136,7 @@ def _derive_report_summary(cert: AuditCertificate) -> dict[str, Any]:
         or any(e.actual_target_rows is None for e in report.entities)
     ))
     parity_passed = bool(
-        report and report.passed and not unavailable
+        report and report.passed and report.verification_status == "VERIFIED" and not unavailable
         and report.execution_status in (None, "COMPLETE") and cert.run_state == RunState.COMPLETED
     )
     paused_cnt = int(cert.record_status_counts.get("QUARANTINED", 0)) + int(
@@ -341,12 +363,12 @@ class AuditCertificateGenerator:
                 "<tr><td colspan='5' class='empty'>No manual approvals recorded.</td></tr>"
             )
 
-        amounts = _financial_lines(entities)
+        amounts = _amount_lines(entities)
         financial_html = ""
         if amounts:
             financial_html = (
                 '<section style="overflow-wrap:anywhere;break-inside:auto">'
-                '<h2 class="section-heading">Financial verification</h2>'
+                '<h2 class="section-heading">Amount verification</h2>'
                 + "".join(f"<div>{esc(line)}</div>" for line in amounts)
                 + "</section>"
             )
@@ -957,8 +979,8 @@ class AuditCertificateGenerator:
             )
         story.append(Spacer(1, 14))
 
-        if amounts := _financial_lines(entities):
-            story.append(Paragraph("Financial verification", h2_style))
+        if amounts := _amount_lines(entities):
+            story.append(Paragraph("Amount verification", h2_style))
             for line in amounts:
                 story.append(Paragraph(p_esc(line), cell_style))
             story.append(Spacer(1, 14))

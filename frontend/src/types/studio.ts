@@ -783,6 +783,8 @@ export interface RunSummary {
     artifact_hash: string;
   }>;
   reconciliation: {
+    report_revision?: string;
+    numeric_evidence_version?: number;
     execution_status?: "COMPLETE" | "HELD" | "INCOMPLETE" | null;
     verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
     passed: boolean;
@@ -797,6 +799,9 @@ export interface RunSummary {
       execution_status?: "COMPLETE" | "HELD" | "INCOMPLETE" | null;
       verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
       financial_checks?: FinancialCheck[];
+      numeric_reason?: string;
+      source_numeric_sums?: Record<string, string | number>;
+      target_numeric_sums?: Record<string, string | number>;
       orphaned_fk_count: number;
       passed: boolean;
     }>;
@@ -804,6 +809,7 @@ export interface RunSummary {
 }
 
 export interface AuditCertificatePayload {
+  reconciliation?: RunSummary["reconciliation"];
   certificate_id: string;
   run_id: string;
   generated_at_utc: string;

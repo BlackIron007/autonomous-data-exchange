@@ -82,7 +82,7 @@ interface Step3CleanReviewProps {
   onBack: () => void;
   onFixInStep2?: () => void;
   onToast?: (message: string, tone?: "success" | "info" | "error") => void;
-  onCompleteStep3: (runSummary: RunSummary) => void;
+  onCompleteStep3: (runSummary: RunSummary, started: boolean) => void;
 }
 
 function renderDiffPills(
@@ -472,15 +472,13 @@ export function Step3CleanReview({
         current = await transport.resumeRun(runId);
       }
 
-      if (current.state === "AWAITING_EXECUTION_APPROVAL") {
+      const started = current.state === "AWAITING_EXECUTION_APPROVAL";
+      if (started) {
         await approveWithFreshHash("execution_approval");
         current = await transport.resumeRun(runId, { background: true });
-      } else if (current.state === "EXECUTING" || current.state === "RUNNING") {
-        onCompleteStep3(current);
-        return;
       }
 
-      onCompleteStep3(current);
+      onCompleteStep3(current, started);
     } catch (err) {
       const split = splitErrorMessage(err, "Could not start the data transfer.");
       setStartError(split);

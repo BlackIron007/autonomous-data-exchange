@@ -8,9 +8,10 @@ import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from gtadx.connectors.identity import DestinationIdentity, fingerprint
 from gtadx.engine.financial import approved_settlements, intact, latest_snapshot
 from gtadx.hitl.gates import GateDecisionType, GateName, compute_artifact_hash
-from gtadx.schema.ir import MappingSpec
+from gtadx.schema.ir import EntitySchema, MappingSpec
 
 if TYPE_CHECKING:
     from gtadx.engine.source_identity import SourceIdentities
@@ -81,6 +82,39 @@ def staged_obligation(
         )
         _, inputs = _membership(con.execute(hashes + " ORDER BY 1"))
     return Obligation(source, target, raw, excluded, merged, invalid, identities, inputs, deferred)
+
+
+def schema_mapping(mapping: MappingSpec) -> dict[str, Any]:
+    """Gate 1 excludes the rules and merge selections authorized at Gate 2."""
+    mapping_payload = mapping.model_dump(mode="json")
+    for entity_mapping in mapping_payload.get("entities", []):
+        if isinstance(entity_mapping, dict):
+            entity_mapping.pop("business_rules", None)
+            entity_mapping.pop("excluded_cluster_ids", None)
+            entity_mapping.pop("included_cluster_ids", None)
+    return mapping_payload
+
+
+def address_binding(
+    identity: DestinationIdentity, run: str, seq: int, action: str,
+    target: str, key: str, sid: str, fields: dict[str, Any], source: str | None,
+) -> str:
+    """The same receipt must identify the destination for verification and Undo."""
+    return fingerprint(
+        identity.binding, run, seq, action, target, key, sid, fields,
+        *([source] if source is not None else []),
+    )
+
+
+def submission_contract(
+    run: str, source: str, schema: EntitySchema, mode: str,
+    relationships: list[Any], deferred: set[str], policy: str | None,
+) -> str:
+    """Keep the original standard write contract byte-compatible."""
+    return compute_artifact_hash([
+        run, source, schema.name, mode, schema.primary_key, schema.external_id_field,
+        relationships, sorted(deferred), *([policy] if policy else []),
+    ])
 
 
 def failure_detail() -> dict[str, str]:
@@ -350,10 +384,19 @@ def check_execution_approval(
 
 
 def initialize(conn: sqlite3.Connection) -> None:
+    """Install receipt evidence on each ledger connection, including standalone readers."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(write_intents)")}
+    if not columns:
+        return  # An approval-only ledger has no migration schema.
+    for column in ("financial_digest", "numeric_digest"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE write_intents ADD COLUMN {column} TEXT")
     conn.executescript("""
         CREATE TEMP VIEW IF NOT EXISTS execution_publications AS
             SELECT k.run_id,k.source_entity,k.target_entity,k.source_id,w.status,
-                   r.target_id,r.payload_json,i.operation,i.financial_digest,i.repair_approval
+                   r.target_id,r.payload_json,i.operation,i.financial_digest,i.repair_approval,
+                   i.numeric_digest,i.migration_digest,w.seq_no,w.action,w.patch_fields_json,
+                   w.address_binding,w.source_entity AS wal_source
             FROM key_map k
             JOIN record_states r ON r.run_id=k.run_id AND r.entity=k.source_entity
               AND r.source_id=k.source_id AND r.target_id=k.target_id

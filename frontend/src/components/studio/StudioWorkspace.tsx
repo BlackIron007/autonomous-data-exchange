@@ -105,6 +105,9 @@ export function StudioWorkspace({
   >({});
   const [plan, setPlan] = useState<MigrationPlan | null>(null);
   const [runSummary, setRunSummary] = useState<RunSummary | null>(null);
+  // Only entering from a transfer start can initiate a new repair proposal.
+  // History, navigation and session restoration only load retained evidence.
+  const [reviewAfterStart, setReviewAfterStart] = useState(false);
 
   const [toast, setToast] = useState<{ message: string; tone: "success" | "info" | "error" } | null>(
     null
@@ -377,7 +380,10 @@ export function StudioWorkspace({
       <StudioHeader
         currentStep={currentStep}
         maxReachedStep={maxReachedStep}
-        onSelectStep={setCurrentStep}
+        onSelectStep={(step) => {
+          setReviewAfterStart(false);
+          setCurrentStep(step);
+        }}
         liveHealthy={liveHealthy}
         wakingEngine={wakingEngine}
       />
@@ -569,8 +575,9 @@ export function StudioWorkspace({
                 onBack={() => setCurrentStep(2)}
                 onFixInStep2={() => setCurrentStep(2)}
                 onToast={showToast}
-                onCompleteStep3={(summary) => {
+                onCompleteStep3={(summary, started) => {
                   setRunSummary(summary);
+                  setReviewAfterStart(started);
                   advanceToStep(4);
                 }}
               />
@@ -587,6 +594,7 @@ export function StudioWorkspace({
                 wsStatus={wsStatus}
                 liveProgress={liveProgress}
                 initialRunSummary={runSummary}
+                reviewAfterStart={reviewAfterStart}
                 aiEnabled={Boolean(healthMeta?.ai_enabled)}
                 onStartNewTransfer={handleStartNewTransfer}
                 onEditMappings={() => setCurrentStep(2)}

@@ -1431,20 +1431,24 @@ def create_control_plane_app(
                 return
 
         try:
-            initial_events = mgr.list_run_events(
-                run_id, since_seq=since_seq, session_id=ws_session_id
-            )
+            mgr.get_run_state(run_id, session_id=ws_session_id)
         except KeyError:
             await websocket.close(code=4404)
             return
 
-        await websocket.accept()
         last_sent = since_seq
         try:
             async with mgr.event_bus.subscribe(run_id) as queue:
-                # Replay any historical events missed prior to subscription.
-                for ev in initial_events:
-                    await websocket.send_json(ev.model_dump(mode="json"))
+                # Subscribe before the first await. A replacement can also commit
+                # while a slow client is receiving the earlier part of the replay.
+                await websocket.accept()
+                version = mgr.state.data_version()
+                for ev in mgr.list_run_events(
+                    run_id, since_seq=since_seq, session_id=ws_session_id,
+                ):
+                    current = mgr.state.current_event(ev, version=version)
+                    if current:
+                        await websocket.send_json(current.model_dump(mode="json"))
                     last_sent = max(last_sent, ev.seq_no)
 
                 while True:
@@ -1452,7 +1456,9 @@ def create_control_plane_app(
                     if ev.event_type == RunEventType.PROGRESS_UPDATED:
                         await websocket.send_json(ev.model_dump(mode="json"))
                     elif ev.seq_no > last_sent:
-                        await websocket.send_json(ev.model_dump(mode="json"))
+                        current = mgr.state.current_event(ev)
+                        if current:
+                            await websocket.send_json(current.model_dump(mode="json"))
                         last_sent = ev.seq_no
         except (WebSocketDisconnect, asyncio.CancelledError):
             return

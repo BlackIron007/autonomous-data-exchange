@@ -1797,6 +1797,11 @@ class ControlPlaneManager:
                 "mapping": mapping,
             }
             try:
+                if self.runner.requires_numeric_recheck(run_id, mapping):
+                    with use_ssrf_resolver(self._resolver):
+                        return await self.runner.reverify_numeric(
+                            run_id, mapping, self.build_connector(target_conn_id),
+                        )
                 await self.ensure_entities_described(
                     source_conn_id,
                     [em.source_entity for em in mapping.entities],
@@ -1912,7 +1917,8 @@ class ControlPlaneManager:
         self._run_progress.pop(run_id, None)
         self.runner._live_progress.pop(run_id, None)
         prev_info = self.state.get_run_info(run_id)
-        if prev_info and prev_info.get("state") == RunState.FAILED.value:
+        rechecking = self.runner.requires_numeric_recheck(run_id, cfg["mapping"])
+        if prev_info and prev_info.get("state") == RunState.FAILED.value and not rechecking:
             self.state.upsert_run(
                 run_id=run_id,
                 state=RunState.DISCOVERING,
@@ -1939,6 +1945,11 @@ class ControlPlaneManager:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if rechecking:
+                    self._run_errors[run_id] = (
+                        "Destination verification was interrupted. Review the saved report."
+                    )
+                    return
                 self._run_errors[run_id] = str(exc)
                 logging.getLogger(__name__).exception("Background run %s failed", run_id)
                 with contextlib.suppress(Exception):

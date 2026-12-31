@@ -1,5 +1,44 @@
 # GT-ADX engineering log
 
+## 2026-12-31 | M8.1 Slice 5A | Historical numeric verification
+
+Local main, origin/main and live main started at `b1bde02398947f4c2e0704dfb50c36793fad5766`. The Slice 5 baseline recorded 1,506 backend tests and 53 Studio tests. FRD v3.41 archives the exact v3.40 document at Git blob `11d61f3d3ed64ed812fa7d96ea0c8b9d0b3a66d2`. M8.1 remains open.
+
+### Reproduction and independent observations
+
+Separate Python processes loaded verified Git archives of Slice 4 (`742c6812c174122f13a425b37f624fc40e4420b0`) and Slice 5. Each case used its own local SQLite databases and staging directory. A single inserted row had a unitless amount check. A destination trigger changed its stored text. Direct queries checked both physical databases and an unrelated pre-existing row. The original Slice 4 ledgers and stages were retained. Only copies were reopened.
+
+| Submitted text | Stored text | Slice 4 | Slice 5 on open | Fresh Slice 5 | Current view on open | Two explicit rechecks |
+| --- | --- | --- | --- | --- | --- | --- |
+| `9007199254740992.01` | `9007199254740992.02` | Passed | Verified | Failed | Unavailable | Failed twice |
+| `1.00000001` | `1.00000002` | Passed | Verified | Failed | Unavailable | Failed twice |
+
+Before the change, opening either old run produced a verified manager summary, a newly sealed verified certificate and a 100% match in HTML. Repeating the run detected the mismatch, but replay still included the earlier pass and completion beside the failure. Opening now retains complete execution and one independently observed row, withholds both sums and reports unavailable verification with a reason. Viewing and exporting require no endpoint access.
+
+Each of the four explicit checks ran in a separate process with zero source discoveries, zero source reads, one destination discovery, one key probe, one field scan and zero destination mutations. Direct queries confirmed the same stored values and the untouched unrelated row. Read-only comparisons found identical source and stage files, original report bytes and timestamps, approval records, gate artifacts, crosswalks, write intents, receipts and execution scopes. All five original events survived each case. Each check appended one parity failure and one terminal failure. Only the latest pair appeared in current replay. Independently recomputed digests matched both replacement reports.
+
+An additional check copied only the original ledger for each case. No source or staging copy was available. SQLite enforced `query_only` at the destination and an authorizer rejected mutation attempts. Both rechecks detected the drift with the same read counts, no attempted writes and unchanged destination file hashes.
+
+An isolated certificate check blocked network connections and all SQLite opens except the local state database. It loaded sealed documents issued by the archived Slice 5 code. Their original bodies and seals still verified after current HTML and native PDF rendering withheld the unsupported match. Both new certificates passed a separate digest calculation.
+
+A second SQLite experiment summed signed values at scale 38 with an independent integer calculation. All 10,007 scoped rows matched across two destination pages. Changing the final scoped row by one unit at the 38th decimal place then failed verification. Each repeat used one probe and one field scan, with no source access. Destination file hashes stayed identical across each read. An unrelated nonnumeric row was ignored and retained.
+
+### Implementation and challenges
+
+* `engine/numeric.py`, `reconcile.py`, `execution.py`, `state.py`, `financial.py` and `repair.py` separate arithmetic provenance from key coverage, bind final canonical amounts and check retained approvals. Legacy expectations require a reproducible submission digest. A 5,001-row compact run exposed a whole-number total beyond the safe browser integer range. Decimal strings now preserve those digits through export.
+* `engine/runner.py`, `connectors/identity.py` and `api/manager.py` route repeated numeric verification before source discovery. The checks freeze retained totals, restrict reads to approved, currently readable fields and revalidate evidence after intervening ledger changes. Deleting an approval or replacing a payload during a matching scan produced no new pass. Missing reports and interrupted histories could previously re-enter source discovery. A read limitation could erase a prior failure. The regression cases now preserve the prior evidence and avoid dispatch.
+* A destination discovery timeout exposed another way to replay a completion beside a transfer failure. The direct and background paths had treated an aborted recheck as failed execution. Both now surface the request error without replacing the report or adding a transfer event. Four regression cases cover interrupted requests and subsequent retries against old and current reports.
+* `hitl/ledger.py`, `engine/state.py`, `api/app.py` and `engine/certificate.py` preserve report history and filter current results by durable revision. Reconnect tests replaced the verdict during WebSocket acceptance and replay. Other checks stopped publication after saving a report, reused timestamps and started replay after an old parity event. Direct SQLite readers now initialize the same publication view, respect pending review and retire verification after Undo. A missing repair decision withdraws the affected claim.
+* The full suite exposed an overstrict check after an approved parent repair. The connector could prove the keys during the original scan but lacked a persistent resource address. Numeric receipts now bind the destination key contract. The fresh observation remains valid, while later reads still require an address. A separate experiment swapped receipts across two databases with identical run IDs, selectors and amounts. Both ledgers withdrew verification across two reopens each, with no connector calls during rechecks and no change to either endpoint file.
+* Studio types, `Step4TransferReport.tsx` and `liveClient.ts` keep a delayed summary, a cached event or a mismatched JSON and HTML pair from restoring an old pass. If a replacement event arrives but refreshing the summary fails, Studio withdraws the old preview and downloads. It also refreshes on a terminal event if the parity frame was missed. `Step3CleanReview.tsx` and `StudioWorkspace.tsx` distinguish a new transfer from navigation back to a held report. Reopening and reconnecting leave repair proposals and approvals untouched.
+* `tests/unit/test_numeric_history.py` and `frontend/src/__tests__/studio.test.tsx` exercise these cases offline without depending on Git history. Coverage includes count-only and write-only destinations, held records, exact currency checks alongside unitless checks and known failures.
+
+### Verification and limits
+
+At the root, `uv run pytest` passed all 1,575 tests in 702.95 seconds, including 69 numeric history cases. `uv run ruff check src tests` passed. In `frontend/`, `pnpm typecheck`, `pnpm test` and `pnpm build` passed. All 65 Studio tests passed across two files. The production build generated four static pages. The existing nonfatal React `act` and jsdom navigation diagnostics remain.
+
+Unitless totals cannot establish individual pair equality, currency, or precision already lost before submission. Historical compact, merged or relationship records can lack the inputs to validate a submission. These remain unavailable unless retained evidence supports a new observation. Reads can span more than one destination snapshot. The existing key index scales with scoped identities. Retaining report revisions requires local disk space. No client system or external benchmark was used.
+
 ## 2026-12-31 | M8.1 Slice 5 | Exact financial reconciliation by currency
 
 The starting local main, origin/main and live main all resolved to `742c6812c174122f13a425b37f624fc40e4420b0`. The previous baseline recorded 1,395 backend and 48 Studio passes. FRD v3.40 preserves v3.39 at Git blob `53e7b5b0beda0a3b641c44f2d57d9b00987ce91c`. M8.1 remains open.
