@@ -106,6 +106,8 @@ class Endpoint:
         if self.case == "lost_patch":
             self.db.execute("UPDATE Item SET parent=NULL WHERE id='A'")
             raise httpx.ReadTimeout("synthetic diagnostic")
+        if self.case == "incomplete_patch":
+            return httpx.Response(200, json={"data": {"updateItem": {"item": {"id": "A"}}}})
         if self.case == "lost":
             self.db.execute("DELETE FROM Item")
             raise httpx.ReadTimeout("synthetic diagnostic")
@@ -249,7 +251,7 @@ async def test_patch(db, case):
     assert events == [([], ["A"])] and not outcome.succeeded_ids
 
 
-@pytest.mark.parametrize("case", [*FAILURES, "lost_patch"])
+@pytest.mark.parametrize("case", [*FAILURES, "lost_patch", "incomplete_patch"])
 async def test_cycle(tmp_path, db, case):
     endpoint = Endpoint(db, case)
     path = tmp_path / "ledger.db"

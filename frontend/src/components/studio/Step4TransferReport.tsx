@@ -632,12 +632,13 @@ export function Step4TransferReport({
   const unverified = summaryUnavailable || numericReasons.length > 0 || report?.verification_status === "UNAVAILABLE" ||
     report?.entities.some((e) => e.actual_target_rows === null);
   const undoBlocked = runSummary?.rollback_error?.code === "ROLLBACK_BLOCKED";
+  // Preflight can rule out deletion without changing the current verification.
   const accuracyLabel =
     runSummary?.state === "ROLLED_BACK"
       ? "Undone"
       : runSummary?.state === "ROLLING_BACK"
         ? "Undoing..."
-        : incomplete || runSummary?.state === "FAILED" || rollbackError || runSummary?.rollback_error ||
+        : incomplete || runSummary?.state === "FAILED" || rollbackFailure || runSummary?.rollback_error ||
           runSummary?.reconciliation?.verification_status === "FAILED" ||
           (runSummary?.record_counts?.COMPENSATED ?? 0) > 0
           ? "Review Required"

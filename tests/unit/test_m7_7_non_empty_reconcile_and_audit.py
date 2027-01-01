@@ -359,6 +359,7 @@ async def test_m77_non_empty_bulk_api_self_heal_auto_completes_and_updates_pdf(
 ) -> None:
     """Non-empty CRM API (150 existing rows): paused run self-heals -> COMPLETED + Verified PDF."""
     monkeypatch.setenv("GTADX_TEMP_DIR", str(tmp_path / "gt_tmp"))
+    monkeypatch.setenv("GTADX_LLM_PROVIDER", "deterministic")
     src_db = tmp_path / "erp_heal_src.sqlite"
     # Vendor V-014 has blank Name & V-015 has >60-char Name; NO readiness fix applied -> pauses!
     _seed_sqlite_vendors_orders(src_db, include_bad_dates_and_blanks=True)

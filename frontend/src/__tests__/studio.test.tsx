@@ -5696,6 +5696,66 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     }
   );
 
+  it.each([
+    ["VERIFIED", "100% Match"],
+    ["UNAVAILABLE", "Unavailable"],
+    ["FAILED", "Review Required"],
+  ] as const)("keeps %s verification separate from an Undo preflight refusal", async (status, label) => {
+    const transport = new MockStudioTransport();
+    const observed = status === "UNAVAILABLE" ? null : 2;
+    const summary: RunSummary = {
+      run_id: "mixed", state: status === "FAILED" ? "FAILED" : "COMPLETED",
+      record_counts: { SUCCEEDED: 2 }, decisions: [],
+      reconciliation: {
+        report_revision: "current", execution_status: "COMPLETE",
+        verification_status: status, passed: status === "VERIFIED", entities: [{
+          source_entity: "East", target_entity: "items", source_total_rows: 2,
+          merged_duplicates_count: 0, quarantined_or_blocked_count: 0, expected_target_rows: 2,
+          actual_target_rows: observed, orphaned_fk_count: 0, passed: status === "VERIFIED",
+          financial_checks: [{
+            amount_field: "amount", currency_field: "currency", precision: 30, scale: 2,
+            verification_status: status, expected_count: 2, observed_count: observed,
+            mismatch_count: status === "FAILED" ? 2 : status === "VERIFIED" ? 0 : null,
+            reasons: [], buckets: [{ currency: "USD", expected_count: 2, expected_sum: "30.00",
+              observed_count: observed, observed_sum: observed === null ? null : "30.00" }],
+          }],
+        }],
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    const cert = await transport.getCertificate(summary.run_id);
+    const details = vi.spyOn(transport, "getCertificate").mockResolvedValue({
+      ...cert, json: { ...cert.json, run_state: summary.state, reconciliation: summary.reconciliation },
+    });
+    vi.spyOn(transport, "getRollbackPreflight").mockResolvedValue({
+      run_id: summary.run_id, applied_wal_count: 2,
+      requires_sequence_confirmation: false, sequence_gap_warnings: [],
+      rollback_error: {
+        code: "ROLLBACK_BLOCKED", title: "Automatic Undo blocked",
+        plain_english_reason: "Some records were updated or could not be verified as new.",
+        suggested_fix: "Review destination records manually.",
+      },
+    });
+    const undo = vi.spyOn(transport, "rollbackRun");
+    const resume = vi.spyOn(transport, "resumeRun");
+    render(<Step4TransferReport transport={transport} runId={summary.run_id} targetConnId="dst"
+      targetProtocol="sql" targetExportFormat="xlsx" wsStatus="connected"
+      initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={vi.fn()}
+      events={[{ run_id: summary.run_id, seq_no: 1, timestamp_utc: "", event_type: "PARITY_VERIFIED",
+        payload: { report_revision: "current", verification_status: status, passed: status === "VERIFIED" },
+      }]} />);
+    expect(await screen.findByTestId("rollback-error-banner")).toHaveTextContent("Automatic Undo blocked");
+    expect(screen.getByTestId("undo-transfer-btn")).toBeDisabled();
+    expect(screen.queryByText(/retry undo/i)).toBeNull();
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent(label);
+    if (status !== "VERIFIED") expect(screen.queryByText(/100% match/i)).toBeNull();
+    fireEvent.click(screen.getByTestId("view-report-btn"));
+    expect(await screen.findByTestId("report-preview-iframe")).toHaveAttribute("srcdoc", cert.html);
+    expect(details).toHaveBeenCalledTimes(1);
+    expect(undo).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+  });
+
   it("shows a blocked Undo without offering a retry", async () => {
     const transport = new MockStudioTransport();
     const summary = {

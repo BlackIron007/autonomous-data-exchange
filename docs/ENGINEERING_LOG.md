@@ -1,5 +1,49 @@
 # GT-ADX engineering log
 
+## 2027-01-01 | M8.1 Slice 6 | Integrated single-operator safety qualification
+
+Local main, origin/main and live main started at `dfa9694f730285383c9af798d5420d4d3b24412d`. The unmodified checkout collected 1,724 backend cases. All 576 selected cases passed in 236.79 seconds and all 68 Studio cases passed in 9.27 seconds. FRD v3.46 records the qualification under the existing requirements. The v3.45 archive matches Git blob `3d9e87566c985f7aa28e31358713d93bdf0a930e`. M8.1 remains open for independent sign-off.
+
+### Studio correction
+
+An update can pass verification even though automatic Undo would be unsafe. In `frontend/src/__tests__/studio.test.tsx`, two of eight focused cases failed before the correction. Loading the read-only preflight changed both a verified match and an unavailable observation to Review Required. The API and sealed reports retained their original verdicts. `frontend/src/components/studio/Step4TransferReport.tsx` now uses the recorded or attempted Undo failure for the accuracy label. The preflight warning still disables deletion. All eight cases passed after the change. A blocked attempt still retires the transfer verdict.
+
+### Physical and recorded outcomes
+
+`tests/unit/test_operator_recovery.py::test_approved_transfer_recheck_and_undo` uses separate SQLite endpoints, a file-backed ledger and three explicit API approvals. East and West both supplied source ID 1. Two upserts and one child batch delivered four records. Direct queries checked the child against both intended parent keys, the exact amounts and the unrelated JPY row. Foreign-key enforcement was enabled during transfer and Undo.
+
+| Destination evidence | Execution | Verification | Terminal event |
+| --- | --- | --- | --- |
+| Original rows | COMPLETE | VERIFIED | RUN_COMPLETED |
+| USD 10.00 and 20.00 changed to 10.01 and 19.99 | COMPLETE | FAILED, two mismatches at the same total | RUN_FAILED |
+| Parent table hidden | COMPLETE | FAILED, prior revision retained | RUN_FAILED |
+| Original amounts restored and observed | COMPLETE | VERIFIED | RUN_COMPLETED |
+| Parent table hidden again | COMPLETE | UNAVAILABLE | RUN_COMPLETED |
+| Full access restored | COMPLETE | VERIFIED | RUN_COMPLETED |
+
+* Each run reopened five times with no source connection. Together the rechecks made ten destination discoveries, ten child key probes and sixteen field scans. There were zero source calls, staging replays or attempted endpoint mutations. Query-only connections and SQLite authorizers guarded the destination. Endpoint bytes, approval artifacts and timestamps, decisions, intents, outcomes, mappings, compensation entries, execution scopes and destination identities stayed unchanged during rechecks.
+* The mixed run updated one existing row and inserted three. Preflight blocked the whole Undo and an explicit request issued zero deletes. The separate all-created run used two SQL deletes, child first, for four verified compensations. Both pre-existing rows survived. Another session saw no runs and could neither inspect nor operate on the original run.
+* All six report bodies per run, snapshot timestamps, archived digests and raw event prefixes survived. The ledger, run summaries, HTTP and WebSocket replay from zero and prior parity cursors, sealed JSON, HTML and decoded PDF agreed. Viewing and exporting used zero connectors.
+* An offline replay sent fourteen captured API views through `liveClient.ts` and Step 4. The original component mislabeled three matches and one unavailable observation. The corrected component passed all fourteen views and both sequences of live updates and reconnects. Each preview and JSON download used the loaded report. Each PDF download made one read from the report API and preserved the supplied PDF bytes.
+
+### Interruption, identity and independent observations
+
+* `test_vault_startup.py` and `test_vault_mutations.py` cover failed starts and updates, keyless isolation and writer interruption. A separate process exited during local settlement after two batches committed three parent rows. Only the first two had published mappings. Missing, blank and wrong keys, a truncated copy and a failed encrypted replacement preserved the tested bytes and redacted diagnostics. Two fresh readers with the original key recovered the profile. Both refused replay and Undo. No child or compensation request reached the destination.
+* `test_operator_recovery.py::test_shared_parent_dispatch_recovery` loses the second parent response after commit. Two reopens kept the child held and made no additional submission. With a confirmed refusal, exactly one retry reused the original operation key, then one child insert succeeded. `test_write_intent.py`, `test_write_replay.py`, `test_shared_execution.py` and `test_standard_relationships.py` also cover interrupted settlement, changed execution risks, ambiguous relationships, cycles and approved repairs.
+* `test_undo_evidence.py` blocks unknown effects and legacy inserts. In `test_undo_receipts.py`, a missing MCP operation made zero tool calls. An explicit tool error, a GraphQL application error or an incomplete HTTP 200 update each made one failed call and no dependent delete. Verified clear and delete controls completed in three calls. A confirmed refusal retried only the outstanding selector. A disputed acknowledgement stayed blocked.
+* `test_financial.py` and `test_numeric_history.py` cover invalid cells, mixed currencies, count-only access and historical one-cent and eighth-decimal drift. All 18 probe and 32 page-scope cases remain. The two new `test_financial_probe_boundaries.py` cases repeat A only in the key probe and B only in the field scan. Two pages per read left both apparent errors unproven. Changing C to 10.02 independently failed the amount check. Both read gaps retained the confirming revision with no observed totals or mismatch count. Correcting the amount while changing the unit verified fixed USD and failed mapped currency. Restoring the unit verified both.
+* Four additional in-process OData and OpenAPI runs used case-distinct keys in both row orders. A mapped currency change and a fixed USD fee discrepancy of 0.001 on the third key survived two incomplete reads. Correcting the currency verified the amount. A later read gap made that check unavailable while the fee remained failed until corrected. The 28 rechecks made 28 metadata reads and 84 collection reads, with zero source calls or destination writes.
+
+### Verification and limits
+
+Forcing deterministic mode for the entire suite bypassed four existing mock transports. Removing that override exposed one implicit configuration dependency in `tests/unit/test_m7_7_non_empty_reconcile_and_audit.py`. Its repair proposal received HTTP 503 without a configured provider. Selecting the existing offline mode in that test alone restored the successful repair. All 14 tests across the four affected modules passed together, including the unconfigured server refusal. No approval, assertion or runtime default changed.
+
+The twenty-module focused run passed 672 tests in 298.39 seconds. The final `uv run pytest` passed all 1,731 cases in 855.86 seconds with zero skips. The collection retained all 1,724 original test IDs and added four recovery, two paginated financial and one GraphQL case. `uv run ruff check src tests` and `git diff --check` passed.
+
+Studio typecheck passed. Vitest passed 71 tests across two files in 9.63 seconds with zero skips, an increase of three. The baseline and final runs each emitted 40 React `act` diagnostics and four jsdom navigation diagnostics. The three new cases ran cleanly in isolation. The production build passed lint and type validation and generated four static pages.
+
+`docs/ARCHITECTURE.md` records the eligibility and observation boundaries. No backend runtime, deployment setting, dependency or ledger format changed. These tests used synthetic storage and isolated transports. Independent reads can span different snapshots. Recovery still requires retained evidence, a stable destination identity and truthful connector receipts. Manual restoration of prior values requires destination history or backups. Live integration and release readiness remain outside this qualification.
+
 ## 2027-01-01 | M8.1 Slice 5A | Financial evidence across key probes
 
 Local and remote main started at `e7341eda9d53c509446edb562857b0f84809ad04` with 1,696 backend and 68 Studio tests. The exact v3.44 archive matches Git blob `4083ad4b50d451691f02a72bde40f2f0b9bd3007`. FRD v3.45 adds FR-08.2m. M8.1 remains open.
