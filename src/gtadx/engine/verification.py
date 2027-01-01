@@ -39,6 +39,22 @@ class CheckIssue(BaseModel):
         return f"{label} {self.observation.lower()}."
 
 
+def _coverage_failed(entity: dict[str, Any]) -> bool:
+    actual = entity.get("actual_target_rows")
+    return bool(entity.get("repeated_destination_ids")) or (
+        actual is not None and actual != entity.get("expected_target_rows")
+    )
+
+
+def _legacy_financial_gap(entity: dict[str, Any], check: dict[str, Any]) -> bool:
+    # Before per-check issues, a key dispute alone could mark every control
+    # FAILED. Without a measured mismatch it neither confirms nor clears drift.
+    return check["verification_status"] == "UNAVAILABLE" or (
+        check["verification_status"] == "FAILED" and _coverage_failed(entity)
+        and not check.get("mismatch_count")
+    )
+
+
 def _previous_failures(
     previous: dict[str, Any], revision: str,
 ) -> dict[tuple[str, str | None], str]:
@@ -54,17 +70,14 @@ def _previous_failures(
     # Older reports have no check list. Attribute only structured contradictions.
     # Never copy legacy amounts or try to parse a human-readable mismatch note.
     failures = {}
-    actual = previous.get("actual_target_rows")
-    if previous.get("repeated_destination_ids") or (
-        actual is not None and actual != previous.get("expected_target_rows")
-    ):
+    if _coverage_failed(previous):
         failures["coverage", None] = revision
     observed = previous.get("target_numeric_sums", {})
     for field, value in previous.get("source_numeric_sums", {}).items():
         if field in observed and value != observed[field]:
             failures["unitless", field] = revision
     for check in previous.get("financial_checks", []):
-        if check["verification_status"] == "FAILED":
+        if check["verification_status"] == "FAILED" and not _legacy_financial_gap(previous, check):
             failures["financial", check["amount_field"]] = revision
     if previous.get("orphaned_fk_count") or not failures:
         failures["mapping", None] = revision
@@ -102,7 +115,7 @@ def masked_failures(
     pending = {
         (e["source_entity"], c["amount_field"])
         for e in report["entities"] if not e.get("check_issues")
-        for c in e.get("financial_checks", []) if c["verification_status"] == "UNAVAILABLE"
+        for c in e.get("financial_checks", []) if _legacy_financial_gap(e, c)
     }
     origins: dict[str, dict[str, str]] = {}
     if not pending or not report.get("report_revision"):
@@ -134,9 +147,7 @@ def masked_failures(
                     field = check["amount_field"]
                     if (source, field) not in pending:
                         continue
-                    if check["verification_status"] == "UNAVAILABLE" and not entity.get(
-                        "check_issues"
-                    ):
+                    if not entity.get("check_issues") and _legacy_financial_gap(entity, check):
                         continue
                     pending.remove((source, field))
                     prior = _previous_failures(entity, old["report_revision"])

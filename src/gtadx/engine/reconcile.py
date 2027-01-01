@@ -595,30 +595,30 @@ class ParityReconciler:
                             observation="FAILED" if field in tgt_sums else "UNAVAILABLE",
                         ))
 
-                # With unique keys, a short scan still proves individual mismatches.
-                # The left join leaves the missing pairs unknown and totals withheld.
-                partial_pairs = (
-                    retained is not None and bool(tgt_duck) and actual_rows is not None
-                    and 0 < actual_rows < expected_keys
-                )
                 disputed_scope = (
                     duplicate or tgt_name in inconsistent_reads or tgt_name in partial_sets
                 )
                 disputed_keys = disputed_scope or (
                     scoped and actual_rows is not None and actual_rows != expected_keys
-                    and not partial_pairs
                 )
-                checks, supported = financial.reconcile_fields(
+                # An empty scan creates no DuckDB table. Only an empty obligation
+                # can be verified without joining any destination rows.
+                readable = tgt_name in interrupted or (
+                    bool(tgt_duck) and (bool(actual_rows) or not expected_rows)
+                )
+                checks, financial_issues, supported = financial.reconcile_fields(
                     con, state_store, run_id, entity_map, expected_rows,
                     interrupted.get(tgt_name, tgt_duck_q),
                     verification_key or (
                         target_catalog.entities[tgt_name].primary_key
                         if tgt_name in target_catalog.entities else ""
                     ),
-                    readable=bool(scoped and (tgt_duck or tgt_name in interrupted)),
+                    readable=scoped and readable,
                     interrupted=tgt_name in interrupted,
                     disputed=disputed_keys,
+                    coverage=repeated_scopes.get(tgt_name),
                 )
+                issues.extend(financial_issues)
                 if any(c.verification_status == "FAILED" for c in checks):
                     passed = False
                     notes.append("Financial verification failed.")
@@ -627,15 +627,6 @@ class ParityReconciler:
                     notes.append("Financial evidence unavailable.")
                 if not supported and execution is not None:
                     execution[src_name] = "INCOMPLETE"
-                for check in checks:
-                    if check.verification_status != "VERIFIED":
-                        issues.append(CheckIssue(
-                            kind="financial", field=check.amount_field,
-                            # An interrupted stream may still prove a pair wrong.
-                            # A disputed key alone says nothing about its amount.
-                            observation="UNAVAILABLE" if disputed_keys
-                            else check.verification_status,
-                        ))
 
                 # Check zero orphaned foreign keys for in-scope destination tables only.
                 orphan_count = 0

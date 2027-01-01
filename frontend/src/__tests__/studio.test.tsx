@@ -5554,6 +5554,44 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(screen.queryByText(/100% Match|Numeric verification unavailable/)).not.toBeInTheDocument();
   });
 
+  it("shows a pair discrepancy alongside disputed coverage without claiming totals", async () => {
+    const transport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "pairs", state: "FAILED", record_counts: { SUCCEEDED: 2 }, decisions: [],
+      reconciliation: {
+        report_revision: "disputed", execution_status: "COMPLETE", verification_status: "FAILED",
+        passed: false, entities: [{
+          source_entity: "East", target_entity: "Item", source_total_rows: 2,
+          merged_duplicates_count: 0, quarantined_or_blocked_count: 0, expected_target_rows: 2,
+          actual_target_rows: 2, orphaned_fk_count: 0, passed: false, verification_status: "FAILED",
+          check_issues: [
+            {kind: "coverage", field: null, observation: "FAILED", retained_from: null,
+              message: "Key coverage failed."},
+            {kind: "financial", field: "amount", observation: "FAILED", retained_from: null,
+              message: "Financial control amount failed."},
+          ],
+          financial_checks: [{
+            amount_field: "amount", precision: 30, scale: 2, currency_field: "currency",
+            verification_status: "FAILED", expected_count: 2, observed_count: null,
+            mismatch_count: null, reasons: ["Amount differs.", "Destination key coverage is disputed."],
+            buckets: [{currency: "USD", expected_count: 2, expected_sum: "20.00",
+              observed_count: null, observed_sum: null}],
+          }],
+        }],
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    render(<Step4TransferReport transport={transport} runId={summary.run_id} targetConnId="dst"
+      targetProtocol="sql" targetExportFormat="xlsx" events={[]} wsStatus="connected"
+      initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={vi.fn()} />);
+    expect(await screen.findByText(/Key coverage failed/)).toBeInTheDocument();
+    expect(screen.getByText("Amount differs.")).toBeInTheDocument();
+    expect(screen.getByText(/Observed pairs N\/A/)).toHaveTextContent("Mismatches N/A");
+    expect(screen.getByRole("row", {name: "USD 2 20.00 N/A N/A"})).toBeInTheDocument();
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    expect(screen.queryByText(/100% Match/)).not.toBeInTheDocument();
+  });
+
   it("keeps exact financial strings and unknown observations distinct", async () => {
     const transport = new MockStudioTransport();
     const summary: RunSummary = {

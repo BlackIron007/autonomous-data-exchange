@@ -1,5 +1,39 @@
 # GT-ADX engineering log
 
+## 2027-01-01 | M8.1 Slice 5A | Financial evidence by destination key
+
+Local and remote main started at `8e2489fbfd29b1de3a9daba737d105b5cbb65e5d` with a recorded baseline of 1,649 backend and 67 Studio tests. FRD v3.44 adds FR-08.2l. The exact v3.43 archive matches Git blob `eb0d9139a64bf1c4999056815de1baa2214d7593`. M8.1 remains open.
+
+### Reproduction and correction
+
+`tests/unit/test_financial_page_scope.py` initially had 12 failures and 20 passes in 28.50 seconds. One East mapping settled A and B at USD 10.00 each. B then changed to 10.02. The separate key probe found both approved rows. The table below shows the synthetic field pages in A-first order. The other order delivered B first. The matrix crossed both orders with mapped currency and fixed USD.
+
+| Scan | One row per page | Result after correction |
+| --- | --- | --- |
+| Identical repeat | A 10.00, A 10.00, B 10.02 | Coverage and amount failed |
+| Conflicting copies | A 9.99, A 10.00, B 10.02 | Coverage and amount failed |
+| Short scan | B 10.02 | Coverage and amount failed |
+
+The reference recorded only a coverage failure and marked the financial observation unavailable. With both keys visible and amounts hidden, all 24 subsequent reopens emitted `RUN_COMPLETED` while B still held 10.02. All 32 cases passed after the change in 29.70 seconds. Those 24 visits now retain the confirming revision, with complete execution, failed verification and `RUN_FAILED`. Full access confirms the discrepancy again. Correcting B verifies both pairs. The unrelated Z row at 9.99 XYZ remains excluded. Controls covered a complete scan, a physical deletion with probe count one, an unkeyed page, a timeout and conflicting A copies with B correct.
+
+`connectors/identity.py` exposes final single observations from the existing coverage index. `engine/reconcile.py` distinguishes an empty scan from a usable table. `engine/financial.py` masks ineligible join keys in bounded Arrow batches after all available pages. The original expected totals survive, including amounts for keys that cannot be compared. A dispute blocks aggregate credit. Independent contradictions can still fail individual controls. Conflicting ownership blocks the join. `docs/ARCHITECTURE.md` describes these boundaries.
+
+### Independent checks
+
+* `tests/unit/test_financial_key_evidence.py` covers both orders of conflicting copies, one-, two- and four-row pages, reversed key roles, two repeated keys on a shared target, interrupted reads, empty scans and probe disagreement. A negative mapped amount with changed currency failed independently of a fixed control. Offsetting changes of one thousandth failed on both pairs despite equal totals. Incomplete unitless sums stayed hidden.
+* Four history cases exposed a second error. An older coverage failure without per-check issues could create a financial origin or displace a trusted one. `engine/verification.py` now treats a recorded repetition or count shortfall without a measured mismatch as a financial gap in those reports. The four cases exercise both current and archived gaps. All 15 new challenges and 38 existing financial recheck cases passed together in 34.51 seconds.
+* An independent three-key model varied five observation patterns per key, two orders and normal or interrupted delivery. All 500 comparisons agreed on 244 fresh discrepancies, 254 unavailable financial observations and two matches. The local harness used one discovery, 500 probes, 500 scans and zero mutations.
+* Six transfers used distinct keys A and a. A SQLite trigger changed the lowercase key during insertion. The initial readback repeated or omitted the uppercase key, or timed out after repeating it. Both fixed and mapped controls identified the contradiction and retained it on recheck. Introducing conflicting canonical ownership prevented the direct comparison from attributing either amount.
+* With 10,007 approved keys and one unrelated row, SQLite supplied pages of 10,000 and eight. Repeating the first changed key after the final page left a fresh discrepancy on the other. Repeating both retained the first revision. An undisputed read found two mismatches at equal USD totals of 100070.00. Correction verified all pairs. Four rechecks took 1.063, 0.922, 0.968 and 0.906 seconds locally with four discoveries, four probes, four scans, zero source calls and zero mutations.
+* Six managed HTTP visits with an expired source covered the disputed read, two gaps, renewed access, correction and a later gap. They used six destination constructions, discoveries, probes and scans, zero source connections and zero attempted writes. SQLite query-only mode and an authorizer guarded the destination. A guard prevented staging replay. Endpoint bytes, retained stage files, gate artifacts and timestamps, decisions, intents, records, key maps, receipts, scopes and destination bindings stayed unchanged across each visit. Archived report bytes, timestamps, outcomes, digests, snapshot prefixes and raw event prefixes matched. Full replay and replay from the previous parity cursor agreed with the ledger, API, sealed JSON, HTML and extracted PDF. Reports withheld individual keys and amounts. `frontend/src/__tests__/studio.test.tsx` checks the combined coverage and amount messages with unknown measurements.
+* Cancellation, a competing successful revision, changed approval or settlement evidence and ambiguous ownership all prevented a stale discrepancy from being published. The competing report remained current.
+
+### Verification and limits
+
+The seven-module focused suite passed 286 tests in 140.86 seconds. The full `uv run pytest` collected and passed 1,696 tests in 782.15 seconds with zero skips, an increase of 47. `uv run ruff check src tests` passed. Studio typecheck passed, and Vitest passed 68 tests across two files in 8.94 seconds with zero skips, an increase of one. The existing React `act` and jsdom navigation diagnostics remained in the full suite. The new report test ran cleanly in isolation. The production build passed lint and type validation and generated four static pages.
+
+All observations used synthetic local data. Separate reads can span different destination snapshots. Unseen pages cannot supply evidence, and ambiguous history cannot reconstruct an unrecorded discrepancy. The coverage index scales with approved identities. No new endpoint pass, runtime setting, service, package or ledger migration is required.
+
 ## 2027-01-01 | M8.1 Slice 5A Closure | Read-only currency rechecks
 
 The local and remote main branches started at `bbfff82c93693ea6f663091e5b033be3dbff3ba7`. The prior baseline had 1,599 backend and 66 Studio tests. FRD v3.43 adds FR-08.2k. The v3.42 archive matches Git blob `500335182c7432e41365355259f4f835b9333a6b`. M8.1 remains open.

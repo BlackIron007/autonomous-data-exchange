@@ -20,12 +20,14 @@ from gtadx.connectors.base import (
     WriteDispatchError,
 )
 from gtadx.connectors.http_resilience import UpstreamNetworkError
+from gtadx.engine.verification import CheckIssue
 from gtadx.hitl.gates import GateDecisionType, GateName, HITLDecision, compute_artifact_hash
 from gtadx.schema.arrow_codec import exact_text, source_presence
 from gtadx.schema.ir import EntityMapping, EntitySchema, FieldType, FinancialControl
 from gtadx.strict_json import strict_json
 
 if TYPE_CHECKING:
+    from gtadx.connectors.identity import DestinationCoverage
     from gtadx.engine.state import StateStore
 
 _AMOUNT = re.compile(r"(-?)([0-9]+)(?:\.([0-9]+))?")
@@ -337,23 +339,26 @@ class Comparison:
         *,
         readable: bool,
         disputed: bool,
+        interrupted: bool,
         supported: bool,
     ) -> FinancialCheck:
         if not supported:
             self.reasons.add("Expected settlement evidence unavailable.")
         if disputed:
             self.reasons.add("Destination key coverage is disputed.")
-            self.failed = True
+        if interrupted:
+            self.reasons.add("Independent destination read interrupted.")
         if not readable:
             self.reasons.add("Independent destination fields unavailable.")
-        known = supported and readable and not disputed
+        known = supported and readable and not disputed and not interrupted
         complete = known and self.covered == count and not self.unavailable
         if complete and self.expected != self.observed:
             self.reasons.add("Currency counts or totals differ.")
             self.failed = True
         buckets = []
         if supported:
-            for unit in sorted(self.expected.keys() | self.observed.keys()):
+            units = self.expected.keys() | self.observed.keys() if complete else self.expected
+            for unit in sorted(units):
                 n, total = self.expected.get(unit, (0, 0))
                 actual_n, actual_total = self.observed.get(unit, (0, 0))
                 buckets.append(
@@ -369,9 +374,9 @@ class Comparison:
             **self.policy.model_dump(),
             expected_count=count,
             observed_count=self.covered if known and (self.covered or count == 0) else None,
-            mismatch_count=self.mismatches if known and (complete or self.failed) else None,
+            mismatch_count=self.mismatches if known and not self.unavailable else None,
             verification_status="FAILED"
-            if self.failed
+            if self.failed or disputed
             else "VERIFIED"
             if complete
             else "UNAVAILABLE",
@@ -395,17 +400,14 @@ def reconcile_fields(
     *,
     readable: bool,
     disputed: bool,
+    coverage: DestinationCoverage | None = None,
     interrupted: bool = False,
-) -> tuple[list[FinancialCheck], bool]:
+) -> tuple[list[FinancialCheck], list[CheckIssue], bool]:
     """Join a bounded stream of canonical receipts to the shared destination scan."""
     if not em.financial_controls:
-        return [], True
+        return [], [], True
     fields = sorted(em.financial_fields)
     comparisons = [Comparison(c) for c in em.financial_controls]
-    if interrupted:
-        for check in comparisons:
-            check.unavailable = True
-            check.reasons.add("Independent destination read interrupted.")
     count = 0
     supported = False
     columns = ["id", *(f"f{i}" for i in range(len(fields)))]
@@ -422,7 +424,12 @@ def reconcile_fields(
                     for key, raw in _sealed_payloads(state.conn, run_id, em)
                 )
                 for chunk in batched(values, 5000):
-                    data = [[k for k, _ in chunk]]
+                    # Keep every sealed expectation. A null join key excludes even
+                    # the first staged copy of an identity repeated on a later page.
+                    data = [[
+                        k if coverage is None or coverage.observed_once(k) else None
+                        for k, _ in chunk
+                    ]]
                     data.extend([row[f] for _, row in chunk] for f in fields)
                     table = pa.Table.from_arrays(
                         [pa.array(col, pa.string()) for col in data],
@@ -450,10 +457,12 @@ def reconcile_fields(
                    GROUP BY target_id HAVING COUNT(*)>1 LIMIT 1""",
                 (run_id, em.target_entity),
             ).fetchone():
+                # Conflicting ownership invalidates the binding itself.
+                readable = False
                 disputed = True
     if supported and count:
         sql = "SELECT a.* FROM amounts a"
-        if readable and not disputed:
+        if readable:
             selected = ", ".join(f"t.{_quote(name)}" for name in fields)
             sql = (
                 f"SELECT a.*, {selected} FROM amounts a LEFT JOIN {target} t "
@@ -475,10 +484,22 @@ def reconcile_fields(
                         row[i + len(fields)] if observed else None,
                         row[j + len(fields)] if j and observed else policy.fixed_currency,
                     )
-    return [
-        check.finish(expected, readable=readable, disputed=disputed, supported=supported)
-        for check in comparisons
-    ], supported
+    checks = []
+    issues = []
+    for comparison in comparisons:
+        check = comparison.finish(
+            expected, readable=readable, disputed=disputed, interrupted=interrupted,
+            supported=supported,
+        )
+        checks.append(check)
+        if check.verification_status != "VERIFIED":
+            # Coverage can fail the overall check. Only an independent financial
+            # failure establishes a discrepancy for subsequent rechecks.
+            issues.append(CheckIssue(
+                kind="financial", field=check.amount_field,
+                observation="FAILED" if comparison.failed else "UNAVAILABLE",
+            ))
+    return checks, issues, supported
 
 
 def intact(

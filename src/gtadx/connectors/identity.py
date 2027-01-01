@@ -53,6 +53,10 @@ class DestinationCoverage:
         """A repeated key in a shared stream disputes only its own scopes."""
         return any(self._seen.get(key) == 2 for key in keys)
 
+    def observed_once(self, key: str) -> bool:
+        """Consult after the last page, when a later copy can no longer invalidate a key."""
+        return self._seen.get(key) == 1
+
     def count(self) -> int:
         if self.duplicate:
             raise DuplicateObservationError(self.distinct)
