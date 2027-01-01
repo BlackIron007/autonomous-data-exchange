@@ -92,6 +92,9 @@ def _amount_lines(entities: list[EntityReconciliation]) -> list[str]:
     """Use the sealed strings verbatim in both paginated formats."""
     lines = []
     for entity in entities:
+        for issue in entity.check_issues:
+            if issue.kind != "financial":
+                lines.append(f"{entity.source_entity} to {entity.target_entity} / {issue.message}")
         if entity.numeric_reason:
             lines.append(
                 f"{entity.source_entity} to {entity.target_entity} / {entity.numeric_reason}"

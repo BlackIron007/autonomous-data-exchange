@@ -740,6 +740,14 @@ export function Step4TransferReport({
         </div>
 
         {numericReasons.map(reason => <p key={reason} className="text-sm text-gt-slate">{reason}</p>)}
+        {report?.entities.flatMap(entity =>
+          entity.check_issues?.filter(issue => issue.kind !== "financial").map(issue => (
+            <p key={JSON.stringify([entity.source_entity, issue.kind, issue.field])}
+              className="text-sm break-words text-gt-slate">
+              {entity.source_entity} &rarr; {entity.target_entity} / {issue.message}
+            </p>
+          ))
+        )}
         {report?.numeric_evidence_version === 1 && report.entities.flatMap(entity =>
           Object.entries(entity.source_numeric_sums ?? {}).map(([field, expected]) => {
             const observed = entity.target_numeric_sums?.[field];

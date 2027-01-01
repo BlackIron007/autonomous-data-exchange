@@ -799,6 +799,13 @@ export interface RunSummary {
       execution_status?: "COMPLETE" | "HELD" | "INCOMPLETE" | null;
       verification_status?: "VERIFIED" | "FAILED" | "UNAVAILABLE";
       financial_checks?: FinancialCheck[];
+      check_issues?: Array<{
+        kind: "unitless" | "financial" | "coverage" | "relationship" | "mapping";
+        field: string | null;
+        observation: "FAILED" | "UNAVAILABLE";
+        retained_from: string | null;
+        message: string;
+      }>;
       numeric_reason?: string;
       source_numeric_sums?: Record<string, string | number>;
       target_numeric_sums?: Record<string, string | number>;

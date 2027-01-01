@@ -748,7 +748,7 @@ class MigrationRunner:
                         if field.name not in readable:
                             field.readable = False
                 report = await self.reconciler.reconcile(
-                    retained_units=retained.totals, persist=False,
+                    retained=retained, persist=False,
                     run_id=run_id, mapping=mapping, target_catalog=catalog, target_connector=target,
                     expected_source_tables={}, state_store=state, ledger=self.ledger,
                     raw_source_counts={s: e["source_total_rows"] for s, e in entities.items()},
@@ -760,16 +760,6 @@ class MigrationRunner:
                     },
                     quarantined_or_blocked_counts={}, execution=dict.fromkeys(entities, "COMPLETE"),
                 )
-                if any(
-                    entities[e.source_entity].get("verification_status") == "FAILED"
-                    and e.verification_status == "UNAVAILABLE" for e in report.entities
-                ):
-                    # Missing observations cannot resolve a known discrepancy.
-                    current = self.ledger.current_verification(run_id)
-                    if current:
-                        result.reconciliation = ReconciliationReport.model_validate(current)
-                    result.error_message = "The previous verification failure remains unresolved."
-                    return result
                 # No database lock spans a destination read. If any writer committed
                 # meanwhile, compare the evidence again before publishing the revision.
                 with state._lock, state.conn:
@@ -784,6 +774,7 @@ class MigrationRunner:
                         )
                         return result
         result.error_message = "Review retained evidence and destination identity."
+        result.state = state.get_run_state(run_id) or RunState.FAILED
         current = self.ledger.current_verification(run_id)
         if current:
             result.reconciliation = ReconciliationReport.model_validate(current)
@@ -2705,12 +2696,17 @@ class MigrationRunner:
             snapshot["financial_snapshot"] = compute_artifact_hash(reconcile_report)
         if reconcile_report.numeric_evidence_version:
             snapshot["numeric_evidence_version"] = reconcile_report.numeric_evidence_version
+        issues = {
+            e.source_entity: [issue.model_dump(mode="json") for issue in e.check_issues]
+            for e in reconcile_report.entities if e.check_issues
+        }
         self._emit(
             active_run_id,
             RunEventType.PARITY_VERIFIED,
             {
                 "verification_status": reconcile_report.verification_status,
                 **snapshot,
+                **({"check_issues": issues} if issues else {}),
                 **({"financial_checks": checks} if checks else {}),
                 "execution_status": reconcile_report.execution_status,
                 "passed": bool(reconcile_report.passed and final_state == RunState.COMPLETED),
@@ -3084,6 +3080,21 @@ class MigrationRunner:
 def _build_parity_error_detail(reconcile_report: Any) -> dict[str, str]:
     if reconcile_report.execution_status == "INCOMPLETE":
         return execution.failure_detail()
+    failures = [
+        f"{entity.source_entity} to {entity.target_entity} / {issue.message}"
+        for entity in reconcile_report.entities for issue in entity.check_issues
+        if issue.observation == "FAILED" or issue.retained_from
+    ]
+    if failures:
+        return {
+            "code": "PARITY_CHECK_FAILED",
+            "title": "Destination verification requires review",
+            "plain_english_reason": " ".join(failures),
+            "suggested_fix": (
+                "Review the affected destination values and read access, then recheck the run."
+            ),
+            "technical_detail": " ".join(failures),
+        }
     mismatched = [
         f"{er.target_entity} (expected {er.expected_target_rows}, found {er.actual_target_rows}"
         + (", repeated destination IDs)" if er.repeated_destination_ids else ")")

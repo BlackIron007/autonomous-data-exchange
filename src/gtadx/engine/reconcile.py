@@ -23,6 +23,7 @@ from gtadx.engine import financial
 from gtadx.engine import numeric as unitless
 from gtadx.engine.duckdb_config import open_duckdb
 from gtadx.engine.execution import ExecutionStatus
+from gtadx.engine.verification import CheckIssue, resolve_issues
 from gtadx.hitl.ledger import HITLLedger
 from gtadx.schema.ir import MappingSpec, SchemaCatalog
 from gtadx.strict_json import exact_scope
@@ -87,6 +88,7 @@ class EntityReconciliation(BaseModel):
     actual_target_rows: int | None
     repeated_destination_ids: bool = False
     financial_checks: list[financial.FinancialCheck] = Field(default_factory=list)
+    check_issues: list[CheckIssue] = Field(default_factory=list)
     execution_status: ExecutionStatus | None = None
     verification_status: Literal["VERIFIED", "FAILED", "UNAVAILABLE"] = "VERIFIED"
     numeric_reason: str | None = None
@@ -101,6 +103,8 @@ class EntityReconciliation(BaseModel):
         data = handler(self)
         if not self.financial_checks:
             data.pop("financial_checks", None)
+        if not self.check_issues:
+            data.pop("check_issues", None)
         if not self.numeric_reason:
             data.pop("numeric_reason", None)
         return data
@@ -179,11 +183,14 @@ async def _stream_target_to_duckdb(
             selected = (exact | numeric | references) - hidden
             if scope:
                 selected = selected | {scope[0]}
-            if len({n.lower() for n in selected}) != len(selected) or any(
-                batch.column_names.count(n) > 1 for n in selected
-            ):
+            if len({n.lower() for n in selected}) != len(selected):
                 raise NotImplementedError("Ambiguous destination field names")
-            batch = batch.select([n for n in batch.column_names if n in selected])
+            # Treat a repeated name as missing for that field only. An ambiguous
+            # key still invalidates the scan before any row can be attributed.
+            names = Counter(batch.column_names)
+            if scope and names[scope[0]] != 1:
+                raise NotImplementedError("Destination key is not readable")
+            batch = batch.select([n for n in names if n in selected and names[n] == 1])
             batch = financial.prepare_columns(batch, exact, reading=True)
             if scope and scope[0] in batch.column_names:
                 key = scope[0]
@@ -260,7 +267,7 @@ class ParityReconciler:
         ledger: HITLLedger,
         state_store: StateStore | None = None,
         execution: dict[str, ExecutionStatus] | None = None,
-        retained_units: dict[str, dict[str, int]] | None = None,
+        retained: unitless.Expectations | None = None,
         persist: bool = True,
     ) -> ReconciliationReport:
         """Verify parity via run-scoped ID existence checks and DuckDB without RAM bloat."""
@@ -296,6 +303,7 @@ class ParityReconciler:
                 name for em in mapping.for_target(target) for name in em.numeric_reconcile_fields
             ) for target in target_counts
         }
+        has_numeric = any(numeric_fields.values())
         references = {name: set() for name in target_counts}
         for name, schema in target_catalog.entities.items():
             if name in target_counts:
@@ -313,6 +321,14 @@ class ParityReconciler:
         unreadable = {
             name for name in target_counts if callable(can_read) and not can_read(name)
         }
+        if retained:
+            for name, identity in retained.addresses.items():
+                schema = target_catalog.entities[name]
+                if any(
+                    (field := schema.get_field(key)) is not None and not field.readable
+                    for key, _, _ in identity.keys
+                ):
+                    unreadable.add(name)
 
         async def probe(entity: str, ids: list[str]) -> int | None:
             try:
@@ -513,12 +529,18 @@ class ParityReconciler:
                         f"Row count mismatch: expected={expected_rows}, actual={actual_rows}"
                     )
 
+                issues = []
+                if not passed or unavailable:
+                    issues.append(CheckIssue(
+                        kind="coverage", observation="FAILED" if not passed else "UNAVAILABLE",
+                    ))
+                coverage_complete = passed and not unavailable
                 src_sums: dict[str, int | str] = {}
                 tgt_sums: dict[str, int | str] = {}
                 numeric = entity_map.numeric_reconcile_fields
-                if actual_rows is not None and numeric and tgt_name not in disputed:
-                    if retained_units is not None:
-                        expected_values = retained_units.get(src_name, {})
+                if coverage_complete and numeric:
+                    if retained is not None:
+                        expected_values = retained.totals.get(src_name, {})
                     elif execution is not None and state_store is not None:
                         with state_store._lock:
                             expected_values = unitless.retained_totals(
@@ -552,7 +574,16 @@ class ParityReconciler:
                         if value != observed:
                             passed = False
                             notes.append(f"Numeric sum mismatch on {field}.")
+                for field in numeric:
+                    if field not in tgt_sums or src_sums[field] != tgt_sums[field]:
+                        issues.append(CheckIssue(
+                            kind="unitless", field=field,
+                            observation="FAILED" if field in tgt_sums else "UNAVAILABLE",
+                        ))
 
+                disputed_keys = tgt_name in disputed or (
+                    actual_rows is not None and actual_rows != expected_keys and scoped
+                )
                 checks, supported = financial.reconcile_fields(
                     con, state_store, run_id, entity_map, expected_rows,
                     interrupted.get(tgt_name, tgt_duck_q),
@@ -562,9 +593,7 @@ class ParityReconciler:
                     ),
                     readable=bool(scoped and (tgt_duck or tgt_name in interrupted)),
                     interrupted=tgt_name in interrupted,
-                    disputed=tgt_name in disputed or (
-                        actual_rows is not None and actual_rows != expected_keys and scoped
-                    ),
+                    disputed=disputed_keys,
                 )
                 if any(c.verification_status == "FAILED" for c in checks):
                     passed = False
@@ -574,10 +603,23 @@ class ParityReconciler:
                     notes.append("Financial evidence unavailable.")
                 if not supported and execution is not None:
                     execution[src_name] = "INCOMPLETE"
+                for check in checks:
+                    if check.verification_status != "VERIFIED":
+                        issues.append(CheckIssue(
+                            kind="financial", field=check.amount_field,
+                            # An interrupted stream may still prove a pair wrong.
+                            # A disputed key alone says nothing about its amount.
+                            observation="UNAVAILABLE" if disputed_keys
+                            else check.verification_status,
+                        ))
 
                 # Check zero orphaned foreign keys for in-scope destination tables only.
                 orphan_count = 0
                 tgt_schema = target_catalog.entities.get(tgt_name)
+                pending_refs = {
+                    fk.source_field for fk in tgt_schema.foreign_keys
+                    if fk.target_entity in migrated_target_entities
+                } if tgt_schema and expected_rows else set()
                 if tgt_schema and actual_rows and tgt_name not in disputed:
                     for fk in tgt_schema.foreign_keys:
                         if fk.target_entity not in migrated_target_entities:
@@ -613,6 +655,11 @@ class ParityReconciler:
                                     )
                                 except DuplicateObservationError:
                                     passed = False
+                                    pending_refs.discard(fk.source_field)
+                                    issues.append(CheckIssue(
+                                        kind="relationship", field=fk.source_field,
+                                        observation="FAILED",
+                                    ))
                                     notes.append("Repeated parent destination identity.")
                                     continue
                                 if confirmed == len(unique_missing):
@@ -658,13 +705,40 @@ class ParityReconciler:
                                     """
                                 ).fetchall()
                                 orphans = int(cnt_rows[0][0]) if cnt_rows else 0
+                        if coverage_complete or orphans:
+                            pending_refs.discard(fk.source_field)
                         if orphans > 0:
+                            issues.append(CheckIssue(
+                                kind="relationship", field=fk.source_field, observation="FAILED",
+                            ))
                             orphan_count += orphans
                             passed = False
                             notes.append(
                                 f"Orphaned FK references on {tgt_name}.{fk.source_field}: {orphans}"
                             )
 
+                issues.extend(
+                    CheckIssue(kind="relationship", field=field, observation="UNAVAILABLE")
+                    for field in sorted(pending_refs)
+                )
+                if retained:
+                    issues = resolve_issues(
+                        issues, retained.entities[src_name], retained.report_revision,
+                    )
+                    unresolved_controls = {}
+                    for issue in issues:
+                        if not issue.retained_from:
+                            continue
+                        passed = False
+                        notes.append(issue.message)
+                        if issue.kind == "financial":
+                            unresolved_controls[issue.field] = issue.message
+                    for index, check in enumerate(checks):
+                        if reason := unresolved_controls.get(check.amount_field):
+                            checks[index] = check.model_copy(update={
+                                "verification_status": "FAILED",
+                                "reasons": [*check.reasons, reason],
+                            })
                 if not passed:
                     all_passed = False
                 status = execution.get(src_name, "INCOMPLETE") if execution is not None else None
@@ -682,6 +756,7 @@ class ParityReconciler:
                         actual_target_rows=actual_rows,
                         repeated_destination_ids=tgt_name in repeated,
                         financial_checks=checks,
+                        check_issues=issues if has_numeric else [],
                         source_numeric_sums=src_sums,
                         target_numeric_sums=tgt_sums,
                         orphaned_fk_count=orphan_count,
@@ -709,9 +784,7 @@ class ParityReconciler:
         report = ReconciliationReport(
             run_id=run_id,
             coverage_version=1,
-            numeric_evidence_version=(
-                unitless.EVIDENCE_VERSION if any(numeric_fields.values()) else None
-            ),
+            numeric_evidence_version=unitless.EVIDENCE_VERSION if has_numeric else None,
             report_revision=uuid.uuid4().hex,
             execution_status=overall,
             # Parity can hold for the acknowledged subset of a run in review.

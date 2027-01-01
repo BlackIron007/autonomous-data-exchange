@@ -118,6 +118,8 @@ class Expectations:
     entities: dict[str, dict[str, Any]]
     totals: dict[str, dict[str, int]]
     report_digest: str
+    report_revision: str | None
+    approval_digest: str
 
 
 def expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expectations | None:
@@ -132,13 +134,21 @@ def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expec
     """Validate the original scope, approvals and submitted values before any I/O."""
     original = state.ledger.get_reconciliation_report(run_id)
     if (
-        not original or original.get("execution_status") != "COMPLETE"
+        not original or original.get("run_id") != run_id
+        or original.get("execution_status") != "COMPLETE"
         or not state.reconciliation_current(run_id) or state.execution_gap(run_id)
         or state.unresolved_writes(run_id) or state.has_repairs(run_id)
         or not financial.approved_settlements(state.conn, run_id, original["entities"])
         or not execution.consistent_publications(state.conn, run_id)
     ):
         return None
+    report_digest = compute_artifact_hash(original)
+    if proven(original):
+        stored = state.conn.execute(
+            "SELECT report_digest FROM reconciliation_reports WHERE run_id=?", (run_id,),
+        ).fetchone()
+        if not stored or stored[0] != report_digest:
+            return None
     schema = state.ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)["payload"]
     hygiene = state.ledger.get_gate_artifact(run_id, GateName.HYGIENE_APPROVAL)["payload"]
     target = SchemaCatalog.model_validate(schema["target_catalog"])
@@ -174,12 +184,23 @@ def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expec
                 state.conn, run_id, em, target.entities[em.target_entity],
                 claim["expected_target_rows"],
             )
-            if not values:
+            # An intact receipt can contain no usable numeric value. Keep its
+            # checks unavailable without losing independent sibling observations.
+            if values is None:
                 return None
             totals[name] = values
     if not totals:
         return None
-    return Expectations(target, addresses, entities, totals, compute_artifact_hash(original))
+    approvals = state.conn.execute(
+        """SELECT id, gate, decision, artifact_hash, policy_overrides_json
+           FROM hitl_decisions WHERE id IN (
+               SELECT MAX(id) FROM hitl_decisions WHERE run_id=? GROUP BY gate
+           ) ORDER BY id""", (run_id,),
+    )
+    return Expectations(
+        target, addresses, entities, totals, report_digest,
+        original.get("report_revision"), compute_artifact_hash([tuple(row) for row in approvals]),
+    )
 
 
 def retained_totals(

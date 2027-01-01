@@ -1,5 +1,41 @@
 # GT-ADX engineering log
 
+## 2027-01-01 | M8.1 Slice 5A Corrective | Partial verification
+
+Local main, origin/main and live main started at `807aeb2caa8b5780fae265f677778726ea61374d`. The previous baseline recorded 1,575 backend and 65 Studio passes. FRD v3.42 adds FR-08.2j and archives the exact v3.41 document at Git blob `15579e8fed34bf0dce439742a1334ae8f2e01890`. M8.1 remains open.
+
+### Reproduction and measurements
+
+The twelve cases in `tests/unit/test_numeric_mixed_recheck.py` use separate SQLite source and destination files. Both mappings use source ID 1 and destination key A. The matrix varies mapping order, Invoice access and the visit under assertion. The reference failed eight cases and passed the four full-read controls. The connector read Payment at 10.02, but losing Invoice access returned the whole previous report. West still showed a verified 10 in the runner, reopened summary and sealed JSON. HTML and PDF omitted the new discrepancy. Correcting Invoice while hiding Payment then produced a completed run with unavailable verification.
+
+All twelve cases passed after the correction. A separate instrumented run checked physical storage and current evidence after every visit. The final column counts destination key probes and field scans per recheck.
+
+| Visit | Stored Invoice / Payment | East | West | Probes / scans |
+| --- | --- | --- | --- | --- |
+| Initial transfer | 10.00 / 10.00 | Verified | Verified | — |
+| Invoice changed | 10.01 / 10.00 | Failed | Verified | 2 / 2 |
+| Payment changed, both readable | 10.01 / 10.02 | Failed | Failed at 10.02 | 2 / 2 |
+| Invoice table unreadable | 10.01 / 10.02 | Unresolved | Failed at 10.02 | 1 / 1 |
+| Invoice amount unreadable | 10.01 / 10.02 | Unresolved | Failed at 10.02 | 2 / 2 |
+| Invoice corrected, Payment unreadable | 10.00 / 10.02 | Verified | Unresolved | 1 / 1 |
+
+All 30 rechecks retained complete execution and failed verification. They made 30 destination discoveries, 50 key probes, 50 field scans, zero source calls and zero destination mutations. SQLite query-only mode and an authorizer guarded each destination connection. No mutation attempts occurred. Both endpoint files stayed byte-identical across each recheck. Comparisons covered the approval artifacts and decisions, write intents, records, crosswalks, receipts, scopes and destination bindings. Each distinct new revision had a matching digest and exactly one current parity and failure pair, including replay from the prior parity cursor. Original event prefixes and archived report bytes, timestamps, outcomes and digests matched.
+
+### Changes and independent checks
+
+* `engine/verification.py`, `reconcile.py`, `numeric.py` and `runner.py` resolve exceptions per approved check. The report records a current observation separately from the revision that last established a discrepancy. Retaining that reference never copies an old total. Revalidation covers the original report digest and the latest approval decisions. Competing reports and changed approvals during a matching scan prevented stale publication.
+* `engine/certificate.py`, Studio's `types/studio.ts` and `Step4TransferReport.tsx` show unresolved failures beside independently observed values. The existing SQLite history, manager, HTTP and replay paths consume the same published report. No new service, database migration or runtime setting is required.
+* `tests/unit/test_partial_verification.py` and `frontend/src/__tests__/studio.test.tsx` cover rotation across three targets, alternating fields, shared keys scoped by source, interruption, restart and recovery. A hidden key had permitted a pass. A duplicate column and an intact but nonnumeric settlement could each hide a sibling mismatch. The checks now withhold only unsupported observations. A financial disagreement before an interrupted shared scan survives the next unavailable read. The frozen financial result is replaced with a copy. After full correction the three-target case verified, then correctly reported unavailable access alone and failed again on a new 10.04 discrepancy.
+* Separate processes generated two ledgers and sealed certificates from the reference Git archive. One used two unitless fields and one combined a currency control with a unitless field. The current local API reopened both, detected a new 10.02 discrepancy alongside an inaccessible prior failure, retained the new failure across a change in access and verified after both fields were corrected. The six managed rechecks used six discoveries, probes and scans, with zero source calls and destination mutations. The original seals, decisions and events survived.
+
+### Verification and limits
+
+The focused numeric and financial suite passed all 192 tests, including historical one-cent and eighth-decimal discrepancies, held runs, Undo and interrupted publication. All 12 additional partial verification tests passed. A separate enumeration of three checks over three visits compared all 19,683 sequences of matches, failures and missing observations with an independent record of unresolved revisions. All 59,049 transitions agreed in both field orders.
+
+`uv run pytest` passed all 1,599 tests in 764.07 seconds. `uv run ruff check src tests` passed. In `frontend/`, `pnpm typecheck`, `pnpm test` and `pnpm build` passed with 66 tests and four static pages. The existing nonfatal React `act` and jsdom navigation diagnostics remain.
+
+Unitless totals cannot prove individual row equality or currency. A read can span multiple destination snapshots. Older unattributed failures require complete observations for their mapping. Retaining each revision consumes local disk space. The checks used isolated synthetic data and local transports.
+
 ## 2026-12-31 | M8.1 Slice 5A | Historical numeric verification
 
 Local main, origin/main and live main started at `b1bde02398947f4c2e0704dfb50c36793fad5766`. The Slice 5 baseline recorded 1,506 backend tests and 53 Studio tests. FRD v3.41 archives the exact v3.40 document at Git blob `11d61f3d3ed64ed812fa7d96ea0c8b9d0b3a66d2`. M8.1 remains open.

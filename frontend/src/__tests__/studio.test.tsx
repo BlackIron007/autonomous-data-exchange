@@ -5473,6 +5473,38 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     expect(screen.queryByText(/100% match|Fixed currency/i)).toBeNull();
   });
 
+  it("keeps the new total beside an unresolved field on the same mapping", async () => {
+    const transport = new MockStudioTransport();
+    const summary: RunSummary = {
+      run_id: "mixed", state: "FAILED", record_counts: { SUCCEEDED: 1 }, decisions: [],
+      reconciliation: {
+        report_revision: "second", numeric_evidence_version: 1, passed: false,
+        execution_status: "COMPLETE", verification_status: "FAILED",
+        entities: [{
+          source_entity: "East", target_entity: "Invoice", source_total_rows: 1,
+          merged_duplicates_count: 0, quarantined_or_blocked_count: 0, expected_target_rows: 1,
+          actual_target_rows: 1, orphaned_fk_count: 0, passed: false,
+          source_numeric_sums: {fee: 10}, target_numeric_sums: {fee: "10.02"},
+          check_issues: [
+            {kind: "unitless", field: "amount", observation: "UNAVAILABLE", retained_from: "first",
+              message: "Unitless total amount unavailable. Unresolved failure from revision first."},
+            {kind: "unitless", field: "fee", observation: "FAILED", retained_from: null,
+              message: "Unitless total fee failed."},
+          ],
+        }],
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    render(<Step4TransferReport transport={transport} runId="mixed" targetConnId="dst"
+      targetProtocol="sql" targetExportFormat="xlsx" events={[]} wsStatus="connected"
+      initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={vi.fn()} />);
+    expect(await screen.findByText(/amount unavailable. Unresolved failure from revision first/))
+      .toBeInTheDocument();
+    expect(screen.getByText("10.02")).toBeInTheDocument();
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    expect(screen.getAllByText(/Observed/)).toHaveLength(1);
+  });
+
   it("rejects a report assembled across different certificate seals", async () => {
     const transport = new LiveEngineTransport("http://localhost:8000");
     const cert = { certificate_sha256: "sealed-first", reconciliation: { report_revision: "first" } };
