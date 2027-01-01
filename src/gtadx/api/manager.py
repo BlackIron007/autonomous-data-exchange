@@ -1782,6 +1782,7 @@ class ControlPlaneManager:
         mapping: MappingSpec,
         auto_approve: bool,
         sid: str,
+        rechecking: bool,
         already_claimed: bool = False,
     ) -> MigrationResult:
         lock = self._lock_for_run(run_id)
@@ -1791,17 +1792,24 @@ class ControlPlaneManager:
             if not already_claimed:
                 self._active_runs.add(run_id)
             self._run_session[run_id] = sid
-            self._run_configs[run_id] = {
+            config = {
                 "source_conn_id": source_conn_id,
                 "target_conn_id": target_conn_id,
                 "mapping": mapping,
             }
             try:
-                if self.runner.requires_numeric_recheck(run_id, mapping):
+                if rechecking or self.runner.requires_numeric_recheck(run_id, mapping):
+                    self._assert_conn_access(target_conn_id, sid)
                     with use_ssrf_resolver(self._resolver):
-                        return await self.runner.reverify_numeric(
+                        result = await self.runner.reverify_numeric(
                             run_id, mapping, self.build_connector(target_conn_id),
                         )
+                    if result.error_message:
+                        self._run_errors[run_id] = result.error_message
+                    else:
+                        self._run_configs[run_id] = config
+                    return result
+                self._run_configs[run_id] = config
                 await self.ensure_entities_described(
                     source_conn_id,
                     [em.source_entity for em in mapping.entities],
@@ -1851,8 +1859,7 @@ class ControlPlaneManager:
         auto_approve: bool = False,
         session_id: str = "default",
     ) -> MigrationResult:
-        sid = self._assert_conn_access(source_conn_id, session_id)
-        self._assert_conn_access(target_conn_id, sid)
+        sid = self._assert_conn_access(target_conn_id, session_id)
         existing_owner = self._run_session.get(run_id) or self.state.get_run_session_id(run_id)
         if existing_owner is not None and existing_owner != sid:
             raise KeyError(f"Unknown run_id={run_id!r}")
@@ -1864,6 +1871,11 @@ class ControlPlaneManager:
             raise RunConflictError("Resume the approved Gate 4 plan to finish repair work.")
         if self.state.unresolved_writes(run_id):
             raise RunConflictError("Review unresolved writes against destination history.")
+        # Source credentials and temporary uploads may have expired. Only the
+        # original session with access to the destination can request a recheck.
+        rechecking = existing_owner == sid and self.runner.requires_numeric_recheck(run_id, mapping)
+        if not rechecking or source_conn_id in self._connections:
+            self._assert_conn_access(source_conn_id, sid)
         self._run_errors.pop(run_id, None)
         self._run_progress.pop(run_id, None)
         self.runner._live_progress.pop(run_id, None)
@@ -1874,6 +1886,7 @@ class ControlPlaneManager:
             mapping=mapping,
             auto_approve=auto_approve,
             sid=sid,
+            rechecking=rechecking,
         )
 
     async def resume_existing_run(
@@ -1938,6 +1951,7 @@ class ControlPlaneManager:
                     mapping=cfg["mapping"],
                     auto_approve=auto_approve,
                     sid=sid,
+                    rechecking=rechecking,
                     already_claimed=True,
                 )
             except CredentialExpiredError as exc:

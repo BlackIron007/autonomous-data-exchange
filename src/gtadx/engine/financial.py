@@ -561,9 +561,10 @@ def latest_snapshot(conn: sqlite3.Connection, run_id: str) -> str | None:
 def withhold(checks: list[dict[str, Any]]) -> None:
     """Withdraw unsupported observations only from the current projection."""
     for check in checks:
-        if check.get("verification_status") != "FAILED":
-            check.update(
-                verification_status="UNAVAILABLE", observed_count=None,
-                mismatch_count=None, buckets=[],
-                reasons=["Financial settlement evidence incomplete."],
-            )
+        # Keep a known failure without attesting to any uncorroborated amount.
+        check.update(
+            verification_status="FAILED" if check.get("verification_status") == "FAILED"
+            else "UNAVAILABLE",
+            observed_count=None, mismatch_count=None, buckets=[],
+            reasons=["Financial settlement evidence incomplete."],
+        )

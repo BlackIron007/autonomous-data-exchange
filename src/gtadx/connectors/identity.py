@@ -31,7 +31,7 @@ class DestinationCoverage:
     """One slot per expected key, independent of the volume and order of observations."""
 
     def __init__(self, keys: Iterable[str]):
-        self._seen = dict.fromkeys(keys, False)
+        self._seen = dict.fromkeys(keys, 0)
         self.distinct = 0
         self.duplicate = False
 
@@ -42,11 +42,16 @@ class DestinationCoverage:
         if seen is None:
             return False
         if seen:
+            self._seen[key] = 2
             self.duplicate = True
             return False
-        self._seen[key] = True
+        self._seen[key] = 1
         self.distinct += 1
         return True
+
+    def repeated_in(self, keys: Iterable[str]) -> bool:
+        """A repeated key in a shared stream disputes only its own scopes."""
+        return any(self._seen.get(key) == 2 for key in keys)
 
     def count(self) -> int:
         if self.duplicate:

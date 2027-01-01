@@ -168,6 +168,7 @@ async def _stream_target_to_duckdb(
     total_rows = 0
     col_names: list[str] = []
     created = False
+    missing_key = False
     missing_references: set[str] = set()
     tbl_q = f'"{duck_table.replace(chr(34), chr(34) * 2)}"'
     reader = getattr(connector, "read_verification_batches", None) or connector.read_batches
@@ -189,7 +190,10 @@ async def _stream_target_to_duckdb(
             # key still invalidates the scan before any row can be attributed.
             names = Counter(batch.column_names)
             if scope and names[scope[0]] != 1:
-                raise NotImplementedError("Destination key is not readable")
+                # This page cannot be attributed. Later keyed pages can still
+                # contradict a financial settlement, in either delivery order.
+                missing_key = True
+                continue
             batch = batch.select([n for n in names if n in selected and names[n] == 1])
             batch = financial.prepare_columns(batch, exact, reading=True)
             if scope and scope[0] in batch.column_names:
@@ -232,6 +236,8 @@ async def _stream_target_to_duckdb(
         finally:
             con.unregister("_m7_rec_chunk")
         total_rows += batch.num_rows
+    if missing_key:
+        raise NotImplementedError("Destination key is not readable")
     return total_rows, [n for n in col_names if n not in missing_references]
 
 
@@ -304,6 +310,7 @@ class ParityReconciler:
             ) for target in target_counts
         }
         has_numeric = any(numeric_fields.values())
+        track_issues = has_numeric or any(exact_fields.values())
         references = {name: set() for name in target_counts}
         for name, schema in target_catalog.entities.items():
             if name in target_counts:
@@ -315,6 +322,7 @@ class ParityReconciler:
         verified_by_id_targets: set[str] = set()
         inconsistent_reads: set[str] = set()
         repeated: set[str] = set()
+        repeated_scopes: dict[str, DestinationCoverage] = {}
         partial_sets: set[str] = set()
 
         can_read = getattr(target_connector, "can_read_destination", None)
@@ -359,8 +367,9 @@ class ParityReconciler:
                     tgt_name = entity_map.target_entity
                     if tgt_name in unreadable:
                         continue
-                    src_ids = state_store.list_succeeded_target_ids(
-                        run_id, entity_map.source_entity
+                    src_ids = (
+                        retained.keys[entity_map.source_entity] if retained
+                        else state_store.list_succeeded_target_ids(run_id, entity_map.source_entity)
                     )
                     if target_counts[tgt_name] > 1:
                         shared_counts[idx] = len(src_ids)
@@ -451,12 +460,14 @@ class ParityReconciler:
                         interrupted[tgt_name] = duck_name
                     if scope and scope[1].duplicate:
                         repeated.add(tgt_name)
+                        repeated_scopes[tgt_name] = scope[1]
                     if tgt_name not in verified_by_id_targets:
                         tgt_row_counts[tgt_name] = await shared_probe(tgt_name, minted_ids)
                     continue
                 tgt_table_map[tgt_name] = duck_name
                 if scope and scope[1].duplicate:
                     repeated.add(tgt_name)
+                    repeated_scopes[tgt_name] = scope[1]
                 if tgt_name in verified_by_id_targets and cnt != tgt_row_counts[tgt_name]:
                     inconsistent_reads.add(tgt_name)
                 tgt_row_counts[tgt_name] = cnt
@@ -476,6 +487,9 @@ class ParityReconciler:
                 tgt_duck_q = f'"{tgt_duck.replace(chr(34), chr(34) * 2)}"'
                 tgt_cols = tgt_col_map.get(tgt_name, [])
                 actual_rows = tgt_row_counts[tgt_name]
+                duplicate = tgt_name in repeated
+                if retained and idx in shared_counts and tgt_name in repeated_scopes:
+                    duplicate = repeated_scopes[tgt_name].repeated_in(retained.keys[src_name])
                 expected_keys = shared_counts.get(idx, len(minted_ids_by_target.get(tgt_name, [])))
                 if idx in shared_counts and actual_rows and not tgt_duck:
                     # The complete distinct union was independently observed by key.
@@ -513,7 +527,7 @@ class ParityReconciler:
                 if tgt_name in inconsistent_reads:
                     passed = False
                     notes.append("Destination observations changed during verification.")
-                if tgt_name in repeated:
+                if duplicate:
                     passed = False
                     notes.append("Repeated destination identity. Row evidence withheld.")
                 unavailable = actual_rows is None
@@ -581,8 +595,18 @@ class ParityReconciler:
                             observation="FAILED" if field in tgt_sums else "UNAVAILABLE",
                         ))
 
-                disputed_keys = tgt_name in disputed or (
-                    actual_rows is not None and actual_rows != expected_keys and scoped
+                # With unique keys, a short scan still proves individual mismatches.
+                # The left join leaves the missing pairs unknown and totals withheld.
+                partial_pairs = (
+                    retained is not None and bool(tgt_duck) and actual_rows is not None
+                    and 0 < actual_rows < expected_keys
+                )
+                disputed_scope = (
+                    duplicate or tgt_name in inconsistent_reads or tgt_name in partial_sets
+                )
+                disputed_keys = disputed_scope or (
+                    scoped and actual_rows is not None and actual_rows != expected_keys
+                    and not partial_pairs
                 )
                 checks, supported = financial.reconcile_fields(
                     con, state_store, run_id, entity_map, expected_rows,
@@ -620,7 +644,7 @@ class ParityReconciler:
                     fk.source_field for fk in tgt_schema.foreign_keys
                     if fk.target_entity in migrated_target_entities
                 } if tgt_schema and expected_rows else set()
-                if tgt_schema and actual_rows and tgt_name not in disputed:
+                if tgt_schema and actual_rows and not disputed_scope:
                     for fk in tgt_schema.foreign_keys:
                         if fk.target_entity not in migrated_target_entities:
                             continue
@@ -717,6 +741,8 @@ class ParityReconciler:
                                 f"Orphaned FK references on {tgt_name}.{fk.source_field}: {orphans}"
                             )
 
+                if pending_refs:
+                    unavailable = True
                 issues.extend(
                     CheckIssue(kind="relationship", field=field, observation="UNAVAILABLE")
                     for field in sorted(pending_refs)
@@ -724,6 +750,7 @@ class ParityReconciler:
                 if retained:
                     issues = resolve_issues(
                         issues, retained.entities[src_name], retained.report_revision,
+                        retained.masked.get(src_name),
                     )
                     unresolved_controls = {}
                     for issue in issues:
@@ -754,9 +781,9 @@ class ParityReconciler:
                         quarantined_or_blocked_count=q_or_b_cnt,
                         expected_target_rows=expected_rows,
                         actual_target_rows=actual_rows,
-                        repeated_destination_ids=tgt_name in repeated,
+                        repeated_destination_ids=duplicate,
                         financial_checks=checks,
-                        check_issues=issues if has_numeric else [],
+                        check_issues=issues if track_issues else [],
                         source_numeric_sums=src_sums,
                         target_numeric_sums=tgt_sums,
                         orphaned_fk_count=orphan_count,

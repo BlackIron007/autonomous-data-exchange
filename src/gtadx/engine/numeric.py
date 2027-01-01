@@ -1,4 +1,4 @@
-"""Evidence for unitless aggregates, independent of key coverage and currency controls."""
+"""Unitless arithmetic and retained evidence for destination-only amount checks."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from gtadx.connectors.identity import DestinationIdentity
 from gtadx.engine import execution, financial
+from gtadx.engine.verification import masked_failures
 from gtadx.hitl.gates import GateName, compute_artifact_hash
 from gtadx.schema.arrow_codec import exact_text
 from gtadx.schema.ir import EntityMapping, EntitySchema, MappingSpec, SchemaCatalog
@@ -116,7 +117,11 @@ class Expectations:
     catalog: SchemaCatalog
     addresses: dict[str, DestinationIdentity]
     entities: dict[str, dict[str, Any]]
+    keys: dict[str, list[str]]
     totals: dict[str, dict[str, int]]
+    proposals: list[dict[str, Any]]
+    masked: dict[str, dict[str, str]]
+    settlement_digest: str
     report_digest: str
     report_revision: str | None
     approval_digest: str
@@ -126,15 +131,33 @@ def expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expect
     """Treat missing and malformed evidence alike. Never fall back to execution."""
     try:
         return _expectations(state, run_id, mapping)
-    except (KeyError, TypeError, ValueError, sqlite3.Error):
+    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error):
         return None
+
+
+def _approved_merges(mapping: MappingSpec, hygiene: dict[str, Any]) -> bool:
+    """Gate 1 omits merge selections. Check explicit choices against Gate 2."""
+    excluded = set(hygiene.get("excluded_cluster_ids", []))
+    included: dict[str, set[str]] = {}
+    for proposal in hygiene.get("proposals", []):
+        if not proposal["excluded"]:
+            source = proposal["entity"]
+            choices = included.setdefault(source, set())
+            choices.update((proposal["cluster_id"], proposal["golden_source_id"]))
+            choices.update(f"{source}:{sid}" for sid in proposal["merged_source_ids"])
+    return all(
+        excluded.issuperset(em.excluded_cluster_ids)
+        and included.get(em.source_entity, set()).issuperset(em.included_cluster_ids)
+        for em in mapping.entities
+    )
 
 
 def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expectations | None:
     """Validate the original scope, approvals and submitted values before any I/O."""
     original = state.ledger.get_reconciliation_report(run_id)
+    owner = state.get_run_session_id(run_id)
     if (
-        not original or original.get("run_id") != run_id
+        not owner or not original or original.get("run_id") != run_id
         or original.get("execution_status") != "COMPLETE"
         or not state.reconciliation_current(run_id) or state.execution_gap(run_id)
         or state.unresolved_writes(run_id) or state.has_repairs(run_id)
@@ -143,7 +166,7 @@ def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expec
     ):
         return None
     report_digest = compute_artifact_hash(original)
-    if proven(original):
+    if proven(original) or original.get("report_revision"):
         stored = state.conn.execute(
             "SELECT report_digest FROM reconciliation_reports WHERE run_id=?", (run_id,),
         ).fetchone()
@@ -154,6 +177,7 @@ def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expec
     target = SchemaCatalog.model_validate(schema["target_catalog"])
     if (
         execution.schema_mapping(mapping) != schema["mapping"] or hygiene.get("entity_warnings")
+        or not _approved_merges(mapping, hygiene)
         or hygiene["applied_rules"] != {
             em.source_entity: em.business_rules for em in mapping.entities if em.business_rules
         }
@@ -170,6 +194,7 @@ def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expec
         return None
     entities = {e["source_entity"]: e for e in original["entities"]}
     totals = {}
+    keys = {}
     for em in mapping.entities:
         name = em.source_entity
         claim = entities[name]
@@ -177,8 +202,15 @@ def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expec
             claim["source_total_rows"] != hygiene["raw_counts"][name]
             or claim["excluded_by_rule_count"] != hygiene["excluded_by_rule"].get(name, 0)
             or claim["target_entity"] != em.target_entity
+            or claim["execution_status"] != "COMPLETE"
+            or claim["quarantined_or_blocked_count"]
+            or claim["expected_target_rows"] != (
+                claim["source_total_rows"] - claim["excluded_by_rule_count"]
+                - claim["merged_duplicates_count"]
+            )
         ):
             return None
+        keys[name] = state.list_succeeded_target_ids(run_id, name)
         if em.numeric_reconcile_fields:
             values = retained_totals(
                 state.conn, run_id, em, target.entities[em.target_entity],
@@ -189,17 +221,22 @@ def _expectations(state: StateStore, run_id: str, mapping: MappingSpec) -> Expec
             if values is None:
                 return None
             totals[name] = values
-    if not totals:
+    if not totals and not any(em.financial_controls for em in mapping.entities):
         return None
     approvals = state.conn.execute(
-        """SELECT id, gate, decision, artifact_hash, policy_overrides_json
-           FROM hitl_decisions WHERE id IN (
+        """SELECT d.*,a.updated_at_utc FROM hitl_decisions d
+           JOIN hitl_gate_artifacts a ON a.run_id=d.run_id AND a.gate=d.gate
+           WHERE d.id IN (
                SELECT MAX(id) FROM hitl_decisions WHERE run_id=? GROUP BY gate
-           ) ORDER BY id""", (run_id,),
+           ) ORDER BY d.id""", (run_id,),
     )
     return Expectations(
-        target, addresses, entities, totals, report_digest,
-        original.get("report_revision"), compute_artifact_hash([tuple(row) for row in approvals]),
+        catalog=target, addresses=addresses, entities=entities, keys=keys, totals=totals,
+        proposals=[p for p in hygiene.get("proposals", []) if p.get("sample_digest")],
+        masked=masked_failures(state.conn, original),
+        settlement_digest=execution.settlement_digest(state.conn, run_id),
+        report_digest=report_digest, report_revision=original.get("report_revision"),
+        approval_digest=compute_artifact_hash([owner, [tuple(row) for row in approvals]]),
     )
 
 

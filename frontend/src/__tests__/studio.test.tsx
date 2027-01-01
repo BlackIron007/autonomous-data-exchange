@@ -5518,6 +5518,42 @@ describe("GT-ADX 4-Step Commercial Studio", () => {
     }
   });
 
+  it("shows a retained currency failure beside a fresh discrepancy without unitless totals", async () => {
+    const transport = new MockStudioTransport();
+    const reason = "Financial control amount unavailable. Unresolved failure from revision first.";
+    const summary: RunSummary = {
+      run_id: "currency", state: "FAILED", record_counts: { SUCCEEDED: 2 }, decisions: [],
+      reconciliation: {
+        report_revision: "second", execution_status: "COMPLETE", verification_status: "FAILED",
+        passed: false, entities: ["East", "West"].map((source, i) => ({
+          source_entity: source, target_entity: i ? "Payment" : "Invoice", source_total_rows: 1,
+          merged_duplicates_count: 0, quarantined_or_blocked_count: 0, expected_target_rows: 1,
+          actual_target_rows: i ? 1 : null, orphaned_fk_count: 0, passed: false,
+          verification_status: "FAILED",
+          check_issues: [{kind: "financial", field: "amount", observation: i ? "FAILED" : "UNAVAILABLE",
+            retained_from: i ? null : "first", message: i ? "Financial control amount failed." : reason}],
+          financial_checks: [{
+            amount_field: "amount", precision: 15, scale: 2, currency_field: "currency",
+            verification_status: "FAILED", expected_count: 1, observed_count: i ? 1 : null,
+            mismatch_count: i ? 1 : null, reasons: [i ? "Amount differs." : reason],
+            buckets: [{currency: "USD", expected_count: 1, expected_sum: "10.00",
+              observed_count: i ? 1 : null, observed_sum: i ? "10.02" : null}],
+          }],
+        })),
+      },
+    };
+    vi.spyOn(transport, "getRunSummary").mockResolvedValue(summary);
+    render(<Step4TransferReport transport={transport} runId={summary.run_id} targetConnId="dst"
+      targetProtocol="sql" targetExportFormat="xlsx" events={[]} wsStatus="connected"
+      initialRunSummary={summary} onBack={vi.fn()} onRunSummaryChange={vi.fn()} />);
+    expect(await screen.findByText(reason)).toBeInTheDocument();
+    expect(screen.getByText("10.02")).toBeInTheDocument();
+    expect(screen.getByText(/Observed pairs N\/A/)).toHaveTextContent("Mismatches N/A");
+    expect(screen.getByTestId("metric-accuracy-check")).toHaveTextContent("Review Required");
+    expect(screen.getByTestId("step4-live-progress")).toHaveTextContent("Destination verification failed");
+    expect(screen.queryByText(/100% Match|Numeric verification unavailable/)).not.toBeInTheDocument();
+  });
+
   it("keeps exact financial strings and unknown observations distinct", async () => {
     const transport = new MockStudioTransport();
     const summary: RunSummary = {

@@ -440,8 +440,13 @@ class HITLLedger:
                 if self._execution_gap(run_id):
                     # Keep the accepted policy even if a projection lost its controls.
                     snapshot = financial.latest_snapshot(self._conn, run_id)
-                    if snapshot:
-                        report = strict_json(snapshot)
+                    if snapshot and (saved := execution.read_report(snapshot)):
+                        digest = self._conn.execute(
+                            "SELECT report_digest FROM reconciliation_reports WHERE run_id=?",
+                            (run_id,),
+                        ).fetchone()
+                        if digest and digest[0] == compute_artifact_hash(saved):
+                            report = saved
                     report.update(execution_status="INCOMPLETE", passed=False)
                     for entity in report.get("entities", []):
                         entity.update(execution_status="INCOMPLETE", passed=False)
@@ -499,4 +504,4 @@ class HITLLedger:
             ).fetchone()
         if row is None:
             return None
-        return dict(json.loads(row[0]))
+        return execution.read_report(row[0])

@@ -12,6 +12,7 @@ from gtadx.connectors.identity import DestinationIdentity, fingerprint
 from gtadx.engine.financial import approved_settlements, intact, latest_snapshot
 from gtadx.hitl.gates import GateDecisionType, GateName, compute_artifact_hash
 from gtadx.schema.ir import EntitySchema, MappingSpec
+from gtadx.strict_json import strict_json
 
 if TYPE_CHECKING:
     from gtadx.engine.source_identity import SourceIdentities
@@ -45,6 +46,19 @@ def _membership(cursor: Any) -> tuple[int, str]:
         digest.update(block[1:-1].encode())
         digest.update(b",")
     return count, digest.hexdigest()
+
+
+def settlement_digest(conn: sqlite3.Connection, run_id: str) -> str:
+    """Detect replacement of even a valid sealed submission during a read."""
+    seals = _membership(conn.execute(
+        """SELECT json_array(migration_digest,group_digest,numeric_digest,financial_digest)
+           FROM write_intents WHERE run_id=? AND status='SUCCEEDED'
+           ORDER BY source_entity,target_entity,operation,source_id""", (run_id,),
+    ))[1]
+    scopes = conn.execute(
+        "SELECT * FROM execution_scopes WHERE run_id=? ORDER BY source", (run_id,),
+    )
+    return compute_artifact_hash([seals, [tuple(row) for row in scopes]])
 
 
 def staged_obligation(
@@ -127,6 +141,19 @@ def failure_detail() -> dict[str, str]:
     }
 
 
+def read_report(raw: str) -> dict[str, Any] | None:
+    """Malformed report bytes cannot establish execution or replay authority."""
+    try:
+        data = strict_json(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("entities", []), list):
+        return None
+    if not all(isinstance(e, dict) for e in data.get("entities", [])):
+        return None
+    return data
+
+
 def historical_gap(conn: sqlite3.Connection, run_id: str) -> bool:
     """Prior target-only plans cannot attest to finishing all their source mappings."""
     if conn.execute(
@@ -142,12 +169,14 @@ def historical_gap(conn: sqlite3.Connection, run_id: str) -> bool:
     ):
         return True
     report = conn.execute(
-        "SELECT report_json FROM reconciliation_reports WHERE run_id=?", (run_id,),
+        "SELECT report_json,report_digest FROM reconciliation_reports WHERE run_id=?", (run_id,),
     ).fetchone()
     snapshot = latest_snapshot(conn, run_id)
     if snapshot and (not report or snapshot != report[0]):
         return True
-    data = json.loads(report[0]) if report else {}
+    data = read_report(report[0]) if report else {}
+    if data is None:
+        return True
     if data.get("execution_status"):
         recorded = data.get("entities", [])
         financial = any(e.get("financial_checks") for e in recorded)
@@ -160,10 +189,16 @@ def historical_gap(conn: sqlite3.Connection, run_id: str) -> bool:
             return True
         # A stale success cannot outlive its source obligations or a restarted visit.
         visits = conn.execute(
-            """SELECT source,target,inserted,patched FROM execution_scopes
-               WHERE run_id=?""", (run_id,),
+            """SELECT source,target,inserted,patched,raw,excluded,merged FROM execution_scopes
+               WHERE run_id=? AND (NOT ? OR (
+                   length(inputs)=64 AND inputs NOT GLOB '*[^0-9a-f]*'
+               ))""", (run_id, financial),
         )
-        required = {(e["source_entity"], e["target_entity"], 1, 1) for e in recorded}
+        required = {
+            (e.get("source_entity"), e.get("target_entity"), 1, 1, e.get("source_total_rows"),
+             e.get("excluded_by_rule_count", 0), e.get("merged_duplicates_count", 0))
+            for e in recorded
+        }
         if not required or len(required) != len(recorded) or set(map(tuple, visits)) != required:
             return True
         # A preserved report cannot replace missing settlement evidence on reopen.
@@ -173,6 +208,8 @@ def historical_gap(conn: sqlite3.Connection, run_id: str) -> bool:
             (run_id,),
         ).fetchone():
             if not financial or not snapshot or data.get("coverage_version") != 1:
+                return True
+            if data.get("report_revision") and report[1] != compute_artifact_hash(data):
                 return True
             if not approved_settlements(conn, run_id, recorded):
                 return True

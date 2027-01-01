@@ -685,29 +685,48 @@ class MigrationRunner:
         )
 
     def requires_numeric_recheck(self, run_id: str, mapping: MappingSpec) -> bool:
-        """Never send a previously reconciled numeric run back through dispatch."""
+        """Route settled amount checks before discovery, even for a changed request."""
         with self.state._lock:
             prior = self.state.get_run_info(run_id) or {}
             code = (prior.get("error_detail") or {}).get("code")
             report = self.ledger.get_reconciliation_report(run_id) or {}
-            if not report and prior.get("state") != RunState.COMPLETED and code not in (
-                "PARITY_CHECK_FAILED", "EXECUTION_INCOMPLETE",
-            ) and not self.state.conn.execute(
-                """SELECT 1 FROM run_events WHERE run_id=? AND event_type='PARITY_VERIFIED'
+            financial_run = self.state.conn.execute(
+                "SELECT 1 FROM financial_snapshots WHERE run_id=? LIMIT 1", (run_id,),
+            ).fetchone()
+            reconciled = (
+                report or financial_run or prior.get("state") == RunState.COMPLETED
+                or code in ("PARITY_CHECK_FAILED", "EXECUTION_INCOMPLETE")
+            )
+            if not reconciled and not self.state.conn.execute(
+                """SELECT 1 FROM reconciliation_reports WHERE run_id=?
+                   UNION ALL SELECT 1 FROM run_events
+                   WHERE run_id=? AND event_type='PARITY_VERIFIED'
                    UNION ALL SELECT 1 FROM reconciliation_history WHERE run_id=? LIMIT 1""",
-                (run_id, run_id),
+                (run_id, run_id, run_id),
             ).fetchone():
                 return False
-            if (
-                any(em.numeric_reconcile_fields for em in mapping.entities)
-                or any(numeric.has_sums(e) for e in report.get("entities", []))
-                or report.get("numeric_evidence_version")
-            ):
-                return True
             try:
                 gate = self.ledger.get_gate_artifact(run_id, GateName.SCHEMA_APPROVAL)
                 approved = gate["payload"]["mapping"]["entities"] if gate else []
-                return any(em.get("numeric_reconcile_fields") for em in approved)
+                if (
+                    any(em.numeric_reconcile_fields for em in mapping.entities)
+                    or any(em.get("numeric_reconcile_fields") for em in approved)
+                    or any(numeric.has_sums(e) for e in report.get("entities", []))
+                    or report.get("numeric_evidence_version")
+                ):
+                    return True
+                # A held subset can still have a confirmed refusal awaiting retry.
+                if (
+                    report.get("execution_status") == "HELD"
+                    and prior.get("state") == RunState.QUARANTINE_REVIEW
+                    and not self.state.execution_gap(run_id)
+                ):
+                    return False
+                return bool(
+                    financial_run or any(em.financial_controls for em in mapping.entities)
+                    or any(em.get("financial_controls") for em in approved)
+                    or any(e.get("financial_checks") for e in report.get("entities", []))
+                )
             except (AttributeError, KeyError, TypeError, ValueError):
                 # An unreadable policy cannot authorize a repeat dispatch.
                 return True
@@ -731,15 +750,27 @@ class MigrationRunner:
             quarantined_count=counts.get(RecordStatus.QUARANTINED, 0),
             blocked_count=counts.get(RecordStatus.BLOCKED_ON_PARENT, 0),
         )
-        with state._lock:
+        with state._lock, state.conn:
+            # Freeze approved keys and settlement seals from one local snapshot.
+            # End the read transaction before contacting the destination.
+            state.conn.execute("BEGIN")
             version = state.data_version()
             retained = numeric.expectations(state, run_id, mapping)
+        bound = False
         if retained:
             catalog = retained.catalog.model_copy(deep=True)
             entities = retained.entities
             addresses = retained.addresses
             live = await live_catalog(target, set(addresses))
-            if destination_identities(target, live, set(addresses)) == addresses:
+            selector = getattr(target, "verification_key", None)
+            bound = destination_identities(target, live, set(addresses)) == addresses and (
+                not selector or all(
+                    len(identity.keys) == 1 and identity.keys[0][0] == selector
+                    for identity in addresses.values()
+                )
+            )
+            if bound:
+                proposals = [MergeProposal.model_validate(p) for p in retained.proposals]
                 # A fresh catalog can withdraw readability. It cannot expand the
                 # fields or relationships covered by the original approval.
                 for name in addresses:
@@ -769,11 +800,17 @@ class MigrationRunner:
                     ):
                         report.save(self.ledger)
                         result.reconciliation = report
+                        result.merge_proposals = proposals
                         result.state = self._finish_execution(
                             run_id, report, counts, info["source_name"], info["target_name"],
                         )
                         return result
         result.error_message = "Review retained evidence and destination identity."
+        if not bound:
+            with state._lock:
+                if financial.latest_snapshot(state.conn, run_id):
+                    result.state = RunState.QUARANTINE_REVIEW
+                    return result
         result.state = state.get_run_state(run_id) or RunState.FAILED
         current = self.ledger.current_verification(run_id)
         if current:

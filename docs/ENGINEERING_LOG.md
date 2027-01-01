@@ -1,5 +1,46 @@
 # GT-ADX engineering log
 
+## 2027-01-01 | M8.1 Slice 5A Closure | Read-only currency rechecks
+
+The local and remote main branches started at `bbfff82c93693ea6f663091e5b033be3dbff3ba7`. The prior baseline had 1,599 backend and 66 Studio tests. FRD v3.43 adds FR-08.2k. The v3.42 archive matches Git blob `500335182c7432e41365355259f4f835b9333a6b`. M8.1 remains open.
+
+### Reproduction and correction
+
+In `tests/unit/test_currency_only_recheck.py`, changing the stored amount from 10.00 to 10.02 established a discrepancy. Losing access then passed all six mixed-control tests and failed all six financial-only tests. Table denial and omitted amount fields produced four completed runs with unavailable verification. Two unreadable catalog fields led to quarantine without a replacement report. Both mapped currency and fixed USD were affected. All twelve cases now pass, including a second reopen, correction and later loss of access. The unrelated JPY row remained intact.
+
+Two independent sources each supplied ID 1 and key A to different targets. On the reference build both mapping orders lost the Invoice failure while detecting Payment drift. After correcting Invoice and hiding Payment, both subsequent visits in each order showed completed runs with unavailable verification in the runner, reopened summary and certificate. Each of the eight reference rechecks rediscovered the source and changed the timestamps on all three gate artifacts. Their content and hashes stayed the same.
+
+| Destination observation | Invoice | Payment | Run |
+| --- | --- | --- | --- |
+| Both readable, Invoice changed to 10.01 | Failed | Verified | Failed |
+| Invoice hidden, Payment changed to 10.02 | Retained | Failed | Failed |
+| Invoice corrected, Payment hidden twice | Verified | Retained from the same revision | Failed |
+| Payment readable at 10.02 | Verified | Fresh failure | Failed |
+| Payment corrected to 10.00 | Verified | Verified | Completed |
+| Payment hidden again | Verified | Unavailable | Completed |
+| Payment readable at 10.03 | Verified | New failure | Failed |
+
+Across both orders the 16 corrected visits had complete execution, 12 failed verifications, two verified matches and two unavailable results. SQLite query-only mode and an authorizer guarded all 16 destination connections. The visits used 16 catalog discoveries, 24 key probes, 24 field scans, zero source calls and zero attempted mutations. Source, destination and staging bytes were unchanged across each visit. Checks compared gate artifacts including timestamps, decisions, intents, records, crosswalks, receipts, execution scopes and destination identities. All archived report bytes, timestamps, outcomes, digests, financial snapshots and raw event prefixes survived. Each new revision matched the current summary, certificate and event pair on full and cursor replay. HTML and extracted PDF text showed the fresh discrepancy and withheld the inaccessible total.
+
+### Implementation and challenges
+
+* `engine/runner.py`, `numeric.py` and `api/manager.py` route explicit repeats before discovery, including managed resumes with an expired source. Financial controls no longer require a unitless accumulator or arithmetic version. `execution.py` validates the financial report digest and fingerprints ordered settlement seals. The runner takes a short local snapshot before reading and checks for competing changes before publication. A merge regression exposed a missing proposal on return. The approved redacted proposal now supplies that decision without reopening staging.
+* `engine/reconcile.py` publishes financial check issues independently of unitless totals. `connectors/identity.py` distinguishes repeated keys within a shared scan. A repeated A had hidden the mismatch on B. An ambiguous key page delivered first also hid a later contradiction. Scoped repeats, a missing sibling and unreadable key pages now withhold uncertain observations while preserving provable mismatches. A repeated child key also masked an orphan on a different source. The unaffected child mapping now verifies its own references.
+* Further damage checks found that simultaneously increasing the raw and excluded counts preserved the net count. The engine now checks individual scope counts, the financial input digest format and explicit merge choices. `hitl/ledger.py`, `engine/state.py` and `financial.py` withhold uncorroborated totals and handle damaged snapshots during summary, replay and export. A valid retained failure stays failed even when its measurements lose support.
+* `engine/verification.py` recovers unresolved control origins from compatible, digest-checked history when an older report omitted the issue list. Copies of the two reference ledgers recovered the original Payment failure on four visits with no source calls or writes. A separate enumeration compared 13,122 two-field transitions against an independent record of unresolved revisions in both field orders. All agreed.
+* `tests/unit/test_financial_recheck.py` exercises the rotation, alternating fixed and mapped units, offsetting changes, reordered pages, interrupted publication, concurrent decisions, settlements and reports, broken history, managed execution and sealed exports. The managed HTTP checks constructed the destination twice, with two discoveries, three probes, three scans and zero mutations. `frontend/src/__tests__/studio.test.tsx` covers the retained currency reason beside the newly observed amount without a unitless field.
+* Isolated processes using archived source at `742c681` produced two historical passes. Copies reopened with unavailable verification. Two explicit reads each detected `9007199254740992.01` versus `9007199254740992.02` and `1.00000001` versus `1.00000002`. Each read used one destination discovery, probe and scan with no source access or mutation. Original report bytes and decisions survived.
+* A shared target with 10,007 rows required one two-page scan per visit and no key probes. Two offsetting changes failed despite an equal total. With amounts hidden on the first page, a discrepancy on the second page still provided fresh evidence. When both controls lacked complete observations, both failures survived. Restoring visibility confirmed one correction on the fourth visit and both on the fifth.
+* A separate managed transfer encountered a mismatch on the first readback. Four invalid session or connection requests stopped before connector construction. Four changes to the approved mapping stopped before discovery and left the valid resume configuration intact. Two visits without table access preserved the first revision. After a manager restart, a new connection to the same resource confirmed the discrepancy, verified a correction and reported a later gap as unavailable.
+
+### Verification and limits
+
+The focused suite passed 216 tests in 113.00 seconds. This included the 12 currency cases, all 12 mixed and 12 partial verification cases, 69 numeric history tests and 111 financial tests. The separate destination-only suite passed 38 tests in 32.01 seconds.
+
+The final `uv run pytest` collected and passed 1,649 tests in 752.73 seconds with zero skips. The two new modules account for all 50 additions. `uv run ruff check src tests` passed. Studio typecheck passed and Vitest passed all 67 tests across two files in 11.00 seconds with zero skips, including one new currency case. Existing tests emitted React `act` and jsdom navigation diagnostics. The production build passed lint and type validation and generated four static pages. All required commands exited zero.
+
+The checks used synthetic databases and local transports. A sequence of destination reads can span snapshots. Missing or incompatible historical evidence limits attribution. History consumes local disk space, and key tracking scales with the approved identities. No new dependency, service, runtime setting or ledger migration is required.
+
 ## 2027-01-01 | M8.1 Slice 5A Corrective | Partial verification
 
 Local main, origin/main and live main started at `807aeb2caa8b5780fae265f677778726ea61374d`. The previous baseline recorded 1,575 backend and 65 Studio passes. FRD v3.42 adds FR-08.2j and archives the exact v3.41 document at Git blob `15579e8fed34bf0dce439742a1334ae8f2e01890`. M8.1 remains open.

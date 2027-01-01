@@ -1217,9 +1217,9 @@ class StateStore:
             return [e for e in events if not self._report_event(e)]
         report = self.ledger.current_verification(run_id)
         snapshot = financial.latest_snapshot(self.conn, run_id)
-        if not report and not snapshot:
+        raw = execution.read_report(snapshot) if snapshot else report
+        if not raw:
             return [e for e in events if not self._report_event(e)]
-        raw = strict_json(snapshot) if snapshot else report
         revision = raw.get("report_revision")
         digest = compute_artifact_hash(raw) if snapshot else None
         reasons = {

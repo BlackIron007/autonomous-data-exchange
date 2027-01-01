@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Literal
 
 from pydantic import BaseModel, computed_field
+
+from gtadx.hitl.gates import compute_artifact_hash
+from gtadx.schema.ir import FinancialControl
+from gtadx.strict_json import strict_json
 
 
 class CheckIssue(BaseModel):
@@ -66,11 +71,92 @@ def _previous_failures(
     return failures
 
 
+def _financial_scope(report: dict[str, Any]) -> list[Any]:
+    """Compare the ordered approved obligations, ignoring all observed values."""
+    return [
+        (
+            e["source_entity"], e["target_entity"], e["source_total_rows"],
+            e["excluded_by_rule_count"], e["merged_duplicates_count"], e["expected_target_rows"],
+            e["execution_status"],
+            [
+                (
+                    tuple(c.get(k) for k in FinancialControl.model_fields), c["expected_count"],
+                    [(b["currency"], b["expected_count"], b["expected_sum"])
+                     for b in c["buckets"] if b["expected_count"]],
+                )
+                for c in e.get("financial_checks", [])
+            ],
+        )
+        for e in report["entities"]
+    ]
+
+
+def masked_failures(
+    conn: sqlite3.Connection, report: dict[str, Any],
+) -> dict[str, dict[str, str]]:
+    """Recover origins across old currency gaps that predate per-check issues.
+
+    Walk the two append-only records in lockstep, newest first. A mismatch
+    breaks continuity. A verified control closes its own search immediately.
+    """
+    pending = {
+        (e["source_entity"], c["amount_field"])
+        for e in report["entities"] if not e.get("check_issues")
+        for c in e.get("financial_checks", []) if c["verification_status"] == "UNAVAILABLE"
+    }
+    origins: dict[str, dict[str, str]] = {}
+    if not pending or not report.get("report_revision"):
+        return origins
+    scope = _financial_scope(report)
+    run = report["run_id"]
+    history = conn.execute(
+        "SELECT report_json,report_digest FROM reconciliation_history WHERE run_id=? "
+        "ORDER BY id DESC", (run,),
+    )
+    snapshots = conn.execute(
+        "SELECT report_json FROM financial_snapshots WHERE run_id=? ORDER BY id DESC LIMIT -1 "
+        "OFFSET 1", (run,),
+    )
+    for (raw, digest), (snapshot,) in zip(history, snapshots, strict=False):
+        if raw != snapshot:
+            break
+        try:
+            old = strict_json(raw)
+            if (
+                old["run_id"] != run or old.get("coverage_version") != 1
+                or old.get("execution_status") != "COMPLETE" or not old.get("report_revision")
+                or compute_artifact_hash(old) != digest or _financial_scope(old) != scope
+            ):
+                break
+            for entity in old["entities"]:
+                source = entity["source_entity"]
+                for check in entity.get("financial_checks", []):
+                    field = check["amount_field"]
+                    if (source, field) not in pending:
+                        continue
+                    if check["verification_status"] == "UNAVAILABLE" and not entity.get(
+                        "check_issues"
+                    ):
+                        continue
+                    pending.remove((source, field))
+                    prior = _previous_failures(entity, old["report_revision"])
+                    if origin := prior.get(("financial", field)):
+                        origins.setdefault(source, {})[field] = origin
+        except (AttributeError, KeyError, TypeError, ValueError):
+            break
+        if not pending:
+            break
+    return origins
+
+
 def resolve_issues(
     current: list[CheckIssue], previous: dict[str, Any], revision: str | None,
+    masked: dict[str, str] | None = None,
 ) -> list[CheckIssue]:
     """A full scan omits matches. Only unavailable checks inherit earlier failures."""
     prior = _previous_failures(previous, revision or "unversioned")
+    for field, origin in (masked or {}).items():
+        prior["financial", field] = origin
     if not prior:
         return current
     resolved = []
