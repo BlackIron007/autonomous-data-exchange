@@ -1,5 +1,32 @@
 # GT-ADX engineering log
 
+## 2027-01-01 | M8.1 Slice 5A | Financial evidence across key probes
+
+Local and remote main started at `e7341eda9d53c509446edb562857b0f84809ad04` with 1,696 backend and 68 Studio tests. The exact v3.44 archive matches Git blob `4083ad4b50d451691f02a72bde40f2f0b9bd3007`. FRD v3.45 adds FR-08.2m. M8.1 remains open.
+
+### Reproduction and correction
+
+On the reference, `tests/unit/test_financial_probe_evidence.py` had six failures and twelve passes in 18.05 seconds. YAML, OpenAPI and OData each stopped after one collection read when the key probe repeated an approved identity. This happened both when the field scan would repeat that key and when it would return unique rows. Another key had a two-cent discrepancy in independent SQLite storage. The six visits failed coverage but missed that discrepancy. All twelve later visits with restored keys and hidden amounts emitted `RUN_COMPLETED`.
+
+`connectors/identity.py` collects only repeated approved keys during a probe. `engine/reconcile.py` freezes that membership per target and continues the permitted financial read. A duplicate without attribution still blocks comparisons. `engine/financial.py` masks the settlement join key if either read disputes the identity. Expected totals remain intact. Disputed observed sums, mismatch counts, unitless totals and relationship credit stay withheld. The count contract, exception text and persisted report structure are unchanged. `docs/ARCHITECTURE.md` describes the read boundaries.
+
+All 18 cases passed in 16.97 seconds after correction, including the controls with only a disputed key appearing wrong. The twelve gaps now preserve the original confirming revision, complete execution, failed verification and `RUN_FAILED`. A full read confirms the discrepancy again. A genuine correction restores verification. The earlier 32 field-scan cases also passed.
+
+### Independent checks
+
+* `tests/unit/test_financial_probe_boundaries.py` exercises concurrent probes, private diagnostics, paginated YAML reads on initial transfer, different repeats in the two reads, an independent third discrepancy and unattributed count errors. Two challenges exposed gaps in the first implementation. A timeout after a repeat could prevent the final count from reporting it. Collecting repeats as they arrive preserves the exclusion. An HTTP 403 on the newly reached field read could abort publication. That denial now leaves coverage failed and the financial observation unavailable.
+* Across six paginated OData scenarios, each recheck made one metadata request, two key pages with an initial key-only selection and two field pages. Only the initial transfer wrote records. Two YAML probes each requested 401 keys in groups of 200, 200 and one. A late repeat across groups preserved the distinct count and disputed only the repeated key.
+* Six fixed and mapped currency transfers preserved a discrepancy on a case-distinct key through a read gap. Undo retired current verification and left the unrelated destination row intact. Mixed controls distinguished case and leading zeros, a currency change at equal amount and offsetting changes of one thousandth. Correction, later loss of access and new drift produced distinct revisions. Four shared-target checks in both mapping orders excluded a disputed key after an interrupted scan while preserving independent currency evidence.
+* Six managed visits with an expired source used six destination discoveries, probes and scans. Source calls, staging replay and attempted endpoint mutations were zero. SQLite query-only mode and an authorizer guarded the destination. Endpoint files, staging files, approval artifacts and timestamps, decisions, scopes, records, intents, receipts, key maps and destination bindings stayed unchanged across each visit. Report archives, snapshot prefixes and raw event prefixes retained their original bytes. Reopened ledger, API, full and cursor replay, sealed JSON, HTML and extracted PDF agreed. Earlier exports kept their own revisions. Cancellation, competing publication, changed approvals or settlements, ambiguous ownership and changed resource or selector prevented stale replacement.
+* The independent three-key model varied zero, one or two probe observations per key independently of five field patterns, two orders and normal or interrupted delivery. All 13,500 cases agreed in 945.02 seconds. There were 4,712 fresh financial discrepancies, 8,786 unavailable financial observations and two verified matches. The model used one discovery, 13,500 probes, 13,500 scans and zero mutations.
+* With 10,007 approved keys and one unrelated row, the SQLite probe read five groups of 2,000 and one of eight. The field scan read 10,000 and eight. A late probe repeat on one changed key preserved the other discrepancy. Repeating the other key in the scan retained the original failure revision. Full access measured two mismatches despite equal totals. Correction verified all pairs. Four rechecks took 1.204, 1.078, 1.203 and 1.000 seconds locally, with four discoveries, four probes, four scans, zero source calls and zero mutations.
+
+### Verification and limits
+
+The nine-module focused suite passed 319 tests in 220.63 seconds. The full `uv run pytest` collected and passed 1,724 tests in 924.00 seconds with zero skips, an increase of 28. `uv run ruff check src tests` passed. Studio typecheck passed and Vitest passed all 68 tests across two files in 9.39 seconds with zero skips. The existing React `act` and jsdom navigation diagnostics remained in the full run. The three financial report tests ran cleanly in isolation. The production build passed lint and type validation and generated four static pages.
+
+All endpoint data was synthetic. The two reads can observe different snapshots. Unseen pages cannot supply evidence. A count alone cannot identify disputed pairs, and an earlier discrepancy that was never recorded cannot be reconstructed from a later gap. Temporary membership scales with approved keys. No deployment setting, dependency, ledger migration or protocol-specific branch was added.
+
 ## 2027-01-01 | M8.1 Slice 5A | Financial evidence by destination key
 
 Local and remote main started at `8e2489fbfd29b1de3a9daba737d105b5cbb65e5d` with a recorded baseline of 1,649 backend and 67 Studio tests. FRD v3.44 adds FR-08.2l. The exact v3.43 archive matches Git blob `eb0d9139a64bf1c4999056815de1baa2214d7593`. M8.1 remains open.

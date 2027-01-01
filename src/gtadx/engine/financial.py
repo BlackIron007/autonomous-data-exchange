@@ -401,6 +401,7 @@ def reconcile_fields(
     readable: bool,
     disputed: bool,
     coverage: DestinationCoverage | None = None,
+    probe_repeats: frozenset[str] = frozenset(),
     interrupted: bool = False,
 ) -> tuple[list[FinancialCheck], list[CheckIssue], bool]:
     """Join a bounded stream of canonical receipts to the shared destination scan."""
@@ -424,10 +425,12 @@ def reconcile_fields(
                     for key, raw in _sealed_payloads(state.conn, run_id, em)
                 )
                 for chunk in batched(values, 5000):
-                    # Keep every sealed expectation. A null join key excludes even
-                    # the first staged copy of an identity repeated on a later page.
+                    # Keep every expectation. A repeat in either independent read
+                    # invalidates even the first staged copy for that key.
                     data = [[
-                        k if coverage is None or coverage.observed_once(k) else None
+                        k if k not in probe_repeats and (
+                            coverage is None or coverage.observed_once(k)
+                        ) else None
                         for k, _ in chunk
                     ]]
                     data.extend([row[f] for _, row in chunk] for f in fields)

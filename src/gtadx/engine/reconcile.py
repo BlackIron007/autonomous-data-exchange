@@ -18,7 +18,11 @@ from pydantic import BaseModel, Field, field_validator, model_serializer
 from gtadx.config import RuntimeSettings
 from gtadx.connectors.base import ProtocolConnector, call_verify_records_exist, destination_id
 from gtadx.connectors.http_resilience import UpstreamNetworkError
-from gtadx.connectors.identity import DestinationCoverage, DuplicateObservationError
+from gtadx.connectors.identity import (
+    DestinationCoverage,
+    DuplicateObservationError,
+    track_probe_repeats,
+)
 from gtadx.engine import financial
 from gtadx.engine import numeric as unitless
 from gtadx.engine.duckdb_config import open_duckdb
@@ -322,6 +326,7 @@ class ParityReconciler:
         verified_by_id_targets: set[str] = set()
         inconsistent_reads: set[str] = set()
         repeated: set[str] = set()
+        probe_repeats: dict[str, frozenset[str] | None] = {}
         repeated_scopes: dict[str, DestinationCoverage] = {}
         partial_sets: set[str] = set()
 
@@ -339,22 +344,29 @@ class ParityReconciler:
                     unreadable.add(name)
 
         async def probe(entity: str, ids: list[str]) -> int | None:
-            try:
-                with exact_scope(exact_fields[entity]):
-                    return await call_verify_records_exist(target_connector, entity, ids)
-            except _READ_INTERRUPTED:
-                if not exact_fields[entity] and not numeric_fields[entity]:
-                    raise
-                return None
+            with exact_scope(exact_fields[entity]), track_probe_repeats() as keys:
+                try:
+                    count = await call_verify_records_exist(target_connector, entity, ids)
+                except DuplicateObservationError as exc:
+                    repeated.add(entity)
+                    count = exc.distinct
+                except _READ_INTERRUPTED:
+                    if not exact_fields[entity] and not numeric_fields[entity]:
+                        raise
+                    count = None
+            if keys or entity in repeated:
+                # Freeze only repeated identities. A count-only error gives no
+                # attribution, so even a partial shared scan cannot supply pairs.
+                repeated.add(entity)
+                probe_repeats[entity] = frozenset(keys) or None
+            return count
 
         async def shared_probe(entity: str, ids: list[str]) -> int | None:
             """A partial union count proves a shortfall but cannot attribute it to a source."""
             if not can_verify_by_id or target_counts[entity] <= 1 or entity in repeated:
                 return None
-            try:
-                observed = await probe(entity, ids)
-            except DuplicateObservationError:
-                repeated.add(entity)
+            observed = await probe(entity, ids)
+            if entity in repeated:
                 return None
             if observed is not None and observed not in (0, len(ids)):
                 partial_sets.add(entity)
@@ -400,11 +412,12 @@ class ParityReconciler:
                 if can_verify_by_id and not shared:
                     # An unavailable scoped check must never fall back to a collection
                     # count. An unrelated record could satisfy that comparison.
-                    try:
-                        tgt_row_counts[tgt_name] = await probe(tgt_name, minted_ids)
-                    except DuplicateObservationError as exc:
-                        tgt_row_counts[tgt_name] = exc.distinct
-                        repeated.add(tgt_name)
+                    tgt_row_counts[tgt_name] = await probe(tgt_name, minted_ids)
+                    # Only an attributed dispute leaves independent financial pairs
+                    # to check. Count-only callers keep their original stopping point.
+                    if tgt_name in probe_repeats and (
+                        not exact_fields[tgt_name] or probe_repeats[tgt_name] is None
+                    ):
                         continue
                     if tgt_row_counts[tgt_name] is not None:
                         verified_by_id_targets.add(tgt_name)
@@ -449,7 +462,13 @@ class ParityReconciler:
                             exact_fields[tgt_name], numeric_fields[tgt_name],
                             frozenset(references[tgt_name]), hidden,
                         )
-                except (NotImplementedError, *_READ_INTERRUPTED) as exc:
+                except (NotImplementedError, httpx.HTTPStatusError, *_READ_INTERRUPTED) as exc:
+                    # Denial of the additional field read cannot undo an already
+                    # established probe dispute. Keep other HTTP failures visible.
+                    if isinstance(exc, httpx.HTTPStatusError) and (
+                        tgt_name not in probe_repeats or exc.response.status_code != 403
+                    ):
+                        raise
                     if not (exact_fields[tgt_name] or numeric_fields[tgt_name]) and not isinstance(
                         exc, NotImplementedError,
                     ):
@@ -606,6 +625,7 @@ class ParityReconciler:
                 readable = tgt_name in interrupted or (
                     bool(tgt_duck) and (bool(actual_rows) or not expected_rows)
                 )
+                exclusions = probe_repeats.get(tgt_name, frozenset())
                 checks, financial_issues, supported = financial.reconcile_fields(
                     con, state_store, run_id, entity_map, expected_rows,
                     interrupted.get(tgt_name, tgt_duck_q),
@@ -613,7 +633,8 @@ class ParityReconciler:
                         target_catalog.entities[tgt_name].primary_key
                         if tgt_name in target_catalog.entities else ""
                     ),
-                    readable=scoped and readable,
+                    readable=scoped and readable and exclusions is not None,
+                    probe_repeats=exclusions or frozenset(),
                     interrupted=tgt_name in interrupted,
                     disputed=disputed_keys,
                     coverage=repeated_scopes.get(tgt_name),

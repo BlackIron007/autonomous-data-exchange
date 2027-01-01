@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property
@@ -27,6 +27,20 @@ class DuplicateObservationError(ValueError):
         self.distinct = distinct
 
 
+_probe_repeats: ContextVar[set[str] | None] = ContextVar("probe_repeats", default=None)
+
+
+@contextmanager
+def track_probe_repeats() -> Iterator[set[str]]:
+    """Keep disputes local to one probe, even if it stops before count()."""
+    keys: set[str] = set()
+    token = _probe_repeats.set(keys)
+    try:
+        yield keys
+    finally:
+        _probe_repeats.reset(token)
+
+
 class DestinationCoverage:
     """One slot per expected key, independent of the volume and order of observations."""
 
@@ -44,6 +58,8 @@ class DestinationCoverage:
         if seen:
             self._seen[key] = 2
             self.duplicate = True
+            if seen == 1 and (repeats := _probe_repeats.get()) is not None:
+                repeats.add(key)
             return False
         self._seen[key] = 1
         self.distinct += 1
