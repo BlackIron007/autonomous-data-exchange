@@ -1,5 +1,15 @@
 # GT-ADX engineering log
 
+## 2027-01-02 | M8.1 closure | Single-operator data safety
+
+Independent architectural review accepted the Slice 6 qualification at `0d6659ffd5d217bedf9520c11860a3dcf0fa2277`. M8.1 is formally closed for one operator and one backend worker. Slice 6 recorded 1,731 backend tests and 71 Studio tests passing. These counts cover the automated suites only.
+
+* Fresh keyless local startup keeps credentials in memory. Startup preserves existing encrypted credentials, and writers protect and sync the replacement before publishing it.
+* The ledger records write intent before dispatch and distinguishes proven creations, updates and uncertain effects. Source-scoped relationships retain their identity across shared destinations, cycles and approved repairs. Uncertain outcomes block unsafe replay.
+* Completed execution can coexist with failed or unavailable verification. Independent destination checks compare exact amounts by declared scale and currency and retain unresolved discrepancies across partial reads. Studio shows Undo eligibility separately. Verified compensation checkpoints survive interruptions.
+
+This documentation-only closure advances [the FRD](FRD.md) to v3.47 under the existing requirements and preserves [v3.46](frd_history/FRD_v3.46.md) at Git blob `3d46ea8a9493b127c0b67d747df6ddfcccd3adb3`. The [architecture guide](ARCHITECTURE.md#single-operator-qualification) records the operating limits. Separate reads may observe different snapshots, and recovery still depends on retained evidence and connector capabilities.
+
 ## 2027-01-01 | M8.1 Slice 6 | Integrated single-operator safety qualification
 
 Local main, origin/main and live main started at `dfa9694f730285383c9af798d5420d4d3b24412d`. The unmodified checkout collected 1,724 backend cases. All 576 selected cases passed in 236.79 seconds and all 68 Studio cases passed in 9.27 seconds. FRD v3.46 records the qualification under the existing requirements. The v3.45 archive matches Git blob `3d9e87566c985f7aa28e31358713d93bdf0a930e`. M8.1 remains open for independent sign-off.
